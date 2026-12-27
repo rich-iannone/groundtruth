@@ -1,0 +1,504 @@
+/// Map styles: a subset of the MapLibre style specification (version 8), read from JSON.
+///
+/// What a static map can use is read: `background`, `fill`, `line`, `circle` and `symbol` (text)
+/// layers over GeoJSON sources, with filters, zoom ranges and data-driven paint and layout
+/// properties. Two source types are GroundTruth's own: `gtx:sphere`, the outline of the whole
+/// projected globe, and `gtx:graticule`, meridians and parallels every `step` degrees. A style
+/// may name its CRS with `gtx:crs`, and a layer may filter with GroundTruth's SQL-like
+/// expressions in `gtx:where`.
+///
+/// Anything a static map cannot use (vector tiles, sprites, the camera) is reported as a warning
+/// and left out, so a style written for a web map still draws.
+namespace gtx.render
+
+/// Why a style could not be read or a map drawn. `code` is stable and kebab-case:
+/// `style-syntax` (not JSON), `style-invalid` (JSON that breaks the style rules),
+/// `style-unsupported` (valid, but not something GroundTruth draws yet), `style-where` (a bad
+/// `gtx:where`), `render-source` (a source with no data), `render-crs`, `render-size` or
+/// `render-raster`.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "style-invalid", message } }
+
+@derive(Copy, Eq, Show)
+pub enum SourceKind {
+    GeoJson
+    /// The outline of the projected globe, as one polygon.
+    Sphere
+    /// Meridians and parallels.
+    Graticule
+}
+
+/// A source a style names.
+@derive(Eq, Show)
+pub struct SourceSpec {
+    pub name: str
+    pub kind: SourceKind
+    /// For GeoJSON: the path or URL in `data` (relative paths are relative to the style file), or
+    /// the GeoJSON itself when `inline` is set.
+    pub data: str
+    pub inline: bool
+    /// The graticule spacing, in degrees.
+    pub step: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerKind {
+    Background
+    Fill
+    Line
+    Circle
+    Symbol
+}
+
+pub fn LayerKind.name(k: LayerKind) -> str {
+    match k {
+        .Background => "background",
+        .Fill => "fill",
+        .Line => "line",
+        .Circle => "circle",
+        .Symbol => "symbol",
+    }
+}
+
+/// A paint or layout property and its value.
+@derive(Eq, Show)
+priv struct Prop {
+    name: str
+    value: Ex
+}
+
+/// One layer of a style.
+@derive(Eq, Show)
+pub struct StyleLayer {
+    pub id: str
+    pub kind: LayerKind
+    /// The source's name; empty for a background.
+    pub source: str
+    /// A `gtx:where` condition, in GroundTruth's expression syntax.
+    pub condition: Option<str>
+    pub minzoom: f64
+    pub maxzoom: f64
+    pub visible: bool
+    filter: Option<Ex>
+    props: Vec<Prop>
+}
+
+/// A style: sources and the layers drawn from them, bottom first.
+@derive(Eq, Show)
+pub struct Style {
+    pub name: str
+    /// The CRS the style asks for (`gtx:crs`), as written.
+    pub crs: Option<str>
+    pub sources: Vec<SourceSpec>
+    pub layers: Vec<StyleLayer>
+    /// What was left out in reading it.
+    pub warnings: Vec<str>
+}
+
+/// The properties a layer type draws with, in `paint` then in `layout`.
+priv fn paint_props(k: LayerKind) -> Vec<str> {
+    match k {
+        .Background => ["background-color", "background-opacity"],
+        .Fill => ["fill-color", "fill-opacity", "fill-outline-color"],
+        .Line => ["line-color", "line-width", "line-opacity", "line-dasharray"],
+        .Circle => ["circle-radius", "circle-color", "circle-opacity", "circle-stroke-width", "circle-stroke-color", "circle-stroke-opacity"],
+        .Symbol => ["text-color", "text-opacity", "text-halo-color", "text-halo-width"],
+    }
+}
+
+priv fn layout_props(k: LayerKind) -> Vec<str> {
+    match k {
+        .Line => ["visibility", "line-cap", "line-join", "line-miter-limit"],
+        .Symbol => [
+            "visibility", "text-field", "text-size", "text-max-width", "text-line-height", "text-transform",
+            "text-justify", "text-anchor", "text-offset", "text-radial-offset", "text-variable-anchor",
+            "text-padding", "text-allow-overlap", "text-ignore-placement", "symbol-sort-key",
+            "symbol-placement", "text-font",
+        ],
+        _ => ["visibility"],
+    }
+}
+
+/// Properties of the MapLibre style spec that static maps do not draw yet. Any `icon-` property
+/// is one of these too.
+priv fn unsupported_props() -> Vec<str> {
+    [
+        "background-pattern", "fill-pattern", "fill-translate", "fill-translate-anchor", "fill-antialias",
+        "fill-sort-key", "line-blur", "line-gap-width", "line-offset", "line-pattern", "line-gradient",
+        "line-translate", "line-translate-anchor", "line-round-limit", "line-sort-key", "circle-blur",
+        "circle-translate", "circle-translate-anchor", "circle-pitch-scale", "circle-pitch-alignment",
+        "circle-sort-key", "text-rotate", "text-letter-spacing", "text-keep-upright", "text-writing-mode",
+        "text-pitch-alignment", "text-rotation-alignment", "text-halo-blur", "text-translate",
+        "text-translate-anchor", "text-optional", "text-variable-anchor-offset", "text-max-angle",
+        "symbol-spacing", "symbol-z-order", "symbol-avoid-edges",
+    ]
+}
+
+priv fn color_props() -> Vec<str> {
+    ["background-color", "fill-color", "fill-outline-color", "line-color", "circle-color", "circle-stroke-color", "text-color", "text-halo-color"]
+}
+
+priv fn number_props() -> Vec<str> {
+    [
+        "background-opacity", "fill-opacity", "line-width", "line-opacity", "line-miter-limit", "circle-radius",
+        "circle-opacity", "circle-stroke-width", "circle-stroke-opacity", "text-size", "text-max-width",
+        "text-line-height", "text-radial-offset", "text-padding", "text-opacity", "text-halo-width",
+        "symbol-sort-key",
+    ]
+}
+
+/// Properties whose value is an array, so that a plain array is a literal.
+priv fn array_props() -> Vec<str> { ["text-offset", "line-dasharray", "text-variable-anchor", "text-font"] }
+
+priv fn anchors() -> Vec<str> { ["center", "left", "right", "top", "bottom", "top-left", "top-right", "bottom-left", "bottom-right"] }
+
+/// The values an enumerated property may take; empty for other properties.
+priv fn enum_values(name: str) -> Vec<str> {
+    if name == "line-cap" { return ["butt", "round", "square"] }
+    if name == "line-join" { return ["bevel", "round", "miter"] }
+    if name == "text-transform" { return ["none", "uppercase", "lowercase"] }
+    if name == "text-justify" { return ["auto", "left", "center", "right"] }
+    if name == "text-anchor" { return anchors() }
+    if name == "symbol-placement" { return ["point", "line", "line-center"] }
+    if name == "visibility" { return ["visible", "none"] }
+    []
+}
+
+/// `a`, `b` or `c`.
+priv fn one_of(names: [str]) -> str { listed(names, " or ") }
+
+/// `a`, `b` and `c`.
+priv fn all_of(names: [str]) -> str { listed(names, " and ") }
+
+priv fn listed(names: [str], last: str) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { last } else { ", " }) }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// Checks a literal value against what its property takes.
+priv fn check_literal(name: str, v: Val, what: str) fails { Error } {
+    if color_props().contains(name) {
+        if v.color() == .None { fail invalid("$what is not a colour: ${v.text()}") }
+        return
+    }
+    if number_props().contains(name) {
+        if !(v is .Num(_)) { fail invalid("$what must be a number, not ${v.text()}") }
+        return
+    }
+    if name == "text-allow-overlap" || name == "text-ignore-placement" {
+        if !(v is .Bool(_)) { fail invalid("$what must be true or false, not ${v.text()}") }
+        return
+    }
+    let allowed = enum_values(name)
+    if allowed.len() > 0 {
+        let s = if v is .Str(s) { s.clone() } else { v.text() }
+        if !allowed.contains(s) { fail invalid("$what must be ${one_of(allowed)}, not `$s`${did_you_mean(s, allowed)}") }
+        return
+    }
+    if name == "text-offset" {
+        let ok = if v is .List(xs) { xs.len() == 2 && xs[0] is .Num(_) && xs[1] is .Num(_) } else { false }
+        if !ok { fail invalid("$what must be two numbers, [x, y] in ems") }
+    }
+    if name == "line-dasharray" {
+        let ok = if v is .List(xs) {
+            for x in xs {
+                if !(x is .Num(_)) { break false }
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        if !ok { fail invalid("$what must be an array of numbers") }
+    }
+    if name == "text-variable-anchor" {
+        if v is .List(xs) {
+            for x in xs {
+                let s = x.text()
+                if !anchors().contains(s) { fail invalid("$what: `$s` is not an anchor; use ${one_of(anchors())}") }
+            }
+        } else {
+            fail invalid("$what must be an array of anchors")
+        }
+    }
+}
+
+/// Reads a property value.
+priv fn parse_prop(name: str, j: std.json.Value, what: str, mut warnings: Vec<str>) -> Ex fails { Error } {
+    let e: Ex = if j is .Object { .. } { parse_function(j, what)? } else { parse_ex(j, what, array_props().contains(name), mut warnings)? }
+    if name == "text-field" {
+        if e is .Lit(.Str(s)) { return tokens(s) }
+    }
+    if e is .Lit(v) { check_literal(name, v, what)? }
+    e
+}
+
+/// The keys and values of a JSON object.
+priv fn members_of(j: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if j is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k: str = ""
+            k.push(keys.get(i))
+            out.push((k, values.get(i).clone()))
+        }
+    }
+    out
+}
+
+priv fn kind_named(name: str) -> Option<LayerKind> {
+    if name == "background" { return .Some(.Background) }
+    if name == "fill" { return .Some(.Fill) }
+    if name == "line" { return .Some(.Line) }
+    if name == "circle" { return .Some(.Circle) }
+    if name == "symbol" { return .Some(.Symbol) }
+    .None
+}
+
+/// Reads a style from JSON.
+pub fn Style.parse(text: [u8]) -> Style fails { Error } {
+    let doc = try { std.json.decode_value_bytes(text, 64)? } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let e = std.json.Bad { at, field, expected, found }
+            fail Error { code: "style-syntax", message: "the style is not valid JSON: ${e.format_in(text)}" }
+        },
+    }
+    Style.from_json(doc)?
+}
+
+/// Reads a style from parsed JSON.
+pub fn Style.from_json(doc: std.json.Value) -> Style fails { Error } {
+    if !(doc is .Object { .. }) { fail invalid("a style must be a JSON object") }
+    let st = Style { name: "", crs: .None, sources: [], layers: [], warnings: [] }
+    let skipped: Vec<str> = []
+    let camera: Vec<str> = []
+    let layers_json: Option<std.json.Value> = .None
+    for (key, v) in members_of(doc) {
+        if key == "version" {
+            if v.as_f64() != .Some(8.0) { st.warnings.push("the style's `version` is ${shown(v)}; GroundTruth reads version 8 styles") }
+        } else if key == "name" {
+            st.name = v.as_str() ?? ""
+        } else if key == "gtx:crs" {
+            st.crs = .Some(v.as_str() ?? (fail invalid("`gtx:crs` must be a CRS as a string, such as \"EPSG:8857\"")))
+        } else if key == "sources" {
+            if !(v is .Object { .. }) { fail invalid("`sources` must be an object") }
+            for (name, s) in members_of(v) {
+                if parse_source(name, s, mut st.warnings)? is .Some(spec) { st.sources.push(spec) } else { skipped.push(name.clone()) }
+            }
+        } else if key == "layers" {
+            layers_json = .Some(v.clone())
+        } else if key == "center" || key == "zoom" || key == "bearing" || key == "pitch" || key == "roll" {
+            camera.push(key.clone())
+        } else if key == "projection" {
+            st.warnings.push("`projection` is ignored; set the map's CRS with `gtx:crs`")
+        } else if key == "glyphs" || key == "sprite" || key == "metadata" || key == "transition" || key == "light" || key == "sky" || key == "terrain" || key == "state" || key == "font-faces" {
+            // Fonts are built in, and the rest is for interactive maps.
+        } else {
+            st.warnings.push("`$key` is not a style member GroundTruth knows, so it is ignored")
+        }
+    }
+    if camera.len() > 0 {
+        let s = if camera.len() == 1 { "is" } else { "are" }
+        st.warnings.push("${all_of(camera)} $s ignored: static maps are framed on their data (use a bounding box to frame them otherwise)")
+    }
+    let lj = layers_json ?? (fail invalid("the style has no `layers`"))
+    if !(lj is .List { .. }) { fail invalid("`layers` must be an array") }
+    let ids: Vec<str> = []
+    for item in items_of(lj) {
+        let l = parse_layer(item, st.sources, skipped, mut st.warnings)? ?? continue
+        if ids.contains(l.id) { fail invalid("two layers have the id `${l.id}`; ids must be unique") }
+        ids.push(l.id.clone())
+        st.layers.push(l)
+    }
+    st
+}
+
+/// A source, or `.None` for one of a type GroundTruth does not draw.
+priv fn parse_source(name: str, j: std.json.Value, mut warnings: Vec<str>) -> Option<SourceSpec> fails { Error } {
+    if !(j is .Object { .. }) { fail invalid("source `$name` must be an object") }
+    let t = if member(j, "type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if t == "" { fail invalid("source `$name` needs a `type`") }
+    let spec = SourceSpec { name: name.clone(), kind: .GeoJson, data: "", inline: false, step: 10.0 }
+    if t == "geojson" {
+        let data = member(j, "data") ?? (fail invalid("source `$name` needs `data`: a path to a GeoJSON file, or GeoJSON"))
+        if data.as_str() is .Some(path) {
+            spec.data = path
+        } else if data is .Object { .. } {
+            spec.data = data.encode()
+            spec.inline = true
+        } else {
+            fail invalid("the `data` of source `$name` must be a path or a GeoJSON object")
+        }
+        return .Some(spec)
+    }
+    if t == "gtx:sphere" {
+        spec.kind = .Sphere
+        return .Some(spec)
+    }
+    if t == "gtx:graticule" {
+        spec.kind = .Graticule
+        if member(j, "step") is .Some(s) {
+            let step = s.as_f64() ?? 0.0
+            if !(step > 0.0 && step <= 90.0) { fail invalid("the `step` of graticule `$name` must be a number of degrees from 0 to 90") }
+            spec.step = step
+        }
+        return .Some(spec)
+    }
+    let known: Vec<str> = ["vector", "raster", "raster-dem", "image", "video"]
+    if known.contains(t) {
+        warnings.push("source `$name`: `$t` sources are not supported yet, so it and its layers are left out")
+        return .None
+    }
+    let types: Vec<str> = ["geojson", "gtx:sphere", "gtx:graticule"]
+    fail invalid("source `$name` has type `$t`, which is not a source type${did_you_mean(t, types)}")
+}
+
+/// A layer, or `.None` for one GroundTruth leaves out.
+priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>, mut warnings: Vec<str>) -> Option<StyleLayer> fails { Error } {
+    if !(j is .Object { .. }) { fail invalid("each of `layers` must be an object") }
+    let id = if member(j, "id") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if id == "" { fail invalid("each layer needs an `id`, a string") }
+    let what = "layer `$id`"
+    let t = if member(j, "type") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let kind = kind_named(t) ?? {
+        let other: Vec<str> = ["fill-extrusion", "raster", "hillshade", "heatmap", "color-relief"]
+        if other.contains(t) {
+            warnings.push("$what: `$t` layers are not supported yet, so it is left out")
+            return .None
+        }
+        let kinds: Vec<str> = ["background", "fill", "line", "circle", "symbol"]
+        fail invalid("$what has type `$t`; layer types are ${one_of(kinds)}${did_you_mean(t, kinds)}")
+    }
+    let l = StyleLayer { id: id.clone(), kind, source: "", condition: .None, minzoom: 0.0, maxzoom: 24.0, visible: true, filter: .None, props: [] }
+    // Warnings about a layer whose source is left out are left out with it.
+    let before = warnings.len()
+    let paint: Option<std.json.Value> = .None
+    let layout: Option<std.json.Value> = .None
+    for (key, v) in members_of(j) {
+        if key == "id" || key == "type" || key == "metadata" {
+            // Read above, or not drawn.
+        } else if key == "source" {
+            l.source = v.as_str() ?? (fail invalid("$what: `source` must be a source's name"))
+        } else if key == "source-layer" {
+            warnings.push("$what: `source-layer` is ignored; GeoJSON sources have one layer")
+        } else if key == "filter" {
+            l.filter = .Some(parse_filter(v, "$what: `filter`", mut warnings)?)
+        } else if key == "gtx:where" {
+            l.condition = .Some(v.as_str() ?? (fail invalid("$what: `gtx:where` must be a string, such as \"pop_max > 1000000\"")))
+        } else if key == "minzoom" {
+            l.minzoom = v.as_f64() ?? (fail invalid("$what: `minzoom` must be a number"))
+        } else if key == "maxzoom" {
+            l.maxzoom = v.as_f64() ?? (fail invalid("$what: `maxzoom` must be a number"))
+        } else if key == "paint" {
+            paint = .Some(v.clone())
+        } else if key == "layout" {
+            layout = .Some(v.clone())
+        } else {
+            warnings.push("$what: `$key` is not a layer member GroundTruth knows, so it is ignored")
+        }
+    }
+    if kind != .Background {
+        if l.source == "" { fail invalid("$what needs a `source`") }
+        if skipped.contains(l.source) {
+            warnings.truncate(before)
+            return .None
+        }
+        let found = for s in sources {
+            if s.name == l.source { break true }
+        } else {
+            false
+        }
+        if !found {
+            let names: Vec<str> = []
+            for s in sources { names.push(s.name.clone()) }
+            fail invalid("$what uses source `${l.source}`, which the style does not define${did_you_mean(l.source, names)}")
+        }
+    }
+    let paints = paint_props(kind)
+    let layouts = layout_props(kind)
+    let known: Vec<str> = []
+    for p in paints { known.push(p.clone()) }
+    for p in layouts { known.push(p.clone()) }
+    for (section, sj) in [("paint", paint), ("layout", layout)] {
+        let obj = sj ?? continue
+        if !(obj is .Object { .. }) { fail invalid("$what: `$section` must be an object") }
+        for (name, v) in members_of(obj) {
+            let pwhat = "$what: `$name`"
+            if !known.contains(name) {
+                if name.ends_with("-transition") { continue }
+                if name.starts_with("icon-") || unsupported_props().contains(name) {
+                    warnings.push("$what: `$name` is not supported yet, so it is ignored")
+                    continue
+                }
+                warnings.push("$what: `$name` is not supported, so it is ignored${did_you_mean(name, known)}")
+                continue
+            }
+            let home = if paints.contains(name) { "paint" } else { "layout" }
+            if home != section { warnings.push("$what: `$name` belongs in `$home`, not `$section`") }
+            let e = parse_prop(name, v, pwhat, mut warnings)?
+            if name == "visibility" {
+                l.visible = e != .Lit(.Str("none"))
+            } else if name == "symbol-placement" && e != .Lit(.Str("point")) {
+                warnings.push("$what: labels along lines are not supported yet, so they go at the middle of each line")
+            } else {
+                l.props.push(Prop { name: name.clone(), value: e })
+            }
+        }
+    }
+    .Some(l)
+}
+
+/// The value of property `name` for a feature, or null when the layer does not set it.
+pub fn StyleLayer.eval(sl: StyleLayer, name: str, l: gtx.table.Layer, row: u64, zoom: f64) -> Val {
+    for p in sl.props {
+        if p.name == name { return eval(p.value, l, row, zoom) }
+    }
+    .Null
+}
+
+pub fn StyleLayer.sets(sl: StyleLayer, name: str) -> bool {
+    for p in sl.props {
+        if p.name == name { return true }
+    }
+    false
+}
+
+pub fn StyleLayer.num(sl: StyleLayer, name: str, l: gtx.table.Layer, row: u64, zoom: f64, default: f64) -> f64 {
+    num_of(sl.eval(name, l, row, zoom)) ?? default
+}
+
+pub fn StyleLayer.color(sl: StyleLayer, name: str, l: gtx.table.Layer, row: u64, zoom: f64, default: Color) -> Color {
+    sl.eval(name, l, row, zoom).color() ?? default
+}
+
+pub fn StyleLayer.text(sl: StyleLayer, name: str, l: gtx.table.Layer, row: u64, zoom: f64, default: str) -> str {
+    let v = sl.eval(name, l, row, zoom)
+    if v is .Str(s) { s.clone() } else if v == .Null { default.clone() } else { v.text() }
+}
+
+pub fn StyleLayer.flag(sl: StyleLayer, name: str, l: gtx.table.Layer, row: u64, zoom: f64) -> bool {
+    sl.eval(name, l, row, zoom) == .Bool(true)
+}
+
+/// Whether feature `row` passes the layer's `filter`.
+pub fn StyleLayer.passes(sl: StyleLayer, l: gtx.table.Layer, row: u64, zoom: f64) -> bool {
+    if sl.filter is .Some(f) { return eval(f, l, row, zoom) == .Bool(true) }
+    true
+}
+
+/// The feature properties the layer's filter and properties read.
+pub fn StyleLayer.fields(sl: StyleLayer) -> Vec<str> {
+    let out: Vec<str> = []
+    if sl.filter is .Some(f) { ex_fields(f, mut out) }
+    for p in sl.props { ex_fields(p.value, mut out) }
+    out
+}

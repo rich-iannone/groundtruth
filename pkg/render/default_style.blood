@@ -1,0 +1,178 @@
+/// The style a map is drawn with when none is given: each source's polygons, lines and points
+/// in plain colours, labelled from a name-like property, over the globe and a graticule when the
+/// data spans much of the world.
+namespace gtx.render
+
+/// The colours and sizes of the default style.
+priv const PAPER: str = "#ffffff"
+priv const OCEAN: str = "#eef4f8"
+priv const GRATICULE: str = "#d3dee7"
+priv const RIM: str = "#9aabb8"
+priv const LAND: str = "#e6e2d3"
+priv const LAND_EDGE: str = "#9b9481"
+priv const LAKE: str = "#d4e4f0"
+priv const LAKE_EDGE: str = "#7fa6c9"
+priv const WATER: str = "#4a7fb5"
+priv const POINT: str = "#c0392b"
+priv const INK: str = "#333333"
+
+/// Properties a label is taken from, in order of preference; case is ignored.
+priv fn label_fields() -> Vec<str> { ["name", "name_en", "label", "title"] }
+
+/// Properties that rank features for labelling, smallest first.
+priv fn rank_fields() -> Vec<str> { ["labelrank", "scalerank", "rank"] }
+
+/// Properties that rank features for labelling, biggest first.
+priv fn size_fields() -> Vec<str> { ["pop_max", "pop_est", "population", "pop"] }
+
+/// Whether a source's name says it is water, so its polygons are drawn as water.
+priv fn waterish(name: str) -> bool {
+    let n = std.text.lower(name)
+    let words: Vec<str> = ["lake", "water", "ocean", "sea", "river", "reservoir", "bay", "hydro"]
+    for w in words {
+        if std.text.contains(n, w) { return true }
+    }
+    false
+}
+
+/// The first field of `l` named in `wanted`, ignoring case.
+priv fn field_like(l: gtx.table.Layer, wanted: [str]) -> Option<str> {
+    for w in wanted {
+        for f in l.fields {
+            if std.text.lower(f.name) == w { return .Some(f.name.clone()) }
+        }
+    }
+    .None
+}
+
+/// Marks which of polygons (0), lines (1) and points (2) `g` has.
+priv fn kinds_in(g: gtx.geom.Geometry, mut has: Vec<bool>) {
+    match g {
+        .Polygon(_) | .MultiPolygon(_) => has[0] = true,
+        .LineString(_) | .MultiLineString(_) => has[1] = true,
+        .Point(_) | .MultiPoint(_) => has[2] = true,
+        .Collection(parts) => {
+            for p in parts { kinds_in(p, mut has) }
+        },
+        .Empty => {},
+    }
+}
+
+/// The longitude/latitude extent of a layer; empty when it cannot be found.
+priv fn lonlat_extent(l: gtx.table.Layer) -> gtx.geom.Bbox {
+    let b = l.bbox()
+    if b.is_empty() || l.crs.is_geographic() { return b }
+    let t = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch { gtx.crs.Error { .. } => return gtx.geom.Bbox.empty() }
+    t.apply_bbox(b)
+}
+
+/// Starts a layer object: `{"id": ..., "type": ..., "source": ...`.
+priv fn open_layer(mut out: str, id: str, kind: str, source: str) {
+    if !out.ends_with("[") { out.push(",") }
+    out.push("\n{\"id\":")
+    gtx.table.push_json_str(mut out, id)
+    out.push(",\"type\":\"$kind\"")
+    if source != "" {
+        out.push(",\"source\":")
+        gtx.table.push_json_str(mut out, source)
+    }
+}
+
+priv fn kind_filter(kind: str) -> str { "[\"==\",[\"geometry-type\"],\"$kind\"]" }
+
+/// A `get` expression for property `name`.
+priv fn get_json(name: str) -> str {
+    let out: str = "[\"get\","
+    gtx.table.push_json_str(mut out, name)
+    out.push("]")
+    out
+}
+
+/// A label layer for one kind of geometry in a source, if the source has a name to show.
+priv fn push_label_layer(mut out: str, s: Source, kind: str, suffix: str) {
+    let text = field_like(s.layer, label_fields()) ?? return
+    open_layer(mut out, "${s.name}-$suffix", "symbol", s.name)
+    out.push(",\"filter\":${kind_filter(kind)},\"layout\":{\"text-field\":${get_json(text)}")
+    if field_like(s.layer, rank_fields()) is .Some(f) {
+        out.push(",\"symbol-sort-key\":[\"to-number\",${get_json(f)},1000]")
+    } else if field_like(s.layer, size_fields()) is .Some(f) {
+        out.push(",\"symbol-sort-key\":[\"*\",-1,[\"to-number\",${get_json(f)},0]]")
+    }
+    if kind == "Point" {
+        out.push(",\"text-size\":10,\"text-max-width\":8,\"text-variable-anchor\":[\"top\",\"right\",\"bottom\",\"left\"],\"text-radial-offset\":0.6")
+    } else {
+        out.push(",\"text-size\":11,\"text-max-width\":8")
+    }
+    let color = if kind == "LineString" || (kind == "Polygon" && waterish(s.name)) { WATER } else { INK }
+    out.push("},\"paint\":{\"text-color\":\"$color\",\"text-halo-color\":\"#ffffff\",\"text-halo-width\":1.5}}")
+}
+
+/// The style a map of `sources` is drawn with when none is given.
+pub fn Style.default_for(sources: [Source]) -> Style {
+    let span = gtx.geom.Bbox.empty()
+    let kinds: Vec<Vec<bool>> = []
+    for s in sources {
+        span = span.union(lonlat_extent(s.layer))
+        let has: Vec<bool> = [false, false, false]
+        for g in s.layer.geoms { kinds_in(g, mut has) }
+        kinds.push(has)
+    }
+    let world = !span.is_empty() && span.width() > 90.0
+    let out: str = "{\"version\":8,\"name\":\"GroundTruth default\",\"sources\":{"
+    let first = true
+    for s in sources {
+        if !first { out.push(",") }
+        first = false
+        gtx.table.push_json_str(mut out, s.name)
+        out.push(":{\"type\":\"geojson\",\"data\":")
+        gtx.table.push_json_str(mut out, s.name)
+        out.push("}")
+    }
+    if world {
+        if !first { out.push(",") }
+        out.push("\"gtx-sphere\":{\"type\":\"gtx:sphere\"},\"gtx-graticule\":{\"type\":\"gtx:graticule\",\"step\":30}")
+    }
+    out.push("},\"layers\":[")
+    open_layer(mut out, "background", "background", "")
+    out.push(",\"paint\":{\"background-color\":\"$PAPER\"}}")
+    if world {
+        open_layer(mut out, "gtx-sphere", "fill", "gtx-sphere")
+        out.push(",\"paint\":{\"fill-color\":\"$OCEAN\"}}")
+        open_layer(mut out, "gtx-graticule", "line", "gtx-graticule")
+        out.push(",\"paint\":{\"line-color\":\"$GRATICULE\",\"line-width\":0.5}}")
+    }
+    for i in 0..sources.len() {
+        let s = sources[i]
+        if kinds[i][0] {
+            let (fill, edge) = if waterish(s.name) { (LAKE, LAKE_EDGE) } else { (LAND, LAND_EDGE) }
+            open_layer(mut out, "${s.name}-fill", "fill", s.name)
+            out.push(",\"filter\":${kind_filter("Polygon")},\"paint\":{\"fill-color\":\"$fill\",\"fill-outline-color\":\"$edge\"}}")
+        }
+        if kinds[i][1] {
+            open_layer(mut out, "${s.name}-line", "line", s.name)
+            out.push(",\"filter\":${kind_filter("LineString")},\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"},\"paint\":{\"line-color\":\"$WATER\",\"line-width\":1}}")
+        }
+        if kinds[i][2] {
+            open_layer(mut out, "${s.name}-circle", "circle", s.name)
+            out.push(",\"filter\":${kind_filter("Point")},\"paint\":{\"circle-radius\":3,\"circle-color\":\"$POINT\",\"circle-stroke-width\":1,\"circle-stroke-color\":\"#ffffff\"}}")
+        }
+    }
+    if world {
+        open_layer(mut out, "gtx-sphere-outline", "line", "gtx-sphere")
+        out.push(",\"paint\":{\"line-color\":\"$RIM\",\"line-width\":1}}")
+    }
+    // Labels: points, then lines, then areas on top, so that areas are labelled first.
+    for i in 0..sources.len() {
+        if kinds[i][2] { push_label_layer(mut out, sources[i], "Point", "circle-label") }
+    }
+    for i in 0..sources.len() {
+        if kinds[i][1] { push_label_layer(mut out, sources[i], "LineString", "line-label") }
+    }
+    for i in 0..sources.len() {
+        if kinds[i][0] { push_label_layer(mut out, sources[i], "Polygon", "fill-label") }
+    }
+    out.push("\n]}\n")
+    let doc: [u8] = out
+    // The style is built here, so reading it back cannot fail.
+    try { Style.parse(doc)? } catch { Error { .. } => Style { name: "GroundTruth default", crs: .None, sources: [], layers: [], warnings: [] } }
+}

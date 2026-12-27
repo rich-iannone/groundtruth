@@ -1,0 +1,48 @@
+/// Text metrics and outlines from the built-in font (DejaVu Sans, in `font_data.blood`).
+///
+/// Labels are measured with these metrics for placement in every output, so that collision
+/// boxes are the same in SVG and PNG. PNG output draws the outlines themselves, since the
+/// rasteriser has no text support; SVG output names the font and lets the viewer draw it.
+namespace gtx.render
+
+/// The CSS font list SVG text asks for: the built-in font first, then near matches.
+pub const FONT_FAMILY: str = "DejaVu Sans, Bitstream Vera Sans, Verdana, sans-serif"
+
+/// The font's slot for character `code`, or the slot of `?` when it has no glyph for it.
+priv fn glyph_slot(code: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = FONT_CODES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = FONT_CODES[mid]
+        if c == code { return mid }
+        if c < code { lo = mid + 1 } else { hi = mid }
+    }
+    if code == 63 { 0 } else { glyph_slot(63) }
+}
+
+/// The width of `text` set at `size` pixels.
+pub fn text_width(text: str, size: f64) -> f64 {
+    let units: u64 = 0
+    for c in text.chars() { units += FONT_ADVANCES[glyph_slot(c)].to_u64() }
+    units.to_f64() * size / 1000.0
+}
+
+/// How high capital letters stand above the baseline, as a fraction of the font size.
+priv fn cap_height() -> f64 { FONT_CAP_HEIGHT / 1000.0 }
+
+/// The glyphs of `text`: each slot with its x offset from the start, in font units (1/1000 em).
+/// Glyphs with no outline (spaces) are left out.
+priv fn glyph_run(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let x: u64 = 0
+    for c in text.chars() {
+        let slot = glyph_slot(c)
+        if FONT_PATHS[slot] != "" { out.push((slot, x)) }
+        x += FONT_ADVANCES[slot].to_u64()
+    }
+    out
+}
+
+/// The SVG id for the outline in `slot`.
+priv fn glyph_id(slot: u64) -> str { "gtx-glyph-${FONT_CODES[slot]}" }

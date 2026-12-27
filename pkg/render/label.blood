@@ -1,0 +1,441 @@
+/// Labels: where symbol layers put their text, and how it is written out.
+///
+/// Labels are placed top layer first, and within a layer by `symbol-sort-key` (or, for
+/// polygons, biggest first), so that when two would collide the one placed first wins. Text is
+/// measured with the built-in font's metrics, so placement is the same in SVG and PNG output.
+namespace gtx.render
+
+/// A placed label, in pixels.
+@derive(Eq, Show)
+priv struct Label {
+    lines: Vec<str>
+    /// The left of each line, by the built-in font's metrics.
+    xs: Vec<f64>
+    baselines: Vec<f64>
+    /// The block the lines fill: its left and width.
+    left: f64
+    width: f64
+    /// 0, 1 or 2: lines are aligned left, centred or right.
+    justify: u64
+    size: f64
+    color: Color
+    halo: Color
+    halo_width: f64
+}
+
+/// A box taken by a label, padding included.
+@derive(Copy, Eq, Show)
+priv struct Taken {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+priv fn Taken.overlaps(a: Taken, b: Taken) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+
+/// Where an anchor puts the block, as fractions of its width and height left of and above
+/// the point.
+priv fn anchor_fractions(anchor: str) -> (f64, f64) {
+    let ax: f64 = if anchor.ends_with("left") { 0.0 } else if anchor.ends_with("right") { 1.0 } else { 0.5 }
+    let ay: f64 = if anchor.starts_with("top") { 0.0 } else if anchor.starts_with("bottom") { 1.0 } else { 0.5 }
+    (ax, ay)
+}
+
+/// The offset, in ems, that `text-offset` or `text-radial-offset` gives a label at a variable
+/// anchor: away from the point, on the anchor's side.
+priv fn variable_offset(anchor: str, offset: (f64, f64), radial: Option<f64>) -> (f64, f64) {
+    let (ax, ay) = anchor_fractions(anchor)
+    let sx = if ax == 0.0 { 1.0 } else if ax == 1.0 { -1.0 } else { 0.0 }
+    let sy = if ay == 0.0 { 1.0 } else if ay == 1.0 { -1.0 } else { 0.0 }
+    if radial is .Some(r) {
+        let d = if sx != 0.0 && sy != 0.0 { r / std.f64.sqrt(2.0) } else { r }
+        return (sx * d, sy * d)
+    }
+    let (ox, oy) = offset
+    (sx * ox.abs(), sy * oy.abs())
+}
+
+/// `text` broken into lines no wider than `max` pixels where it can be, with lines of even
+/// length. A newline always breaks.
+priv fn wrap_lines(text: str, size: f64, max: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in std.text.split(text, "\n") {
+        let words: Vec<str> = []
+        for w in std.text.split(para, " ") {
+            if w != "" { words.push(w.clone()) }
+        }
+        if words.len() == 0 { continue }
+        let total = text_width(std.text.join(words, " "), size)
+        let n = if max > 0.0 { std.f64.ceil(total / max) } else { 1.0 }
+        if n <= 1.0 {
+            out.push(std.text.join(words, " "))
+            continue
+        }
+        let target = total / n
+        let cur: str = ""
+        for w in words {
+            if cur == "" {
+                cur = w.clone()
+                continue
+            }
+            let joined = "$cur $w"
+            let with = text_width(joined, size)
+            // Break when the word overshoots the target by more than leaving it out falls short.
+            if with > target && with - target > target - text_width(cur, size) {
+                out.push(std.mem.take(mut cur))
+                cur = w.clone()
+            } else {
+                cur = joined
+            }
+        }
+        if cur != "" { out.push(cur) }
+    }
+    out
+}
+
+/// The longest piece of a line geometry and the point halfway along it.
+priv fn line_middle(lines: [Vec<gtx.geom.Coord>]) -> Option<gtx.geom.Coord> {
+    let best: u64 = 0
+    let best_len = -1.0
+    for i in 0..lines.len() {
+        let len = gtx.geom.path_length(lines[i])
+        if len > best_len {
+            best_len = len
+            best = i
+        }
+    }
+    if lines.len() == 0 || lines[best].len() == 0 { return .None }
+    let pts = lines[best]
+    let half = best_len / 2.0
+    let walked = 0.0
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let d = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if walked + d >= half && d > 0.0 {
+            let f = (half - walked) / d
+            return .Some(gtx.geom.xy(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f))
+        }
+        walked += d
+    }
+    .Some(pts[0])
+}
+
+/// The rings of a polygon part, biggest first, and the biggest's area.
+priv fn biggest_first(rings: [Vec<gtx.geom.Coord>]) -> (Vec<Vec<gtx.geom.Coord>>, f64) {
+    let out: Vec<Vec<gtx.geom.Coord>> = rings.to_vec()
+    out.sort_by { a, b => gtx.geom.ring_signed_area(b).abs().cmp(gtx.geom.ring_signed_area(a).abs()) }
+    let area = if out.len() > 0 { gtx.geom.ring_signed_area(out[0]).abs() } else { 0.0 }
+    (out, area)
+}
+
+/// A polygon smaller than this many square pixels is not labelled: there is nothing to see, as
+/// with a country only a sliver of which is on this side of an orthographic map's horizon.
+priv const MIN_LABEL_AREA: f64 = 1.0
+
+/// Where a feature's labels go: one point per point, the middle of the longest line, and the
+/// pole of inaccessibility of the polygon with the biggest ring. Also returns that ring's area,
+/// for ordering.
+priv fn anchors_of(g: gtx.geom.Geometry, mut out: Vec<gtx.geom.Coord>) -> f64 {
+    match g {
+        .Point(c) => {
+            out.push(c)
+            0.0
+        },
+        .MultiPoint(pts) => {
+            for c in pts { out.push(c) }
+            0.0
+        },
+        .LineString(pts) => {
+            if line_middle([pts.clone()]) is .Some(c) { out.push(c) }
+            0.0
+        },
+        .MultiLineString(lines) => {
+            if line_middle(lines) is .Some(c) { out.push(c) }
+            0.0
+        },
+        .Polygon(rings) => {
+            let (sorted, area) = biggest_first(rings)
+            if area >= MIN_LABEL_AREA { out.push(gtx.geom.polylabel(sorted, 0.5)) }
+            area
+        },
+        .MultiPolygon(parts) => {
+            let best: Vec<Vec<gtx.geom.Coord>> = []
+            let best_area = 0.0
+            for p in parts {
+                let (sorted, area) = biggest_first(p)
+                if area > best_area {
+                    best_area = area
+                    best = sorted
+                }
+            }
+            if best_area >= MIN_LABEL_AREA { out.push(gtx.geom.polylabel(best, 0.5)) }
+            best_area
+        },
+        .Collection(parts) => {
+            let area = 0.0
+            for p in parts { area = std.f64.max(area, anchors_of(p, mut out)) }
+            area
+        },
+        .Empty => 0.0,
+    }
+}
+
+/// One feature's label waiting to be placed.
+priv struct Candidate {
+    row: u64
+    text: str
+    points: Vec<gtx.geom.Coord>
+    key: f64
+}
+
+/// The anchors a layer tries, in order.
+priv fn layer_anchors(v: Val, single: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List(xs) {
+        for x in xs { out.push(x.text()) }
+    }
+    if out.len() == 0 { out.push(single.clone()) }
+    out
+}
+
+/// Places the labels of a symbol layer, given the features that pass its filters and their
+/// geometries in pixels. Labels that collide with `taken` boxes or leave the canvas are
+/// dropped; the boxes of those placed are added to `taken`.
+priv fn place_layer(sl: StyleLayer, l: gtx.table.Layer, px: [gtx.geom.Geometry], rows: [u64], zoom: f64, width: f64, height: f64, mut taken: Vec<Taken>) -> Vec<Label> {
+    let cands: Vec<Candidate> = []
+    let has_key = sl.sets("symbol-sort-key")
+    let polygons = false
+    for r in rows {
+        let text = sl.text("text-field", l, r, zoom, "")
+        let transform = sl.text("text-transform", l, r, zoom, "none")
+        let t = if transform == "uppercase" { std.text.upper(text) } else if transform == "lowercase" { std.text.lower(text) } else { text }
+        if std.text.trim(t) == "" { continue }
+        let points: Vec<gtx.geom.Coord> = []
+        let area = anchors_of(px[r], mut points)
+        if area > 0.0 { polygons = true }
+        if points.len() == 0 { continue }
+        let key = if has_key { sl.num("symbol-sort-key", l, r, zoom, std.f64.INFINITY) } else { -area }
+        cands.push(Candidate { row: r, text: t, points, key })
+    }
+    if has_key || polygons { cands.sort_by { a, b => a.key.cmp(b.key) } }
+    let out: Vec<Label> = []
+    for c in cands {
+        let r = c.row
+        let size = sl.num("text-size", l, r, zoom, 16.0)
+        if !(size > 0.0) { continue }
+        let max_width = sl.num("text-max-width", l, r, zoom, 10.0) * size
+        let lh = sl.num("text-line-height", l, r, zoom, 1.2) * size
+        let lines = wrap_lines(c.text, size, max_width)
+        if lines.len() == 0 { continue }
+        let widths: Vec<f64> = []
+        let bw = 0.0
+        for line in lines {
+            let w = text_width(line, size)
+            widths.push(w)
+            bw = std.f64.max(bw, w)
+        }
+        let bh = lines.len().to_f64() * lh
+        let anchor = sl.text("text-anchor", l, r, zoom, "center")
+        let variable = sl.sets("text-variable-anchor")
+        let tries = layer_anchors(sl.eval("text-variable-anchor", l, r, zoom), anchor)
+        let off_val = sl.eval("text-offset", l, r, zoom)
+        let offset: (f64, f64) = if off_val is .List(xs) && xs.len() == 2 { (num_of(xs[0]) ?? 0.0, num_of(xs[1]) ?? 0.0) } else { (0.0, 0.0) }
+        let radial: Option<f64> = if sl.sets("text-radial-offset") { num_of(sl.eval("text-radial-offset", l, r, zoom)) } else { .None }
+        let pad = sl.num("text-padding", l, r, zoom, 2.0)
+        let allow_overlap = sl.flag("text-allow-overlap", l, r, zoom)
+        let ignore = sl.flag("text-ignore-placement", l, r, zoom)
+        let justify_name = sl.text("text-justify", l, r, zoom, "center")
+        for p in c.points {
+            let placed: Option<(str, f64, f64)> = for a in tries {
+                let (ax, ay) = anchor_fractions(a)
+                let (ox, oy) = if variable {
+                    variable_offset(a, offset, radial)
+                } else if radial is .Some(rad) {
+                    variable_offset(a, offset, .Some(rad))
+                } else {
+                    offset
+                }
+                let left = p.x + ox * size - ax * bw
+                let top = p.y + oy * size - ay * bh
+                if left < 0.0 || top < 0.0 || left + bw > width || top + bh > height { continue }
+                let b = Taken { x0: left - pad, y0: top - pad, x1: left + bw + pad, y1: top + bh + pad }
+                if !allow_overlap {
+                    let hit = for t in taken {
+                        if t.overlaps(b) { break true }
+                    } else {
+                        false
+                    }
+                    if hit { continue }
+                }
+                if !ignore { taken.push(b) }
+                break .Some((a.clone(), left, top))
+            } else {
+                .None
+            }
+            let (a, left, top) = placed ?? continue
+            let (ax, _) = anchor_fractions(a)
+            let justify: u64 = if justify_name == "left" {
+                0
+            } else if justify_name == "right" {
+                2
+            } else if justify_name == "auto" {
+                if ax == 0.0 { 0 } else if ax == 1.0 { 2 } else { 1 }
+            } else {
+                1
+            }
+            let xs: Vec<f64> = []
+            let baselines: Vec<f64> = []
+            for i in 0..lines.len() {
+                let lx = if justify == 0 { left } else if justify == 2 { left + bw - widths[i] } else { left + (bw - widths[i]) / 2.0 }
+                xs.push(lx)
+                baselines.push(top + i.to_f64() * lh + lh / 2.0 + 0.36 * size)
+            }
+            out.push(Label {
+                lines: lines.clone()
+                xs
+                baselines
+                left
+                width: bw
+                justify
+                size
+                color: sl.color("text-color", l, r, zoom, Color.black()).fade(sl.num("text-opacity", l, r, zoom, 1.0))
+                halo: sl.color("text-halo-color", l, r, zoom, Color { r: 0, g: 0, b: 0, a: 0.0 })
+                halo_width: std.f64.max(sl.num("text-halo-width", l, r, zoom, 0.0), 0.0)
+            })
+        }
+    }
+    out
+}
+
+/// `s` with the characters XML gives meaning to escaped.
+priv fn push_xml(mut out: str, s: str) {
+    for c in s.chars() {
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+}
+
+/// A number for an SVG attribute: to 0.01, with no trailing zeros.
+priv fn push_num(mut out: str, x: f64) {
+    let r = std.f64.round(x * 100.0) / 100.0
+    out.push_f64_shortest_compact(if r == 0.0 { 0.0 } else { r })
+}
+
+priv fn push_paint(mut out: str, attr: str, c: Color, opacity_attr: str) {
+    out.push(" $attr=\"${c.hex()}\"")
+    if c.a < 1.0 {
+        out.push(" $opacity_attr=\"")
+        out.push_f64_shortest_compact(std.f64.round(c.a * 1000.0) / 1000.0)
+        out.push("\"")
+    }
+}
+
+/// Labels as SVG `<text>`, set in the font family the viewer has.
+priv fn push_labels_text(mut out: str, labels: [Label]) {
+    for lb in labels {
+        if lb.color.a <= 0.0 { continue }
+        out.push("<text font-family=\"$FONT_FAMILY\" font-size=\"")
+        push_num(mut out, lb.size)
+        out.push("\"")
+        push_paint(mut out, "fill", lb.color, "fill-opacity")
+        if lb.halo_width > 0.0 && lb.halo.a > 0.0 {
+            push_paint(mut out, "stroke", lb.halo, "stroke-opacity")
+            out.push(" stroke-width=\"")
+            push_num(mut out, 2.0 * lb.halo_width)
+            out.push("\" stroke-linejoin=\"round\" paint-order=\"stroke\"")
+        }
+        let (x, anchor) = if lb.justify == 0 { (lb.left, "start") } else if lb.justify == 2 { (lb.left + lb.width, "end") } else { (lb.left + lb.width / 2.0, "middle") }
+        if anchor != "start" { out.push(" text-anchor=\"$anchor\"") }
+        out.push(">")
+        for i in 0..lb.lines.len() {
+            out.push("<tspan x=\"")
+            push_num(mut out, x)
+            out.push("\" y=\"")
+            push_num(mut out, lb.baselines[i])
+            out.push("\">")
+            push_xml(mut out, lb.lines[i])
+            out.push("</tspan>")
+        }
+        out.push("</text>\n")
+    }
+}
+
+/// The glyph slots `labels` use, in order.
+priv fn used_glyphs(labels: [Label], mut seen: Vec<bool>) {
+    for lb in labels {
+        for line in lb.lines {
+            for (slot, _) in glyph_run(line) { seen[slot] = true }
+        }
+    }
+}
+
+/// Outlines for the glyph slots marked in `seen`, as `<defs>` for labels drawn as paths.
+priv fn push_glyph_defs(mut out: str, seen: [bool]) {
+    let any = for s in seen {
+        if s { break true }
+    } else {
+        false
+    }
+    if !any { return }
+    out.push("<defs>\n")
+    for i in 0..seen.len() {
+        if !seen[i] { continue }
+        out.push("<path id=\"${glyph_id(i)}\" d=\"${FONT_PATHS[i]}\"/>\n")
+    }
+    out.push("</defs>\n")
+}
+
+/// One label's lines as glyph outlines, at font-unit scale.
+priv fn push_glyph_lines(mut out: str, lb: Label) {
+    let k = lb.size / 1000.0
+    for i in 0..lb.lines.len() {
+        out.push("<g transform=\"translate(")
+        push_num(mut out, lb.xs[i])
+        out.push(" ")
+        push_num(mut out, lb.baselines[i])
+        out.push(") scale(")
+        out.push_f64_shortest_compact(k)
+        out.push(" ")
+        out.push_f64_shortest_compact(-k)
+        out.push(")\">")
+        for (slot, x) in glyph_run(lb.lines[i]) {
+            out.push("<use href=\"#${glyph_id(slot)}\" x=\"")
+            out.push_i64(x.to_i64())
+            out.push("\"/>")
+        }
+        out.push("</g>")
+    }
+}
+
+/// Labels as outlines from the built-in font, for renderers without text.
+priv fn push_labels_paths(mut out: str, labels: [Label]) {
+    for lb in labels {
+        if lb.color.a <= 0.0 { continue }
+        if lb.halo_width > 0.0 && lb.halo.a > 0.0 {
+            out.push("<g")
+            push_paint(mut out, "fill", lb.halo, "fill-opacity")
+            push_paint(mut out, "stroke", lb.halo, "stroke-opacity")
+            out.push(" stroke-width=\"")
+            out.push_f64_shortest_compact(std.f64.round(2.0 * lb.halo_width / (lb.size / 1000.0)))
+            out.push("\" stroke-linejoin=\"round\">")
+            push_glyph_lines(mut out, lb)
+            out.push("</g>\n")
+        }
+        out.push("<g")
+        push_paint(mut out, "fill", lb.color, "fill-opacity")
+        out.push(">")
+        push_glyph_lines(mut out, lb)
+        out.push("</g>\n")
+    }
+}

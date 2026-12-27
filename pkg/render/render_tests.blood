@@ -1,0 +1,389 @@
+namespace gtx.render
+
+priv fn style_of(text: str) -> Style fails { Error } {
+    let bytes: [u8] = text
+    Style.parse(bytes)?
+}
+
+priv fn style_error(text: str) -> Error {
+    let bytes: [u8] = text
+    try {
+        let _ = Style.parse(bytes)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn render_error(style: Style, sources: [Source], options: MapOptions) -> Error {
+    try {
+        let _ = render_svg(style, sources, options)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn ne_source(name: str) -> Source needs { std.sys.Fs } fails { gtx.io.geojson.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read("tests/fixtures/ne/$name.geojson")?
+    let r = gtx.io.geojson.read(bytes, name.clone())?
+    Source { name: name.clone(), layer: r.layer }
+}
+
+priv fn ne_world() -> Vec<Source> needs { std.sys.Fs } fails { gtx.io.geojson.Error, std.sys.IoError } {
+    [ne_source("countries")?, ne_source("lakes")?, ne_source("rivers")?, ne_source("places")?]
+}
+
+/// Three towns at the origin and one off to the east.
+priv fn towns() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("towns", gtx.crs.Crs.wgs84())
+    let rows: Vec<(str, str, i64, f64)> = [("Ava", "city", 5000, 0.0), ("Bo", "town", 500, 0.0), ("Cy", "hamlet", 50, 0.0), ("Di", "town", 800, 40.0)]
+    for (name, kind, pop, x) in rows {
+        b.push(.Point(gtx.geom.xy(x, 0.0)), .Null, [
+            gtx.table.Prop { key: "name", value: .Str(name.clone()) },
+            gtx.table.Prop { key: "kind", value: .Str(kind.clone()) },
+            gtx.table.Prop { key: "pop", value: .Int(pop) },
+        ])
+    }
+    b.finish()
+}
+
+priv fn count(s: str, part: str) -> u64 { std.text.split(s, part).len() - 1 }
+
+priv fn ring_bboxes(g: gtx.geom.Geometry) -> Vec<gtx.geom.Bbox> {
+    let out: Vec<gtx.geom.Bbox> = []
+    if g is .MultiPolygon(parts) {
+        for p in parts {
+            for r in p { out.push(gtx.geom.bbox_of(r)) }
+        }
+    }
+    out
+}
+
+test "styles read, with warnings for what static maps leave out" {
+    let st = style_of(r##"{"version":8,"name":"t","center":[0,0],"zoom":2,"sprite":"x","fog":{},
+        "sources":{"pts":{"type":"geojson","data":"pts.geojson"},"tiles":{"type":"vector","url":"x"}},
+        "layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#fff"}},
+            {"id":"t","type":"fill","source":"tiles","source-layer":"water"},
+            {"id":"h","type":"heatmap","source":"pts"},
+            {"id":"c","type":"circle","source":"pts","paint":{"circle-radius":4,"circle-blur":1},"layout":{"visibility":"none"}},
+            {"id":"s","type":"symbol","source":"pts","minzoom":2,"layout":{"text-field":"{name}","symbol-placement":"line"},"paint":{"text-size":12}}
+        ]}"##)?
+    assert st.name == "t"
+    assert st.sources.len() == 1 && st.sources[0].data == "pts.geojson" && !st.sources[0].inline
+    assert st.layers.len() == 3
+    assert st.layers[0].kind == .Background
+    assert !st.layers[1].visible
+    assert st.layers[2].minzoom == 2.0 && st.layers[2].maxzoom == 24.0
+    assert st.warnings == [
+        "`fog` is not a style member GroundTruth knows, so it is ignored",
+        "source `tiles`: `vector` sources are not supported yet, so it and its layers are left out",
+        "`center` and `zoom` are ignored: static maps are framed on their data (use a bounding box to frame them otherwise)",
+        "layer `h`: `heatmap` layers are not supported yet, so it is left out",
+        "layer `c`: `circle-blur` is not supported yet, so it is ignored",
+        "layer `s`: `text-size` belongs in `layout`, not `paint`",
+        "layer `s`: labels along lines are not supported yet, so they go at the middle of each line",
+    ]
+    // A misspelt property gets a hint.
+    let typo = style_of(r##"{"version":8,"sources":{},"layers":[{"id":"b","type":"background","paint":{"background-colour":"#fff"}}]}"##)?
+    assert typo.warnings == ["layer `b`: `background-colour` is not supported, so it is ignored; did you mean `background-color`?"]
+}
+
+test "bad styles say what is wrong" {
+    let e = style_error("{\"version\": 8, \"layers\": [}")
+    assert e.code == "style-syntax"
+    assert style_error("[]").message == "a style must be a JSON object"
+    assert style_error(r##"{"sources":{}}"##).message == "the style has no `layers`"
+    let t = style_error(r##"{"sources":{},"layers":[{"id":"a","type":"fil"}]}"##)
+    assert t.code == "style-invalid"
+    assert t.message == "layer `a` has type `fil`; layer types are `background`, `fill`, `line`, `circle` or `symbol`; did you mean `fill`?"
+    let s = style_error(r##"{"sources":{"land":{"type":"geojson","data":"x"}},"layers":[{"id":"a","type":"fill","source":"lnd"}]}"##)
+    assert s.message == "layer `a` uses source `lnd`, which the style does not define; did you mean `land`?"
+    let d = style_error(r##"{"sources":{},"layers":[{"id":"a","type":"background"},{"id":"a","type":"background"}]}"##)
+    assert d.message == "two layers have the id `a`; ids must be unique"
+    let c = style_error(r##"{"sources":{},"layers":[{"id":"a","type":"background","paint":{"background-color":"#ggg"}}]}"##)
+    assert c.message == "layer `a`: `background-color` is not a colour: #ggg"
+    let j = style_error(r##"{"sources":{},"layers":[{"id":"a","type":"background","paint":{"background-opacity":"half"}}]}"##)
+    assert j.message == "layer `a`: `background-opacity` must be a number, not half"
+}
+
+test "data-driven properties evaluate per feature and zoom" {
+    let l = towns()
+    let st = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[
+        {"id":"c","type":"circle","source":"p",
+         "filter":["all",["==",["geometry-type"],"Point"],[">",["get","pop"],100]],
+         "paint":{
+            "circle-radius":["interpolate",["linear"],["zoom"],0,2,10,12],
+            "circle-color":["match",["get","kind"],"city","#ff0000",["town","village"],"#00ff00","#0000ff"],
+            "circle-stroke-width":["case",[">",["get","pop"],1000],2,["has","capital"],1,0],
+            "circle-opacity":["coalesce",["get","missing"],0.5]
+         }},
+        {"id":"l","type":"line","source":"p","filter":["in","kind","city","town"],"paint":{"line-width":{"stops":[[0,1],[10,5]]}}},
+        {"id":"s","type":"symbol","source":"p","layout":{"text-field":"{name} ({kind})","text-transform":"uppercase"}}
+    ]}"##)?
+    let c = st.layers[0]
+    assert c.num("circle-radius", l, 0, 5.0, 0.0) == 7.0
+    assert c.num("circle-radius", l, 0, 20.0, 0.0) == 12.0
+    assert c.color("circle-color", l, 0, 0.0, Color.black()) == Color.rgb(255, 0, 0)
+    assert c.color("circle-color", l, 1, 0.0, Color.black()) == Color.rgb(0, 255, 0)
+    assert c.color("circle-color", l, 2, 0.0, Color.black()) == Color.rgb(0, 0, 255)
+    assert c.num("circle-stroke-width", l, 0, 0.0, -1.0) == 2.0
+    assert c.num("circle-stroke-width", l, 1, 0.0, -1.0) == 0.0
+    assert c.num("circle-opacity", l, 0, 0.0, 1.0) == 0.5
+    assert c.passes(l, 0, 0.0) && c.passes(l, 1, 0.0) && !c.passes(l, 2, 0.0)
+    let fields = c.fields()
+    assert fields.contains("pop") && fields.contains("kind") && fields.contains("missing") && fields.contains("capital")
+    let line = st.layers[1]
+    assert line.passes(l, 0, 0.0) && line.passes(l, 1, 0.0) && !line.passes(l, 2, 0.0)
+    assert line.num("line-width", l, 0, 5.0, 0.0) == 3.0
+    assert st.layers[2].text("text-field", l, 0, 0.0, "") == "Ava (city)"
+    assert !c.sets("circle-blur") && c.sets("circle-opacity")
+}
+
+test "colours read in their CSS forms" {
+    assert Color.parse("#f80") == .Some(Color.rgb(255, 136, 0))
+    assert Color.parse("rgba(10, 20, 30, 0.5)") == .Some(Color { r: 10, g: 20, b: 30, a: 0.5 })
+    assert Color.parse("hsl(120, 100%, 50%)") == .Some(Color.rgb(0, 255, 0))
+    assert Color.parse("SteelBlue") == .Some(Color.rgb(70, 130, 180))
+    assert Color.parse("transparent") == .Some(Color { r: 0, g: 0, b: 0, a: 0.0 })
+    assert Color.parse("nope") == .None
+    assert Color.rgb(255, 136, 0).hex() == "#ff8800"
+    assert Color.black().mix(Color.rgb(255, 255, 255), 0.5) == Color.rgb(128, 128, 128)
+    assert Color.rgb(1, 2, 3).fade(0.25).a == 0.25
+}
+
+test "polygons across the antimeridian split at the map's edge" {
+    let pr = Projector.new(gtx.crs.Crs.parse("EPSG:8857")?)?
+    let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(170.0, -10.0), gtx.geom.xy(-170.0, -10.0), gtx.geom.xy(-170.0, 10.0), gtx.geom.xy(170.0, 10.0), gtx.geom.xy(170.0, -10.0)]
+    let g = pr.geometry(.Polygon([ring]))
+    let boxes = ring_bboxes(g)
+    assert boxes.len() == 2
+    let edge = pr.sphere().bbox().maxx
+    let ten = pr.geometry(.Point(gtx.geom.xy(179.9999, 10.0))).bbox().maxx
+    let (west, east) = if boxes[0].maxx < 0.0 { (boxes[0], boxes[1]) } else { (boxes[1], boxes[0]) }
+    assert west.maxx < 0.0 && east.minx > 0.0
+    // Each half reaches the edge of the map.
+    assert east.maxx > ten * 0.999999 && west.minx < -ten * 0.999999 && ten < edge
+    // A line across the antimeridian is cut there too.
+    let line = pr.geometry(.LineString([gtx.geom.xy(170.0, 0.0), gtx.geom.xy(-170.0, 0.0)]))
+    assert line.num_parts() == 2
+}
+
+test "Antarctica closes around the south pole" {
+    provide { std.sys.Host } {
+        let countries = ne_source("countries")?.layer
+        let row = for r in 0..countries.len() {
+            if countries.value(r, "NAME") == .Str("Antarctica") { break r }
+        } else {
+            0
+        }
+        assert countries.value(row, "NAME") == .Str("Antarctica")
+        let south = Projector.new(gtx.crs.Crs.parse("EPSG:3031")?)?
+        let g = south.geometry(countries.geoms[row])
+        let .MultiPolygon(parts) = g else { fail Error { code: "test", message: "not polygons" } }
+        let around = false
+        for p in parts {
+            for r in p {
+                if gtx.geom.locate_in_ring(gtx.geom.xy(0.0, 0.0), r) == .Inside { around = true }
+            }
+        }
+        assert around
+        let world = Projector.new(gtx.crs.Crs.parse("EPSG:8857")?)?
+        // Flat, it runs from edge to edge along the bottom of the map.
+        let flat = world.geometry(countries.geoms[row]).bbox()
+        let globe = world.sphere().bbox()
+        assert flat.minx < -0.5 * globe.maxx && flat.maxx > 0.5 * globe.maxx
+        assert flat.miny < globe.miny * 0.99999
+    }
+}
+
+test "orthographic maps cut at the horizon" {
+    let pr = Projector.new(gtx.crs.Crs.parse("+proj=ortho +lat_0=0 +lon_0=0")?)?
+    let radius = pr.sphere().bbox().width() / 2.0
+    // Edges take the short way round, so the box needs its middle to span 300°.
+    let ring: Vec<gtx.geom.Coord> = [
+        gtx.geom.xy(-150.0, -60.0), gtx.geom.xy(0.0, -60.0), gtx.geom.xy(150.0, -60.0),
+        gtx.geom.xy(150.0, 60.0), gtx.geom.xy(0.0, 60.0), gtx.geom.xy(-150.0, 60.0), gtx.geom.xy(-150.0, -60.0),
+    ]
+    let g = pr.geometry(.Polygon([ring]))
+    let far = 0.0
+    if g is .MultiPolygon(parts) {
+        for p in parts {
+            for r in p {
+                for c in r { far = std.f64.max(far, std.f64.hypot(c.x, c.y)) }
+            }
+        }
+    }
+    assert far <= radius * (1.0 + 1e-9) && far > radius * 0.999
+    // A line on the far side is not drawn; one running over the horizon stops at it.
+    assert pr.geometry(.LineString([gtx.geom.xy(170.0, 0.0), gtx.geom.xy(-170.0, 0.0)])) == .Empty
+    let half = pr.geometry(.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(120.0, 0.0)]))
+    let .MultiLineString(lines) = half else { fail Error { code: "test", message: "not lines" } }
+    assert lines.len() == 1
+    let end = lines[0][lines[0].len() - 1]
+    assert (std.f64.hypot(end.x, end.y) - radius).abs() < radius * 1e-6
+    assert pr.point(gtx.geom.xy(100.0, 0.0)) == .None
+}
+
+test "a country only a sliver of which faces the viewer is not labelled" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = style_of(r##"{"version":8,"sources":{"countries":{"type":"geojson","data":"countries.geojson"}},"layers":[
+            {"id":"c","type":"symbol","source":"countries","gtx:where":"NAME in ('South Korea', 'Peru')","layout":{"text-field":["get","NAME"]}}]}"##)?
+        let o = MapOptions.defaults()
+        o.crs = .Some(gtx.crs.Crs.parse("+proj=ortho +lat_0=30 +lon_0=10")?)
+        o.width = 800
+        let r = render_svg(st, world, o)?
+        // South Korea is just past the horizon, but for a strip a hundredth of a pixel deep; Peru
+        // is cut by it too, but a good part shows.
+        assert std.text.contains(r.svg, ">Peru</tspan>")
+        assert !std.text.contains(r.svg, ">South Korea</tspan>")
+    }
+}
+
+test "graticules have meridians and parallels" {
+    let pr = Projector.new(gtx.crs.Crs.wgs84())?
+    let g = pr.graticule("g", 30.0)
+    // The meridian on the seam is left out.
+    assert g.len() == 16
+    assert g.value(0, "kind") == .Str("meridian") && g.value(0, "value") == .Float(-150.0)
+    assert g.value(15, "kind") == .Str("parallel") && g.value(15, "value") == .Float(60.0)
+}
+
+test "the default style draws each kind of geometry" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = Style.default_for(world)
+        assert st.warnings.len() == 0
+        let ids: Vec<str> = []
+        for l in st.layers { ids.push(l.id.clone()) }
+        assert ids == [
+            "background", "gtx-sphere", "gtx-graticule", "countries-fill", "lakes-fill", "rivers-line",
+            "places-circle", "gtx-sphere-outline", "places-circle-label", "rivers-line-label",
+            "countries-fill-label", "lakes-fill-label",
+        ]
+        // Data spanning less than a quarter of the world has no globe or graticule.
+        let one: Vec<Source> = [Source { name: "towns", layer: towns() }]
+        let local = Style.default_for(one)
+        let local_ids: Vec<str> = []
+        for l in local.layers { local_ids.push(l.id.clone()) }
+        assert local_ids == ["background", "towns-circle", "towns-circle-label"]
+    }
+}
+
+test "the world renders as SVG" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = Style.default_for(world)
+        let o = MapOptions.defaults()
+        o.crs = .Some(gtx.crs.Crs.parse("EPSG:8857")?)
+        o.title = "A <world>"
+        let r = render_svg(st, world, o)?
+        assert r.width == 1024 && r.height > 500 && r.height < 530
+        assert r.crs.code == "EPSG:8857"
+        assert r.warnings.len() == 0
+        assert r.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"${r.height}\"")
+        assert std.text.contains(r.svg, "<title>A &lt;world&gt;</title>")
+        assert std.text.contains(r.svg, "<g id=\"countries-fill\">")
+        assert std.text.contains(r.svg, ">Brazil</tspan>")
+        assert count(r.svg, "<circle ") > 100
+        assert !std.text.contains(r.svg, "NaN")
+        // Without a CRS, the data's is used.
+        let plain = render_svg(st, world, MapOptions.defaults())?
+        assert plain.crs.code == "OGC:CRS84"
+    }
+}
+
+test "PNG output draws labels from the built-in font" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = Style.default_for(world)
+        let o = MapOptions.defaults()
+        o.width = 480
+        o.text = .Paths
+        let r = render_svg(st, world, o)?
+        assert std.text.contains(r.svg, "<use href=\"#gtx-glyph-")
+        assert !std.text.contains(r.svg, "<text")
+        let p = render_png(st, world, MapOptions { width: 480, ..MapOptions.defaults() })?
+        assert p.width == 480 && p.height == r.height
+        assert p.bytes.len() > 1000
+        let sig: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        assert p.bytes.slice(0, 8) == sig
+    }
+}
+
+test "a bounding box frames the map" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = Style.default_for(world)
+        let o = MapOptions.defaults()
+        o.bbox = .Some(gtx.geom.Bbox.of(-10.0, 35.0, 30.0, 60.0))
+        let r = render_svg(st, world, o)?
+        // 40° across 992 pixels: 24.8 pixels a degree, so 25° is 620 pixels and the padding.
+        assert r.height == 652
+        assert std.text.contains(r.svg, ">Paris</tspan>")
+        assert !std.text.contains(r.svg, ">Tokyo</tspan>")
+    }
+}
+
+test "regional CRSs frame their area of use" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = Style.default_for(world)
+        let o = MapOptions.defaults()
+        o.crs = .Some(gtx.crs.Crs.parse("EPSG:3035")?)
+        let r = render_svg(st, world, o)?
+        assert std.text.contains(r.svg, ">Berlin</tspan>")
+        assert !std.text.contains(r.svg, ">Brazil</tspan>")
+        // The same note for each source is given once.
+        assert r.warnings == ["sources `countries`, `lakes`, `rivers` and `places`: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m"]
+    }
+}
+
+test "inline sources, gtx:where and labels that collide" {
+    let st = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"name":"Ava","pop":5000},"geometry":{"type":"Point","coordinates":[0,0]}},
+            {"type":"Feature","properties":{"name":"Bo","pop":500},"geometry":{"type":"Point","coordinates":[0,0]}},
+            {"type":"Feature","properties":{"name":"Cy","pop":50},"geometry":{"type":"Point","coordinates":[10,0]}},
+            {"type":"Feature","properties":{"name":"Di","pop":800},"geometry":{"type":"Point","coordinates":[10,5]}}]}}},
+        "layers":[
+            {"id":"c","type":"circle","source":"p","gtx:where":"pop > 100","paint":{"circle-radius":2}},
+            {"id":"s","type":"symbol","source":"p","layout":{"text-field":["get","name"],"symbol-sort-key":["-",["get","pop"]]}}
+        ]}"##)?
+    let no_sources: Vec<Source> = []
+    let r = render_svg(st, no_sources, MapOptions.defaults())?
+    assert count(r.svg, "<circle ") == 3
+    // Ava and Bo share a place; Ava, the bigger, is placed first and keeps it.
+    assert std.text.contains(r.svg, ">Ava</tspan>") && !std.text.contains(r.svg, ">Bo</tspan>")
+    assert std.text.contains(r.svg, ">Cy</tspan>") && std.text.contains(r.svg, ">Di</tspan>")
+}
+
+test "maps that cannot be drawn say why" {
+    let st = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p.geojson"}},"layers":[{"id":"c","type":"circle","source":"p"}]}"##)?
+    let none: Vec<Source> = []
+    let e = render_error(st, none, MapOptions.defaults())
+    assert e.code == "render-source"
+    assert e.message == "source `p` has no data (its `data` is `p.geojson`)"
+    let towns_src: Vec<Source> = [Source { name: "p", layer: towns() }]
+    let o = MapOptions.defaults()
+    o.width = 0
+    assert render_error(st, towns_src, o).code == "render-size"
+    let crs = style_of(r##"{"version":8,"gtx:crs":"EPSG:999999","sources":{},"layers":[]}"##)?
+    assert render_error(crs, none, MapOptions.defaults()).code == "render-crs"
+    let bad = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[{"id":"c","type":"circle","source":"p","gtx:where":"popp > 1"}]}"##)?
+    let w = render_error(bad, towns_src, MapOptions.defaults())
+    assert w.code == "style-where"
+    assert w.message.starts_with("layer `c`: `gtx:where`: ")
+    assert std.text.contains(w.message, "pop")
+}
+
+test "properties a source lacks warn with a hint" {
+    let st = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[
+        {"id":"c","type":"circle","source":"p","paint":{"circle-radius":["get","popp"]}}]}"##)?
+    let towns_src: Vec<Source> = [Source { name: "p", layer: towns() }]
+    let r = render_svg(st, towns_src, MapOptions.defaults())?
+    assert r.warnings == ["layer `c`: source `p` has no property `popp`, so it reads as null; did you mean `pop`?"]
+    // The default radius is used.
+    assert std.text.contains(r.svg, " r=\"5\"")
+}

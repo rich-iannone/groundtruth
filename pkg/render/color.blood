@@ -1,0 +1,141 @@
+/// Colours as styles spell them: CSS hex, `rgb()`/`rgba()`, `hsl()`/`hsla()`, the CSS named
+/// colours and `transparent`.
+namespace gtx.render
+
+/// An sRGB colour with an alpha from 0 (transparent) to 1 (opaque).
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: f64
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 1.0 } }
+
+pub fn Color.black() -> Color { Color.rgb(0, 0, 0) }
+
+priv fn unpack(c: u32) -> Color {
+    Color {
+        r: ((c >> 24) & 0xFF).to_u8()
+        g: ((c >> 16) & 0xFF).to_u8()
+        b: ((c >> 8) & 0xFF).to_u8()
+        a: (c & 0xFF).to_f64() / 255.0
+    }
+}
+
+priv fn channel(x: f64) -> u8 { std.f64.round(std.f64.clamp(x, 0.0, 255.0)).to_i64().to_u8() }
+
+/// The colour `text` names, or `.None` when it is not one.
+pub fn Color.parse(text: str) -> Option<Color> {
+    let t = std.text.trim(text)
+    let bytes: [u8] = t
+    if bytes.len() == 0 { return .None }
+    if std.text.eq_ignore_ascii_case(t, "transparent") { return .Some(Color { r: 0, g: 0, b: 0, a: 0.0 }) }
+    if bytes[0] == '#' { return if color.parse_hex(bytes) is .Some(c) { .Some(unpack(c)) } else { .None } }
+    let lower = std.text.ascii_lower_str(t)
+    if lower.starts_with("rgb") {
+        let c = unpack(color.parse_rgb(bytes) ?? (return .None))
+        // The alpha as written, rather than to the nearest 255th.
+        if func_args(lower) is .Some(args) {
+            if args.len() == 4 {
+                let (av, pct) = args[3]
+                c.a = std.f64.clamp(if pct { av / 100.0 } else { av }, 0.0, 1.0)
+            }
+        }
+        return .Some(c)
+    }
+    if lower.starts_with("hsl") { return parse_hsl(lower) }
+    if color.lookup_named(bytes) is .Some(c) { return .Some(unpack(c)) }
+    .None
+}
+
+/// The numbers inside `name(...)`, separated by commas, spaces or a slash; percentages keep
+/// their `%` as a flag.
+priv fn func_args(text: str) -> Option<Vec<(f64, bool)>> {
+    let bytes: [u8] = text
+    let open = for i in 0..bytes.len() {
+        if bytes[i] == '(' { break i }
+    } else {
+        return .None
+    }
+    if bytes[bytes.len() - 1] != ')' { return .None }
+    let out: Vec<(f64, bool)> = []
+    let i = open + 1
+    let end = bytes.len() - 1
+    while i < end {
+        let c = bytes[i]
+        if c == ' ' || c == ',' || c == '/' || c == '\t' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < end && bytes[i] != ' ' && bytes[i] != ',' && bytes[i] != '/' && bytes[i] != '%' { i += 1 }
+        let word = std.text.from_utf8_slice(bytes[start..i]) ?? ""
+        let w = if word.ends_with("deg") { std.text.from_utf8_slice(bytes[start..i - 3]) ?? "" } else { word }
+        let x = (try { std.num.parse_f64(w)? }).ok() ?? (return .None)
+        let pct = i < end && bytes[i] == '%'
+        if pct { i += 1 }
+        out.push((x, pct))
+    }
+    .Some(out)
+}
+
+priv fn hue_part(p: f64, q: f64, t0: f64) -> f64 {
+    let t = t0
+    if t < 0.0 { t += 1.0 }
+    if t > 1.0 { t -= 1.0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn parse_hsl(text: str) -> Option<Color> {
+    let args = func_args(text) ?? (return .None)
+    if args.len() != 3 && args.len() != 4 { return .None }
+    let (h0, _) = args[0]
+    let (s0, _) = args[1]
+    let (l0, _) = args[2]
+    let h = (h0 - 360.0 * std.f64.floor(h0 / 360.0)) / 360.0
+    let s = std.f64.clamp(s0 / 100.0, 0.0, 1.0)
+    let l = std.f64.clamp(l0 / 100.0, 0.0, 1.0)
+    let a = if args.len() == 4 {
+        let (av, pct) = args[3]
+        std.f64.clamp(if pct { av / 100.0 } else { av }, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    let r = hue_part(p, q, h + 1.0 / 3.0)
+    let g = hue_part(p, q, h)
+    let b = hue_part(p, q, h - 1.0 / 3.0)
+    .Some(Color { r: channel(r * 255.0), g: channel(g * 255.0), b: channel(b * 255.0), a })
+}
+
+priv const HEX_DIGITS: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// `#rrggbb`; the alpha is left out, for an opacity attribute to carry.
+pub fn Color.hex(c: Color) -> str {
+    let out: Vec<u8> = ['#']
+    for v in [c.r, c.g, c.b] {
+        out.push(HEX_DIGITS[(v >> 4).to_u64()])
+        out.push(HEX_DIGITS[(v & 15).to_u64()])
+    }
+    std.text.from_utf8_slice(out) ?? "#000000"
+}
+
+/// The colour `t` of the way from `a` to `b`, mixing the sRGB channels.
+pub fn Color.mix(a: Color, b: Color, t: f64) -> Color {
+    let f = std.f64.clamp(t, 0.0, 1.0)
+    Color {
+        r: channel(a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * f)
+        g: channel(a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * f)
+        b: channel(a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * f)
+        a: a.a + (b.a - a.a) * f
+    }
+}
+
+/// The colour with its alpha multiplied by `opacity`.
+pub fn Color.fade(c: Color, opacity: f64) -> Color { Color { r: c.r, g: c.g, b: c.b, a: c.a * std.f64.clamp(opacity, 0.0, 1.0) } }

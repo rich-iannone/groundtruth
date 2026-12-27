@@ -1,0 +1,825 @@
+/// Style expressions: the MapLibre expression language, as far as static maps need it, and the
+/// legacy filters and `{"stops": ...}` functions older styles use.
+///
+/// Evaluation never fails. An expression with no answer for a feature (a missing field, a type
+/// mismatch, an assertion that does not hold) gives null, and the property then takes its
+/// default, as MapLibre does when an expression errors at run time.
+namespace gtx.render
+
+/// A value a style expression produces.
+@derive(Eq, Show)
+pub enum Val {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Color(Color)
+    List(Vec<Val>)
+}
+
+/// A parsed expression.
+@derive(Eq, Show)
+priv enum Ex {
+    Lit(Val)
+    Get(str)
+    Has(str)
+    Zoom
+    GeomType
+    Id
+    Call { op: str, args: Vec<Ex> }
+}
+
+/// The operators expressions may use, with the special forms (`literal`, `get`, `match`, ...).
+priv fn supported_ops() -> Vec<str> {
+    [
+        "literal", "get", "has", "zoom", "geometry-type", "id",
+        "==", "!=", "<", "<=", ">", ">=", "!", "all", "any", "none", "in",
+        "match", "case", "step", "interpolate", "coalesce",
+        "number", "string", "boolean", "to-number", "to-string", "to-boolean", "to-color", "to-rgba", "typeof",
+        "concat", "upcase", "downcase", "format", "length", "at", "slice", "index-of",
+        "+", "-", "*", "/", "%", "^", "min", "max", "round", "floor", "ceil", "abs", "sqrt",
+        "ln", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "pi", "e", "ln2",
+        "rgb", "rgba",
+    ]
+}
+
+/// MapLibre operators GroundTruth does not evaluate yet.
+priv fn unsupported_ops() -> Vec<str> {
+    [
+        "let", "var", "image", "number-format", "collator", "resolved-locale", "is-supported-script",
+        "feature-state", "heatmap-density", "line-progress", "accumulated", "distance", "within",
+        "properties", "global-state", "elevation", "interpolate-hcl", "interpolate-lab", "array",
+        "object", "split", "config", "!has", "!in",
+    ]
+}
+
+/// The fewest and most arguments an operator takes, for those with a fixed count.
+priv fn arity(op: str) -> Option<(u64, u64)> {
+    let many = std.u64.MAX
+    let r: (u64, u64) = if op == "!" || op == "upcase" || op == "downcase" || op == "length" || op == "to-string" || op == "typeof" || op == "to-rgba" {
+        (1, 1)
+    } else if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+        (2, 3)
+    } else if op == "in" || op == "at" || op == "/" || op == "%" || op == "^" {
+        (2, 2)
+    } else if op == "slice" || op == "index-of" {
+        (2, 3)
+    } else if op == "-" {
+        (1, 2)
+    } else if op == "+" || op == "*" || op == "min" || op == "max" || op == "coalesce" || op == "concat" {
+        (1, many)
+    } else if op == "number" || op == "string" || op == "boolean" || op == "to-number" || op == "to-boolean" || op == "to-color" {
+        (1, many)
+    } else if op == "round" || op == "floor" || op == "ceil" || op == "abs" || op == "sqrt" || op == "ln" || op == "log10" || op == "log2" {
+        (1, 1)
+    } else if op == "sin" || op == "cos" || op == "tan" || op == "asin" || op == "acos" || op == "atan" {
+        (1, 1)
+    } else if op == "pi" || op == "e" || op == "ln2" || op == "zoom" || op == "geometry-type" || op == "id" {
+        (0, 0)
+    } else if op == "rgb" {
+        (3, 3)
+    } else if op == "rgba" {
+        (4, 4)
+    } else {
+        return .None
+    }
+    .Some(r)
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// The members of a JSON array.
+priv fn items_of(j: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if j is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+/// The member `key` of a JSON object.
+priv fn member(j: std.json.Value, key: str) -> Option<std.json.Value> {
+    if j.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// The JSON as a literal value. Objects stay as their JSON text.
+priv fn json_val(j: std.json.Value) -> Val {
+    match j {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { .. } => .Num(j.as_f64() ?? 0.0),
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Val> = []
+            for i in 0..items.len() { out.push(json_val(items.get(i))) }
+            .List(out)
+        },
+        .Object { .. } => .Str(j.encode()),
+    }
+}
+
+/// JSON as a style shows it in messages: short values whole, long ones cut.
+priv fn shown(j: std.json.Value) -> str {
+    let t = j.encode()
+    if std.text.char_count(t) <= 40 { return t }
+    let out: str = ""
+    let n: u64 = 0
+    for c in t.chars() {
+        if n == 37 { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out.push("...")
+    out
+}
+
+priv fn did_you_mean(name: str, names: [str]) -> str {
+    if gtx.table.closest(name, names) is .Some(c) {
+        if c != name { return "; did you mean `$c`?" }
+    }
+    ""
+}
+
+/// Parses an expression. `what` names the place it comes from, for messages. Where
+/// `literal_arrays` is set, an array that does not start with an operator is a literal (as for
+/// `text-offset: [0, 1]`); elsewhere a string at the head of an array must be an operator.
+priv fn parse_ex(j: std.json.Value, what: str, literal_arrays: bool, mut warnings: Vec<str>) -> Ex fails { Error } {
+    if !(j is .List { .. }) {
+        if j is .Object { .. } { fail invalid("$what: objects are not expressions (write arrays such as [\"get\", \"name\"])") }
+        return .Lit(json_val(j))
+    }
+    let items = items_of(j)
+    if items.len() == 0 { return .Lit(.List([])) }
+    let op = items[0].as_str() ?? (return .Lit(json_val(j)))
+    if supported_ops().contains(op) { return parse_call(op, items, what, mut warnings)? }
+    if unsupported_ops().contains(op) && op != "!has" && op != "!in" {
+        fail Error { code: "style-unsupported", message: "$what: `$op` expressions are not supported yet" }
+    }
+    if literal_arrays { return .Lit(json_val(j)) }
+    fail invalid("$what: `$op` is not an expression operator${did_you_mean(op, supported_ops())}")
+}
+
+priv fn parse_args(items: [std.json.Value], from: u64, what: str, mut warnings: Vec<str>) -> Vec<Ex> fails { Error } {
+    let out: Vec<Ex> = []
+    for i in from..items.len() { out.push(parse_ex(items[i], what, false, mut warnings)?) }
+    out
+}
+
+priv fn parse_call(op: str, items: Vec<std.json.Value>, what: str, mut warnings: Vec<str>) -> Ex fails { Error } {
+    let n = items.len() - 1
+    if arity(op) is .Some((lo, hi)) {
+        if n < lo || n > hi {
+            let wanted = if lo == hi { plural(lo, "argument", "arguments") } else if hi == std.u64.MAX { "at least ${plural(lo, "argument", "arguments")}" } else { "$lo to $hi arguments" }
+            fail invalid("$what: `$op` takes $wanted, but has $n")
+        }
+    }
+    if op == "literal" {
+        if n != 1 { fail invalid("$what: `literal` takes one value") }
+        return .Lit(json_val(items[1]))
+    }
+    if op == "get" || op == "has" {
+        if n == 2 { fail Error { code: "style-unsupported", message: "$what: `$op` with an object argument is not supported yet" } }
+        if n != 1 { fail invalid("$what: `$op` takes the name of a property") }
+        let name = items[1].as_str() ?? (fail Error { code: "style-unsupported", message: "$what: `$op` needs the property name as a string" })
+        return if op == "get" { .Get(name) } else { .Has(name) }
+    }
+    if op == "zoom" { return .Zoom }
+    if op == "geometry-type" { return .GeomType }
+    if op == "id" { return .Id }
+    if op == "match" {
+        if n < 4 || n % 2 != 0 { fail invalid("$what: `match` needs an input, then label and output pairs, then a fallback") }
+        let args: Vec<Ex> = [parse_ex(items[1], what, false, mut warnings)?]
+        let i: u64 = 2
+        while i + 1 < items.len() {
+            let label = items[i]
+            if label is .Object { .. } || label is .Null { fail invalid("$what: `match` labels must be numbers or strings, or arrays of them") }
+            args.push(.Lit(json_val(label)))
+            args.push(parse_ex(items[i + 1], what, false, mut warnings)?)
+            i += 2
+        }
+        args.push(parse_ex(items[items.len() - 1], what, false, mut warnings)?)
+        return .Call { op: "match", args }
+    }
+    if op == "case" {
+        if n < 3 || n % 2 != 1 { fail invalid("$what: `case` needs condition and output pairs, then a fallback") }
+        return .Call { op: "case", args: parse_args(items, 1, what, mut warnings)? }
+    }
+    if op == "step" {
+        if n < 2 || n % 2 != 0 { fail invalid("$what: `step` needs an input and a first output, then stop and output pairs") }
+        return .Call { op: "step", args: parse_args(items, 1, what, mut warnings)? }
+    }
+    if op == "interpolate" {
+        if n < 4 || n % 2 != 0 { fail invalid("$what: `interpolate` needs a type and an input, then stop and output pairs") }
+        let kind = items_of(items[1])
+        let name = if kind.len() > 0 { kind[0].as_str() ?? "" } else { "" }
+        let base: f64 = if name == "linear" {
+            1.0
+        } else if name == "exponential" {
+            if kind.len() != 2 { fail invalid("$what: `[\"exponential\", base]` needs a base") }
+            kind[1].as_f64() ?? (fail invalid("$what: the base of `exponential` must be a number"))
+        } else if name == "cubic-bezier" {
+            warnings.push("$what: `cubic-bezier` interpolation is drawn as linear")
+            1.0
+        } else {
+            fail invalid("$what: the interpolation type must be [\"linear\"], [\"exponential\", base] or [\"cubic-bezier\", ...], not ${shown(items[1])}")
+        }
+        let args: Vec<Ex> = [.Lit(.Num(base))]
+        for a in parse_args(items, 2, what, mut warnings)? { args.push(a.clone()) }
+        return .Call { op: "interpolate", args }
+    }
+    if op == "format" {
+        // Per-section options (font scale, colour) are left out: sections are joined as text.
+        let args: Vec<Ex> = []
+        for i in 1..items.len() {
+            if !(items[i] is .Object { .. }) { args.push(parse_ex(items[i], what, false, mut warnings)?) }
+        }
+        return .Call { op: "concat", args }
+    }
+    .Call { op: op.clone(), args: parse_args(items, 1, what, mut warnings)? }
+}
+
+/// Whether a filter is written as an expression rather than in the legacy filter syntax, by
+/// MapLibre's own test (`isExpressionFilter`).
+priv fn is_expression_filter(j: std.json.Value) -> bool {
+    if j is .Bool { .. } { return true }
+    let items = items_of(j)
+    if items.len() == 0 { return false }
+    let op = items[0].as_str() ?? (return true)
+    let n = items.len()
+    if op == "has" {
+        let key = if n >= 2 { items[1].as_str() ?? "" } else { "" }
+        return n >= 2 && key != "$$id" && key != "$$type"
+    }
+    if op == "in" { return n >= 3 && (!(items[1] is .Str { .. }) || items[2] is .List { .. }) }
+    if op == "!in" || op == "!has" || op == "none" { return false }
+    if op == "==" || op == "!=" || op == ">" || op == ">=" || op == "<" || op == "<=" {
+        return n != 3 || items[1] is .List { .. } || items[2] is .List { .. }
+    }
+    if op == "any" || op == "all" {
+        for i in 1..n {
+            if !is_expression_filter(items[i]) && !(items[i] is .Bool { .. }) { return false }
+        }
+        return true
+    }
+    true
+}
+
+/// Parses a layer's `filter`.
+priv fn parse_filter(j: std.json.Value, what: str, mut warnings: Vec<str>) -> Ex fails { Error } {
+    if is_expression_filter(j) { return parse_ex(j, what, false, mut warnings)? }
+    legacy_filter(j, what)?
+}
+
+/// The feature value a legacy filter's key names.
+priv fn legacy_key(key: str) -> Ex {
+    if key == "$$type" { return .GeomType }
+    if key == "$$id" { return .Id }
+    .Get(key.clone())
+}
+
+priv fn not(move e: Ex) -> Ex { .Call { op: "!", args: [e] } }
+
+priv fn legacy_filter(j: std.json.Value, what: str) -> Ex fails { Error } {
+    let items = items_of(j)
+    let op = if items.len() > 0 { items[0].as_str() ?? "" } else { "" }
+    if op == "all" || op == "any" || op == "none" {
+        let args: Vec<Ex> = []
+        for i in 1..items.len() {
+            args.push(if items[i] is .Bool { value } { .Lit(.Bool(value)) } else { legacy_filter(items[i], what)? })
+        }
+        return .Call { op: op.clone(), args }
+    }
+    let key: Option<str> = if items.len() >= 2 { items[1].as_str() } else { .None }
+    let k = key ?? (fail invalid("$what: ${shown(j)} is not a filter"))
+    if op == "has" || op == "!has" {
+        let e: Ex = if k == "$$type" { .Lit(.Bool(true)) } else if k == "$$id" { .Call { op: "!=", args: [.Id, .Lit(.Null)] } } else { .Has(k.clone()) }
+        return if op == "has" { e } else { not(e) }
+    }
+    if op == "in" || op == "!in" {
+        let alts: Vec<Ex> = []
+        for i in 2..items.len() { alts.push(.Call { op: "==", args: [legacy_key(k), .Lit(json_val(items[i]))] }) }
+        let e: Ex = .Call { op: "any", args: alts }
+        return if op == "in" { e } else { not(e) }
+    }
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+        if items.len() != 3 { fail invalid("$what: `$op` compares a property with one value") }
+        return .Call { op: op.clone(), args: [legacy_key(k), .Lit(json_val(items[2]))] }
+    }
+    fail invalid("$what: ${shown(j)} is not a filter")
+}
+
+/// `{"stops": ...}` property functions, from before expressions, as the expression each means.
+priv fn parse_function(j: std.json.Value, what: str) -> Ex fails { Error } {
+    let stops = member(j, "stops") ?? (fail invalid("$what: an object value must be a function with `stops`"))
+    let pairs = items_of(stops)
+    if pairs.len() == 0 { fail invalid("$what: `stops` must be a non-empty array of [input, output] pairs") }
+    let ins: Vec<Val> = []
+    let outs: Vec<Val> = []
+    for p in pairs {
+        let pair = items_of(p)
+        if pair.len() != 2 { fail invalid("$what: each of `stops` must be an [input, output] pair") }
+        if pair[0] is .Object { .. } { fail Error { code: "style-unsupported", message: "$what: zoom-and-property functions are not supported yet; use an expression" } }
+        ins.push(json_val(pair[0]))
+        outs.push(json_val(pair[1]))
+    }
+    let property: Option<str> = if member(j, "property") is .Some(p) { p.as_str() } else { .None }
+    let input: Ex = if property is .Some(p) { .Get(p) } else { .Zoom }
+    let interpolatable = for o in outs {
+        if !(o is .Num(_) || (o is .Str(s) && Color.parse(s) != .None)) { break false }
+    } else {
+        true
+    }
+    let numeric_inputs = for v in ins {
+        if !(v is .Num(_)) { break false }
+    } else {
+        true
+    }
+    let default_kind = if !numeric_inputs { "categorical" } else if interpolatable { "exponential" } else { "interval" }
+    let kind = if member(j, "type") is .Some(t) { t.as_str() ?? default_kind } else { default_kind }
+    let fallback: Val = if member(j, "default") is .Some(d) { json_val(d) } else { .Null }
+    if kind == "identity" {
+        return .Call { op: "coalesce", args: [input, .Lit(fallback)] }
+    }
+    if kind == "exponential" {
+        let base = if member(j, "base") is .Some(b) { b.as_f64() ?? 1.0 } else { 1.0 }
+        let args: Vec<Ex> = [.Lit(.Num(base)), input]
+        for i in 0..ins.len() {
+            args.push(.Lit(ins[i].clone()))
+            args.push(.Lit(outs[i].clone()))
+        }
+        return .Call { op: "interpolate", args }
+    }
+    if kind == "interval" {
+        let args: Vec<Ex> = [input, .Lit(outs[0].clone())]
+        for i in 1..ins.len() {
+            args.push(.Lit(ins[i].clone()))
+            args.push(.Lit(outs[i].clone()))
+        }
+        return .Call { op: "step", args }
+    }
+    if kind == "categorical" {
+        let args: Vec<Ex> = [input]
+        for i in 0..ins.len() {
+            args.push(.Lit(ins[i].clone()))
+            args.push(.Lit(outs[i].clone()))
+        }
+        args.push(.Lit(fallback))
+        return .Call { op: "match", args }
+    }
+    fail invalid("$what: the function type must be `exponential`, `interval`, `categorical` or `identity`, not `$kind`")
+}
+
+priv fn sub(s: str, a: u64, b: u64) -> str {
+    let out: str = ""
+    out.push(s[a..b])
+    out
+}
+
+/// A `text-field` string with `{field}` tokens, as the expression it stands for.
+priv fn tokens(s: str) -> Ex {
+    let bytes: [u8] = s
+    let parts: Vec<Ex> = []
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '{' {
+            let close = for j in i + 1..bytes.len() {
+                if bytes[j] == '}' { break j }
+            } else {
+                bytes.len()
+            }
+            if close < bytes.len() && close > i + 1 {
+                if i > run { parts.push(.Lit(.Str(sub(s, run, i)))) }
+                parts.push(.Get(sub(s, i + 1, close)))
+                i = close + 1
+                run = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if parts.len() == 0 { return .Lit(.Str(s.clone())) }
+    if run < bytes.len() { parts.push(.Lit(.Str(sub(s, run, bytes.len())))) }
+    if parts.len() == 1 && parts[0] is .Get(_) { return parts.pop() ?? .Lit(.Null) }
+    .Call { op: "concat", args: parts }
+}
+
+/// The feature properties an expression reads.
+priv fn ex_fields(e: Ex, mut out: Vec<str>) {
+    match e {
+        .Get(name) => if !out.contains(name) { out.push(name.clone()) },
+        .Has(name) => if !out.contains(name) { out.push(name.clone()) },
+        .Call { op: _, args } => for a in args { ex_fields(a, mut out) },
+        _ => {},
+    }
+}
+
+/// Whether an expression gives the same value for every feature at every zoom.
+priv fn ex_constant(e: Ex) -> bool {
+    match e {
+        .Lit(_) => true,
+        .Call { op: _, args } => {
+            for a in args {
+                if !ex_constant(a) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Evaluation.
+
+priv fn value_val(v: gtx.table.Value) -> Val {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Num(i.to_f64()),
+        .Float(x) => .Num(x),
+        .Str(s) => .Str(s.clone()),
+        .Json(s) => .Str(s.clone()),
+    }
+}
+
+/// The OGC type without `Multi`, as `geometry-type` and `$type` give it.
+priv fn base_type(g: gtx.geom.Geometry) -> Val {
+    match g.kind() {
+        .Point | .MultiPoint => .Str("Point"),
+        .LineString | .MultiLineString => .Str("LineString"),
+        .Polygon | .MultiPolygon => .Str("Polygon"),
+        .GeometryCollection => .Str("GeometryCollection"),
+        .Empty => .Null,
+    }
+}
+
+priv fn push_num_text(mut out: str, x: f64) {
+    if x == 0.0 { out.push("0") } else { out.push_f64_shortest_compact(x) }
+}
+
+/// A value as `to-string` writes it.
+pub fn Val.text(v: Val) -> str {
+    let out: str = ""
+    match v {
+        .Null => {},
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(x) => push_num_text(mut out, x),
+        .Str(s) => out.push(s),
+        .Color(c) => {
+            out.push("rgba(${c.r},${c.g},${c.b},")
+            push_num_text(mut out, c.a)
+            out.push(")")
+        },
+        .List(xs) => {
+            out.push("[")
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                if xs[i] is .Str(s) { gtx.table.push_json_str(mut out, s) } else { out.push(xs[i].text()) }
+            }
+            out.push("]")
+        },
+    }
+    out
+}
+
+/// A value as a colour: a colour, or text that names one.
+pub fn Val.color(v: Val) -> Option<Color> {
+    match v {
+        .Color(c) => .Some(c),
+        .Str(s) => Color.parse(s),
+        _ => .None,
+    }
+}
+
+priv fn num_of(v: Val) -> Option<f64> { if v is .Num(x) { .Some(x) } else { .None } }
+
+priv fn truthy(v: Val) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(x) => x != 0.0 && x == x,
+        .Str(s) => s != "",
+        _ => true,
+    }
+}
+
+priv fn to_number(v: Val) -> Option<f64> {
+    match v {
+        .Null => .Some(0.0),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Num(x) => .Some(x),
+        .Str(s) => (try { std.num.parse_f64(std.text.trim(s))? }).ok(),
+        _ => .None,
+    }
+}
+
+priv fn ordered(a: Val, b: Val) -> Option<Ordering> {
+    if a is .Num(x) {
+        if b is .Num(y) { return if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None } }
+    }
+    if a is .Str(s) {
+        if b is .Str(t) { return .Some(s.cmp(t)) }
+    }
+    .None
+}
+
+priv fn num_result(x: f64) -> Val { if x.is_finite() { .Num(x) } else { .Null } }
+
+priv fn chars_of(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+priv fn mix_val(a: Val, b: Val, t: f64) -> Val {
+    if a is .Num(x) {
+        if b is .Num(y) { return .Num(x + (y - x) * t) }
+    }
+    if a is .List(xs) {
+        if b is .List(ys) {
+            if xs.len() == ys.len() {
+                let out: Vec<Val> = []
+                for i in 0..xs.len() { out.push(mix_val(xs[i], ys[i], t)) }
+                return .List(out)
+            }
+        }
+    }
+    if a.color() is .Some(ca) {
+        if b.color() is .Some(cb) { return .Color(Color.mix(ca, cb, t)) }
+    }
+    if t < 0.5 { a.clone() } else { b.clone() }
+}
+
+/// The value of `e` for feature `row` of `l` at zoom `zoom`.
+priv fn eval(e: Ex, l: gtx.table.Layer, row: u64, zoom: f64) -> Val {
+    match e {
+        .Lit(v) => v.clone(),
+        .Get(name) => if l.field_index(name) is .Some(c) { value_val(l.columns[c][row]) } else { .Null },
+        .Has(name) => .Bool(if l.field_index(name) is .Some(c) { !l.columns[c][row].is_null() } else { false }),
+        .Zoom => .Num(zoom),
+        .GeomType => base_type(l.geoms[row]),
+        .Id => value_val(l.ids[row]),
+        .Call { op, args } => call(op, args, l, row, zoom),
+    }
+}
+
+priv fn call(op: str, args: [Ex], l: gtx.table.Layer, row: u64, zoom: f64) -> Val {
+    let n = args.len()
+    if op == "==" { return .Bool(eval(args[0], l, row, zoom) == eval(args[1], l, row, zoom)) }
+    if op == "!=" { return .Bool(eval(args[0], l, row, zoom) != eval(args[1], l, row, zoom)) }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        let o = ordered(eval(args[0], l, row, zoom), eval(args[1], l, row, zoom)) ?? (return .Bool(false))
+        return .Bool(if op == "<" { o == .Less } else if op == "<=" { o != .Greater } else if op == ">" { o == .Greater } else { o != .Less })
+    }
+    if op == "!" { return if eval(args[0], l, row, zoom) is .Bool(b) { .Bool(!b) } else { .Null } }
+    if op == "all" {
+        for a in args {
+            if eval(a, l, row, zoom) != .Bool(true) { return .Bool(false) }
+        }
+        return .Bool(true)
+    }
+    if op == "any" || op == "none" {
+        let found = for a in args {
+            if eval(a, l, row, zoom) == .Bool(true) { break true }
+        } else {
+            false
+        }
+        return .Bool(if op == "any" { found } else { !found })
+    }
+    if op == "in" {
+        let needle = eval(args[0], l, row, zoom)
+        return match eval(args[1], l, row, zoom) {
+            .List(xs) => .Bool(xs.contains(needle)),
+            .Str(s) => if needle is .Str(t) { .Bool(std.text.contains(s, t)) } else { .Bool(false) },
+            _ => .Bool(false),
+        }
+    }
+    if op == "match" {
+        let v = eval(args[0], l, row, zoom)
+        let i: u64 = 1
+        while i + 1 < n {
+            let hit = match args[i] {
+                .Lit(.List(labels)) => labels.contains(v),
+                .Lit(label) => label == v,
+                _ => false,
+            }
+            if hit { return eval(args[i + 1], l, row, zoom) }
+            i += 2
+        }
+        return eval(args[n - 1], l, row, zoom)
+    }
+    if op == "case" {
+        let i: u64 = 0
+        while i + 1 < n {
+            if eval(args[i], l, row, zoom) == .Bool(true) { return eval(args[i + 1], l, row, zoom) }
+            i += 2
+        }
+        return eval(args[n - 1], l, row, zoom)
+    }
+    if op == "step" {
+        let x = num_of(eval(args[0], l, row, zoom)) ?? (return .Null)
+        let pick: u64 = 1
+        let i: u64 = 2
+        while i + 1 < n {
+            let stop = num_of(eval(args[i], l, row, zoom)) ?? (return .Null)
+            if x < stop { break }
+            pick = i + 1
+            i += 2
+        }
+        return eval(args[pick], l, row, zoom)
+    }
+    if op == "interpolate" {
+        let base = num_of(eval(args[0], l, row, zoom)) ?? 1.0
+        let x = num_of(eval(args[1], l, row, zoom)) ?? (return .Null)
+        let stops: Vec<f64> = []
+        let i: u64 = 2
+        while i + 1 < n {
+            stops.push(num_of(eval(args[i], l, row, zoom)) ?? (return .Null))
+            i += 2
+        }
+        let k = stops.len()
+        if x <= stops[0] { return eval(args[3], l, row, zoom) }
+        if x >= stops[k - 1] { return eval(args[2 + 2 * (k - 1) + 1], l, row, zoom) }
+        let j = for s in 0..k - 1 {
+            if x < stops[s + 1] { break s }
+        } else {
+            k - 2
+        }
+        let lo = stops[j]
+        let hi = stops[j + 1]
+        let span = hi - lo
+        let t = if span <= 0.0 {
+            0.0
+        } else if base == 1.0 {
+            (x - lo) / span
+        } else {
+            (std.f64.pow(base, x - lo) - 1.0) / (std.f64.pow(base, span) - 1.0)
+        }
+        return mix_val(eval(args[2 + 2 * j + 1], l, row, zoom), eval(args[2 + 2 * (j + 1) + 1], l, row, zoom), t)
+    }
+    if op == "coalesce" {
+        for a in args {
+            let v = eval(a, l, row, zoom)
+            if v != .Null { return v }
+        }
+        return .Null
+    }
+    if op == "number" || op == "string" || op == "boolean" {
+        for a in args {
+            let v = eval(a, l, row, zoom)
+            let ok = if op == "number" { v is .Num(_) } else if op == "string" { v is .Str(_) } else { v is .Bool(_) }
+            if ok { return v }
+        }
+        return .Null
+    }
+    if op == "to-number" {
+        for a in args {
+            if to_number(eval(a, l, row, zoom)) is .Some(x) { return .Num(x) }
+        }
+        return .Null
+    }
+    if op == "to-string" { return .Str(eval(args[0], l, row, zoom).text()) }
+    if op == "to-boolean" { return .Bool(truthy(eval(args[0], l, row, zoom))) }
+    if op == "to-color" {
+        for a in args {
+            if eval(a, l, row, zoom).color() is .Some(c) { return .Color(c) }
+        }
+        return .Null
+    }
+    if op == "to-rgba" {
+        let c = eval(args[0], l, row, zoom).color() ?? (return .Null)
+        return .List([.Num(c.r.to_f64()), .Num(c.g.to_f64()), .Num(c.b.to_f64()), .Num(c.a)])
+    }
+    if op == "typeof" {
+        return .Str(match eval(args[0], l, row, zoom) {
+            .Null => "null",
+            .Bool(_) => "boolean",
+            .Num(_) => "number",
+            .Str(_) => "string",
+            .Color(_) => "color",
+            .List(_) => "array",
+        })
+    }
+    if op == "concat" {
+        let out: str = ""
+        for a in args { out.push(eval(a, l, row, zoom).text()) }
+        return .Str(out)
+    }
+    if op == "upcase" || op == "downcase" {
+        let s = eval(args[0], l, row, zoom).text()
+        return .Str(if op == "upcase" { std.text.upper(s) } else { std.text.lower(s) })
+    }
+    if op == "length" {
+        return match eval(args[0], l, row, zoom) {
+            .Str(s) => .Num(std.text.char_count(s).to_f64()),
+            .List(xs) => .Num(xs.len().to_f64()),
+            _ => .Null,
+        }
+    }
+    if op == "at" {
+        let i = num_of(eval(args[0], l, row, zoom)) ?? (return .Null)
+        if eval(args[1], l, row, zoom) is .List(xs) {
+            if i >= 0.0 && i < xs.len().to_f64() && i == std.f64.floor(i) { return xs[i.to_u64()].clone() }
+        }
+        return .Null
+    }
+    if op == "slice" || op == "index-of" { return slice_or_index(op, args, l, row, zoom) }
+    if op == "rgb" || op == "rgba" {
+        let parts: Vec<f64> = []
+        for a in args { parts.push(num_of(eval(a, l, row, zoom)) ?? (return .Null)) }
+        let alpha = if n == 4 { std.f64.clamp(parts[3], 0.0, 1.0) } else { 1.0 }
+        return .Color(Color { r: channel(parts[0]), g: channel(parts[1]), b: channel(parts[2]), a: alpha })
+    }
+    if op == "pi" { return .Num(std.f64.PI) }
+    if op == "e" { return .Num(std.f64.exp(1.0)) }
+    if op == "ln2" { return .Num(std.f64.ln(2.0)) }
+    // The rest is arithmetic on numbers.
+    let xs: Vec<f64> = []
+    for a in args { xs.push(num_of(eval(a, l, row, zoom)) ?? (return .Null)) }
+    if op == "+" || op == "*" || op == "min" || op == "max" {
+        let acc = xs[0]
+        for i in 1..xs.len() {
+            let y = xs[i]
+            acc = if op == "+" { acc + y } else if op == "*" { acc * y } else if op == "min" { std.f64.min(acc, y) } else { std.f64.max(acc, y) }
+        }
+        return num_result(acc)
+    }
+    let x = xs[0]
+    if op == "-" { return num_result(if n == 1 { -x } else { x - xs[1] }) }
+    if op == "/" { return if xs[1] == 0.0 { .Null } else { num_result(x / xs[1]) } }
+    if op == "%" { return if xs[1] == 0.0 { .Null } else { num_result(x - xs[1] * std.f64.trunc(x / xs[1])) } }
+    if op == "^" { return num_result(std.f64.pow(x, xs[1])) }
+    // `round` rounds halves away from zero, as JavaScript's does not but MapLibre's does.
+    if op == "round" { return num_result(std.f64.round(x)) }
+    if op == "floor" { return num_result(std.f64.floor(x)) }
+    if op == "ceil" { return num_result(std.f64.ceil(x)) }
+    if op == "abs" { return num_result(std.f64.abs(x)) }
+    if op == "sqrt" { return if x < 0.0 { .Null } else { num_result(std.f64.sqrt(x)) } }
+    if op == "ln" { return if x <= 0.0 { .Null } else { num_result(std.f64.ln(x)) } }
+    if op == "log10" { return if x <= 0.0 { .Null } else { num_result(std.f64.ln(x) / std.f64.ln(10.0)) } }
+    if op == "log2" { return if x <= 0.0 { .Null } else { num_result(std.f64.log2(x)) } }
+    if op == "sin" { return num_result(std.f64.sin(x)) }
+    if op == "cos" { return num_result(std.f64.cos(x)) }
+    if op == "tan" { return num_result(std.f64.tan(x)) }
+    if op == "asin" { return num_result(std.f64.asin(x)) }
+    if op == "acos" { return num_result(std.f64.acos(x)) }
+    if op == "atan" { return num_result(std.f64.atan(x)) }
+    .Null
+}
+
+/// A `slice` bound: negative counts from the end; both are clamped to the length.
+priv fn clamp_index(x: f64, len: f64) -> u64 { (if x < 0.0 { std.f64.max(len + x, 0.0) } else { std.f64.min(x, len) }).to_u64() }
+
+priv fn slice_or_index(op: str, args: [Ex], l: gtx.table.Layer, row: u64, zoom: f64) -> Val {
+    let a = eval(args[0], l, row, zoom)
+    let b = eval(args[1], l, row, zoom)
+    if op == "slice" {
+        let len = match a {
+            .Str(s) => std.text.char_count(s),
+            .List(xs) => xs.len(),
+            _ => return .Null,
+        }
+        let lenf = len.to_f64()
+        let start = clamp_index(num_of(b) ?? (return .Null), lenf)
+        let end = if args.len() == 3 { clamp_index(num_of(eval(args[2], l, row, zoom)) ?? (return .Null), lenf) } else { len }
+        if end <= start { return if a is .Str(_) { .Str("") } else { .List([]) } }
+        return match a {
+            .Str(s) => {
+                let out: str = ""
+                let cs = chars_of(s)
+                for i in start..end { std.text.push_char(mut out, cs[i]) }
+                .Str(out)
+            },
+            .List(xs) => {
+                let out: Vec<Val> = []
+                for i in start..end { out.push(xs[i].clone()) }
+                .List(out)
+            },
+            _ => .Null,
+        }
+    }
+    let from: u64 = if args.len() == 3 { (num_of(eval(args[2], l, row, zoom)) ?? 0.0).to_u64() } else { 0 }
+    match b {
+        .List(xs) => {
+            for i in from..xs.len() {
+                if xs[i] == a { return .Num(i.to_f64()) }
+            }
+            .Num(-1.0)
+        },
+        .Str(s) => {
+            let t = if a is .Str(x) { x.clone() } else { return .Num(-1.0) }
+            let hay = chars_of(s)
+            let pin = chars_of(t)
+            if pin.len() > hay.len() { return .Num(-1.0) }
+            for i in from..hay.len() - pin.len() + 1 {
+                let hit = for k in 0..pin.len() {
+                    if hay[i + k] != pin[k] { break false }
+                } else {
+                    true
+                }
+                if hit { return .Num(i.to_f64()) }
+            }
+            .Num(-1.0)
+        },
+        _ => .Num(-1.0),
+    }
+}

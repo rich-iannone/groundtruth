@@ -1,0 +1,679 @@
+/// Projecting geometries for drawing, cut where the projection's map ends.
+///
+/// No projection shows the whole sphere in one piece. Cylindrical, pseudocylindrical and conic
+/// projections are cut along the meridian opposite their central meridian (the seam), and along
+/// a parallel where a pole goes off to infinity; azimuthal projections show a cap around their
+/// centre. Geometries are cut along those edges in longitude/latitude before they are projected,
+/// so that a polygon over the seam is drawn as a piece on each side of the map rather than as a
+/// smear across it, and a polygon running over the far side of an orthographic globe is closed
+/// along the horizon.
+///
+/// Edges are straight in longitude/latitude: geometries are densified to a degree before they
+/// are cut and projected, so long edges curve as the projection curves them.
+namespace gtx.render
+
+/// Mercator's latitude limit, where the map is square.
+priv const MERC_LAT: f64 = 85.0511287798
+
+/// The biggest step, in degrees, left between positions before projecting.
+priv const DENSIFY: f64 = 1.0
+
+/// How far inside a cut positions are kept, in degrees, so that they project cleanly.
+priv const SEAM_GAP: f64 = 0.000001
+
+/// How a projection's map ends.
+@derive(Copy, Eq, Show)
+priv enum Cut {
+    /// Longitudes within `half` degrees of the central meridian, and latitudes from `lat_min` to
+    /// `lat_max`.
+    Seam { half: f64, lat_min: f64, lat_max: f64 }
+    /// The cap within `radius` degrees of a centre.
+    Cap { lon: f64, lat: f64, radius: f64 }
+}
+
+priv fn cut_for(c: gtx.crs.Crs) -> Cut {
+    let p = c.params
+    match c.method {
+        .Merc => .Seam { half: 180.0, lat_min: -MERC_LAT, lat_max: MERC_LAT },
+        .Lcc => {
+            // The pole the cone opens away from is at infinity.
+            let mid = if p.lat_2 is .Some(l2) { (p.lat_1 + l2) / 2.0 } else { p.lat_1 }
+            if mid >= 0.0 { .Seam { half: 180.0, lat_min: -80.0, lat_max: 90.0 } } else { .Seam { half: 180.0, lat_min: -90.0, lat_max: 80.0 } }
+        },
+        // Transverse Mercator is accurate near its central meridian only.
+        .Tmerc => .Seam { half: 60.0, lat_min: -90.0, lat_max: 90.0 },
+        // Everything but the antipode, which Lambert azimuthal spreads around the map's edge.
+        .Laea => .Cap { lon: p.lon_0, lat: p.lat_0, radius: 179.0 },
+        .Stere => .Cap { lon: p.lon_0, lat: if p.lat_0 < 0.0 { -90.0 } else { 90.0 }, radius: 90.0 },
+        .Ortho => .Cap { lon: p.lon_0, lat: p.lat_0, radius: 90.0 },
+        _ => .Seam { half: 180.0, lat_min: -90.0, lat_max: 90.0 },
+    }
+}
+
+/// A point on the unit sphere.
+@derive(Copy, Eq, Show)
+priv struct V3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv fn radians(d: f64) -> f64 { d * (std.f64.PI / 180.0) }
+
+priv fn degrees(r: f64) -> f64 { r * (180.0 / std.f64.PI) }
+
+priv fn v3(lon: f64, lat: f64) -> V3 {
+    let l = radians(lon)
+    let p = radians(lat)
+    V3 { x: std.f64.cos(p) * std.f64.cos(l), y: std.f64.cos(p) * std.f64.sin(l), z: std.f64.sin(p) }
+}
+
+priv fn dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn near(a: V3, b: V3) -> bool {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    dx * dx + dy * dy + dz * dz < 1e-20
+}
+
+/// The point halfway between two nearby points, on the sphere.
+priv fn midway(a: V3, b: V3) -> V3 {
+    let x = a.x + b.x
+    let y = a.y + b.y
+    let z = a.z + b.z
+    let n = std.f64.sqrt(x * x + y * y + z * z)
+    V3 { x: x / n, y: y / n, z: z / n }
+}
+
+/// Longitude and latitude, in degrees.
+priv fn lonlat(p: V3) -> gtx.geom.Coord {
+    gtx.geom.xy(degrees(std.f64.atan2(p.y, p.x)), degrees(std.f64.asin(std.f64.clamp(p.z, -1.0, 1.0))))
+}
+
+/// `x` brought into [-180, 180).
+priv fn wrap180(x: f64) -> f64 { x - 360.0 * std.f64.floor((x + 180.0) / 360.0) }
+
+/// A visible cap, with a frame at its centre: east, north and out.
+priv struct CapFrame {
+    c: V3
+    e: V3
+    n: V3
+    /// The cosine of the cap's radius: a point is visible when its dot product with `c` is more.
+    cosr: f64
+    /// The radius of the arcs drawn along the cap's edge, a hair inside it.
+    arc: f64
+}
+
+priv fn cap_frame(lon: f64, lat: f64, radius: f64) -> CapFrame {
+    let l = radians(lon)
+    let p = radians(lat)
+    CapFrame {
+        c: v3(lon, lat)
+        e: V3 { x: -std.f64.sin(l), y: std.f64.cos(l), z: 0.0 }
+        n: V3 { x: -std.f64.sin(p) * std.f64.cos(l), y: -std.f64.sin(p) * std.f64.sin(l), z: std.f64.cos(p) }
+        cosr: std.f64.cos(radians(radius))
+        arc: radians(radius) - 1e-7
+    }
+}
+
+priv fn CapFrame.sees(f: CapFrame, p: V3) -> bool { dot(p, f.c) > f.cosr }
+
+/// Where `p` is around the centre, as an angle counterclockwise from east.
+priv fn CapFrame.angle(f: CapFrame, p: V3) -> f64 { std.f64.atan2(dot(p, f.n), dot(p, f.e)) }
+
+/// The point on the cap's edge at angle `t`.
+priv fn CapFrame.edge(f: CapFrame, t: f64) -> V3 {
+    let s = std.f64.sin(f.arc)
+    let c = std.f64.cos(f.arc)
+    let ct = std.f64.cos(t)
+    let st = std.f64.sin(t)
+    V3 {
+        x: c * f.c.x + s * (ct * f.e.x + st * f.n.x)
+        y: c * f.c.y + s * (ct * f.e.y + st * f.n.y)
+        z: c * f.c.z + s * (ct * f.e.z + st * f.n.z)
+    }
+}
+
+/// The last visible point between a visible point and an invisible one.
+priv fn CapFrame.crossing(f: CapFrame, seen: V3, unseen: V3) -> V3 {
+    let a = seen
+    let b = unseen
+    for _ in 0u64..40 {
+        let m = midway(a, b)
+        if f.sees(m) { a = m } else { b = m }
+    }
+    a
+}
+
+/// Points along the cap's edge strictly between angles `from` and `from + sweep`, every 2°.
+priv fn CapFrame.arc_between(f: CapFrame, from: f64, sweep: f64, mut out: Vec<V3>) {
+    let step = radians(2.0)
+    let t = step
+    while t < sweep {
+        out.push(f.edge(from + t))
+        t += step
+    }
+}
+
+/// Projects longitude/latitude geometries, cutting them where the map ends.
+pub struct Projector {
+    proj: gtx.crs.Proj
+    /// The target CRS's longitude/latitude, which geometries are brought to before they are cut.
+    geographic: gtx.crs.Crs
+    lon0: f64
+    cut: Cut
+}
+
+priv fn crs_error(e: gtx.crs.Error) -> Error { Error { code: "render-crs", message: e.message.clone() } }
+
+pub fn Projector.new(target: gtx.crs.Crs) -> Projector fails { Error } {
+    let proj = try { target.projection()? } catch { e => fail crs_error(e) }
+    let geographic = target.clone()
+    geographic.method = .LonLat
+    geographic.params = gtx.crs.Params.defaults()
+    geographic.code = ""
+    Projector { proj, geographic, lon0: target.params.lon_0, cut: cut_for(target) }
+}
+
+/// Positions from `a` (not included) to `b`, no step more than `DENSIFY` in either direction.
+priv fn densify_to(mut out: Vec<gtx.geom.Coord>, a: gtx.geom.Coord, b: gtx.geom.Coord) {
+    let n = std.f64.ceil(std.f64.max((b.x - a.x).abs(), (b.y - a.y).abs()) / DENSIFY)
+    let steps: u64 = if n > 1.0 { n.to_u64() } else { 1 }
+    for i in 1..steps {
+        let f = i.to_f64() / steps.to_f64()
+        out.push(gtx.geom.xy(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f))
+    }
+    out.push(b)
+}
+
+/// A ring or line ready to cut: x is longitude east of the central meridian, unwrapped so that
+/// it runs on past ±180 rather than jumping, and y is latitude. A step of a whole 360° (an edge
+/// along a pole, as polygons around a pole are often drawn) is kept as it is. A ring that goes
+/// around a pole is closed along it. Positions that are not finite are left out.
+priv fn prepare(pts: [gtx.geom.Coord], lon0: f64, ring: bool) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = []
+    let last_lon = 0.0
+    let x = 0.0
+    for p in pts {
+        if !p.is_finite() { continue }
+        if out.len() == 0 {
+            x = wrap180(p.x - lon0)
+        } else {
+            let d = p.x - last_lon
+            x += if d.abs() >= 359.999999 { d } else { wrap180(d) }
+        }
+        last_lon = p.x
+        let q = gtx.geom.xy(x, std.f64.clamp(p.y, -90.0, 90.0))
+        if out.len() == 0 { out.push(q) } else { densify_to(mut out, out[out.len() - 1], q) }
+    }
+    if ring && out.len() > 2 {
+        let first = out[0]
+        let end = out[out.len() - 1]
+        if (end.x - first.x).abs() > 180.0 {
+            let sum = 0.0
+            for p in out { sum += p.y }
+            let pole = if sum < 0.0 { -90.0 } else { 90.0 }
+            densify_to(mut out, end, gtx.geom.xy(end.x, pole))
+            densify_to(mut out, gtx.geom.xy(end.x, pole), gtx.geom.xy(first.x, pole))
+            densify_to(mut out, gtx.geom.xy(first.x, pole), first)
+        }
+    }
+    out
+}
+
+/// A position in prepared coordinates, projected; NaN where the projection fails.
+priv fn Projector.forward(pr: Projector, p: gtx.geom.Coord) -> gtx.geom.Coord { pr.proj.forward(p.x + pr.lon0, p.y) }
+
+priv fn Projector.forward_all(pr: Projector, pts: [gtx.geom.Coord]) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = []
+    for p in pts {
+        let q = pr.forward(p)
+        if q.is_finite() { out.push(q) }
+    }
+    out
+}
+
+priv fn Projector.forward_sphere(pr: Projector, pts: [V3]) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = []
+    for p in pts {
+        let ll = lonlat(p)
+        let q = pr.proj.forward(ll.x, ll.y)
+        if q.is_finite() { out.push(q) }
+    }
+    out
+}
+
+/// The windows a seam cut keeps, one per turn of the globe a prepared ring may reach.
+priv fn seam_windows(half: f64, lat_min: f64, lat_max: f64) -> Vec<(f64, gtx.geom.Bbox)> {
+    let out: Vec<(f64, gtx.geom.Bbox)> = []
+    for k in 0u64..5 {
+        let off = 360.0 * (k.to_f64() - 2.0)
+        out.push((off, gtx.geom.Bbox.of(off - half + SEAM_GAP, lat_min, off + half - SEAM_GAP, lat_max)))
+    }
+    out
+}
+
+priv fn shifted(pts: [gtx.geom.Coord], dx: f64) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    for p in pts { out.push(gtx.geom.xy(p.x - dx, p.y)) }
+    out
+}
+
+/// A prepared ring, cut along the seam and projected.
+priv fn Projector.seam_ring(pr: Projector, ring: [gtx.geom.Coord], half: f64, lat_min: f64, lat_max: f64, mut out: Vec<Vec<gtx.geom.Coord>>) {
+    let b = gtx.geom.bbox_of(ring)
+    for (off, w) in seam_windows(half, lat_min, lat_max) {
+        if !b.intersects(w) { continue }
+        let piece = gtx.geom.clip_ring(ring, w)
+        if piece.len() < 4 { continue }
+        let projected = pr.forward_all(shifted(piece, off))
+        if projected.len() >= 4 { out.push(projected) }
+    }
+}
+
+priv fn Projector.seam_line(pr: Projector, line: [gtx.geom.Coord], half: f64, lat_min: f64, lat_max: f64, mut out: Vec<Vec<gtx.geom.Coord>>) {
+    if line.len() < 2 { return }
+    let b = gtx.geom.bbox_of(line)
+    for (off, w) in seam_windows(half, lat_min, lat_max) {
+        if !b.intersects(w) { continue }
+        for piece in gtx.geom.clip_line(line, w) {
+            let projected = pr.forward_all(shifted(piece, off))
+            if projected.len() >= 2 { out.push(projected) }
+        }
+    }
+}
+
+/// A ring on the sphere with spikes and repeated points taken out, open (not repeating its
+/// first point). Edges that double back on themselves are how polygons around a pole are often
+/// drawn, along the ±180° meridian; on the sphere they cancel. Empty when fewer than three
+/// points are left.
+priv fn clean_ring(pts: [V3]) -> Vec<V3> {
+    let st: Vec<V3> = []
+    for p in pts {
+        if st.len() > 0 && near(st[st.len() - 1], p) { continue }
+        if st.len() > 1 && near(st[st.len() - 2], p) {
+            st.truncate(st.len() - 1)
+            continue
+        }
+        st.push(p)
+    }
+    loop {
+        let n = st.len()
+        if n < 3 { break }
+        if near(st[n - 1], st[0]) {
+            st.truncate(n - 1)
+        } else if near(st[n - 2], st[0]) {
+            st.truncate(n - 2)
+        } else if near(st[n - 1], st[1]) {
+            st = st[1..n - 1].to_vec()
+        } else {
+            break
+        }
+    }
+    if st.len() < 3 { [] } else { st }
+}
+
+/// How a polygon part meets a cap: whole rings inside it, pieces that cross its edge, and the
+/// winding of the rings outside it around its centre.
+priv struct CapCut {
+    rings: Vec<Vec<V3>>
+    pieces: Vec<Vec<V3>>
+    winding: i64
+}
+
+/// Adds a prepared ring, wound counterclockwise for a shell and clockwise for a hole.
+priv fn CapFrame.add_ring(f: CapFrame, ring: [gtx.geom.Coord], lon0: f64, center_lat: f64, sign: i64, mut cut: CapCut) {
+    let pts: Vec<V3> = Vec.with_capacity(ring.len())
+    for p in ring { pts.push(v3(p.x + lon0, p.y)) }
+    let r = clean_ring(pts)
+    let seen: u64 = 0
+    for p in r {
+        if f.sees(p) { seen += 1 }
+    }
+    if r.len() > 0 && seen == r.len() {
+        cut.rings.push(r)
+        return
+    }
+    if seen == 0 {
+        // Wholly out of sight: it matters only if it surrounds the cap.
+        for k in 0u64..3 {
+            let c = gtx.geom.xy(360.0 * (k.to_f64() - 1.0), std.f64.clamp(center_lat, -90.0 + SEAM_GAP, 90.0 - SEAM_GAP))
+            if gtx.geom.locate_in_ring(c, ring) == .Inside { cut.winding += sign }
+        }
+        return
+    }
+    let n = r.len()
+    let start = for i in 0..n {
+        if !f.sees(r[i]) { break i }
+    } else {
+        0
+    }
+    let cur: Vec<V3> = []
+    let inside = false
+    let prev = r[start]
+    for j in 1..n + 1 {
+        let p = r[(start + j) % n]
+        let vis = f.sees(p)
+        if vis && !inside {
+            cur.push(f.crossing(p, prev))
+            cur.push(p)
+            inside = true
+        } else if vis {
+            cur.push(p)
+        } else if inside {
+            cur.push(f.crossing(prev, p))
+            cut.pieces.push(std.mem.take(mut cur))
+            inside = false
+        }
+        prev = p
+    }
+}
+
+/// The rings the cut leaves, joining pieces along the cap's edge.
+priv fn CapFrame.close(f: CapFrame, cut: CapCut) -> Vec<Vec<V3>> {
+    let out: Vec<Vec<V3>> = []
+    for r in cut.rings { out.push(r.clone()) }
+    let n = cut.pieces.len()
+    if n == 0 {
+        if cut.winding > 0 {
+            let circle: Vec<V3> = []
+            f.arc_between(0.0, std.f64.TAU, mut circle)
+            circle.push(f.edge(0.0))
+            out.push(circle)
+        }
+        return out
+    }
+    let used: Vec<bool> = Vec.filled(n, false)
+    for s0 in 0..n {
+        if used[s0] { continue }
+        let ring: Vec<V3> = []
+        let cur = s0
+        loop {
+            used[cur] = true
+            for p in cut.pieces[cur] { ring.push(p) }
+            let out_at = f.angle(cut.pieces[cur][cut.pieces[cur].len() - 1])
+            // Walk counterclockwise along the edge, keeping the cap on the left, to the nearest
+            // piece coming back in.
+            let best = s0
+            let best_sweep = std.f64.INFINITY
+            for j in 0..n {
+                if j != s0 && used[j] { continue }
+                let sweep = f.angle(cut.pieces[j][0]) - out_at
+                while sweep < 0.0 { sweep += std.f64.TAU }
+                while sweep >= std.f64.TAU { sweep -= std.f64.TAU }
+                if sweep < best_sweep {
+                    best_sweep = sweep
+                    best = j
+                }
+            }
+            f.arc_between(out_at, best_sweep, mut ring)
+            if best == s0 { break }
+            cur = best
+        }
+        if ring.len() >= 3 { out.push(ring) }
+    }
+    out
+}
+
+/// Closes an open ring.
+priv fn closed(move r: Vec<gtx.geom.Coord>) -> Vec<gtx.geom.Coord> {
+    let ring = r
+    if ring.len() > 0 && ring[0] != ring[ring.len() - 1] { ring.push(ring[0]) }
+    ring
+}
+
+/// One polygon's rings, cut and projected: rings to fill even-odd, as a soup with no shell
+/// first.
+priv fn Projector.polygon(pr: Projector, rings: [Vec<gtx.geom.Coord>]) -> Vec<Vec<gtx.geom.Coord>> {
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    match pr.cut {
+        .Seam { half, lat_min, lat_max } => {
+            for r in rings {
+                let p = prepare(r, pr.lon0, true)
+                if p.len() >= 3 { pr.seam_ring(closed(p), half, lat_min, lat_max, mut out) }
+            }
+        },
+        .Cap { lon, lat, radius } => {
+            let f = cap_frame(lon, lat, radius)
+            let cut = CapCut { rings: [], pieces: [], winding: 0 }
+            for i in 0..rings.len() {
+                let p = closed(prepare(rings[i], pr.lon0, true))
+                if p.len() < 4 { continue }
+                let shell = i == 0
+                if gtx.geom.ring_is_ccw(p) != shell { p.reverse() }
+                pr.proj_cap_add(f, p, lat, if shell { 1 } else { -1 }, mut cut)
+            }
+            for r in f.close(cut) {
+                let projected = closed(pr.forward_sphere(r))
+                if projected.len() >= 4 { out.push(projected) }
+            }
+        },
+    }
+    out
+}
+
+priv fn Projector.proj_cap_add(pr: Projector, f: CapFrame, ring: [gtx.geom.Coord], center_lat: f64, sign: i64, mut cut: CapCut) {
+    f.add_ring(ring, pr.lon0, center_lat, sign, mut cut)
+}
+
+/// A line, cut and projected.
+priv fn Projector.line(pr: Projector, line: [gtx.geom.Coord], mut out: Vec<Vec<gtx.geom.Coord>>) {
+    let p = prepare(line, pr.lon0, false)
+    match pr.cut {
+        .Seam { half, lat_min, lat_max } => pr.seam_line(p, half, lat_min, lat_max, mut out),
+        .Cap { lon, lat, radius } => {
+            let f = cap_frame(lon, lat, radius)
+            let cur: Vec<V3> = []
+            let prev = V3 { x: 0.0, y: 0.0, z: 0.0 }
+            let prev_seen = false
+            for i in 0..p.len() {
+                let q = v3(p[i].x + pr.lon0, p[i].y)
+                let vis = f.sees(q)
+                if vis {
+                    if i > 0 && !prev_seen { cur.push(f.crossing(q, prev)) }
+                    cur.push(q)
+                } else if prev_seen {
+                    cur.push(f.crossing(prev, q))
+                    let piece = std.mem.take(mut cur)
+                    let projected = pr.forward_sphere(piece)
+                    if projected.len() >= 2 { out.push(projected) }
+                }
+                prev = q
+                prev_seen = vis
+            }
+            let projected = pr.forward_sphere(cur)
+            if projected.len() >= 2 { out.push(projected) }
+        },
+    }
+}
+
+/// A point, projected, or `.None` when it is off the map.
+pub fn Projector.point(pr: Projector, c: gtx.geom.Coord) -> Option<gtx.geom.Coord> {
+    if !c.is_finite() || c.y.abs() > 90.0 { return .None }
+    let seen = match pr.cut {
+        .Seam { half, lat_min, lat_max } => wrap180(c.x - pr.lon0).abs() < half - SEAM_GAP && c.y >= lat_min && c.y <= lat_max,
+        .Cap { lon, lat, radius } => cap_frame(lon, lat, radius).sees(v3(c.x, c.y)),
+    }
+    if !seen { return .None }
+    let q = pr.proj.forward(c.x, c.y)
+    if q.is_finite() { .Some(q) } else { .None }
+}
+
+/// A geometry in the target's longitude/latitude, cut and projected. Polygons become
+/// multipolygons with one part per polygon, each a set of rings to fill even-odd; lines become
+/// multilinestrings.
+pub fn Projector.geometry(pr: Projector, g: gtx.geom.Geometry) -> gtx.geom.Geometry {
+    match g {
+        .Empty => .Empty,
+        .Point(c) => if pr.point(c) is .Some(q) { .Point(q) } else { .Empty },
+        .MultiPoint(pts) => {
+            let out: Vec<gtx.geom.Coord> = []
+            for c in pts {
+                if pr.point(c) is .Some(q) { out.push(q) }
+            }
+            if out.len() == 0 { .Empty } else { .MultiPoint(out) }
+        },
+        .LineString(pts) => {
+            let out: Vec<Vec<gtx.geom.Coord>> = []
+            pr.line(pts, mut out)
+            if out.len() == 0 { .Empty } else { .MultiLineString(out) }
+        },
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<gtx.geom.Coord>> = []
+            for l in lines { pr.line(l, mut out) }
+            if out.len() == 0 { .Empty } else { .MultiLineString(out) }
+        },
+        .Polygon(rings) => {
+            let soup = pr.polygon(rings)
+            if soup.len() == 0 { .Empty } else { .MultiPolygon([soup]) }
+        },
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+            for p in polys {
+                let soup = pr.polygon(p)
+                if soup.len() > 0 { out.push(soup) }
+            }
+            if out.len() == 0 { .Empty } else { .MultiPolygon(out) }
+        },
+        .Collection(parts) => {
+            let out: Vec<gtx.geom.Geometry> = []
+            for p in parts {
+                let q = pr.geometry(p)
+                if !(q is .Empty) { out.push(q) }
+            }
+            if out.len() == 0 { .Empty } else { .Collection(out) }
+        },
+    }
+}
+
+/// A layer's geometries, projected: converted to the target's longitude/latitude first.
+/// Returns the geometries, one per feature, and the conversion's warnings.
+pub fn Projector.project_layer(pr: Projector, l: gtx.table.Layer) -> (Vec<gtx.geom.Geometry>, Vec<str>) fails { Error } {
+    let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
+    let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
+    for g in l.geoms { out.push(pr.geometry(t.apply_geometry(g))) }
+    (out, t.warnings.clone())
+}
+
+/// Whether the edge from `a` to `b` runs along the antimeridian or a pole: where data is cut to
+/// fit longitude/latitude rather than along a real boundary.
+priv fn data_seam(a: gtx.geom.Coord, b: gtx.geom.Coord) -> bool {
+    let e = 1e-7
+    let meridian = a.x.abs() >= 180.0 - e && b.x.abs() >= 180.0 - e && (a.x > 0.0) == (b.x > 0.0)
+    let pole = a.y.abs() >= 90.0 - e && b.y.abs() >= 90.0 - e && (a.y > 0.0) == (b.y > 0.0)
+    meridian || pole
+}
+
+/// A ring as lines, broken where it runs along a data seam.
+priv fn seam_free_lines(ring: [gtx.geom.Coord], mut out: Vec<Vec<gtx.geom.Coord>>) {
+    let n = ring.len()
+    if n < 2 { return }
+    let m = if ring[0] == ring[n - 1] { n - 1 } else { n }
+    if m < 2 { return }
+    // Start just after a seam, so that a ring broken once makes one line.
+    let start = for i in 0..m {
+        if data_seam(ring[i], ring[(i + 1) % m]) { break (i + 1) % m }
+    } else {
+        0
+    }
+    let cur: Vec<gtx.geom.Coord> = [ring[start]]
+    for k in 0..m {
+        let a = ring[(start + k) % m]
+        let b = ring[(start + k + 1) % m]
+        if data_seam(a, b) {
+            if cur.len() >= 2 {
+                let piece = std.mem.take(mut cur)
+                out.push(piece)
+            }
+            cur = [b]
+        } else {
+            cur.push(b)
+        }
+    }
+    if cur.len() >= 2 { out.push(cur) }
+}
+
+priv fn Projector.outline_into(pr: Projector, g: gtx.geom.Geometry, mut out: Vec<Vec<gtx.geom.Coord>>) {
+    match g {
+        .Polygon(rings) => {
+            let lines: Vec<Vec<gtx.geom.Coord>> = []
+            for r in rings { seam_free_lines(r, mut lines) }
+            for l in lines { pr.line(l, mut out) }
+        },
+        .MultiPolygon(parts) => {
+            for p in parts {
+                let lines: Vec<Vec<gtx.geom.Coord>> = []
+                for r in p { seam_free_lines(r, mut lines) }
+                for l in lines { pr.line(l, mut out) }
+            }
+        },
+        .Collection(parts) => {
+            for p in parts { pr.outline_into(p, mut out) }
+        },
+        _ => {},
+    }
+}
+
+/// The outlines of a layer's polygons, projected as lines: one multilinestring (or empty) per
+/// feature. Edges along the antimeridian and the poles, where data is cut rather than bounded,
+/// are left out, as are the cuts the map makes.
+pub fn Projector.project_outlines(pr: Projector, l: gtx.table.Layer) -> Vec<gtx.geom.Geometry> fails { Error } {
+    let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
+    let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
+    for g in l.geoms {
+        let lines: Vec<Vec<gtx.geom.Coord>> = []
+        pr.outline_into(t.apply_geometry(g), mut lines)
+        out.push(if lines.len() == 0 { .Empty } else { .MultiLineString(lines) })
+    }
+    out
+}
+
+/// The whole map's outline: the seam's rectangle, or the cap's circle, projected.
+pub fn Projector.sphere(pr: Projector) -> gtx.geom.Geometry {
+    match pr.cut {
+        .Seam { half, lat_min, lat_max } => {
+            let h = half - SEAM_GAP
+            let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(-h, lat_min)]
+            densify_to(mut ring, gtx.geom.xy(-h, lat_min), gtx.geom.xy(h, lat_min))
+            densify_to(mut ring, gtx.geom.xy(h, lat_min), gtx.geom.xy(h, lat_max))
+            densify_to(mut ring, gtx.geom.xy(h, lat_max), gtx.geom.xy(-h, lat_max))
+            densify_to(mut ring, gtx.geom.xy(-h, lat_max), gtx.geom.xy(-h, lat_min))
+            .Polygon([pr.forward_all(ring)])
+        },
+        .Cap { lon, lat, radius } => {
+            let f = cap_frame(lon, lat, radius)
+            let pts: Vec<V3> = [f.edge(0.0)]
+            f.arc_between(0.0, std.f64.TAU, mut pts)
+            .Polygon([closed(pr.forward_sphere(pts))])
+        },
+    }
+}
+
+/// Meridians and parallels every `step` degrees, in the target's longitude/latitude, with a
+/// `kind` (`meridian` or `parallel`) and a `value` in degrees. Meridians stop at the last
+/// parallel short of the poles, except every 90°; the meridian along a seam is left out.
+pub fn Projector.graticule(pr: Projector, name: str, step: f64) -> gtx.table.Layer {
+    let b = gtx.table.Builder.new(name.clone(), pr.geographic.clone())
+    let top = step * std.f64.floor((90.0 - 1e-9) / step)
+    let count = std.f64.ceil(360.0 / step - 1e-9).to_u64()
+    for i in 0..count {
+        let m = -180.0 + i.to_f64() * step
+        if pr.cut is .Seam { half, .. } {
+            if wrap180(m - pr.lon0).abs() >= half - 1e-9 { continue }
+        }
+        let quarter = (m / 90.0 - std.f64.round(m / 90.0)).abs() < 1e-9
+        let reach = if quarter { 90.0 } else { top }
+        let line = gtx.geom.Geometry.LineString([gtx.geom.xy(m, -reach), gtx.geom.xy(m, reach)])
+        b.push(line, .Null, [gtx.table.Prop { key: "kind", value: .Str("meridian") }, gtx.table.Prop { key: "value", value: .Float(m) }])
+    }
+    let rows = std.f64.floor((90.0 - 1e-9) / step).to_u64()
+    let k: u64 = 0
+    while k < 2 * rows + 1 {
+        let lat = (k.to_f64() - rows.to_f64()) * step
+        let line = gtx.geom.Geometry.LineString([gtx.geom.xy(pr.lon0 - 180.0, lat), gtx.geom.xy(pr.lon0 + 180.0, lat)])
+        b.push(line, .Null, [gtx.table.Prop { key: "kind", value: .Str("parallel") }, gtx.table.Prop { key: "value", value: .Float(lat) }])
+        k += 1
+    }
+    b.finish()
+}

@@ -1,0 +1,671 @@
+/// Drawing a map: a style's layers over its sources, projected, framed and written as SVG (or
+/// rasterised to PNG).
+///
+/// The map is framed on its data: the projected extent of every source except a graticule,
+/// limited to the CRS's area of use when that is regional, so that a European CRS frames
+/// Europe even when the data is the world. A bounding box frames it otherwise. Features are
+/// clipped to a little more than the canvas and simplified to a quarter pixel, so files stay
+/// small whatever the source's detail.
+namespace gtx.render
+
+/// The data for a style's GeoJSON source, by the name the style gives the source.
+pub struct Source {
+    pub name: str
+    pub layer: gtx.table.Layer
+}
+
+/// How labels are written into SVG.
+@derive(Copy, Eq, Show)
+pub enum TextMode {
+    /// As `<text>`, drawn by the viewer: selectable and searchable, in whatever copy of DejaVu
+    /// Sans (or a fallback) the viewer has.
+    Text
+    /// As outlines from the built-in font: the same everywhere, and what PNG output uses.
+    Paths
+}
+
+/// How to draw a map.
+@derive(Eq, Show)
+pub struct MapOptions {
+    /// The CRS to draw in. Without one, the style's `gtx:crs` is used, then the CRS of the first
+    /// source drawn.
+    pub crs: Option<gtx.crs.Crs>
+    /// The canvas size in pixels. A height of 0 fits the height to the frame.
+    pub width: u64
+    pub height: u64
+    /// Space kept clear around the frame, in pixels.
+    pub padding: f64
+    /// The longitude/latitude (WGS84) box to frame, instead of the data.
+    pub bbox: Option<gtx.geom.Bbox>
+    pub text: TextMode
+    /// A title for the SVG document.
+    pub title: str
+}
+
+pub fn MapOptions.defaults() -> MapOptions {
+    MapOptions { crs: .None, width: 1024, height: 0, padding: 16.0, bbox: .None, text: .Text, title: "" }
+}
+
+/// A map drawn as SVG.
+@derive(Eq, Show)
+pub struct Rendered {
+    pub svg: str
+    pub width: u64
+    pub height: u64
+    /// The CRS it was drawn in.
+    pub crs: gtx.crs.Crs
+    /// What could not be drawn as the style asked, and approximations made.
+    pub warnings: Vec<str>
+}
+
+/// A map drawn as PNG.
+@derive(Eq, Show)
+pub struct Png {
+    pub bytes: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub crs: gtx.crs.Crs
+    pub warnings: Vec<str>
+}
+
+/// The largest canvas side, in pixels.
+priv const MAX_SIZE: u64 = 16384
+
+/// How far past the canvas features are kept, in pixels, so that strokes and circles on its
+/// edge are drawn whole.
+priv const MARGIN: f64 = 64.0
+
+/// A style source, read and projected.
+priv struct Drawn {
+    name: str
+    kind: SourceKind
+    layer: gtx.table.Layer
+    /// Projected geometries, one per feature.
+    geoms: Vec<gtx.geom.Geometry>
+    /// The outlines of polygons, as projected lines, for line layers and `fill-outline-color`;
+    /// empty geometries where no layer strokes them.
+    outlines: Vec<gtx.geom.Geometry>
+}
+
+/// Projected coordinates to pixels: scaled, and flipped so y runs down.
+@derive(Copy, Eq, Show)
+priv struct Affine {
+    s: f64
+    ox: f64
+    oy: f64
+}
+
+priv fn Affine.apply(a: Affine, c: gtx.geom.Coord) -> gtx.geom.Coord { gtx.geom.xy(a.ox + c.x * a.s, a.oy - c.y * a.s) }
+
+priv fn pixel_rings(rings: [Vec<gtx.geom.Coord>], a: Affine, clip: gtx.geom.Bbox) -> Vec<Vec<gtx.geom.Coord>> {
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    for r in rings {
+        let p: Vec<gtx.geom.Coord> = Vec.with_capacity(r.len())
+        for c in r { p.push(a.apply(c)) }
+        let b = gtx.geom.bbox_of(p)
+        if !b.intersects(clip) { continue }
+        let kept = if b.minx >= clip.minx && b.maxx <= clip.maxx && b.miny >= clip.miny && b.maxy <= clip.maxy { p } else { gtx.geom.clip_ring(p, clip) }
+        if kept.len() >= 4 { out.push(kept) }
+    }
+    out
+}
+
+/// A projected geometry in pixels, clipped to `clip` and simplified.
+priv fn to_pixels(g: gtx.geom.Geometry, a: Affine, clip: gtx.geom.Bbox) -> gtx.geom.Geometry {
+    match g {
+        .Empty => .Empty,
+        .Point(c) => {
+            let p = a.apply(c)
+            if clip.contains(p) { .Point(p) } else { .Empty }
+        },
+        .MultiPoint(pts) => {
+            let out: Vec<gtx.geom.Coord> = []
+            for c in pts {
+                let p = a.apply(c)
+                if clip.contains(p) { out.push(p) }
+            }
+            if out.len() == 0 { .Empty } else { .MultiPoint(out) }
+        },
+        .LineString(pts) => to_pixels(.MultiLineString([pts.clone()]), a, clip),
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<gtx.geom.Coord>> = []
+            for l in lines {
+                let p: Vec<gtx.geom.Coord> = Vec.with_capacity(l.len())
+                for c in l { p.push(a.apply(c)) }
+                for piece in gtx.geom.clip_line(p, clip) {
+                    if piece.len() >= 2 { out.push(piece.clone()) }
+                }
+            }
+            if out.len() == 0 { .Empty } else { gtx.geom.Geometry.MultiLineString(out).simplify(0.25) }
+        },
+        .Polygon(rings) => to_pixels(.MultiPolygon([rings.clone()]), a, clip),
+        .MultiPolygon(parts) => {
+            let out: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+            for p in parts {
+                let rings = pixel_rings(p, a, clip)
+                if rings.len() > 0 { out.push(rings) }
+            }
+            if out.len() == 0 { .Empty } else { gtx.geom.Geometry.MultiPolygon(out).simplify(0.25) }
+        },
+        .Collection(parts) => {
+            let out: Vec<gtx.geom.Geometry> = []
+            for p in parts {
+                let q = to_pixels(p, a, clip)
+                if !(q is .Empty) { out.push(q) }
+            }
+            if out.len() == 0 { .Empty } else { .Collection(out) }
+        },
+    }
+}
+
+/// Path data for a run of pixel positions, skipping those that round to the one before.
+priv fn push_path(mut out: str, pts: [gtx.geom.Coord], close: bool) {
+    let n = if close && pts.len() > 1 && pts[0] == pts[pts.len() - 1] { pts.len() - 1 } else { pts.len() }
+    let last_x = std.f64.NAN
+    let last_y = std.f64.NAN
+    let written: u64 = 0
+    for i in 0..n {
+        let x = std.f64.round(pts[i].x * 100.0) / 100.0
+        let y = std.f64.round(pts[i].y * 100.0) / 100.0
+        if x == last_x && y == last_y { continue }
+        out.push(if written == 0 { "M" } else { "L" })
+        push_num(mut out, x)
+        out.push(" ")
+        push_num(mut out, y)
+        last_x = x
+        last_y = y
+        written += 1
+    }
+    if close && written > 0 { out.push("Z") }
+}
+
+/// Path data for the areas of a geometry.
+priv fn push_area_path(mut out: str, g: gtx.geom.Geometry) {
+    match g {
+        .Polygon(rings) => {
+            for r in rings { push_path(mut out, r, true) }
+        },
+        .MultiPolygon(parts) => {
+            for p in parts {
+                for r in p { push_path(mut out, r, true) }
+            }
+        },
+        .Collection(parts) => {
+            for p in parts { push_area_path(mut out, p) }
+        },
+        _ => {},
+    }
+}
+
+/// Path data for the lines of a geometry.
+priv fn push_line_path(mut out: str, g: gtx.geom.Geometry) {
+    match g {
+        .LineString(pts) => push_path(mut out, pts, false),
+        .MultiLineString(lines) => {
+            for l in lines { push_path(mut out, l, false) }
+        },
+        .Collection(parts) => {
+            for p in parts { push_line_path(mut out, p) }
+        },
+        _ => {},
+    }
+}
+
+priv fn points_of(g: gtx.geom.Geometry, mut out: Vec<gtx.geom.Coord>) {
+    match g {
+        .Point(c) => out.push(c),
+        .MultiPoint(pts) => {
+            for c in pts { out.push(c) }
+        },
+        .Collection(parts) => {
+            for p in parts { points_of(p, mut out) }
+        },
+        _ => {},
+    }
+}
+
+/// The rings of a projected polygon, as lines.
+priv fn rings_as_lines(g: gtx.geom.Geometry) -> gtx.geom.Geometry {
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    if g is .Polygon(rings) {
+        for r in rings { out.push(r.clone()) }
+    }
+    if out.len() == 0 { .Empty } else { .MultiLineString(out) }
+}
+
+/// Whether a layer strokes the polygons of source `name`.
+priv fn wants_outlines(style: Style, name: str) -> bool {
+    for sl in style.layers {
+        if !sl.visible || sl.source != name { continue }
+        if sl.kind == .Line || (sl.kind == .Fill && sl.sets("fill-outline-color")) { return true }
+    }
+    false
+}
+
+/// One SVG element: what places it, and how it is painted.
+priv struct Shape {
+    geom: str
+    paint: str
+}
+
+/// Shapes as `<tag>` elements. When they are all painted alike, the paint goes once on a group
+/// around them.
+priv fn push_shapes(mut out: str, tag: str, shapes: [Shape]) {
+    if shapes.len() == 0 { return }
+    let same = for sh in shapes {
+        if sh.paint != shapes[0].paint { break false }
+    } else {
+        true
+    }
+    if same && shapes.len() > 1 {
+        out.push("<g${shapes[0].paint}>\n")
+        for sh in shapes { out.push("<$tag ${sh.geom}/>\n") }
+        out.push("</g>\n")
+    } else {
+        for sh in shapes { out.push("<$tag ${sh.geom}${sh.paint}/>\n") }
+    }
+}
+
+priv fn note(mut warnings: Vec<str>, move w: str) {
+    if !warnings.contains(w) { warnings.push(w) }
+}
+
+/// Notes the same for several sources, such as a datum treated as another, are given once.
+priv fn source_note(mut notes: Vec<(str, Vec<str>)>, w: str, source: str) {
+    for i in 0..notes.len() {
+        if notes[i].0 == w {
+            notes[i].1.push(source.clone())
+            return
+        }
+    }
+    notes.push((w.clone(), [source.clone()]))
+}
+
+/// "source `a`", or "sources `a`, `b` and `c`".
+priv fn sources_text(names: [str]) -> str {
+    if names.len() == 1 { return "source `${names[0]}`" }
+    let out: str = "sources "
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// The part two boxes share, empty when they do not meet.
+priv fn overlap(a: gtx.geom.Bbox, b: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    if !a.intersects(b) { return gtx.geom.Bbox.empty() }
+    gtx.geom.Bbox.of(std.f64.max(a.minx, b.minx), std.f64.max(a.miny, b.miny), std.f64.min(a.maxx, b.maxx), std.f64.min(a.maxy, b.maxy))
+}
+
+priv fn read_inline(spec: SourceSpec) -> gtx.table.Layer fails { Error } {
+    let bytes: [u8] = spec.data
+    let r = try { gtx.io.geojson.read(bytes, spec.name.clone())? } catch {
+        e => fail Error { code: "render-source", message: "source `${spec.name}`: ${e.message}" }
+    }
+    r.layer
+}
+
+/// A layer with one feature and no properties, for drawing what belongs to no source.
+priv fn lone_layer(name: str, crs: gtx.crs.Crs) -> gtx.table.Layer {
+    let b = gtx.table.Builder.new(name.clone(), crs.clone())
+    b.push(.Empty, .Null, [])
+    b.finish()
+}
+
+/// Draws a map as SVG.
+pub fn render_svg(style: Style, sources: [Source], options: MapOptions) -> Rendered fails { Error } {
+    render(style, sources, options, false)?
+}
+
+/// Draws a map as PNG. Labels are drawn from the built-in font's outlines.
+pub fn render_png(style: Style, sources: [Source], options: MapOptions) -> Png fails { Error } {
+    let o = options.clone()
+    o.text = .Paths
+    let r = render(style, sources, o, true)?
+    let doc: [u8] = r.svg
+    let surf = try { svg.render(doc, r.width, r.height)? } catch { e => fail Error { code: "render-raster", message: svg.error_message(e) } }
+    let width = surf.width
+    let height = surf.height
+    let bytes = try { image.png_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move surf.pixels })? } catch {
+        _ => fail Error { code: "render-raster", message: "the map could not be encoded as PNG" }
+    }
+    Png { bytes, width, height, crs: r.crs.clone(), warnings: r.warnings.clone() }
+}
+
+priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) -> Rendered fails { Error } {
+    let warnings: Vec<str> = style.warnings.clone()
+    let used: Vec<str> = []
+    for sl in style.layers {
+        if sl.visible && sl.kind != .Background && !used.contains(sl.source) { used.push(sl.source.clone()) }
+    }
+    // Read the data first: the first source's CRS may be the map's.
+    let loaded: Vec<(u64, gtx.table.Layer)> = []
+    for i in 0..style.sources.len() {
+        let spec = style.sources[i]
+        if spec.kind != .GeoJson || !used.contains(spec.name) { continue }
+        if spec.inline {
+            loaded.push((i, read_inline(spec)?))
+            continue
+        }
+        let bound = for s in sources {
+            if s.name == spec.name { break Option<gtx.table.Layer>.Some(s.layer.clone()) }
+        } else {
+            Option<gtx.table.Layer>.None
+        }
+        let l = bound ?? (fail Error { code: "render-source", message: "source `${spec.name}` has no data (its `data` is `${spec.data}`)" })
+        loaded.push((i, l))
+    }
+    let crs = if options.crs is .Some(c) {
+        c.clone()
+    } else if style.crs is .Some(text) {
+        try { gtx.crs.Crs.parse(text)? } catch { e => fail Error { code: "render-crs", message: "the style's `gtx:crs`: ${e.message}" } }
+    } else if loaded.len() > 0 {
+        loaded[0].1.crs.clone()
+    } else {
+        gtx.crs.Crs.wgs84()
+    }
+    let pr = Projector.new(crs)?
+    let drawn: Vec<Drawn> = []
+    let source_notes: Vec<(str, Vec<str>)> = []
+    for i in 0..style.sources.len() {
+        let spec = style.sources[i]
+        if !used.contains(spec.name) { continue }
+        match spec.kind {
+            .GeoJson => {
+                let layer = for (j, l) in loaded {
+                    if j == i { break l.clone() }
+                } else {
+                    continue
+                }
+                let (geoms, notes) = pr.project_layer(layer)?
+                for w in notes { source_note(mut source_notes, w, spec.name) }
+                let outlines: Vec<gtx.geom.Geometry> = if wants_outlines(style, spec.name) { pr.project_outlines(layer)? } else { Vec.filled(layer.len(), gtx.geom.Geometry.Empty) }
+                drawn.push(Drawn { name: spec.name.clone(), kind: .GeoJson, layer, geoms, outlines })
+            },
+            .Sphere => {
+                let layer = lone_layer(spec.name, pr.geographic)
+                let sphere = pr.sphere()
+                let outlines: Vec<gtx.geom.Geometry> = [rings_as_lines(sphere)]
+                drawn.push(Drawn { name: spec.name.clone(), kind: .Sphere, layer, geoms: [sphere], outlines })
+            },
+            .Graticule => {
+                let layer = pr.graticule(spec.name, spec.step)
+                let (geoms, _) = pr.project_layer(layer)?
+                let outlines: Vec<gtx.geom.Geometry> = Vec.filled(layer.len(), gtx.geom.Geometry.Empty)
+                drawn.push(Drawn { name: spec.name.clone(), kind: .Graticule, layer, geoms, outlines })
+            },
+        }
+    }
+    for (w, names) in source_notes { note(mut warnings, "${sources_text(names)}: $w") }
+    // The frame, in projected units.
+    let frame = gtx.geom.Bbox.empty()
+    if options.bbox is .Some(b) {
+        let t = try { gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), crs)? } catch { e => fail crs_error(e) }
+        frame = t.apply_bbox(b)
+        if frame.is_empty() { fail Error { code: "render-crs", message: "the bounding box is outside what ${crs.label()} can show" } }
+    } else {
+        for d in drawn {
+            if d.kind == .Graticule { continue }
+            for g in d.geoms { frame = frame.union(g.bbox()) }
+        }
+        if frame.is_empty() { frame = pr.sphere().bbox() }
+        let area = crs.area
+        if !area.is_empty() && (area.width() < 359.0 || area.height() < 179.0) {
+            let t = try { gtx.crs.Transformer.new(pr.geographic, crs)? } catch { e => fail crs_error(e) }
+            let shown = t.apply_bbox(area)
+            if !shown.is_empty() {
+                let both = overlap(frame, shown)
+                frame = if both.is_empty() { shown } else { both }
+            }
+        }
+    }
+    if frame.is_empty() { frame = gtx.geom.Bbox.of(-1.0, -1.0, 1.0, 1.0) }
+    if frame.width() == 0.0 || frame.height() == 0.0 {
+        let m = std.f64.max(frame.width(), frame.height())
+        let d = if m > 0.0 { m / 2.0 } else if crs.is_geographic() { 0.5 } else { 50000.0 / crs.params.to_meter }
+        frame = gtx.geom.Bbox.of(
+            frame.minx - (if frame.width() == 0.0 { d } else { 0.0 }),
+            frame.miny - (if frame.height() == 0.0 { d } else { 0.0 }),
+            frame.maxx + (if frame.width() == 0.0 { d } else { 0.0 }),
+            frame.maxy + (if frame.height() == 0.0 { d } else { 0.0 }),
+        )
+    }
+    // The canvas.
+    let width = options.width
+    if width == 0 || width > MAX_SIZE { fail Error { code: "render-size", message: "the width must be from 1 to $MAX_SIZE pixels, not $width" } }
+    if options.height > MAX_SIZE { fail Error { code: "render-size", message: "the height must be at most $MAX_SIZE pixels, not ${options.height}" } }
+    let pad = std.f64.max(options.padding, 0.0)
+    let inner_w = width.to_f64() - 2.0 * pad
+    if !(inner_w > 0.0) { fail Error { code: "render-size", message: "a padding of $pad pixels leaves no room on a $width pixel canvas" } }
+    let fw = frame.width()
+    let fh = frame.height()
+    let height: u64 = options.height
+    let s = inner_w / fw
+    if height == 0 {
+        let h = std.f64.ceil(fh * s + 2.0 * pad)
+        height = if h > MAX_SIZE.to_f64() { MAX_SIZE } else if h < 1.0 { 1 } else { h.to_u64() }
+    }
+    let inner_h = height.to_f64() - 2.0 * pad
+    if !(inner_h > 0.0) { fail Error { code: "render-size", message: "a padding of $pad pixels leaves no room on a $height pixel canvas" } }
+    s = std.f64.min(s, inner_h / fh)
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let aff = Affine { s, ox: (wf - fw * s) / 2.0 - frame.minx * s, oy: (hf + fh * s) / 2.0 + frame.miny * s }
+    // The web map zoom with the same scale at the equator. Zoom 0 is the least there is, so
+    // maps smaller than that are drawn as zoom 0.
+    let zoom = std.f64.max(0.0, if crs.is_geographic() {
+        std.f64.log2(360.0 * s / 512.0)
+    } else {
+        std.f64.log2(std.f64.TAU * 6378137.0 * s / (crs.params.to_meter * 512.0))
+    })
+    let clip = gtx.geom.Bbox.of(-MARGIN, -MARGIN, wf + MARGIN, hf + MARGIN)
+    // Each source's geometries and outlines in pixels, by source.
+    let pxs: Vec<Vec<gtx.geom.Geometry>> = []
+    let opxs: Vec<Vec<gtx.geom.Geometry>> = []
+    for d in drawn {
+        let px: Vec<gtx.geom.Geometry> = Vec.with_capacity(d.geoms.len())
+        for g in d.geoms { px.push(to_pixels(g, aff, clip)) }
+        pxs.push(px)
+        let opx: Vec<gtx.geom.Geometry> = Vec.with_capacity(d.outlines.len())
+        for g in d.outlines { opx.push(to_pixels(g, aff, clip)) }
+        opxs.push(opx)
+    }
+    // Which features each layer draws.
+    let blank = lone_layer("", pr.geographic)
+    let n = style.layers.len()
+    let source_of: Vec<Option<u64>> = []
+    let rows_of: Vec<Vec<u64>> = []
+    for sl in style.layers {
+        let drawable = sl.visible && zoom >= sl.minzoom && zoom < sl.maxzoom
+        let at: Option<u64> = if !drawable || sl.kind == .Background {
+            .None
+        } else {
+            for j in 0..drawn.len() {
+                if drawn[j].name == sl.source { break .Some(j) }
+            } else {
+                .None
+            }
+        }
+        let rows: Vec<u64> = []
+        if at is .Some(j) {
+            let d = drawn[j]
+            let l = d.layer
+            let names: Vec<str> = []
+            for f in l.fields { names.push(f.name.clone()) }
+            for f in sl.fields() {
+                if l.field_index(f) == .None {
+                    let hint = if gtx.table.closest(f, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
+                    note(mut warnings, "layer `${sl.id}`: source `${d.name}` has no property `$f`, so it reads as null$hint")
+                }
+            }
+            let cond: Option<gtx.expr.Expr> = if sl.condition is .Some(src) {
+                .Some(try { gtx.expr.Expr.condition(src, l)? } catch {
+                    e => fail Error { code: "style-where", message: "layer `${sl.id}`: `gtx:where`: ${e.show(src)}" }
+                })
+            } else {
+                .None
+            }
+            for r in 0..l.len() {
+                if pxs[j][r] is .Empty { continue }
+                if cond is .Some(c) {
+                    if !c.holds(l, r) { continue }
+                }
+                if sl.passes(l, r, zoom) { rows.push(r) }
+            }
+        }
+        source_of.push(at)
+        rows_of.push(rows)
+    }
+    // Labels, top layer first.
+    let labels: Vec<Vec<Label>> = []
+    for _ in 0..n { labels.push([]) }
+    let taken: Vec<Taken> = []
+    let li = n
+    while li > 0 {
+        li -= 1
+        let sl = style.layers[li]
+        if sl.kind != .Symbol { continue }
+        if source_of[li] is .Some(j) {
+            labels[li] = place_layer(sl, drawn[j].layer, pxs[j], rows_of[li], zoom, wf, hf, mut taken)
+        }
+    }
+    // The document.
+    let out: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\">\n"
+    if options.title != "" {
+        out.push("<title>")
+        push_xml(mut out, options.title)
+        out.push("</title>\n")
+    }
+    if options.text == .Paths {
+        let seen: Vec<bool> = Vec.filled(FONT_CODES.len(), false)
+        for ls in labels { used_glyphs(ls, mut seen) }
+        push_glyph_defs(mut out, seen)
+    }
+    let dashes_noted = false
+    for i in 0..n {
+        let sl = style.layers[i]
+        let drawable = sl.visible && zoom >= sl.minzoom && zoom < sl.maxzoom
+        if !drawable { continue }
+        if sl.kind == .Background {
+            let c = sl.color("background-color", blank, 0, zoom, Color.black()).fade(sl.num("background-opacity", blank, 0, zoom, 1.0))
+            if c.a <= 0.0 { continue }
+            out.push("<rect id=\"")
+            push_xml(mut out, sl.id)
+            out.push("\" width=\"$width\" height=\"$height\"")
+            push_paint(mut out, "fill", c, "fill-opacity")
+            out.push("/>\n")
+            continue
+        }
+        let j = source_of[i] ?? continue
+        let l = drawn[j].layer
+        out.push("<g id=\"")
+        push_xml(mut out, sl.id)
+        out.push("\">\n")
+        if sl.kind == .Symbol {
+            if options.text == .Paths { push_labels_paths(mut out, labels[i]) } else { push_labels_text(mut out, labels[i]) }
+        }
+        let shapes: Vec<Shape> = []
+        // Fill outlines are drawn after every fill, as MapLibre does.
+        let strokes: Vec<Shape> = []
+        for r in rows_of[i] {
+            let g = pxs[j][r]
+            if sl.kind == .Fill {
+                let path: str = ""
+                push_area_path(mut path, g)
+                if path == "" { continue }
+                let opacity = sl.num("fill-opacity", l, r, zoom, 1.0)
+                let fill = sl.color("fill-color", l, r, zoom, Color.black()).fade(opacity)
+                if fill.a > 0.0 {
+                    let paint: str = ""
+                    push_paint(mut paint, "fill", fill, "fill-opacity")
+                    paint.push(" fill-rule=\"evenodd\"")
+                    shapes.push(Shape { geom: "d=\"$path\"", paint })
+                }
+                if sl.sets("fill-outline-color") {
+                    let oc = sl.color("fill-outline-color", l, r, zoom, Color.black()).fade(opacity)
+                    let opath: str = ""
+                    push_line_path(mut opath, opxs[j][r])
+                    if oc.a > 0.0 && opath != "" {
+                        let paint: str = " fill=\"none\""
+                        push_paint(mut paint, "stroke", oc, "stroke-opacity")
+                        paint.push(" stroke-width=\"1\"")
+                        strokes.push(Shape { geom: "d=\"$opath\"", paint })
+                    }
+                }
+            } else if sl.kind == .Line {
+                let path: str = ""
+                push_line_path(mut path, g)
+                push_line_path(mut path, opxs[j][r])
+                if path == "" { continue }
+                let w = sl.num("line-width", l, r, zoom, 1.0)
+                let c = sl.color("line-color", l, r, zoom, Color.black()).fade(sl.num("line-opacity", l, r, zoom, 1.0))
+                if !(w > 0.0) || c.a <= 0.0 { continue }
+                let paint: str = " fill=\"none\""
+                push_paint(mut paint, "stroke", c, "stroke-opacity")
+                paint.push(" stroke-width=\"")
+                push_num(mut paint, w)
+                paint.push("\"")
+                let cap = sl.text("line-cap", l, r, zoom, "butt")
+                if cap != "butt" { paint.push(" stroke-linecap=\"$cap\"") }
+                let join = sl.text("line-join", l, r, zoom, "miter")
+                if join != "miter" { paint.push(" stroke-linejoin=\"$join\"") }
+                let miter = sl.num("line-miter-limit", l, r, zoom, 2.0)
+                if join == "miter" && miter != 4.0 {
+                    paint.push(" stroke-miterlimit=\"")
+                    push_num(mut paint, miter)
+                    paint.push("\"")
+                }
+                if sl.eval("line-dasharray", l, r, zoom) is .List(xs) {
+                    if png {
+                        if !dashes_noted {
+                            note(mut warnings, "layer `${sl.id}`: dashed lines are drawn solid in PNG output")
+                            dashes_noted = true
+                        }
+                    } else if xs.len() > 0 {
+                        paint.push(" stroke-dasharray=\"")
+                        for k in 0..xs.len() {
+                            if k > 0 { paint.push(" ") }
+                            push_num(mut paint, std.f64.max(num_of(xs[k]) ?? 0.0, 0.0) * w)
+                        }
+                        paint.push("\"")
+                    }
+                }
+                shapes.push(Shape { geom: "d=\"$path\"", paint })
+            } else if sl.kind == .Circle {
+                let pts: Vec<gtx.geom.Coord> = []
+                points_of(g, mut pts)
+                if pts.len() == 0 { continue }
+                let radius = std.f64.max(sl.num("circle-radius", l, r, zoom, 5.0), 0.0)
+                let fill = sl.color("circle-color", l, r, zoom, Color.black()).fade(sl.num("circle-opacity", l, r, zoom, 1.0))
+                let sw = std.f64.max(sl.num("circle-stroke-width", l, r, zoom, 0.0), 0.0)
+                let stroke = sl.color("circle-stroke-color", l, r, zoom, Color.black()).fade(sl.num("circle-stroke-opacity", l, r, zoom, 1.0))
+                if radius == 0.0 && sw == 0.0 { continue }
+                let paint: str = ""
+                if fill.a <= 0.0 { paint.push(" fill=\"none\"") } else { push_paint(mut paint, "fill", fill, "fill-opacity") }
+                if sw > 0.0 && stroke.a > 0.0 {
+                    push_paint(mut paint, "stroke", stroke, "stroke-opacity")
+                    paint.push(" stroke-width=\"")
+                    push_num(mut paint, sw)
+                    paint.push("\"")
+                }
+                for p in pts {
+                    let geom: str = "cx=\""
+                    push_num(mut geom, p.x)
+                    geom.push("\" cy=\"")
+                    push_num(mut geom, p.y)
+                    // The stroke lies outside the radius, as in MapLibre.
+                    geom.push("\" r=\"")
+                    push_num(mut geom, radius + sw / 2.0)
+                    geom.push("\"")
+                    shapes.push(Shape { geom, paint: paint.clone() })
+                }
+            }
+        }
+        push_shapes(mut out, if sl.kind == .Circle { "circle" } else { "path" }, shapes)
+        push_shapes(mut out, "path", strokes)
+        out.push("</g>\n")
+    }
+    out.push("</svg>\n")
+    Rendered { svg: out, width, height, crs: crs.clone(), warnings }
+}
