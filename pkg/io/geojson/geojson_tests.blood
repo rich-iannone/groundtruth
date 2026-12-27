@@ -1,0 +1,150 @@
+namespace gtx.io.geojson
+
+priv fn read_str(text: str) -> Read fails { Error } {
+    let bytes: [u8] = text
+    read(bytes, "t")?
+}
+
+priv fn error_of(text: str) -> Error {
+    let bytes: [u8] = text
+    try {
+        let _ = read(bytes, "t")?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "feature collections read with their properties" {
+    let r = read_str(r#"{"type":"FeatureCollection","features":[
+        {"type":"Feature","id":7,"properties":{"name":"A","n":1,"x":1.5,"ok":true,"tags":["a", "b"]},
+         "geometry":{"type":"Point","coordinates":[1,2]}},
+        {"type":"Feature","id":"b","properties":{"n":2.5,"extra":null,"x":2},"geometry":null},
+        {"type":"Feature","properties":null,"geometry":{"coordinates":[[0,0],[1,1]],"type":"LineString"}}
+    ]}"#)?
+    let l = r.layer
+    assert r.warnings.len() == 0
+    assert l.len() == 3
+    assert l.crs.code == "OGC:CRS84"
+    assert l.fields.len() == 6
+    assert l.fields[1] == gtx.table.Field { name: "n", kind: .Float }
+    assert l.fields[2] == gtx.table.Field { name: "x", kind: .Float }
+    assert l.fields[4] == gtx.table.Field { name: "tags", kind: .Json }
+    assert l.fields[5] == gtx.table.Field { name: "extra", kind: .Null }
+    assert l.value(0, "n") == .Int(1)
+    assert l.value(0, "tags") == .Json(r#"["a", "b"]"#)
+    assert l.ids[0] == .Int(7) && l.ids[1] == .Str("b") && l.ids[2] == .Null
+    assert l.geoms[0] == .Point(gtx.geom.xy(1.0, 2.0))
+    assert l.geoms[1] == .Empty
+    assert l.geoms[2] == .LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 1.0)])
+}
+
+test "every geometry type reads" {
+    let r = read_str(r#"{"type":"GeometryCollection","geometries":[
+        {"type":"Point","coordinates":[]},
+        {"type":"MultiPoint","coordinates":[[1,2],[3,4]]},
+        {"type":"MultiLineString","coordinates":[[[0,0],[1,0]],[[2,2],[3,3]]]},
+        {"type":"Polygon","coordinates":[[[0,0],[4,0],[4,4],[0,0]],[[1,1],[2,1],[1,2],[1,1]]]},
+        {"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1],[0,0]]],[[[5,5],[6,5],[6,6],[5,5]]]]}
+    ]}"#)?
+    let l = r.layer
+    assert l.len() == 1
+    let .Collection(gs) = l.geoms[0] else { fail Error { code: "test", message: "not a collection" } }
+    assert gs.len() == 5
+    assert gs[0] == .Empty
+    assert gs[1].num_coords() == 2
+    assert gs[2].num_parts() == 2
+    assert gs[3].kind() == .Polygon && gs[3].num_coords() == 8
+    assert gs[4].kind() == .MultiPolygon && gs[4].num_parts() == 2
+}
+
+test "sequences read a feature per text" {
+    let nd = read_str("{\"type\":\"Feature\",\"properties\":{\"a\":1},\"geometry\":{\"type\":\"Point\",\"coordinates\":[1,1]}}\n{\"type\":\"Point\",\"coordinates\":[2,2]}\n")?
+    assert nd.layer.len() == 2
+    assert nd.layer.value(1, "a") == .Null
+    let rs = read_str("\u{1E}{\"type\":\"Point\",\"coordinates\":[1,1,5]}\n\u{1E}{\"type\":\"Point\",\"coordinates\":[2,2,6]}\n")?
+    assert rs.layer.len() == 2
+    assert rs.warnings.len() == 1
+    assert rs.layer.geoms[1] == .Point(gtx.geom.xy(2.0, 2.0))
+}
+
+test "a crs member sets the CRS" {
+    let r = read_str(r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::3857"}},"features":[]}"#)?
+    assert r.layer.crs.code == "EPSG:3857"
+    assert r.warnings.len() == 0
+    // A CRS without a code is written as its PROJ string, and read back from it.
+    let ortho = gtx.table.Layer.new("o", gtx.crs.Crs.parse("+proj=ortho +lat_0=40 +lon_0=-100")?)
+    let back = read_str(write(ortho, WriteOptions.defaults()))?
+    assert back.layer.crs.method == .Ortho && back.layer.crs.params == ortho.crs.params
+    let w = read_str(r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:OGC:1.3:CRS84"}},"features":[]}"#)?
+    assert w.layer.crs.code == "OGC:CRS84" && w.warnings.len() == 0
+}
+
+test "bad GeoJSON says where" {
+    let e = error_of("{\"type\":\"FeatureCollection\",\n\"features\":[{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[1]}}]}")
+    assert e.code == "geojson-invalid"
+    assert e.message == "a position needs at least two numbers (line 2, column 72)"
+    let s = error_of("{\"type\":\"Point\",\"coordinates\":[1,2]")
+    assert s.code == "geojson-syntax"
+    let t = error_of("{\"type\":\"Pointy\",\"coordinates\":[1,2]}")
+    assert t.message == "`Pointy` is not a GeoJSON geometry type (line 1, column 1)"
+    let f = error_of("{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Point\",\"coordinates\":[1,2]}]}")
+    assert f.message == "`features` holds a Point, not a Feature (line 1, column 41)"
+    let g = error_of("{\"type\":\"Feature\",\"properties\":{}}")
+    assert g.message == "a Feature must have a `geometry` member (null for none) (line 1, column 1)"
+    assert error_of("  ").code == "geojson-invalid"
+}
+
+test "writing reads back the same layer" {
+    let src = r#"{"type":"FeatureCollection","features":[
+        {"type":"Feature","id":7,"properties":{"name":"A \"q\"","n":1,"x":1.5,"ok":true,"tags":["a","b"]},
+         "geometry":{"type":"Polygon","coordinates":[[[0,0],[0,1],[1,1],[0,0]]]}},
+        {"type":"Feature","properties":{"n":2.0,"x":2},"geometry":null}
+    ]}"#
+    let l = read_str(src)?.layer
+    let text = write(l, WriteOptions.defaults())
+    let back = read_str(text)?.layer
+    assert back.fields == l.fields
+    assert back.columns == l.columns
+    assert back.geoms == l.geoms
+    assert back.ids == l.ids
+    let seq = write(l, WriteOptions { digits: .Fixed(3), seq: true, rewind: true })
+    assert seq.lines().len() == 2
+    let r = read_str(seq)?.layer
+    assert r.len() == 2
+    let .Polygon(rings) = r.geoms[0] else { fail Error { code: "test", message: "not a polygon" } }
+    assert gtx.geom.ring_is_ccw(rings[0])
+}
+
+test "projected layers write a crs member" {
+    let l = gtx.table.Layer.new("p", gtx.crs.Crs.from_code("EPSG:3857")?)
+    let text = write(l, WriteOptions.defaults())
+    assert text == "{\"type\":\"FeatureCollection\",\"name\":\"p\",\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:EPSG::3857\"}},\"features\":[\n]}\n"
+    let back = read_str(text)?
+    assert back.layer.crs.code == "EPSG:3857"
+    // Whatever CRS a layer is in, the member written for it reads back as the same CRS.
+    for c in gtx.crs.Crs.listed() {
+        let again = read_str(write(gtx.table.Layer.new("l", c.clone()), WriteOptions.defaults()))?
+        assert again.layer.crs.code == c.code || (c.code == "EPSG:4326" && again.layer.crs.code == "OGC:CRS84")
+    }
+}
+
+test "the Natural Earth countries read" {
+    let bytes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let r = read(bytes, "countries")?
+    let l = r.layer
+    assert l.len() == 177
+    assert l.fields.len() == 17
+    assert l.fields[0] == gtx.table.Field { name: "NAME", kind: .Str }
+    // One country's estimate is 10192317.3, so the field is a float holding ints.
+    assert l.fields[8] == gtx.table.Field { name: "POP_EST", kind: .Float }
+    assert l.value(0, "POP_EST") == .Int(889953)
+    assert l.fields[9] == gtx.table.Field { name: "GDP_MD", kind: .Int }
+    assert l.fields[15] == gtx.table.Field { name: "LABEL_X", kind: .Float }
+    let counts = l.kind_counts()
+    assert counts.len() == 2
+    assert counts[0].count == 148 && counts[1].count == 29
+    let b = l.bbox()
+    assert b.minx == -180.0 && b.maxx == 180.0
+    assert b.miny < -89.0 && b.maxy > 83.0
+}

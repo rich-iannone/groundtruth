@@ -1,0 +1,104 @@
+namespace gtx.io.csv
+
+priv fn read_text(text: str, options: ReadOptions) -> Read fails { Error } {
+    let bytes: [u8] = text
+    read(bytes, "t", options)?
+}
+
+test "lon/lat columns make points" {
+    let r = read_text("name,Longitude,Latitude,pop,zip\nParis,2.35,48.85,2100000,75001\nNowhere,,,,\nOslo,10.75,59.91,709000.5,0150\n", ReadOptions.defaults())?
+    let l = r.layer
+    assert r.source == .Points { x: "Longitude", y: "Latitude" }
+    assert r.warnings.len() == 0
+    assert l.len() == 3
+    assert l.geoms[0] == .Point(gtx.geom.xy(2.35, 48.85))
+    assert l.geoms[1] == .Empty
+    assert l.fields.len() == 5
+    assert l.fields[1] == gtx.table.Field { name: "Longitude", kind: .Float }
+    assert l.fields[3] == gtx.table.Field { name: "pop", kind: .Float }
+    assert l.value(0, "pop") == .Float(2100000.0)
+    assert l.fields[4] == gtx.table.Field { name: "zip", kind: .Str }
+    assert l.value(0, "zip") == .Str("75001")
+    assert l.value(2, "zip") == .Str("0150")
+    assert l.value(1, "pop") == .Null
+    assert l.crs.code == "OGC:CRS84"
+}
+
+test "WKT columns and sniffed delimiters" {
+    let r = read_text("id;WKT;note\n1;POINT (1 2);\"a; b\"\n2;LINESTRING (0 0, 1 1);\"say \"\"hi\"\"\"\n3;not wkt;\n", ReadOptions.defaults())?
+    let l = r.layer
+    assert r.source == .Wkt { column: "WKT" }
+    assert l.fields.len() == 2
+    assert l.geoms[1].kind() == .LineString
+    assert l.geoms[2] == .Empty
+    assert r.warnings.len() == 1
+    assert l.value(0, "note") == .Str("a; b")
+    assert l.value(1, "note") == .Str("say \"hi\"")
+    assert l.fields[0] == gtx.table.Field { name: "id", kind: .Int }
+}
+
+test "options name the columns" {
+    let o = ReadOptions.defaults()
+    o.x = .Some("e")
+    o.y = .Some("n")
+    o.crs = .Some(gtx.crs.Crs.from_code("EPSG:3857")?)
+    let r = read_text("e\tn\n100\t200\n", o)?
+    assert r.layer.geoms[0] == .Point(gtx.geom.xy(100.0, 200.0))
+    assert r.layer.crs.code == "EPSG:3857"
+    let bad = ReadOptions.defaults()
+    bad.wkt = .Some("geomm")
+    let e = try { read_text("geom,a\n,1\n", bad)? }
+    assert e.err() == .Some(Error { code: "csv-column", message: "there is no column `geomm`; did you mean `geom`?" })
+}
+
+test "ragged rows and bad quotes" {
+    let r = read_text("a,b\n1,2\n3\n4,5,6\n", ReadOptions.defaults())?
+    assert r.layer.len() == 3
+    assert r.layer.value(1, "b") == .Null
+    assert r.warnings.len() == 1
+    let e = try { read_text("a,b\n1,\"open\n", ReadOptions.defaults())? }
+    assert e.err() == .Some(Error { code: "csv-syntax", message: "a quoted cell opened on line 2 never closes" })
+    let empty = try { read_text("", ReadOptions.defaults())? }
+    assert empty.is_err()
+}
+
+test "writing reads back" {
+    let r = read_text("name,lon,lat,n\n\"Smith, J\",1.5,2,3\nB,,,\n", ReadOptions.defaults())?
+    let text = write(r.layer, WriteOptions.defaults())
+    assert text == "name,lon,lat,n\n\"Smith, J\",1.5,2,3\nB,,,\n"
+    let l = gtx.table.Layer.new("w", gtx.crs.Crs.wgs84())
+    l.geoms.push(.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 1.0)]))
+    l.ids.push(.Null)
+    l.add_column("k", [.Str("x")])?
+    assert write(l, WriteOptions.defaults()) == "wkt,k\n\"LINESTRING (0 0, 1 1)\",x\n"
+    let p = gtx.table.Layer.new("p", gtx.crs.Crs.wgs84())
+    p.geoms.push(.Point(gtx.geom.xy(1.25, -3.0)))
+    p.ids.push(.Null)
+    p.add_column("k", [.Int(4)])?
+    assert write(p, WriteOptions.defaults()) == "k,longitude,latitude\n4,1.25,-3\n"
+}
+
+test "a projected CRS looks for x and y first" {
+    // What `gtx reproject places.csv out.csv --to EPSG:3857` writes: the old columns, then x and y.
+    let text = "name,longitude,latitude,x,y\nOslo,10.75,59.91,1196694.6,8379044.9\n"
+    let o = ReadOptions.defaults()
+    o.crs = .Some(gtx.crs.Crs.from_code("EPSG:3857")?)
+    let r = read_text(text, o)?
+    assert r.source == .Points { x: "x", y: "y" }
+    assert r.layer.geoms[0] == .Point(gtx.geom.xy(1196694.6, 8379044.9))
+    assert write(r.layer, WriteOptions.defaults()) == text
+    // Without a CRS it is longitude/latitude, and the original positions are still there.
+    assert read_text(text, ReadOptions.defaults())?.source == .Points { x: "longitude", y: "latitude" }
+    // A projected file with only longitude/latitude-style names still has points.
+    assert read_text("lon,lat\n1,2\n", o)?.source == .Points { x: "lon", y: "lat" }
+}
+
+test "the Natural Earth places read" {
+    let bytes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    let r = read(bytes, "places", ReadOptions.defaults())?
+    assert r.source == .Points { x: "longitude", y: "latitude" }
+    assert r.layer.len() == 243
+    assert r.layer.field_index("pop_max") is .Some(_)
+    assert r.layer.fields[3].kind == .Int
+    assert r.warnings.len() == 0
+}

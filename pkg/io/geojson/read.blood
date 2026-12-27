@@ -1,0 +1,380 @@
+/// Reading GeoJSON: a FeatureCollection, a single Feature or geometry, or a sequence of them, one
+/// per line (newline-delimited GeoJSON) or after record separators (RFC 8142).
+///
+/// The reader streams: features go into the layer as they are parsed, and members may come in
+/// any order (`coordinates` before `type` costs one extra pass over that array). Foreign members
+/// and `bbox` are skipped. Z and M values are dropped, with a warning. A legacy `crs` member
+/// (GeoJSON 2008) sets the layer's CRS; without one the CRS is OGC:CRS84.
+namespace gtx.io.geojson
+
+/// Why GeoJSON could not be read. `code` is `geojson-syntax` for malformed JSON,
+/// `geojson-invalid` for JSON that is not GeoJSON, or a `gtx.crs` code for a bad `crs` member.
+/// `message` gives the line and column.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// A layer read from GeoJSON, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// GeoJSON that parses as JSON but breaks a rule; `at` is a byte offset.
+priv struct Invalid {
+    at: u64
+    message: str
+}
+
+priv struct State {
+    builder: gtx.table.Builder
+    /// Positions with more than two numbers.
+    extra_dims: u64
+    crs: Option<str>
+}
+
+/// One parsed GeoJSON object, whatever its type: the members GeoJSON defines, as far as they
+/// were present.
+priv struct Obj {
+    kind: str
+    at: u64
+    geom: Option<gtx.geom.Geometry>
+    raw_coords: Option<Vec<u8>>
+    geometries: Option<Vec<gtx.geom.Geometry>>
+    geometry: Option<gtx.geom.Geometry>
+    props: Vec<gtx.table.Prop>
+    id: gtx.table.Value
+    has_features: bool
+}
+
+/// Reads GeoJSON into a layer called `name`.
+pub fn read(src: [u8], move name: str) -> Read fails { Error } {
+    let st = State { builder: gtx.table.Builder.new(name, gtx.crs.Crs.wgs84()), extra_dims: 0, crs: .None }
+    // RFC 8142 puts a record separator (0x1E) before each text; JSON does not allow it, so it
+    // becomes a newline.
+    let has_rs = for b in src {
+        if b == 0x1E { break true }
+    } else {
+        false
+    }
+    let cleaned: Vec<u8> = []
+    if has_rs {
+        cleaned = Vec.with_capacity(src.len())
+        for b in src { cleaned.push(if b == 0x1E { '\n' } else { b }) }
+    }
+    let bytes: [u8] = if has_rs { cleaned } else { src }
+    try {
+        read_docs(bytes, mut st)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let e = std.json.Bad { at, field, expected, found }
+            fail Error { code: "geojson-syntax", message: "not valid JSON: ${e.format_in(bytes)}" }
+        },
+        Invalid { at, message } => {
+            let loc = std.json.Bad { at, expected: "", found: .End }.location(bytes)
+            fail Error { code: "geojson-invalid", message: "$message (line ${loc.line}, column ${loc.column})" }
+        },
+    }
+    let warnings: Vec<str> = []
+    if st.extra_dims > 0 {
+        warnings.push("${st.extra_dims} positions had a third or fourth ordinate (Z or M); GroundTruth keeps x and y only")
+    }
+    if st.crs is .Some(text) {
+        let crs = try { gtx.crs.Crs.parse(text)? } catch {
+            gtx.crs.Error { code, message } => fail Error { code, message: "the `crs` member: $message" },
+        }
+        st.builder.set_crs(crs)
+    }
+    Read { layer: st.builder.finish(), warnings }
+}
+
+priv fn read_docs(src: [u8], mut st: State) fails { std.json.Bad, Invalid } {
+    let p = std.json.Pull.new(src)
+    let docs: u64 = 0
+    while p.next_doc()? is .Some(kind) {
+        let at = p.offset()
+        if kind != .Object { fail Invalid { at, message: "expected a GeoJSON object" } }
+        let o = read_object(mut p, mut st, docs == 0)?
+        if o.kind == "FeatureCollection" {
+            if docs > 0 || !o.has_features { fail Invalid { at, message: "a FeatureCollection must be the only text and have `features`" } }
+        } else if o.kind == "Feature" {
+            push_feature(move o, mut st)?
+        } else {
+            let g = geometry_of(move o)?
+            st.builder.push(g, .Null, [])
+        }
+        docs += 1
+    }
+    if docs == 0 { fail Invalid { at: 0, message: "the file is empty" } }
+}
+
+priv fn eq_key(raw: [u8], name: str) -> bool {
+    let nb: [u8] = name
+    std.slice.eq(raw, nb)
+}
+
+/// Reads the object at the parser's position. Features under `features` go straight into the
+/// layer when `top` is set; anywhere else `features` is a foreign member.
+priv fn read_object(mut p: std.json.Pull, mut st: State, top: bool) -> Obj fails { std.json.Bad, Invalid } {
+    let o = Obj {
+        kind: ""
+        at: p.offset()
+        geom: .None
+        raw_coords: .None
+        geometries: .None
+        geometry: .None
+        props: []
+        id: .Null
+        has_features: false
+    }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if eq_key(key, "type") {
+            if p.peek_kind()? != .Str { fail Invalid { at: p.offset(), message: "`type` must be a string" } }
+            o.kind = p.read_str()?
+            if o.raw_coords is .Some(raw) {
+                let q = std.json.Pull.new(raw)
+                let _ = q.next_doc()?
+                o.geom = .Some(read_coords(mut q, o.kind, o.at, mut st)?)
+                o.raw_coords = .None
+            }
+        } else if eq_key(key, "coordinates") {
+            if o.kind == "" {
+                o.raw_coords = .Some(p.read_raw()?.to_vec())
+            } else {
+                o.geom = .Some(read_coords(mut p, o.kind, o.at, mut st)?)
+            }
+        } else if eq_key(key, "geometry") {
+            o.geometry = .Some(read_geometry(mut p, mut st)?)
+        } else if eq_key(key, "geometries") {
+            let at = p.offset()
+            if p.peek_kind()? != .Array { fail Invalid { at, message: "`geometries` must be an array" } }
+            p.enter_array()?
+            let gs: Vec<gtx.geom.Geometry> = []
+            while p.next_elem_kind()? is .Some(_) { gs.push(read_geometry(mut p, mut st)?) }
+            o.geometries = .Some(gs)
+        } else if eq_key(key, "properties") {
+            o.props = read_props(mut p)?
+        } else if eq_key(key, "id") {
+            o.id = read_value(mut p)?
+            if !(o.id is .Int(_) || o.id is .Float(_) || o.id is .Str(_)) {
+                fail Invalid { at: p.offset(), message: "a feature `id` must be a string or a number" }
+            }
+        } else if eq_key(key, "features") && top {
+            let at = p.offset()
+            if p.peek_kind()? != .Array { fail Invalid { at, message: "`features` must be an array" } }
+            o.has_features = true
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(k) {
+                let fat = p.offset()
+                if k != .Object { fail Invalid { at: fat, message: "each of `features` must be a Feature object" } }
+                let f = read_object(mut p, mut st, false)?
+                if f.kind != "Feature" {
+                    let got = if f.kind == "" { "an object with no `type`" } else { "a ${f.kind}" }
+                    fail Invalid { at: fat, message: "`features` holds $got, not a Feature" }
+                }
+                push_feature(move f, mut st)?
+            }
+        } else if eq_key(key, "crs") && top {
+            st.crs = read_crs_member(mut p)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if o.kind == "" { fail Invalid { at: o.at, message: "the object has no `type`" } }
+    o
+}
+
+priv fn push_feature(move o: Obj, mut st: State) fails { Invalid } {
+    let g = o.geometry ?? (fail Invalid { at: o.at, message: "a Feature must have a `geometry` member (null for none)" })
+    st.builder.push(g, o.id, o.props)
+}
+
+/// A geometry member: an object, or null for none.
+priv fn read_geometry(mut p: std.json.Pull, mut st: State) -> gtx.geom.Geometry fails { std.json.Bad, Invalid } {
+    let at = p.offset()
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return .Empty
+    }
+    if k != .Object { fail Invalid { at, message: "a geometry must be an object or null" } }
+    let o = read_object(mut p, mut st, false)?
+    geometry_of(move o)?
+}
+
+priv fn geometry_of(move o: Obj) -> gtx.geom.Geometry fails { Invalid } {
+    if o.kind == "GeometryCollection" {
+        let gs = o.geometries ?? (fail Invalid { at: o.at, message: "a GeometryCollection must have `geometries`" })
+        return .Collection(gs)
+    }
+    if o.kind == "Feature" || o.kind == "FeatureCollection" {
+        fail Invalid { at: o.at, message: "expected a geometry, found a ${o.kind}" }
+    }
+    o.geom ?? (fail Invalid { at: o.at, message: "a ${o.kind} must have `coordinates`" })
+}
+
+/// The coordinates of a geometry of type `kind`.
+priv fn read_coords(mut p: std.json.Pull, kind: str, at: u64, mut st: State) -> gtx.geom.Geometry fails { std.json.Bad, Invalid } {
+    if kind == "Point" {
+        let pat = p.offset()
+        expect_array(mut p, "Point coordinates")?
+        let pos = read_numbers(mut p, pat, mut st)?
+        return if pos is .Some(c) { .Point(c) } else { .Empty }
+    }
+    if kind == "MultiPoint" { return .MultiPoint(read_positions(mut p, mut st)?) }
+    if kind == "LineString" { return .LineString(read_positions(mut p, mut st)?) }
+    if kind == "MultiLineString" { return .MultiLineString(read_lists(mut p, mut st)?) }
+    if kind == "Polygon" { return .Polygon(read_lists(mut p, mut st)?) }
+    if kind == "MultiPolygon" {
+        expect_array(mut p, "MultiPolygon coordinates")?
+        let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+        while p.next_elem_kind()? is .Some(k) {
+            if k != .Array { fail Invalid { at: p.offset(), message: "expected an array of rings" } }
+            polys.push(read_lists(mut p, mut st)?)
+        }
+        return .MultiPolygon(polys)
+    }
+    fail Invalid { at, message: "`$kind` is not a GeoJSON geometry type" }
+}
+
+priv fn expect_array(mut p: std.json.Pull, what: str) fails { std.json.Bad, Invalid } {
+    if p.peek_kind()? != .Array { fail Invalid { at: p.offset(), message: "$what must be an array" } }
+    p.enter_array()?
+}
+
+/// The numbers of a position whose `[` has been read: `.None` for `[]`, an empty Point.
+priv fn read_numbers(mut p: std.json.Pull, at: u64, mut st: State) -> Option<gtx.geom.Coord> fails { std.json.Bad, Invalid } {
+    let n: u64 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    while p.next_elem_kind()? is .Some(k) {
+        if k != .Number { fail Invalid { at: p.offset(), message: "a position holds numbers only" } }
+        let v = p.read_f64()?
+        if n == 0 { x = v } else if n == 1 { y = v }
+        n += 1
+    }
+    if n == 0 { return .None }
+    if n < 2 { fail Invalid { at, message: "a position needs at least two numbers" } }
+    if n > 2 { st.extra_dims += 1 }
+    .Some(gtx.geom.xy(x, y))
+}
+
+/// An array of positions.
+priv fn read_positions(mut p: std.json.Pull, mut st: State) -> Vec<gtx.geom.Coord> fails { std.json.Bad, Invalid } {
+    expect_array(mut p, "coordinates")?
+    let out: Vec<gtx.geom.Coord> = []
+    while p.next_elem_kind()? is .Some(k) {
+        let at = p.offset()
+        if k != .Array { fail Invalid { at, message: "expected a position (an array of numbers)" } }
+        p.enter_array()?
+        let c = read_numbers(mut p, at, mut st)? ?? (fail Invalid { at, message: "a position needs at least two numbers" })
+        out.push(c)
+    }
+    out
+}
+
+/// An array of arrays of positions.
+priv fn read_lists(mut p: std.json.Pull, mut st: State) -> Vec<Vec<gtx.geom.Coord>> fails { std.json.Bad, Invalid } {
+    expect_array(mut p, "coordinates")?
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    while p.next_elem_kind()? is .Some(k) {
+        if k != .Array { fail Invalid { at: p.offset(), message: "expected an array of positions" } }
+        out.push(read_positions(mut p, mut st)?)
+    }
+    out
+}
+
+/// `properties`: an object, or null for none.
+priv fn read_props(mut p: std.json.Pull) -> Vec<gtx.table.Prop> fails { std.json.Bad, Invalid } {
+    let at = p.offset()
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return []
+    }
+    if k != .Object { fail Invalid { at, message: "`properties` must be an object or null" } }
+    p.enter_object()?
+    let out: Vec<gtx.table.Prop> = []
+    while p.next_field_key()? is .Some(raw) {
+        let key = key_text(raw)?
+        out.push(gtx.table.Prop { key, value: read_value(mut p)? })
+    }
+    out
+}
+
+/// A member name, with any escapes decoded.
+priv fn key_text(raw: [u8]) -> str fails { std.json.Bad } {
+    let escaped = false
+    for b in raw {
+        if b == '\\' { escaped = true }
+    }
+    if !escaped { return std.text.from_utf8_lossy(raw) }
+    let quoted: Vec<u8> = ['"']
+    for b in raw { quoted.push(b) }
+    quoted.push('"')
+    let q = std.json.Pull.new(quoted)
+    let _ = q.next_doc()?
+    q.read_str()?
+}
+
+/// A property value. Numbers written with a fraction or an exponent are floats, the rest ints;
+/// arrays and objects are kept as JSON text.
+priv fn read_value(mut p: std.json.Pull) -> gtx.table.Value fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            .Null
+        },
+        .Bool => .Bool(p.read_bool()?),
+        .Str => .Str(p.read_str()?),
+        .Number => {
+            let raw = p.read_raw()?
+            number_value(raw)
+        },
+        _ => .Json(std.text.from_utf8_lossy(p.read_raw()?)),
+    }
+}
+
+priv fn number_value(raw: [u8]) -> gtx.table.Value {
+    let text = std.text.from_utf8_lossy(raw)
+    let float = false
+    for b in raw {
+        if b == '.' || b == 'e' || b == 'E' { float = true }
+    }
+    if !float {
+        if (try { std.num.parse_i64(text)? }).ok() is .Some(i) { return .Int(i) }
+    }
+    .Float((try { std.num.parse_f64(text)? }).ok() ?? 0.0)
+}
+
+/// The CRS named by a GeoJSON 2008 `crs` member: `{"type": "name", "properties": {"name": ...}}`.
+priv fn read_crs_member(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad, Invalid } {
+    let at = p.offset()
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return .None
+    }
+    if k != .Object { fail Invalid { at, message: "`crs` must be an object" } }
+    p.enter_object()?
+    let name: Option<str> = .None
+    let kind: str = ""
+    while p.next_field_key()? is .Some(key) {
+        if eq_key(key, "type") && p.peek_kind()? == .Str {
+            kind = p.read_str()?
+        } else if eq_key(key, "properties") && p.peek_kind()? == .Object {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(pk) {
+                if eq_key(pk, "name") && p.peek_kind()? == .Str { name = .Some(p.read_str()?) } else { p.skip_value()? }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if kind != "name" { fail Invalid { at, message: "only named `crs` members (`\"type\": \"name\"`) are supported" } }
+    .Some(name ?? (fail Invalid { at, message: "the `crs` member has no name" }))
+}

@@ -1,0 +1,389 @@
+/// Reading and writing delimited text (CSV, TSV, semicolon- and pipe-separated) as layers.
+///
+/// The first row names the columns. Geometry comes from a WKT column (`wkt`, `geometry`,
+/// `geom`, `the_geom`) or a pair of coordinate columns (`longitude`/`latitude`, `lon`/`lat`,
+/// `lng`/`lat`, `x`/`y`, `easting`/`northing`), matched without regard to case, unless the
+/// options name the columns. For a projected CRS the x/y names are looked for first, so that a
+/// file GroundTruth wrote in one, which keeps the original longitude and latitude as attributes,
+/// reads back from its `x` and `y`. Every other column is typed by its values: a column is int,
+/// float or bool only when every non-empty cell is one, and string otherwise.
+namespace gtx.io.csv
+
+/// Why delimited text could not be read. `code` is `csv-syntax` (with the line),
+/// `csv-empty`, or `csv-column` for an option naming a column that is not there.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// Where the geometry came from.
+@derive(Eq, Show)
+pub enum Source {
+    None
+    Points { x: str, y: str }
+    Wkt { column: str }
+}
+
+pub fn Source.describe(s: Source) -> str {
+    match s {
+        .None => "no geometry column",
+        .Points { x, y } => "points from `$x` and `$y`",
+        .Wkt { column } => "WKT in `$column`",
+    }
+}
+
+/// How to read delimited text.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The field separator; sniffed from the header (comma, semicolon, tab or pipe) when none.
+    pub delimiter: Option<u8>
+    /// Coordinate columns, overriding detection; both or neither.
+    pub x: Option<str>
+    pub y: Option<str>
+    /// A WKT column, overriding detection.
+    pub wkt: Option<str>
+    /// The CRS of the coordinates. Text files carry none; OGC:CRS84 when not given.
+    pub crs: Option<gtx.crs.Crs>
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { delimiter: .None, x: .None, y: .None, wkt: .None, crs: .None } }
+
+/// A layer read from delimited text.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub source: Source
+    pub warnings: Vec<str>
+}
+
+priv fn sniff_delimiter(src: [u8], start: u64) -> u8 {
+    let candidates: Vec<u8> = [',', ';', '\t', '|']
+    let best: u8 = ','
+    let best_n: u64 = 0
+    for d in candidates {
+        let n: u64 = 0
+        let quoted = false
+        let i = start
+        while i < src.len() && (quoted || (src[i] != '\n' && src[i] != '\r')) {
+            if src[i] == '"' { quoted = !quoted } else if !quoted && src[i] == d { n += 1 }
+            i += 1
+        }
+        if n > best_n {
+            best = d
+            best_n = n
+        }
+    }
+    best
+}
+
+priv fn find_col(names: [str], wanted: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(names[i], wanted) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn require_col(names: [str], wanted: str) -> u64 fails { Error } {
+    if find_col(names, wanted) is .Some(i) { return i }
+    let hint = if gtx.table.closest(wanted, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    fail Error { code: "csv-column", message: "there is no column `$wanted`$hint" }
+}
+
+/// Coordinate column names for longitude and latitude, in the order they are looked for.
+priv fn lonlat_pairs() -> Vec<(str, str)> { [("longitude", "latitude"), ("lon", "lat"), ("long", "lat"), ("lng", "lat")] }
+
+/// Coordinate column names for projected coordinates, in the order they are looked for.
+priv fn xy_pairs() -> Vec<(str, str)> { [("x", "y"), ("easting", "northing"), ("point_x", "point_y")] }
+
+/// The first of `pairs` that `names` has both columns of.
+priv fn find_pair(names: [str], pairs: [(str, str)]) -> Option<(u64, u64)> {
+    for (xn, yn) in pairs {
+        if find_col(names, xn) is .Some(xi) {
+            if find_col(names, yn) is .Some(yi) { return .Some((xi, yi)) }
+        }
+    }
+    .None
+}
+
+/// The geometry source the header suggests, as column indexes.
+priv fn detect(names: [str], options: ReadOptions) -> GeomCols fails { Error } {
+    if options.wkt is .Some(w) { return GeomCols { wkt: .Some(require_col(names, w)?), x: .None, y: .None } }
+    if options.x is .Some(x) {
+        let y = options.y ?? (fail Error { code: "csv-column", message: "name the y column too" })
+        return GeomCols { wkt: .None, x: .Some(require_col(names, x)?), y: .Some(require_col(names, y)?) }
+    }
+    if options.y != .None { fail Error { code: "csv-column", message: "name the x column too" } }
+    for w in ["wkt", "geometry", "geom", "the_geom", "wkt_geom", "shape"] {
+        if find_col(names, w) is .Some(i) { return GeomCols { wkt: .Some(i), x: .None, y: .None } }
+    }
+    let projected = if options.crs is .Some(c) { !c.is_geographic() } else { false }
+    let first = if projected { xy_pairs() } else { lonlat_pairs() }
+    let then = if projected { lonlat_pairs() } else { xy_pairs() }
+    let found = find_pair(names, first) ?? find_pair(names, then) ?? (return GeomCols { wkt: .None, x: .None, y: .None })
+    GeomCols { wkt: .None, x: .Some(found.0), y: .Some(found.1) }
+}
+
+@derive(Copy, Eq, Show)
+priv struct GeomCols {
+    wkt: Option<u64>
+    x: Option<u64>
+    y: Option<u64>
+}
+
+/// Reads delimited text into a layer called `name`.
+pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
+    let warnings: Vec<str> = []
+    let text_ok = (try { std.bytes.validate_utf8(src)? }).is_ok()
+    let decoded: Vec<u8> = []
+    if !text_ok {
+        warnings.push("the file is not UTF-8; it was read as Windows-1252")
+        decoded = std.bytes.of_str(std.text.from_windows_1252(src))
+    }
+    let data: [u8] = if text_ok { src } else { decoded }
+    let start = csv.bom_len(data)
+    let delim = options.delimiter ?? sniff_delimiter(data, start)
+    let opts = csv.Options { delimiter: delim }
+    let cur = csv.Cursor.new(start, 1)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+    let line: u64 = 1
+    let ragged: u64 = 0
+    let ragged_line: u64 = 0
+    try {
+        while cur.next_record(data, opts, mut rec)? is .Some(row) {
+            let cells: Vec<str> = []
+            for i in 0..rec.len() { cells.push(std.text.from_utf8_lossy(rec.field(i))) }
+            // A blank line is a record of one empty field.
+            if !(cells.len() == 1 && cells[0] == "") {
+                if rows.len() > 0 && cells.len() != rows[0].len() {
+                    if ragged == 0 { ragged_line = line }
+                    ragged += 1
+                }
+                rows.push(cells)
+            }
+            line = row.line
+        }
+    } catch {
+        e => fail Error { code: "csv-syntax", message: syntax_message(e) },
+    }
+    if rows.len() == 0 { fail Error { code: "csv-empty", message: "the file has no header row" } }
+    if ragged > 0 {
+        warnings.push("$ragged rows do not have one cell per column, the first on line $ragged_line; missing cells are null and extra cells are dropped")
+    }
+    let header = rows[0].clone()
+    let names: Vec<str> = []
+    for i in 0..header.len() {
+        let n = std.text.trim(header[i])
+        names.push(if n == "" { "field_${i + 1}" } else { n })
+    }
+    let cols = detect(names, options)?
+    let n_rows = rows.len() - 1
+    let crs = options.crs.clone() ?? gtx.crs.Crs.wgs84()
+    let layer = gtx.table.Layer.new(name, crs)
+    let source: Source = .None
+    let bad_geom: u64 = 0
+    let bad_line: u64 = 0
+    if cols.wkt is .Some(w) {
+        source = .Wkt { column: names[w].clone() }
+        for r in 1..rows.len() {
+            let cell = cell_at(rows[r], w)
+            let g: gtx.geom.Geometry = .Empty
+            if std.text.trim(cell) != "" {
+                let bytes: [u8] = cell
+                if (try { gtx.geom.Geometry.from_wkt(bytes)? }).ok() is .Some(parsed) {
+                    g = parsed
+                } else {
+                    if bad_geom == 0 { bad_line = r + 1 }
+                    bad_geom += 1
+                }
+            }
+            layer.geoms.push(g)
+        }
+    } else if cols.x is .Some(xi) {
+        let yi = cols.y ?? xi
+        source = .Points { x: names[xi].clone(), y: names[yi].clone() }
+        for r in 1..rows.len() {
+            let xs = std.text.trim(cell_at(rows[r], xi))
+            let ys = std.text.trim(cell_at(rows[r], yi))
+            let g: gtx.geom.Geometry = .Empty
+            if xs != "" || ys != "" {
+                let x = (try { std.num.parse_f64(xs)? }).ok()
+                let y = (try { std.num.parse_f64(ys)? }).ok()
+                if x is .Some(xv) && y is .Some(yv) {
+                    g = .Point(gtx.geom.xy(xv, yv))
+                } else {
+                    if bad_geom == 0 { bad_line = r + 1 }
+                    bad_geom += 1
+                }
+            }
+            layer.geoms.push(g)
+        }
+    } else {
+        for _ in 0..n_rows { layer.geoms.push(.Empty) }
+    }
+    if bad_geom > 0 {
+        warnings.push("$bad_geom rows have geometry that does not read (the first is on row $bad_line); they have no geometry")
+    }
+    for _ in 0..n_rows { layer.ids.push(.Null) }
+    for c in 0..names.len() {
+        if cols.wkt == .Some(c) { continue }
+        let kind: gtx.table.FieldType = .Null
+        for r in 1..rows.len() { kind = kind.widen(gtx.table.Value.infer(cell_at(rows[r], c)).kind()) }
+        let values: Vec<gtx.table.Value> = Vec.with_capacity(n_rows)
+        for r in 1..rows.len() { values.push(typed(cell_at(rows[r], c), kind)) }
+        layer.fields.push(gtx.table.Field { name: names[c].clone(), kind })
+        layer.columns.push(values)
+    }
+    Read { layer, source, warnings }
+}
+
+priv fn cell_at(row: [str], i: u64) -> str { if i < row.len() { row[i].clone() } else { "" } }
+
+/// A cell as a value of the column's type.
+priv fn typed(cell: str, kind: gtx.table.FieldType) -> gtx.table.Value {
+    let v = gtx.table.Value.infer(cell)
+    if v.is_null() { return .Null }
+    if kind == .Str { return .Str(cell.clone()) }
+    if kind == .Float {
+        if v.as_f64() is .Some(x) { return .Float(x) }
+    }
+    v
+}
+
+priv fn syntax_message(e: csv.Error) -> str {
+    match e {
+        .UnclosedQuote { line, .. } => "a quoted cell opened on line $line never closes",
+        .BareQuote { line, .. } => "a stray quote on line $line",
+        .TrailingAfterQuote { line, .. } => "text after a closing quote on line $line",
+        .FieldTooLarge { line, .. } => "a cell on line $line is over 16 MiB",
+        .TooManyFields { line, .. } => "line $line has over 65,536 cells",
+    }
+}
+
+/// How to write geometry into delimited text.
+@derive(Copy, Eq, Show)
+pub enum GeomOut {
+    /// Coordinate columns when every geometry is a point (or empty), WKT otherwise.
+    Auto
+    /// Coordinate columns: `longitude` and `latitude` for geographic CRSs, `x` and `y` for others.
+    Points
+    /// A `wkt` column, first.
+    Wkt
+    /// No geometry.
+    Drop
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    pub delimiter: u8
+    pub geometry: GeomOut
+    pub digits: gtx.geom.Digits
+}
+
+pub fn WriteOptions.defaults() -> WriteOptions { WriteOptions { delimiter: ',', geometry: .Auto, digits: .Shortest } }
+
+/// The coordinate columns a layer already has, as `detect` would find them: lon/lat-style names
+/// for a geographic CRS, x/y-style names for a projected one.
+priv fn coord_fields(l: gtx.table.Layer) -> Option<(u64, u64)> {
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    find_pair(names, if l.crs.is_geographic() { lonlat_pairs() } else { xy_pairs() })
+}
+
+/// The layer as delimited text, with a header row and `\n` line ends.
+///
+/// Points go in coordinate columns: the layer's own when it has a pair with the usual names
+/// (as a layer read from text does), rewritten from the geometry so they match it, or else new
+/// `longitude` and `latitude` columns (`x` and `y` for a projected CRS) at the end.
+pub fn write(l: gtx.table.Layer, options: WriteOptions) -> str {
+    let all_points = true
+    for g in l.geoms {
+        if !(g is .Point(_) || g is .Empty) { all_points = false }
+    }
+    let mode = match options.geometry {
+        .Auto => if all_points { GeomOut.Points } else { GeomOut.Wkt },
+        .Points => if all_points { GeomOut.Points } else { GeomOut.Wkt },
+        m => m,
+    }
+    let own: Option<(u64, u64)> = if mode == .Points { coord_fields(l) } else { .None }
+    let add_xy = mode == .Points && own == .None
+    let xcol: u64 = std.u64.MAX
+    let ycol: u64 = std.u64.MAX
+    if own is .Some((xi, yi)) {
+        xcol = xi
+        ycol = yi
+    }
+    let d = options.delimiter
+    let out: str = ""
+    let cells: Vec<str> = []
+    if mode == .Wkt { cells.push("wkt") }
+    for f in l.fields { cells.push(f.name.clone()) }
+    if add_xy {
+        if l.crs.is_geographic() {
+            cells.push("longitude")
+            cells.push("latitude")
+        } else {
+            cells.push("x")
+            cells.push("y")
+        }
+    }
+    push_row(mut out, cells, d)
+    for i in 0..l.len() {
+        cells.clear()
+        let g = l.geoms[i]
+        if mode == .Wkt {
+            let w: str = ""
+            if !(g is .Empty) { gtx.geom.push_wkt(mut w, g, options.digits) }
+            cells.push(w)
+        }
+        for c in 0..l.fields.len() {
+            if c == xcol || c == ycol {
+                let n: str = ""
+                if g is .Point(p) { gtx.geom.push_num(mut n, if c == xcol { p.x } else { p.y }, options.digits) }
+                cells.push(n)
+            } else {
+                cells.push(l.columns[c][i].to_text())
+            }
+        }
+        if add_xy {
+            let x: str = ""
+            let y: str = ""
+            if g is .Point(p) {
+                gtx.geom.push_num(mut x, p.x, options.digits)
+                gtx.geom.push_num(mut y, p.y, options.digits)
+            }
+            cells.push(x)
+            cells.push(y)
+        }
+        push_row(mut out, cells, d)
+    }
+    out
+}
+
+priv fn push_row(mut out: str, cells: [str], d: u8) {
+    let sep = std.text.from_scalar(d.to_u32())
+    for i in 0..cells.len() {
+        if i > 0 { out.push(sep) }
+        push_cell(mut out, cells[i], d)
+    }
+    out.push("\n")
+}
+
+/// Appends a cell, quoted when it holds the delimiter, a quote, a line break, or space at
+/// either end.
+priv fn push_cell(mut out: str, s: str, d: u8) {
+    let bytes: [u8] = s
+    let quote = false
+    for b in bytes {
+        if b == d || b == '"' || b == '\n' || b == '\r' { quote = true }
+    }
+    if bytes.len() > 0 && (bytes[0] == ' ' || bytes[bytes.len() - 1] == ' ') { quote = true }
+    if !quote {
+        out.push(s)
+        return
+    }
+    out.push("\"")
+    out.push(std.text.replace(s, "\"", "\"\""))
+    out.push("\"")
+}
