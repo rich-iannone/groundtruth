@@ -1,0 +1,104 @@
+/// `gtx crs`: the coordinate reference systems GroundTruth knows.
+namespace gtx.cli
+
+priv fn crs_command(args: [str]) -> u8 needs { std.sys.Stdio } fails { Failure } {
+    let p = parse_args(args, ["list", "json", "help"])?
+    if has_flag(p, "help") {
+        say(crs_help())?
+        return 0
+    }
+    check_options(p, ["list", "json", "help"], "crs")?
+    let json = has_flag(p, "json")
+    if p.positionals.len() > 1 {
+        fail usage("`gtx crs` takes one CRS; quote a PROJ string, as in `gtx crs \"+proj=ortho +lat_0=40\"`")
+    }
+    if p.positionals.len() == 1 && !has_flag(p, "list") {
+        let text = p.positionals[0]
+        let c = try { gtx.crs.Crs.parse(text)? } catch { gtx.crs.Error { code, message } => fail failure(code, message) }
+        say(if json { "${crs_json(c)}\n" } else { crs_text(c) })?
+        return 0
+    }
+    let all = gtx.crs.Crs.listed()
+    if json {
+        let out: str = "["
+        for i in 0..all.len() {
+            out.push(if i == 0 { "\n" } else { ",\n" })
+            out.push(crs_json(all[i]))
+        }
+        out.push("\n]\n")
+        say(out)?
+        return 0
+    }
+    let w: u64 = 0
+    for c in all {
+        if c.code.len() > w { w = c.code.len() }
+    }
+    // Grouped by method, which keeps the lines short and puts the equal-area ones together.
+    let out: str = "Coordinate reference systems GroundTruth knows, by method:\n"
+    for m in gtx.crs.Method.all() {
+        let group: str = ""
+        for c in all {
+            if c.method == m { group.push("  ${padded(c.code, w)}  ${c.name}\n") }
+        }
+        if group != "" { out.push("\n${m.title()}\n$group") }
+    }
+    out.push("\n")
+    out.push(wrapped("UTM zones are made when asked for: EPSG:32601 to 32660 (WGS 84, north), EPSG:32701 to 32760 (WGS 84, south), EPSG:25828 to 25838 (ETRS89) and EPSG:26901 to 26923 (NAD83).", 0, COLUMNS))
+    out.push("\n\n")
+    let methods: Vec<str> = []
+    for m in gtx.crs.Method.all() { methods.push(m.proj_name()) }
+    out.push(wrapped("A PROJ string works wherever a CRS is asked for, such as `+proj=ortho +lat_0=40 +lon_0=-100`, with the methods ${std.text.join(methods, ", ")}.", 0, COLUMNS))
+    out.push("\n")
+    say(out)?
+    0
+}
+
+/// The area a CRS is meant for, as `west, south, east, north`.
+priv fn area_text(b: gtx.geom.Bbox) -> str { "${num(b.minx)}, ${num(b.miny)}, ${num(b.maxx)}, ${num(b.maxy)}" }
+
+priv fn ellipsoid_text(c: gtx.crs.Crs) -> str {
+    let e = c.ellipsoid
+    let name = if e.name == "" { "" } else { "${e.name}: " }
+    if e.rf == 0.0 { "${name}a sphere of radius ${num(e.a)} m" } else { "${name}a = ${num(e.a)} m, 1/f = ${num(e.rf)}" }
+}
+
+priv fn crs_text(c: gtx.crs.Crs) -> str {
+    let title = if c.code == "" { "A CRS from a PROJ string" } else if c.name == "" { c.code.clone() } else { "${c.code}  ${c.name}" }
+    let items: Vec<(str, str)> = [("method", c.method.title())]
+    if c.datum != "" { items.push(("datum", c.datum.clone())) }
+    items.push(("ellipsoid", ellipsoid_text(c)))
+    items.push(("unit", c.unit_name()))
+    items.push(("area", "${area_text(c.area)} (west, south, east, north, in degrees)"))
+    items.push(("proj", c.proj_string()))
+    "$title\n${rows(items)}"
+}
+
+priv fn crs_json(c: gtx.crs.Crs) -> str {
+    let out: str = "{\"code\":"
+    gtx.table.push_json_str(mut out, c.code)
+    out.push(",\"name\":")
+    gtx.table.push_json_str(mut out, c.name)
+    out.push(",\"geographic\":${c.is_geographic()},\"method\":")
+    gtx.table.push_json_str(mut out, c.method.title())
+    out.push(",\"datum\":")
+    gtx.table.push_json_str(mut out, c.datum)
+    out.push(",\"ellipsoid\":{\"name\":")
+    gtx.table.push_json_str(mut out, c.ellipsoid.name)
+    out.push(",\"a\":${num(c.ellipsoid.a)},\"rf\":${num(c.ellipsoid.rf)}},\"unit\":")
+    gtx.table.push_json_str(mut out, c.unit_name())
+    let b = c.area
+    out.push(",\"area\":[${num(b.minx)},${num(b.miny)},${num(b.maxx)},${num(b.maxy)}],\"proj\":")
+    gtx.table.push_json_str(mut out, c.proj_string())
+    out.push("}")
+    out
+}
+
+priv fn crs_help() -> str {
+    let out: str = "${wrapped("gtx crs: Lists the coordinate reference systems GroundTruth knows, or describes one.", 0, COLUMNS)}\n\nUsage: gtx crs [CRS] [--list] [--json]\n\n"
+    out.push(rows([
+        ("CRS", "A code such as `EPSG:3035`, or a PROJ string such as `+proj=ortho +lat_0=40`: describe it. Without one, list them."),
+        ("--list", "List the CRSs GroundTruth knows."),
+        ("--json", "Print JSON instead of text."),
+    ]))
+    out
+}

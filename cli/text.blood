@@ -1,0 +1,92 @@
+/// Writing for people: standard output and error, numbers, and aligned, wrapped help.
+namespace gtx.cli
+
+/// Help is wrapped to this many columns.
+priv const COLUMNS: u64 = 92
+
+/// The widest name column in help; longer names put their text on the next line.
+priv const NAME_COLUMN: u64 = 26
+
+/// Writes `text` to standard output.
+priv fn say(text: str) needs { std.sys.Stdio } fails { Failure } {
+    try { std.sys.Stdio.write_out(text)? } catch {
+        std.sys.IoError { kind, .. } => fail failure("io", "cannot write to standard output: ${kind.message()}"),
+    }
+}
+
+/// Writes `line` to standard error, unless `--quiet` was given.
+priv fn tell(p: Parsed, line: str) needs { std.sys.Stdio } {
+    if !has_flag(p, "quiet") { std.sys.Stdio.eprintln(line) }
+}
+
+/// A number in its shortest exact form.
+priv fn num(x: f64) -> str {
+    let out: str = ""
+    out.push_f64_shortest_compact(x)
+    out
+}
+
+/// `text` padded with spaces to `width` characters.
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    let n = std.text.char_count(text)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+/// `text` broken into lines of at most `width` characters where it can be, each after `indent`
+/// spaces but the first.
+priv fn wrapped(text: str, indent: u64, width: u64) -> str {
+    let out: str = ""
+    let used: u64 = 0
+    let gap = padded("", indent)
+    for word in std.text.split(text, " ") {
+        if word == "" { continue }
+        let n = std.text.char_count(word)
+        if used == 0 {
+            out.push(word)
+            used = n
+        } else if indent + used + 1 + n > width {
+            out.push("\n$gap$word")
+            used = n
+        } else {
+            out.push(" $word")
+            used += 1 + n
+        }
+    }
+    out
+}
+
+/// The width of the name column for `items`.
+priv fn name_width(items: [(str, str)]) -> u64 {
+    let w: u64 = 0
+    for (name, _) in items {
+        let n = std.text.char_count(name)
+        if n > w && n <= NAME_COLUMN { w = n }
+    }
+    w
+}
+
+priv fn wider(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Help rows: each name, then its text in a column, wrapped.
+priv fn rows(items: [(str, str)]) -> str { rows_at(items, name_width(items)) }
+
+/// Help rows with a name column `w` wide, so that sections can line up.
+priv fn rows_at(items: [(str, str)], w: u64) -> str {
+    let out: str = ""
+    for (name, text) in items {
+        let start = 2 + w + 2
+        if std.text.char_count(name) > w {
+            out.push("  $name\n${padded("", start)}${wrapped(text, start, COLUMNS)}\n")
+        } else {
+            out.push("  ${padded(name, w)}  ${wrapped(text, start, COLUMNS)}\n")
+        }
+    }
+    out
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }

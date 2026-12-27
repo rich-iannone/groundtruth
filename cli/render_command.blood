@@ -1,0 +1,154 @@
+/// `gtx render`: layers drawn as a map, with a style or the default one.
+namespace gtx.cli
+
+priv fn render_options() -> Vec<str> {
+    let known = input_options()
+    let own: Vec<str> = ["output", "style", "crs", "bbox", "width", "height", "title", "text", "quiet", "help"]
+    for n in own { known.push(n.clone()) }
+    known
+}
+
+/// The longitude/latitude box in `--bbox`.
+priv fn bbox_option(p: Parsed) -> Option<gtx.geom.Bbox> fails { Failure } {
+    let text = option(p, "bbox") ?? (return .None)
+    let parts = std.text.split(text, ",")
+    let xs: Vec<f64> = []
+    for part in parts {
+        let x = try { std.num.parse_f64(std.text.trim(part))? } catch { std.Malformed { .. } => std.f64.NAN }
+        if x.is_finite() { xs.push(x) }
+    }
+    if parts.len() != 4 || xs.len() != 4 { fail usage("`--bbox` is four numbers, `west,south,east,north` in degrees, not `$text`") }
+    if !(xs[1] <= xs[3]) { fail usage("`--bbox` has its south above its north: `$text`") }
+    .Some(gtx.geom.Bbox.of(xs[0], xs[1], xs[2], xs[3]))
+}
+
+priv fn is_url(data: str) -> bool {
+    let d = std.text.lower(data)
+    d.starts_with("http://") || d.starts_with("https://") || d.starts_with("mapbox://") || d.starts_with("pmtiles://")
+}
+
+/// Whether a visible layer of `style` draws source `name`.
+priv fn drawn(style: gtx.render.Style, name: str) -> bool {
+    for sl in style.layers {
+        if sl.visible && sl.source == name { return true }
+    }
+    false
+}
+
+priv fn bound(sources: [gtx.render.Source], name: str) -> bool {
+    for s in sources {
+        if s.name == name { return true }
+    }
+    false
+}
+
+priv fn render_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let p = parse_args(args, ["quiet", "help"])?
+    if has_flag(p, "help") {
+        say(render_help())?
+        return 0
+    }
+    check_options(p, render_options(), "render")?
+    let output = option(p, "output") ?? "-"
+    let ext = std.text.lower(extension_of(output))
+    let png = output != "-" && ext == "png"
+    if output != "-" && !png && ext != "svg" { fail usage("`gtx render` draws .svg or .png files, not `$output`") }
+    let notes: Vec<str> = []
+    let sources: Vec<gtx.render.Source> = []
+    for path in p.positionals {
+        let name = stem_of(path)
+        if bound(sources, name) { fail usage("two INPUTs are both called `$name`; a map's sources need different names") }
+        let (l, w) = read_layer(path, name, p)?
+        for x in w { notes.push("$path: $x") }
+        sources.push(gtx.render.Source { name, layer: l })
+    }
+    let style = if option(p, "style") is .Some(style_path) {
+        let style_bytes = read_bytes(style_path)?
+        let s = try { gtx.render.Style.parse(style_bytes)? } catch {
+            gtx.render.Error { code, message } => fail failure(code, "$style_path: $message"),
+        }
+        // Sources not given on the command line are read from their `data`, next to the style.
+        let dir = (try { std.path.parent(style_path)? }).ok() ?? ""
+        for spec in s.sources {
+            if spec.kind != .GeoJson || spec.inline || bound(sources, spec.name) || !drawn(s, spec.name) { continue }
+            let data = spec.data
+            if data == "" { fail failure("render-source", "$style_path: source `${spec.name}` has no `data`; give a file of that name as an INPUT") }
+            if is_url(data) {
+                fail failure("render-source", "$style_path: source `${spec.name}` is at `$data`, and GroundTruth does not fetch data over the network; download it, and give it as an INPUT called `${spec.name}`")
+            }
+            let path = if dir == "" || data.starts_with("/") { data.clone() } else { std.path.join(dir, data) }
+            let (l, w) = read_layer(path, spec.name, p)?
+            for x in w { notes.push("$path: $x") }
+            sources.push(gtx.render.Source { name: spec.name.clone(), layer: l })
+        }
+        for src in sources {
+            let named = for spec in s.sources {
+                if spec.name == src.name { break true }
+            } else {
+                false
+            }
+            if !named { notes.push("the style has no source `${src.name}`, so it is not drawn") }
+        }
+        s
+    } else {
+        if sources.len() == 0 { fail usage("`gtx render` needs a layer to draw, or a `--style` whose sources say where their data is") }
+        gtx.render.Style.default_for(sources)
+    }
+    let o = gtx.render.MapOptions.defaults()
+    o.crs = crs_option(p, "crs")?
+    o.width = count_option(p, "width", o.width)?
+    o.height = count_option(p, "height", o.height)?
+    o.bbox = bbox_option(p)?
+    if option(p, "title") is .Some(t) { o.title = t }
+    if option(p, "text") is .Some(t) {
+        if t == "paths" {
+            o.text = .Paths
+        } else if t != "text" {
+            fail usage("`--text` is text or paths, not `$t`")
+        }
+    }
+    let (bytes, width, height, crs, warnings) = try {
+        if png {
+            let r = gtx.render.render_png(style, sources, o)?
+            (r.bytes, r.width, r.height, r.crs, r.warnings)
+        } else {
+            let r = gtx.render.render_svg(style, sources, o)?
+            let b: [u8] = r.svg
+            (b.to_vec(), r.width, r.height, r.crs, r.warnings)
+        }
+    } catch {
+        gtx.render.Error { code, message } => {
+            let in_usage = code == "render-size"
+            fail Failure { code, message, usage: in_usage }
+        },
+    }
+    for n in notes { tell(p, "warning: $n") }
+    for w in warnings { tell(p, "warning: $w") }
+    write_bytes(output, bytes)?
+    if output != "-" { tell(p, "wrote $output: $width × $height px, in ${crs.label()}") }
+    0
+}
+
+priv fn render_help() -> str {
+    let out: str = "gtx render: Draws layers as a map, in SVG or PNG.\n\nUsage: gtx render [INPUT...] [-o MAP.svg|MAP.png] [OPTIONS]\n\n"
+    let items: Vec<(str, str)> = [
+        ("INPUT", "Layers to draw. Each is a source named after its file: `lakes.geojson` is `lakes`."),
+        ("-o, --output PATH", "The map, as .svg or .png. SVG goes to standard output when there is none."),
+        ("--style STYLE", "A MapLibre style in JSON, with GroundTruth's `gtx:` extensions. A source is the INPUT of the same name, or else is read from its `data`, relative to the style. Without a style each INPUT is drawn in plain colours, labelled from a name-like field."),
+        ("--crs CRS", "The CRS to draw in. The default is the style's `gtx:crs`, then the first layer's CRS."),
+        ("--bbox W,S,E,N", "The box to frame, in longitude and latitude, instead of the data."),
+        ("--width N", "The width in pixels. The default is 1024."),
+        ("--height N", "The height in pixels. The default fits the map."),
+        ("--title TEXT", "A title for the SVG document."),
+        ("--text text|paths", "SVG labels as text, selectable and searchable, or as outlines of the built-in font, the same everywhere. PNG labels are always outlines. The default is text."),
+        ("--quiet", "Print no warnings or summary on standard error."),
+    ]
+    let w = wider(name_width(items), name_width(input_rows()))
+    out.push(rows_at(items, w))
+    out.push("\nInput:\n")
+    out.push(rows_at(input_rows(), w))
+    out.push("\nExamples:\n")
+    out.push("  gtx render countries.geojson -o world.svg --crs EPSG:8857\n")
+    out.push("  gtx render --style world/style.json -o globe.png --crs \"+proj=ortho +lat_0=30 +lon_0=10\"\n")
+    out
+}

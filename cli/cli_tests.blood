@@ -1,0 +1,241 @@
+namespace gtx.cli
+
+/// What a run of `gtx` printed, and its exit status.
+@derive(Eq, Show)
+priv struct Ran {
+    code: u8
+    out: str
+    err: str
+}
+
+/// Runs `gtx args`, and takes what it printed out of the capture.
+priv fn ran(args: [str]) -> Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let code = run(args)
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    let err = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    Ran { code, out, err }
+}
+
+priv fn text_of(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn lines_fit(text: str) -> bool {
+    for line in std.text.split(text, "\n") {
+        if !line.starts_with("Usage: ") && std.text.char_count(line) > COLUMNS { return false }
+    }
+    true
+}
+
+test "help, the version, and unknown commands" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let none: Vec<str> = []
+        let top = ran(none)?
+        assert top.code == 0 && top.out.starts_with("gtx 0.1.0, the GroundTruth command line\n") && top.err == ""
+        assert std.text.contains(top.out, "\n  clip       Keeps the parts of features inside a bounding box;")
+        assert std.text.contains(top.out, "\n  render     Draws layers as a map, in SVG or PNG.\n")
+        assert ran(["help"])?.out == top.out && ran(["--help"])?.out == top.out
+        assert ran(["--version"])? == Ran { code: 0, out: "gtx 0.1.0\n", err: "" }
+        let unknown = ran(["clp", "x.geojson"])?
+        assert unknown.code == 2 && unknown.out == ""
+        assert unknown.err == "error[command-unknown]: there is no command `clp`; did you mean `clip`?\nrun `gtx help` for usage\n"
+        assert ran(["vector.clip@2"])?.err.starts_with("error[op-version]: `vector.clip` has no version 2")
+        assert ran(["--frob"])?.code == 2
+        let clip = ran(["help", "clip"])?
+        assert clip.code == 0
+        assert std.text.contains(clip.out, "\nUsage: gtx clip INPUT [OUTPUT] --bbox MINX,MINY,MAXX,MAXY [--crs CRS] [OPTIONS]\n")
+        assert std.text.contains(clip.out, "\n  --bbox MINX,MINY,MAXX,MAXY  The box to keep. Required.\n")
+        assert clip.out.ends_with("This is operation vector.clip@1; `gtx ops clip` gives its parameters as JSON Schema.\n")
+        assert ran(["clip", "--help"])?.out == clip.out && ran(["clip", "-h"])?.out == clip.out
+        let info = ran(["help", "info"])?.out
+        assert std.text.contains(info, "\nUsage: gtx info INPUT [OPTIONS]\n") && !std.text.contains(info, "--digits")
+        assert std.text.contains(ran(["help", "area"])?.out, "  --unit m2|km2|ha          The unit of the area. The default is `m2`.\n")
+        assert std.text.contains(ran(["help", "validate"])?.out, "The exit status is 1 when a geometry has errors")
+        assert std.text.contains(ran(["help", "simplify"])?.out, "\nEach ring keeps at least four positions, so no polygon vanishes,")
+        assert std.text.contains(ran(["help", "filter"])?.out, "\nExpressions:\n  values                 Numbers (`12`, ")
+        // Every help fits in the terminal, but for usage lines.
+        assert lines_fit(top.out)
+        for o in gtx.ops.registry() { assert lines_fit(ran(["help", o.command.clone()])?.out) }
+        assert lines_fit(ran(["help", "render"])?.out) && lines_fit(ran(["help", "crs"])?.out) && lines_fit(ran(["help", "ops"])?.out)
+        assert ran(["help", "nope"])?.err.starts_with("error[command-unknown]: there is no command `nope`")
+    }
+}
+
+test "the command line is checked before anything is read" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let missing = ran(["clip"])?
+        assert missing.code == 2
+        assert missing.err == "error[usage]: `gtx clip` needs an INPUT layer: a file, or `-` for GeoJSON on standard input\nrun `gtx help clip` for usage\n"
+        assert ran(["clip", "a.geojson", "--box", "1,2,3,4"])?.err.starts_with("error[usage]: `clip` has no option `--box`; did you mean `--bbox`?\n")
+        assert ran(["info", "a.geojson", "--digits", "3"])?.err.starts_with("error[usage]: `info` has no option `--digits`")
+        assert ran(["clip", "a.geojson", "--bbox"])?.err.starts_with("error[usage]: `--bbox` needs a value\n")
+        assert ran(["info", "a.geojson", "b.geojson"])?.err.starts_with("error[usage]: `gtx info` takes one INPUT, not a.geojson b.geojson\n")
+        assert ran(["clip", "a.geojson", "b.geojson", "-o", "c.geojson", "--bbox", "0,0,1,1"])?.err.starts_with("error[usage]: give OUTPUT or `-o`, not both\n")
+        assert ran(["clip", "a.geojson", "--bbox", "0,0,1,1", "--json"])?.err.starts_with("error[usage]: `--json` prints the report on standard output")
+        let shp = ran(["info", "a.shp"])?
+        assert shp.code == 1 && shp.err.starts_with("error[format-unsupported]: GroundTruth cannot read .shp files yet;")
+        assert ran(["info", "a.xyz"])?.err.starts_with("error[usage]: cannot tell the format of `a.xyz` from its name; give `--input-format`")
+        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv or tsv, not `kml`")
+        let io = ran(["info", "nope.geojson"])?
+        assert io.code == 1 && io.err.starts_with("error[io]: cannot read `nope.geojson`: ") && !std.text.contains(io.err, "gtx help")
+    }
+}
+
+test "reports go to standard output, as text or JSON" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let broken = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/invalid/broken.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        let info = ran(["info", "countries.geojson"])?
+        assert info.code == 0 && info.err == ""
+        assert info.out.starts_with("countries\n  features  177\n  geometry  Polygon 148, MultiPolygon 29\n  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees\n")
+        let j = std.json.Value.parse(ran(["info", "countries.geojson", "--json"])?.out)?
+        assert j.get("op")?.as_str() == .Some("layer.info@1") && j.get("features")?.as_f64() == .Some(177.0)
+        // Natural Earth's countries have two self-intersections, so the check fails.
+        let v = ran(["validate", "countries.geojson"])?
+        assert v.code == 1 && v.out.starts_with("countries: 177 features, 2 with errors, 177 with warnings\n")
+        assert std.json.Value.parse(ran(["validate", "countries.geojson", "--json"])?.out)?.get("valid")? == .Bool(false)
+        // Each feature of broken.geojson has a different flaw.
+        std.sys.Fs.write("broken.geojson", broken)?
+        let flaws = ran(["validate", "broken.geojson"])?
+        assert flaws.code == 1 && flaws.out.starts_with("broken: 10 features, 7 with errors, 4 with warnings\nerrors\n  feature 1: self-intersection: ")
+        for code in ["ring-not-closed", "hole-outside-shell", "ring-crossing", "parts-overlap", "too-few-points", "wrong-orientation", "out-of-range"] {
+            assert std.text.contains(flaws.out, " $code: ")
+        }
+        // Standard input is GeoJSON.
+        std.sys.Stdio.Capture.feed_text("{\"type\":\"Point\",\"coordinates\":[1,2]}")
+        let piped = ran(["validate", "-"])?
+        assert piped == Ran { code: 0, out: "stdin: 1 feature, all valid\n", err: "" }
+    }
+}
+
+test "layer commands write files, or GeoJSON to standard output" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        std.sys.Fs.write("places.csv", places)?
+        let clip = ran(["clip", "countries.geojson", "out/europe.geojson", "--bbox", "-25,34,45,72"])?
+        assert clip == Ran { code: 0, out: "", err: "kept 53 of 177 features; cut 14 features at the box's edge\nwrote out/europe.geojson (53 features)\n" }
+        let europe = gtx.io.geojson.read(std.sys.Fs.read("out/europe.geojson")?, "europe")?.layer
+        assert europe.len() == 53
+        let quiet = ran(["clip", "countries.geojson", "-o", "e.geojson", "--bbox", "-25,34,45,72", "--quiet", "--json"])?
+        assert quiet.code == 0 && quiet.err == "" && quiet.out.starts_with("{\"op\":\"vector.clip@1\",\"features_in\":177,\"features_out\":53,")
+        // Without OUTPUT the layer is GeoJSON on standard output, so commands pipe together.
+        let big = ran(["filter", "places.csv", "--where", "pop_max > 1e7"])?
+        assert big.code == 0 && big.err == "kept 17 of 243 features\n" && big.out.starts_with("{\"type\":\"FeatureCollection\",\"name\":\"places\",")
+        let typo = ran(["filter", "places.csv", "--where", "pop > 1e7"])?
+        assert typo.code == 2 && typo.err == "error[filter-where]: there is no field `pop`; did you mean `pop_max`?\n  pop > 1e7\n  ^^^\nrun `gtx help filter` for usage\n"
+        std.sys.Stdio.Capture.feed_text(big.out)
+        let names = ran(["select", "-", "big.tsv", "--fields", "name,pop_max", "--digits", "2"])?
+        assert names.code == 0 && names.err == "wrote big.tsv (17 features)\n"
+        let tsv = text_of(std.sys.Fs.read("big.tsv")?)
+        assert tsv.starts_with("name\tpop_max\tlongitude\tlatitude\n")
+        assert std.text.split(tsv, "\n").len() == 19
+        // Flags and choices reach the operation.
+        let inside = ran(["centroid", "countries.geojson", "c.geojsonl", "--inside", "--quiet"])?
+        assert inside.code == 0
+        assert std.text.split(text_of(std.sys.Fs.read("c.geojsonl")?), "\n").len() == 178
+        let area = ran(["area", "countries.geojson", "a.csv", "--unit", "km2", "--quiet"])?
+        assert area.code == 0 && area.err == ""
+        let areas = gtx.io.csv.read(std.sys.Fs.read("a.csv")?, "a", gtx.io.csv.ReadOptions.defaults())?.layer
+        assert areas.len() == 177 && areas.field_index("area") is .Some(_)
+        let bad = ran(["area", "countries.geojson", "a.csv", "--unit", "km3"])?
+        assert bad.code == 2 && bad.err.starts_with("error[param-invalid]: `area` `unit` is one of m2, km2, ha, not `km3`; did you mean `km2`?\n")
+    }
+}
+
+test "projected layers say how their CRS can be read back" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        let laea = ran(["reproject", "countries.geojson", "laea.geojson", "--to", "EPSG:3035"])?
+        assert laea.code == 0
+        assert std.text.contains(laea.err, "warning: `laea.geojson` is in EPSG:3035 (ETRS89-extended / LAEA Europe), but RFC 7946 GeoJSON is always longitude/latitude on WGS 84;")
+        assert std.text.contains(ran(["info", "laea.geojson"])?.out, "\n  crs       EPSG:3035 (ETRS89-extended / LAEA Europe), in metres\n")
+        let seq = ran(["reproject", "countries.geojson", "laea.geojsonl", "--to", "EPSG:3035"])?
+        assert std.text.contains(seq.err, "warning: a GeoJSON sequence cannot say its CRS, so read `laea.geojsonl` back with `--input-crs EPSG:3035`\n")
+        assert ran(["reproject", "countries.geojson", "moll.geojson", "--to", "ESRI:54009", "--quiet"])?.code == 0
+        assert std.text.contains(ran(["info", "moll.geojson"])?.out, "\n  crs       ESRI:54009 (World_Mollweide), in metres\n")
+        let given = ran(["info", "laea.geojsonl", "--input-crs", "EPSG:3035"])?
+        assert std.text.contains(given.out, "\n  crs       EPSG:3035 ")
+        let ortho = ran(["reproject", "countries.geojson", "o.csv", "--to", "+proj=ortho +lat_0=40", "--quiet"])?
+        assert ortho.code == 0 && ortho.err == ""
+        let csv = ran(["reproject", "countries.geojson", "o.csv", "--to", "+proj=ortho +lat_0=40"])?
+        assert std.text.contains(csv.err, "CSV cannot say its CRS, so read `o.csv` back with `--input-crs \"+proj=ortho +lat_0=40 ")
+        // Points read back as the note says come back to where they were.
+        std.sys.Fs.write("places.csv", places)?
+        assert ran(["reproject", "places.csv", "p.csv", "--to", "EPSG:3857", "--quiet"])?.code == 0
+        assert text_of(std.sys.Fs.read("p.csv")?).starts_with("name,adm0name,featurecla,pop_max,longitude,latitude,x,y\nVatican City,Vatican,Admin-0 capital,832,12.453387,41.903282,1386304.")
+        assert ran(["reproject", "p.csv", "back.csv", "--input-crs", "EPSG:3857", "--to", "EPSG:4326", "--digits", "6", "--quiet"])?.code == 0
+        assert text_of(std.sys.Fs.read("back.csv")?).starts_with("name,adm0name,featurecla,pop_max,longitude,latitude,x,y\nVatican City,Vatican,Admin-0 capital,832,12.453387,41.903282,1386304.")
+    }
+}
+
+test "ops and crs describe what GroundTruth can do" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let list = ran(["ops"])?
+        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info       Describes a layer")
+        assert std.text.contains(list.out, "\n             vector.clip@1, writes a layer\n")
+        assert lines_fit(list.out)
+        let all = std.json.Value.parse(ran(["ops", "--json"])?.out)?
+        assert all.len() == gtx.ops.registry().len()
+        let clip = std.json.Value.parse(ran(["ops", "vector.clip"])?.out)?
+        assert clip.get("key")?.as_str() == .Some("vector.clip@1")
+        assert clip.get("params")?.get("required")?.at(0)?.as_str() == .Some("bbox")
+        let crs = ran(["crs"])?
+        assert crs.code == 0 && std.text.contains(crs.out, "\nMercator\n  EPSG:3857    WGS 84 / Pseudo-Mercator\n") && lines_fit(crs.out)
+        assert ran(["crs", "--list"])?.out == crs.out
+        let laea = ran(["crs", "EPSG:3035"])?.out
+        assert laea.starts_with("EPSG:3035  ETRS89-extended / LAEA Europe\n  method     Lambert Azimuthal Equal Area\n  datum      ETRS89\n")
+        assert std.text.contains(laea, "\n  ellipsoid  GRS80: a = 6378137 m, 1/f = 298.257222101\n  unit       metre\n")
+        let utm = std.json.Value.parse(ran(["crs", "EPSG:32633", "--json"])?.out)?
+        assert utm.get("name")?.as_str() == .Some("WGS 84 / UTM zone 33N") && utm.get("area")?.at(0)?.as_f64() == .Some(12.0)
+        let listed = std.json.Value.parse(ran(["crs", "--json"])?.out)?
+        assert listed.len() == gtx.crs.Crs.listed().len()
+        let unknown = ran(["crs", "EPSG:999999"])?
+        assert unknown.code == 1 && unknown.err.starts_with("error[crs-unknown]: EPSG:999999 is not in GroundTruth's registry")
+    }
+}
+
+test "render draws SVG and PNG, with a style or without" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let lakes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/lakes.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        std.sys.Fs.write("lakes.geojson", lakes)?
+        let svg = ran(["render", "countries.geojson", "lakes.geojson", "-o", "maps/world.svg", "--crs", "EPSG:8857", "--width", "600"])?
+        assert svg.code == 0 && svg.out == ""
+        assert svg.err.starts_with("wrote maps/world.svg: 600 × ") && svg.err.ends_with(" px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)\n")
+        assert text_of(std.sys.Fs.read("maps/world.svg")?).starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\"")
+        let png = ran(["render", "countries.geojson", "-o", "world.png", "--width", "300", "--bbox", "-10,35,30,60"])?
+        assert png.code == 0
+        let bytes = std.sys.Fs.read("world.png")?
+        assert bytes.len() > 8 && bytes[0] == 137 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        // Without -o the SVG goes to standard output.
+        let out = ran(["render", "lakes.geojson", "--title", "Lakes"])?
+        assert out.code == 0 && out.err == "" && out.out.starts_with("<svg ") && std.text.contains(out.out, "<title>Lakes</title>")
+        // A style's sources are the INPUTs of the same name, or read next to the style.
+        std.sys.Fs.make_dir_all("map")?
+        std.sys.Fs.write("map/land.geojson", countries)?
+        let style: [u8] = r##"{"version":8,"gtx:crs":"ESRI:54009","sources":{
+            "globe":{"type":"gtx:sphere"},
+            "land":{"type":"geojson","data":"land.geojson"},
+            "lakes":{"type":"geojson","data":"https://example.com/lakes.geojson"}},
+          "layers":[
+            {"id":"globe","type":"fill","source":"globe","paint":{"fill-color":"#def"}},
+            {"id":"land","type":"fill","source":"land","paint":{"fill-color":"#eed"}},
+            {"id":"lakes","type":"fill","source":"lakes","paint":{"fill-color":"#9bd"}}]}"##
+        std.sys.Fs.write("map/style.json", style.to_vec())?
+        let styled = ran(["render", "lakes.geojson", "--style", "map/style.json", "-o", "styled.svg"])?
+        assert styled.code == 0 && std.text.contains(styled.err, " px, in ESRI:54009 (World_Mollweide)\n")
+        let fetch = ran(["render", "--style", "map/style.json", "-o", "styled.svg"])?
+        assert fetch.code == 1 && fetch.err.starts_with("error[render-source]: map/style.json: source `lakes` is at `https://example.com/lakes.geojson`, and GroundTruth does not fetch data")
+        let extra = ran(["render", "lakes.geojson", "countries.geojson", "--style", "map/style.json", "-o", "styled.svg"])?
+        assert std.text.contains(extra.err, "warning: the style has no source `countries`, so it is not drawn\n")
+        assert ran(["render", "-o", "map.jpg", "lakes.geojson"])?.err.starts_with("error[usage]: `gtx render` draws .svg or .png files, not `map.jpg`")
+        assert ran(["render"])?.code == 2
+        assert ran(["render", "lakes.geojson", "--width", "0"])?.err.starts_with("error[render-size]: the width must be from 1 to 16384 pixels, not 0")
+    }
+}

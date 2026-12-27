@@ -1,0 +1,102 @@
+/// Reading the command line: positional arguments and `--name value` options.
+namespace gtx.cli
+
+/// A failure to report: `code` is stable and kebab-case. Usage failures exit with 2, others 1.
+@derive(Eq, Show)
+priv struct Failure {
+    code: str
+    message: str
+    usage: bool
+}
+
+priv fn usage(move message: str) -> Failure { Failure { code: "usage", message, usage: true } }
+
+priv fn failure(move code: str, move message: str) -> Failure { Failure { code, message, usage: false } }
+
+@derive(Eq, Show)
+priv struct Parsed {
+    positionals: Vec<str>
+    /// Option names without their dashes, in the order given; flags have the value `true`.
+    options: Vec<(str, str)>
+}
+
+/// `args` split into positionals and options. `flags` are the options that take no value; any
+/// other option takes the next argument, so values may start with a dash (`--bbox -10,35,30,60`).
+/// `--name=value` also works, and `--` ends the options.
+priv fn parse_args(args: [str], flags: [str]) -> Parsed fails { Failure } {
+    let out = Parsed { positionals: [], options: [] }
+    let i: u64 = 0
+    let rest = false
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if rest || a == "-" || !a.starts_with("-") {
+            out.positionals.push(a.clone())
+            continue
+        }
+        if a == "--" {
+            rest = true
+            continue
+        }
+        let name: str = if a.starts_with("--") { a[2..].clone() } else { a[1..].clone() }
+        if name == "o" { name = "output" }
+        if name == "h" { name = "help" }
+        let value: Option<str> = .None
+        let eq: Option<u64> = try { .Some(std.text.find(name, "=")?) } catch { std.NotFound { .. } => .None }
+        if eq is .Some(k) {
+            value = .Some(name[k + 1..].clone())
+            name = name[..k].clone()
+        }
+        if name == "" { fail usage("`$a` is not an option") }
+        if value is .Some(v) {
+            out.options.push((name, v))
+        } else if listed(flags, name) {
+            out.options.push((name, "true"))
+        } else if i < args.len() {
+            out.options.push((name, args[i].clone()))
+            i += 1
+        } else {
+            fail usage("`--$name` needs a value")
+        }
+    }
+    out
+}
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+/// The value of option `name`, the last one given.
+priv fn option(p: Parsed, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (n, v) in p.options {
+        if n == name { found = .Some(v.clone()) }
+    }
+    found
+}
+
+priv fn has_flag(p: Parsed, name: str) -> bool { option(p, name) == .Some("true") }
+
+/// Fails for options other than `known`, with a hint.
+priv fn check_options(p: Parsed, known: [str], command: str) fails { Failure } {
+    for (n, _) in p.options {
+        if listed(known, n) { continue }
+        let hint = if gtx.table.closest(n, known) is .Some(c) { "; did you mean `--$c`?" } else { "" }
+        fail usage("`$command` has no option `--$n`$hint")
+    }
+}
+
+/// A whole number for option `name`.
+priv fn count_option(p: Parsed, name: str, default: u64) -> u64 fails { Failure } {
+    if option(p, name) is .Some(text) {
+        try { std.text.parse_u64(std.text.trim(text))? } catch {
+            std.Malformed { .. } => fail usage("`--$name` takes a whole number, not `$text`"),
+            std.Overflow { .. } => fail usage("`--$name` is too large: $text"),
+        }
+    } else {
+        default
+    }
+}

@@ -1,0 +1,184 @@
+/// Reading and writing layers, in the format their file names say.
+namespace gtx.cli
+
+@derive(Copy, Eq, Show)
+priv enum Format {
+    GeoJson
+    /// Newline-delimited GeoJSON features.
+    GeoJsonSeq
+    /// Delimited text; the delimiter, or 0 to sniff it.
+    Csv(u8)
+}
+
+/// The options for reading layers.
+priv fn input_options() -> Vec<str> { ["input-format", "input-crs", "x", "y", "wkt", "delimiter"] }
+
+/// The options for writing a layer.
+priv fn output_options() -> Vec<str> { ["output", "format", "digits", "rewind"] }
+
+priv fn format_named(name: str) -> Option<Format> {
+    let n = std.text.lower(name)
+    if n == "geojson" || n == "json" { return .Some(.GeoJson) }
+    if n == "geojsonl" || n == "geojsons" || n == "geojsonseq" || n == "ndjson" || n == "jsonl" { return .Some(.GeoJsonSeq) }
+    if n == "csv" { return .Some(.Csv(',')) }
+    if n == "tsv" || n == "tab" { return .Some(.Csv('\t')) }
+    if n == "txt" { return .Some(.Csv(0)) }
+    .None
+}
+
+priv fn extension_of(path: str) -> str {
+    (try { std.path.extension(path)? }).ok() ?? ""
+}
+
+/// The file name without its directory or extension: what a layer read from `path` is called.
+priv fn stem_of(path: str) -> str {
+    if path == "-" { return "stdin" }
+    let name = try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() }
+    let ext = extension_of(name)
+    if ext == "" { name } else { name[..name.len() - ext.len() - 1].clone() }
+}
+
+/// The format of `path`: `--input-format` or `--format` when given, then the extension.
+priv fn format_of(path: str, p: Parsed, writing: bool) -> Format fails { Failure } {
+    let name = if writing { "format" } else { "input-format" }
+    if option(p, name) is .Some(f) {
+        return format_named(f) ?? fail usage("`--$name` is geojson, geojsonl, csv or tsv, not `$f`")
+    }
+    if path == "-" || path == "" { return .GeoJson }
+    let ext = extension_of(path)
+    if format_named(ext) is .Some(f) { return f }
+    let lower = std.text.lower(ext)
+    let known: Vec<str> = ["shp", "gpkg", "parquet", "geoparquet", "fgb", "kml", "gml", "gpx", "tif", "tiff"]
+    let what = if writing { "write" } else { "read" }
+    if known.contains(lower) {
+        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl) and CSV (.csv, .tsv) so far")
+    }
+    fail usage("cannot tell the format of `$path` from its name; give `--$name` geojson, geojsonl, csv or tsv")
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    try {
+        if path == "-" {
+            let b = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut b)? > 0 {}
+            b.into_vec()
+        } else {
+            std.sys.Fs.read(path)?
+        }
+    } catch {
+        std.sys.IoError { kind, path: p } => fail failure("io", "cannot read `$p`: ${kind.message()}"),
+    }
+}
+
+priv fn write_bytes(path: str, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    try {
+        if path == "-" || path == "" {
+            std.sys.Stdio.write_out(bytes)?
+        } else {
+            let dir = (try { std.path.parent(path)? }).ok() ?? ""
+            if dir != "" && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+            // Staged beside the target and renamed over it, so a failed write leaves the old file.
+            // A file replaced keeps its permissions and a new one gets 0644, less the umask
+            // either way; `Fs.write` would make new files 0600.
+            let old = (try { std.sys.Fs.stat(path)? }).ok()
+            let mode: u32 = if old is .Some(st) && st.kind == .File && st.mode != 0 { st.mode.to_u32() & 511 } else { 420 }
+            let f = std.sys.AtomicFile.create(path, mode)?
+            if (try { std.sys.AtomicFile.write_all(f, bytes)? }).err() is .Some(e) {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            }
+            std.sys.AtomicFile.commit(move f)?
+        }
+    } catch {
+        std.sys.IoError { kind, path: p } => fail failure("io", "cannot write `$p`: ${kind.message()}"),
+    }
+}
+
+priv fn crs_option(p: Parsed, name: str) -> Option<gtx.crs.Crs> fails { Failure } {
+    if option(p, name) is .Some(text) {
+        .Some(try { gtx.crs.Crs.parse(text)? } catch { gtx.crs.Error { code, message } => fail failure(code, "`--$name`: $message") })
+    } else {
+        .None
+    }
+}
+
+/// A layer read from `path` (`-` for standard input), and what was lost reading it.
+priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let format = format_of(path, p, false)?
+    let bytes = read_bytes(path)?
+    let given_crs = crs_option(p, "input-crs")?
+    match format {
+        .GeoJson | .GeoJsonSeq => {
+            let r = try { gtx.io.geojson.read(bytes, name.clone())? } catch {
+                gtx.io.geojson.Error { code, message } => fail failure(code, "$path: $message"),
+            }
+            let l = r.layer
+            if given_crs is .Some(c) { l.crs = c }
+            (l, r.warnings)
+        },
+        .Csv(d) => {
+            let o = gtx.io.csv.ReadOptions.defaults()
+            if d != 0 { o.delimiter = .Some(d) }
+            if option(p, "delimiter") is .Some(t) {
+                let tb: [u8] = t
+                if t == "\\t" || t == "tab" {
+                    o.delimiter = .Some('\t')
+                } else if tb.len() == 1 {
+                    o.delimiter = .Some(tb[0])
+                } else {
+                    fail usage("`--delimiter` is one character, not `$t`")
+                }
+            }
+            o.x = option(p, "x")
+            o.y = option(p, "y")
+            o.wkt = option(p, "wkt")
+            o.crs = given_crs
+            let r = try { gtx.io.csv.read(bytes, name.clone(), o)? } catch {
+                gtx.io.csv.Error { code, message } => fail failure(code, "$path: $message"),
+            }
+            (r.layer, r.warnings)
+        },
+    }
+}
+
+priv fn digits_option(p: Parsed) -> gtx.geom.Digits fails { Failure } {
+    if option(p, "digits") == .None { return .Shortest }
+    let n = count_option(p, "digits", 0)?
+    if n > 17 { fail usage("`--digits` is at most 17") }
+    .Fixed(n.to_u8())
+}
+
+/// The text of `l` in the format for `path`.
+priv fn layer_text(l: gtx.table.Layer, path: str, p: Parsed) -> str fails { Failure } {
+    let digits = digits_option(p)?
+    let rewind = has_flag(p, "rewind")
+    match format_of(path, p, true)? {
+        .GeoJson => gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions { digits, seq: false, rewind }),
+        .GeoJsonSeq => gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions { digits, seq: true, rewind }),
+        .Csv(d) => gtx.io.csv.write(l, gtx.io.csv.WriteOptions { delimiter: if d == 0 { ',' } else { d }, geometry: .Auto, digits }),
+    }
+}
+
+/// What a reader of `l` written to `path` might not know about its CRS.
+priv fn crs_notes(l: gtx.table.Layer, path: str, p: Parsed) -> Vec<str> fails { Failure } {
+    let c = l.crs
+    if c.code == "OGC:CRS84" || c.code == "EPSG:4326" { return [] }
+    let what = if path == "" || path == "-" { "the output" } else { "`$path`" }
+    let given = if c.code == "" { "\"${c.proj_string()}\"" } else { c.code.clone() }
+    let notes: Vec<str> = []
+    match format_of(path, p, true)? {
+        .GeoJson => notes.push("$what is in ${c.label()}, but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees"),
+        .GeoJsonSeq => notes.push("a GeoJSON sequence cannot say its CRS, so read $what back with `--input-crs $given`"),
+        .Csv(_) => notes.push("CSV cannot say its CRS, so read $what back with `--input-crs $given`"),
+    }
+    notes
+}
+
+/// Writes `l` to `path`, or to standard output for `-` or none, and gives what a reader might not
+/// know about it.
+priv fn write_layer(l: gtx.table.Layer, path: str, p: Parsed) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let text = layer_text(l, path, p)?
+    let bytes: [u8] = text
+    write_bytes(path, bytes.to_vec())?
+    crs_notes(l, path, p)?
+}
