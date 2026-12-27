@@ -1,0 +1,241 @@
+/// Attribute values and field types.
+namespace gtx.table
+
+/// The type of an attribute column. `Null` is a column with no values in it yet; `Json` holds
+/// nested arrays and objects from GeoJSON properties, kept as their JSON text.
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    Null
+    Bool
+    Int
+    Float
+    Str
+    Json
+}
+
+pub fn FieldType.name(t: FieldType) -> str {
+    match t {
+        .Null => "null",
+        .Bool => "bool",
+        .Int => "int",
+        .Float => "float",
+        .Str => "string",
+        .Json => "json",
+    }
+}
+
+/// The type for a name as `name` spells it, also taking `integer`, `double`, `real`, `text`
+/// and `str`.
+pub fn FieldType.parse(name: str) -> Option<FieldType> {
+    let n = std.text.ascii_lower_str(name)
+    if n == "null" { return .Some(.Null) }
+    if n == "bool" || n == "boolean" { return .Some(.Bool) }
+    if n == "int" || n == "integer" { return .Some(.Int) }
+    if n == "float" || n == "double" || n == "real" { return .Some(.Float) }
+    if n == "string" || n == "str" || n == "text" { return .Some(.Str) }
+    if n == "json" { return .Some(.Json) }
+    .None
+}
+
+pub fn FieldType.is_numeric(t: FieldType) -> bool { t == .Int || t == .Float }
+
+/// The narrowest type that holds values of both: `Null` gives way to anything, `Int` widens to
+/// `Float`, and any other mix is `Str`.
+pub fn FieldType.widen(a: FieldType, b: FieldType) -> FieldType {
+    if a == b || b == .Null { return a }
+    if a == .Null { return b }
+    if a.is_numeric() && b.is_numeric() { return .Float }
+    .Str
+}
+
+/// One attribute value.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    /// A JSON array or object, as its compact JSON text.
+    Json(str)
+}
+
+pub fn Value.kind(v: Value) -> FieldType {
+    match v {
+        .Null => .Null,
+        .Bool(_) => .Bool,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Str(_) => .Str,
+        .Json(_) => .Json,
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool { v == .Null }
+
+/// The number in an `Int` or a `Float`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// The value as a CSV cell or a label shows it: strings without quotes, null as empty.
+pub fn Value.to_text(v: Value) -> str {
+    let out: str = ""
+    match v {
+        .Null => {},
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(i) => out.push_i64(i),
+        .Float(x) => push_float(mut out, x),
+        .Str(s) => out.push(s),
+        .Json(s) => out.push(s),
+    }
+    out
+}
+
+/// Appends `x` with the fewest digits that read back exactly, always with a decimal point or an
+/// exponent so that it reads back as a float.
+pub fn push_float(mut out: str, x: f64) {
+    let start = out.len()
+    out.push_f64_shortest_compact(x)
+    if !x.is_finite() { return }
+    let bytes: [u8] = out
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b == '.' || b == 'e' || b == 'E' { return }
+    }
+    out.push(".0")
+}
+
+/// Appends the value as JSON. Non-finite floats, which JSON cannot spell, are written as null.
+pub fn Value.push_json(v: Value, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(i) => out.push_i64(i),
+        .Float(x) => if x.is_finite() { push_float(mut out, x) } else { out.push("null") },
+        .Str(s) => push_json_str(mut out, s),
+        .Json(s) => out.push(s),
+    }
+}
+
+/// Appends `s` as a JSON string literal.
+pub fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let bytes: [u8] = s
+    let run: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        if i > run { out.push(s[run..i]) }
+        run = i + 1
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            out.push("\\u00")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        }
+    }
+    if bytes.len() > run { out.push(s[run..bytes.len()]) }
+    out.push("\"")
+}
+
+/// Orders two values: numbers by value, ints and floats together; strings and JSON text by
+/// bytes; false before true. `.None` when they cannot be compared: a null, a NaN, or two types
+/// that do not mix.
+pub fn Value.compare(a: Value, b: Value) -> Option<Ordering> {
+    if a.as_f64() is .Some(x) {
+        let y = b.as_f64() ?? (return .None)
+        if a is .Int(i) {
+            if b is .Int(j) { return .Some(if i < j { .Less } else if i > j { .Greater } else { .Equal }) }
+        }
+        if x < y { return .Some(.Less) }
+        if x > y { return .Some(.Greater) }
+        if x == y { return .Some(.Equal) }
+        return .None
+    }
+    match a {
+        .Str(s) => if b is .Str(t) { .Some(std.text.cmp(s, t)) } else { .None },
+        .Json(s) => if b is .Json(t) { .Some(std.text.cmp(s, t)) } else { .None },
+        .Bool(p) => if b is .Bool(q) { .Some(if p == q { .Equal } else if q { .Less } else { .Greater }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The value read from text, as CSV cells are: empty is null, then int, float and bool are
+/// tried in turn, and anything else is a string.
+pub fn Value.infer(text: str) -> Value {
+    let t = std.text.trim(text)
+    if t == "" { return .Null }
+    let first = t.byte(0)
+    if (first >= '0' && first <= '9') || first == '-' || first == '+' || first == '.' {
+        if (try { std.num.parse_i64(t)? }).ok() is .Some(i) {
+            // Leading zeros mark codes (`007`, ZIP codes), not numbers.
+            if !(t.len() > 1 && first == '0') { return .Int(i) }
+            return .Str(text.clone())
+        }
+        if (try { std.num.parse_f64(t)? }).ok() is .Some(x) {
+            if x.is_finite() { return .Float(x) }
+        }
+    }
+    let l = std.text.ascii_lower_str(t)
+    if l == "true" { return .Bool(true) }
+    if l == "false" { return .Bool(false) }
+    .Str(text.clone())
+}
+
+test "field types widen" {
+    assert FieldType.widen(.Null, .Int) == .Int
+    assert FieldType.widen(.Int, .Float) == .Float
+    assert FieldType.widen(.Float, .Int) == .Float
+    assert FieldType.widen(.Int, .Str) == .Str
+    assert FieldType.widen(.Bool, .Int) == .Str
+    assert FieldType.widen(.Json, .Json) == .Json
+    assert FieldType.parse("Integer") == .Some(.Int)
+    assert FieldType.parse("blob") == .None
+}
+
+test "values print as text and json" {
+    assert Value.Float(3.0).to_text() == "3.0"
+    assert Value.Float(0.25).to_text() == "0.25"
+    assert Value.Int(-7).to_text() == "-7"
+    assert Value.Null.to_text() == ""
+    let j: str = ""
+    Value.Str("a \"q\"\n\u{1}é").push_json(mut j)
+    assert j == "\"a \\\"q\\\"\\n\\u0001é\""
+    let n: str = ""
+    Value.Float(0.0 / 0.0).push_json(mut n)
+    assert n == "null"
+}
+
+test "values compare across numeric types" {
+    assert Value.Int(2).compare(Value.Float(2.5)) == .Some(.Less)
+    assert Value.Float(3.0).compare(Value.Int(3)) == .Some(.Equal)
+    assert Value.Int(9223372036854775807).compare(Value.Int(9223372036854775806)) == .Some(.Greater)
+    assert Value.Str("b").compare(Value.Str("a")) == .Some(.Greater)
+    assert Value.Str("1").compare(Value.Int(1)) == .None
+    assert Value.Null.compare(Value.Null) == .None
+}
+
+test "values infer from text" {
+    assert Value.infer("42") == .Int(42)
+    assert Value.infer(" -3.5 ") == .Float(-3.5)
+    assert Value.infer("1e3") == .Float(1000.0)
+    assert Value.infer("007") == .Str("007")
+    assert Value.infer("0") == .Int(0)
+    assert Value.infer("TRUE") == .Bool(true)
+    assert Value.infer("") == .Null
+    assert Value.infer("nan") == .Str("nan")
+    assert Value.infer("Paris") == .Str("Paris")
+}

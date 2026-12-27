@@ -1,0 +1,314 @@
+/// Layers: features with a geometry, an id and attribute values, stored by column.
+namespace gtx.table
+
+/// Why a layer operation failed. `code` is stable and kebab-case: `field-unknown` or
+/// `field-exists`.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// A named attribute column.
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub kind: FieldType
+}
+
+/// Features in a CRS. Feature `i` is `geoms[i]`, `ids[i]` and `columns[f][i]` for each field
+/// `f`; every vector is `len()` long.
+///
+/// Values keep the type they were read with, and a field's type is the widest of them (see
+/// `FieldType.widen`): a GeoJSON property that is 3 in one feature and 3.5 in the next is a
+/// float field holding an int and a float.
+@derive(Eq, Show)
+pub struct Layer {
+    pub name: str
+    pub crs: gtx.crs.Crs
+    pub fields: Vec<Field>
+    pub columns: Vec<Vec<Value>>
+    pub geoms: Vec<gtx.geom.Geometry>
+    /// Feature ids from the source (GeoJSON `id`), `Null` where there is none.
+    pub ids: Vec<Value>
+}
+
+pub fn Layer.new(move name: str, move crs: gtx.crs.Crs) -> Layer {
+    Layer { name, crs, fields: [], columns: [], geoms: [], ids: [] }
+}
+
+pub fn Layer.len(l: Layer) -> u64 { l.geoms.len() }
+
+pub fn Layer.field_index(l: Layer, name: str) -> Option<u64> {
+    for i in 0..l.fields.len() {
+        if l.fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of field `name`, or an error naming the closest field there is.
+pub fn Layer.require_field(l: Layer, name: str) -> u64 fails { Error } {
+    if l.field_index(name) is .Some(i) { return i }
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    let hint: str = ""
+    if closest(name, names) is .Some(c) { hint = "; did you mean `$c`?" }
+    let which = if l.name == "" { "the layer" } else { "`${l.name}`" }
+    fail Error { code: "field-unknown", message: "$which has no field `$name`$hint" }
+}
+
+/// The value of field `col` in feature `row`.
+pub fn Layer.get(l: Layer, row: u64, col: u64) -> Value { l.columns[col][row].clone() }
+
+/// The value of field `name` in feature `row`, null when there is no such field.
+pub fn Layer.value(l: Layer, row: u64, name: str) -> Value {
+    if l.field_index(name) is .Some(c) { return l.columns[c][row].clone() }
+    .Null
+}
+
+/// The extent of every geometry.
+pub fn Layer.bbox(l: Layer) -> gtx.geom.Bbox {
+    let b = gtx.geom.Bbox.empty()
+    for g in l.geoms { b = b.union(g.bbox()) }
+    b
+}
+
+/// Adds a column with the type of its values, which must be `len()` long.
+pub fn Layer.add_column(mut l: Layer, move name: str, move values: Vec<Value>) fails { Error } {
+    if l.field_index(name) != .None {
+        fail Error { code: "field-exists", message: "the layer already has a field `$name`" }
+    }
+    let kind: FieldType = .Null
+    for v in values { kind = kind.widen(v.kind()) }
+    l.fields.push(Field { name, kind })
+    l.columns.push(values)
+}
+
+/// Sets field `col` of feature `row`, widening the field's type to fit.
+pub fn Layer.set(mut l: Layer, row: u64, col: u64, move v: Value) {
+    l.fields[col].kind = l.fields[col].kind.widen(v.kind())
+    l.columns[col][row] = v
+}
+
+/// The layer with only the named fields, in the order given.
+pub fn Layer.select(l: Layer, names: [str]) -> Layer fails { Error } {
+    let out = Layer.new(l.name.clone(), l.crs.clone())
+    for n in names {
+        let c = l.require_field(n)?
+        out.fields.push(l.fields[c].clone())
+        out.columns.push(l.columns[c].clone())
+    }
+    out.geoms = l.geoms.clone()
+    out.ids = l.ids.clone()
+    out
+}
+
+/// The features at `rows`, in that order, with the same fields. Field types are kept, even when
+/// the rows left no longer need them.
+pub fn Layer.take(l: Layer, rows: [u64]) -> Layer {
+    let out = Layer.new(l.name.clone(), l.crs.clone())
+    out.fields = l.fields.clone()
+    for c in 0..l.columns.len() {
+        let col: Vec<Value> = Vec.with_capacity(rows.len())
+        for r in rows { col.push(l.columns[c][r].clone()) }
+        out.columns.push(col)
+    }
+    for r in rows {
+        out.geoms.push(l.geoms[r].clone())
+        out.ids.push(l.ids[r].clone())
+    }
+    out
+}
+
+/// How many features have each kind of geometry, in `gtx.geom.Kind` order, leaving out kinds
+/// with none.
+pub fn Layer.kind_counts(l: Layer) -> Vec<KindCount> {
+    let out: Vec<KindCount> = []
+    for g in l.geoms {
+        let k = g.kind()
+        let found = false
+        for i in 0..out.len() {
+            if out[i].kind == k {
+                out[i].count = out[i].count + 1
+                found = true
+            }
+        }
+        if !found { out.push(KindCount { kind: k, count: 1 }) }
+    }
+    out.sort_by { a, b => kind_order(a.kind, b.kind) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct KindCount {
+    pub kind: gtx.geom.Kind
+    pub count: u64
+}
+
+priv fn kind_rank(k: gtx.geom.Kind) -> u64 {
+    match k {
+        .Empty => 0,
+        .Point => 1,
+        .MultiPoint => 2,
+        .LineString => 3,
+        .MultiLineString => 4,
+        .Polygon => 5,
+        .MultiPolygon => 6,
+        .GeometryCollection => 7,
+    }
+}
+
+priv fn kind_order(a: gtx.geom.Kind, b: gtx.geom.Kind) -> Ordering {
+    let x = kind_rank(a)
+    let y = kind_rank(b)
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// The name in `names` closest to `name`, for "did you mean" hints: a match ignoring case, the
+/// nearest within a few edits, or else the one name that starts with `name` as a word, as
+/// `POP_EST` does `pop`.
+pub fn closest(name: str, names: [str]) -> Option<str> {
+    for n in names {
+        if std.text.eq_ignore_ascii_case(n, name) { return .Some(n.clone()) }
+    }
+    let cap = if name.len() <= 3 { 1u64 } else if name.len() <= 7 { 2u64 } else { 3u64 }
+    let best: Option<str> = .None
+    let best_d = cap + 1
+    for n in names {
+        if std.text.damerau_levenshtein(std.text.ascii_lower_str(n), std.text.ascii_lower_str(name), cap) is .Some(d) {
+            if d < best_d {
+                best_d = d
+                best = .Some(n.clone())
+            }
+        }
+    }
+    if best is .Some(_) || name.len() < 2 { return best }
+    let lower = std.text.ascii_lower_str(name)
+    let prefixed: Vec<str> = []
+    for n in names {
+        let l = std.text.ascii_lower_str(n)
+        if l.len() > lower.len() && l.starts_with(lower) {
+            let rest = l[lower.len()..]
+            if rest.starts_with("_") || rest.starts_with("-") || rest.starts_with(" ") || rest.starts_with(".") { prefixed.push(n.clone()) }
+        }
+    }
+    if prefixed.len() == 1 { .Some(prefixed[0].clone()) } else { .None }
+}
+
+/// One property of a feature being read.
+@derive(Eq, Show)
+pub struct Prop {
+    pub key: str
+    pub value: Value
+}
+
+/// Builds a layer a feature at a time, as readers do: a property not seen before becomes a new
+/// field, null in the features before it, and a field a feature lacks is null in that feature.
+pub struct Builder {
+    layer: Layer
+    index: Map<str, u64>
+}
+
+pub fn Builder.new(move name: str, move crs: gtx.crs.Crs) -> Builder {
+    Builder { layer: Layer.new(name, crs), index: Map.new<str, u64>() }
+}
+
+pub fn Builder.len(b: Builder) -> u64 { b.layer.len() }
+
+/// The CRS the layer will have.
+pub fn Builder.set_crs(mut b: Builder, move crs: gtx.crs.Crs) { b.layer.crs = crs }
+
+/// Declares a field before any feature, so that it comes in this position and has a type even
+/// when every value is null.
+pub fn Builder.declare(mut b: Builder, name: str, kind: FieldType) {
+    if b.index.contains(name) { return }
+    b.index.insert(name.clone(), b.layer.fields.len())
+    b.layer.fields.push(Field { name: name.clone(), kind })
+    b.layer.columns.push(Vec.filled(b.layer.len(), Value.Null))
+}
+
+/// Adds a feature. When a key repeats, the last value wins.
+pub fn Builder.push(mut b: Builder, move geom: gtx.geom.Geometry, move id: Value, move props: Vec<Prop>) {
+    let row = b.layer.len()
+    b.layer.geoms.push(geom)
+    b.layer.ids.push(id)
+    for c in 0..b.layer.columns.len() { b.layer.columns[c].push(Value.Null) }
+    for p in move props {
+        let col = match b.index.lookup(p.key) {
+            .Some(c) => c,
+            .None => {
+                let c = b.layer.fields.len()
+                b.index.insert(p.key.clone(), c)
+                b.layer.fields.push(Field { name: p.key.clone(), kind: .Null })
+                b.layer.columns.push(Vec.filled(row + 1, Value.Null))
+                c
+            },
+        }
+        b.layer.set(row, col, p.value)
+    }
+}
+
+pub fn Builder.finish(move b: Builder) -> Layer { b.layer }
+
+priv fn prop(key: str, move value: Value) -> Prop { Prop { key: key.clone(), value } }
+
+priv fn sample() -> Layer {
+    let b = Builder.new("towns", gtx.crs.Crs.wgs84())
+    b.push(.Point(gtx.geom.xy(2.35, 48.85)), .Int(1), [prop("name", .Str("Paris")), prop("pop", .Int(2100000))])
+    b.push(.Point(gtx.geom.xy(-0.13, 51.5)), .Int(2), [prop("pop", .Float(8.9e6)), prop("name", .Str("London")), prop("capital", .Bool(true))])
+    b.push(.Empty, .Null, [prop("name", .Str("Nowhere"))])
+    b.finish()
+}
+
+test "builders gather fields as they come" {
+    let l = sample()
+    assert l.len() == 3
+    assert l.fields.len() == 3
+    assert l.fields[0] == Field { name: "name", kind: .Str }
+    assert l.fields[1] == Field { name: "pop", kind: .Float }
+    assert l.fields[2] == Field { name: "capital", kind: .Bool }
+    assert l.get(0, 2) == .Null
+    assert l.get(1, 2) == .Bool(true)
+    assert l.get(0, 1) == .Int(2100000)
+    assert l.value(1, "name") == .Str("London")
+    assert l.value(1, "nope") == .Null
+    assert l.ids[2] == .Null
+    let b = l.bbox()
+    assert b.minx == -0.13 && b.maxy == 51.5
+}
+
+test "layers select and take" {
+    let l = sample()
+    let s = l.select(["pop", "name"])?
+    assert s.fields.len() == 2 && s.fields[0].name == "pop"
+    assert s.get(1, 1) == .Str("London")
+    let t = l.take([2, 0])
+    assert t.len() == 2
+    assert t.value(0, "name") == .Str("Nowhere")
+    assert t.ids[1] == .Int(1)
+    let counts = l.kind_counts()
+    assert counts.len() == 2
+    assert counts[0] == KindCount { kind: .Empty, count: 1 }
+    assert counts[1] == KindCount { kind: .Point, count: 2 }
+}
+
+test "unknown fields suggest the closest" {
+    let l = sample()
+    let r = try { l.require_field("Name")? }
+    assert r.err() == .Some(Error { code: "field-unknown", message: "`towns` has no field `Name`; did you mean `name`?" })
+    let r2 = try { l.require_field("captial")? }
+    assert r2.err() == .Some(Error { code: "field-unknown", message: "`towns` has no field `captial`; did you mean `capital`?" })
+    assert closest("zzzzzz", ["name", "pop"]) == .None
+    // A word a name starts with, when only one does.
+    assert closest("pop", ["name", "POP_EST", "GDP_MD"]) == .Some("POP_EST")
+    assert closest("pop", ["pop_max", "pop_min"]) == .None
+    assert closest("po", ["port"]) == .None
+}
+
+test "columns add with their type" {
+    let l = sample()
+    l.add_column("rank", [.Int(1), .Float(2.0), .Null])?
+    assert l.fields[3] == Field { name: "rank", kind: .Float }
+    let dup = try { l.add_column("pop", [.Null, .Null, .Null])? }
+    assert dup.is_err()
+}
