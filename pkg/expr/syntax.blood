@@ -1,0 +1,813 @@
+/// Expressions: their syntax, and checking them against a layer's fields.
+///
+/// The language is the expression part of SQL:
+///
+/// - values: numbers (`12`, `1.5`, `2e6`), text in single quotes (`'it''s'`), `true`, `false`
+///   and `null`;
+/// - fields by name (`POP_EST`, matched without regard to case when only one field matches) or
+///   in double quotes for any other name (`"Pop 2020"`);
+/// - comparison with `=`, `!=` (or `<>`), `<`, `<=`, `>`, `>=`, `between ... and ...`,
+///   `in (...)`, `like` and `ilike` (with `%` for any run and `_` for one character), and
+///   `is [not] null`;
+/// - `and`, `or` and `not`, with SQL's rules for nulls;
+/// - arithmetic with `+`, `-`, `*`, `/` (always a float) and `%`, and `||` to join text;
+/// - the functions in [[Func]].
+///
+/// Expressions are checked when they are compiled: unknown fields and functions, and values of
+/// the wrong type (comparing text with a number, say), are errors that point at the problem.
+namespace gtx.expr
+
+/// Why an expression could not be compiled. `code` is `expr-syntax`, `expr-field`,
+/// `expr-function` or `expr-type`; `at` and `len` are the byte span of the source at fault.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+    pub at: u64
+    pub len: u64
+}
+
+/// The message, then the source with the span at fault underlined:
+///
+/// ```text
+/// there is no field `NAM`; did you mean `NAME`?
+///   NAM = 'France'
+///   ^^^
+/// ```
+pub fn Error.show(e: Error, source: str) -> str {
+    let out = e.message.clone()
+    out.push("\n  ")
+    out.push(source)
+    out.push("\n  ")
+    let bytes: [u8] = source
+    let at = std.num.min(e.at, bytes.len())
+    let end = std.num.min(at + std.num.max(e.len, 1), bytes.len() + 1)
+    for _ in 0..std.text.char_count(text_between(source, 0, at)) { out.push(" ") }
+    let width = if end > bytes.len() { 1 } else { std.text.char_count(text_between(source, at, end)) }
+    for _ in 0..std.num.max(width, 1) { out.push("^") }
+    out
+}
+
+/// The text of `s` between two byte offsets on character boundaries.
+priv fn text_between(s: str, from: u64, to: u64) -> str {
+    let bytes: [u8] = s
+    std.text.from_utf8_slice(bytes[from..to]) ?? ""
+}
+
+priv fn err(code: str, move message: str, at: u64, len: u64) -> Error { Error { code: code.clone(), message, at, len } }
+
+@derive(Eq, Show)
+priv enum Tok {
+    Num(str)
+    Text(str)
+    Name(str)
+    Quoted(str)
+    Sym(str)
+    End
+}
+
+@derive(Eq, Show)
+priv struct Token {
+    tok: Tok
+    at: u64
+    len: u64
+}
+
+priv fn Tok.describe(t: Tok) -> str {
+    match t {
+        .Num(n) => "`$n`",
+        .Text(s) => "'$s'",
+        .Name(n) => "`$n`",
+        .Quoted(n) => "\"$n\"",
+        .Sym(s) => "`$s`",
+        .End => "the end",
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || is_digit(c) || c >= 0x80 }
+
+priv fn lex(src: str) -> Vec<Token> fails { Error } {
+    let b: [u8] = src
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        let start = i
+        if is_digit(c) || (c == '.' && i + 1 < b.len() && is_digit(b[i + 1])) {
+            while i < b.len() && is_digit(b[i]) { i += 1 }
+            if i < b.len() && b[i] == '.' {
+                i += 1
+                while i < b.len() && is_digit(b[i]) { i += 1 }
+            }
+            if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                let j = i + 1
+                if j < b.len() && (b[j] == '+' || b[j] == '-') { j += 1 }
+                if j < b.len() && is_digit(b[j]) {
+                    i = j
+                    while i < b.len() && is_digit(b[i]) { i += 1 }
+                }
+            }
+            if i < b.len() && is_name_byte(b[i]) {
+                while i < b.len() && is_name_byte(b[i]) { i += 1 }
+                let word = text_between(src, start, i)
+                fail err("expr-syntax", "`$word` is not a number", start, i - start)
+            }
+            out.push(Token { tok: .Num(text_between(src, start, i)), at: start, len: i - start })
+            continue
+        }
+        if c == '\'' || c == '"' {
+            i += 1
+            let text: str = ""
+            let run = i
+            let closed = false
+            while i < b.len() {
+                if b[i] == c {
+                    // A doubled quote stands for one.
+                    if i + 1 < b.len() && b[i + 1] == c {
+                        text.push(text_between(src, run, i + 1))
+                        i += 2
+                        run = i
+                        continue
+                    }
+                    text.push(text_between(src, run, i))
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                let what = if c == '\'' { "this text never closes; end it with '" } else { "this quoted name never closes; end it with \"" }
+                fail err("expr-syntax", what, start, b.len() - start)
+            }
+            out.push(Token { tok: if c == '\'' { .Text(text) } else { .Quoted(text) }, at: start, len: i - start })
+            continue
+        }
+        if is_name_byte(c) {
+            while i < b.len() && is_name_byte(b[i]) { i += 1 }
+            out.push(Token { tok: .Name(text_between(src, start, i)), at: start, len: i - start })
+            continue
+        }
+        let two = if i + 1 < b.len() { text_between(src, i, i + 2) } else { "" }
+        if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "==" || two == "||" {
+            out.push(Token { tok: .Sym(two), at: start, len: 2 })
+            i += 2
+            continue
+        }
+        let one = text_between(src, i, i + 1)
+        if c == '=' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '(' || c == ')' || c == ',' {
+            out.push(Token { tok: .Sym(one), at: start, len: 1 })
+            i += 1
+            continue
+        }
+        let hint = if c == '&' { "; use `and`" } else if c == '!' { "; use `not`" } else if c == '|' { "; use `or`" } else { "" }
+        fail err("expr-syntax", "`$one` is not part of an expression$hint", start, 1)
+    }
+    out.push(Token { tok: .End, at: b.len(), len: 0 })
+    out
+}
+
+/// What a node computes.
+@derive(Copy, Eq, Show)
+priv enum Op {
+    Lit
+    Field
+    Neg
+    Not
+    And
+    Or
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Concat
+    In
+    Like
+    ILike
+    IsNull
+    Between
+    Call(Func)
+}
+
+priv fn Op.symbol(op: Op) -> str {
+    match op {
+        .Neg => "-",
+        .Not => "not",
+        .And => "and",
+        .Or => "or",
+        .Eq => "=",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Concat => "||",
+        .In => "in",
+        .Like => "like",
+        .ILike => "ilike",
+        .IsNull => "is null",
+        .Between => "between",
+        .Call(f) => f.name(),
+        _ => "",
+    }
+}
+
+/// The functions an expression can call. Names are matched without regard to case.
+@derive(Copy, Eq, Show)
+pub enum Func {
+    /// `lower(text)`, `upper(text)`, `trim(text)`.
+    Lower
+    Upper
+    Trim
+    /// `length(text)` counts characters; `length()` measures the feature's geometry like
+    /// [[Length]].
+    TextLength
+    /// `abs(x)`, `round(x)`, `round(x, digits)`, `floor(x)`, `ceil(x)`, `sqrt(x)`.
+    Abs
+    Round
+    Floor
+    Ceil
+    Sqrt
+    /// `coalesce(a, b, ...)`: the first value that is not null.
+    Coalesce
+    /// `concat(a, b, ...)`: the values as text, joined; nulls are skipped.
+    Concat
+    /// `area()`: square metres on the sphere for longitude/latitude, else square CRS units.
+    Area
+    /// `length()`: metres on the sphere for longitude/latitude, else CRS units; perimeters
+    /// for polygons.
+    Length
+    /// `num_points()`: the number of coordinates.
+    NumPoints
+    /// `geometry_type()`: `'Point'`, `'MultiPolygon'` and so on; null for no geometry.
+    GeometryType
+    /// `x()`, `y()`: a point's coordinates; null for other geometry.
+    X
+    Y
+    /// `is_empty()`: whether there is no geometry.
+    IsEmpty
+    /// `is_valid()`: whether the geometry has no errors by [[gtx.geom.Geometry.validate]].
+    IsValid
+}
+
+pub fn Func.name(f: Func) -> str {
+    match f {
+        .Lower => "lower",
+        .Upper => "upper",
+        .Trim => "trim",
+        .TextLength => "length",
+        .Abs => "abs",
+        .Round => "round",
+        .Floor => "floor",
+        .Ceil => "ceil",
+        .Sqrt => "sqrt",
+        .Coalesce => "coalesce",
+        .Concat => "concat",
+        .Area => "area",
+        .Length => "length",
+        .NumPoints => "num_points",
+        .GeometryType => "geometry_type",
+        .X => "x",
+        .Y => "y",
+        .IsEmpty => "is_empty",
+        .IsValid => "is_valid",
+    }
+}
+
+/// Every function, for listings and suggestions; `length` appears once.
+pub fn functions() -> Vec<Func> {
+    [
+        .Lower, .Upper, .Trim, .Length, .Abs, .Round, .Floor, .Ceil, .Sqrt, .Coalesce, .Concat,
+        .Area, .NumPoints, .GeometryType, .X, .Y, .IsEmpty, .IsValid,
+    ]
+}
+
+/// How a function is called, as `name(args)`.
+pub fn Func.signature(f: Func) -> str {
+    match f {
+        .Lower | .Upper | .Trim => "${f.name()}(text)",
+        .TextLength | .Length => "length() or length(text)",
+        .Abs | .Floor | .Ceil | .Sqrt => "${f.name()}(x)",
+        .Round => "round(x) or round(x, digits)",
+        .Coalesce | .Concat => "${f.name()}(a, b, ...)",
+        _ => "${f.name()}()",
+    }
+}
+
+/// The function called `name` with `n` arguments, or why there is none.
+priv fn lookup(name: str, n: u64) -> Result<Func, str> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "length" { return if n == 0 { .Ok(.Length) } else if n == 1 { .Ok(.TextLength) } else { .Err("`length` takes no arguments (the geometry) or one (text)") } }
+    for f in functions() {
+        if f.name() != lower { continue }
+        let (lo, hi): (u64, u64) = match f {
+            .Lower | .Upper | .Trim | .Abs | .Floor | .Ceil | .Sqrt => (1, 1),
+            .Round => (1, 2),
+            .Coalesce | .Concat => (1, std.u64.MAX),
+            _ => (0, 0),
+        }
+        if n >= lo && n <= hi { return .Ok(f) }
+        return .Err("`${f.name()}` is called as ${f.signature()}")
+    }
+    let names: Vec<str> = []
+    for f in functions() { names.push(f.name()) }
+    let hint = if gtx.table.closest(lower, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    .Err("there is no function `$name`$hint")
+}
+
+@derive(Eq, Show)
+priv struct Node {
+    op: Op
+    /// The value of a literal.
+    value: gtx.table.Value
+    /// The column of a field.
+    col: u64
+    args: Vec<Node>
+    at: u64
+    len: u64
+}
+
+priv fn leaf(op: Op, move value: gtx.table.Value, col: u64, at: u64, len: u64) -> Node { Node { op, value, col, args: [], at, len } }
+
+/// A node over `args`, spanning from `at` to the end of the last argument.
+priv fn node(op: Op, move args: Vec<Node>, at: u64) -> Node {
+    let end = at
+    for a in args { end = std.num.max(end, a.at + a.len) }
+    Node { op, value: .Null, col: 0, args, at, len: end - at }
+}
+
+priv struct Parser {
+    toks: Vec<Token>
+    i: u64
+    fields: Vec<gtx.table.Field>
+}
+
+priv fn Parser.tok(p: Parser) -> Tok { p.toks[p.i].tok.clone() }
+
+priv fn Parser.at(p: Parser) -> u64 { p.toks[p.i].at }
+
+priv fn Parser.is_sym(p: Parser, s: str) -> bool { if p.toks[p.i].tok is .Sym(t) { t == s } else { false } }
+
+priv fn Parser.is_kw(p: Parser, k: str) -> bool { kw_at(p, p.i, k) }
+
+priv fn kw_at(p: Parser, i: u64, k: str) -> bool {
+    if i >= p.toks.len() { return false }
+    if p.toks[i].tok is .Name(t) { std.text.eq_ignore_ascii_case(t, k) } else { false }
+}
+
+priv fn Parser.bump(mut p: Parser) {
+    if p.i + 1 < p.toks.len() { p.i += 1 }
+}
+
+/// An error at the current token: "expected `what`, found ...".
+priv fn Parser.expected(p: Parser, what: str) -> Error {
+    let t = p.toks[p.i]
+    let found = t.tok.describe()
+    if t.tok == .End { return err("expr-syntax", "the expression ends early; expected $what", t.at, 0) }
+    err("expr-syntax", "expected $what, found $found", t.at, t.len)
+}
+
+priv fn Parser.expect_sym(mut p: Parser, s: str, what: str) fails { Error } {
+    if !p.is_sym(s) { fail p.expected(what) }
+    p.bump()
+}
+
+priv fn parse_or(mut p: Parser) -> Node fails { Error } {
+    let left = parse_and(mut p)?
+    while p.is_kw("or") {
+        p.bump()
+        let right = parse_and(mut p)?
+        let at = left.at
+        left = node(.Or, [left, right], at)
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> Node fails { Error } {
+    let left = parse_not(mut p)?
+    while p.is_kw("and") {
+        p.bump()
+        let right = parse_not(mut p)?
+        let at = left.at
+        left = node(.And, [left, right], at)
+    }
+    left
+}
+
+priv fn parse_not(mut p: Parser) -> Node fails { Error } {
+    if p.is_kw("not") {
+        let at = p.at()
+        p.bump()
+        let arg = parse_not(mut p)?
+        return node(.Not, [arg], at)
+    }
+    parse_cmp(mut p)?
+}
+
+priv fn cmp_op(p: Parser) -> Option<Op> {
+    let .Sym(s) = p.tok() else { return .None }
+    if s == "=" || s == "==" { return .Some(.Eq) }
+    if s == "!=" || s == "<>" { return .Some(.Ne) }
+    if s == "<" { return .Some(.Lt) }
+    if s == "<=" { return .Some(.Le) }
+    if s == ">" { return .Some(.Gt) }
+    if s == ">=" { return .Some(.Ge) }
+    .None
+}
+
+priv fn parse_cmp(mut p: Parser) -> Node fails { Error } {
+    let left = parse_add(mut p)?
+    let at = left.at
+    if cmp_op(p) is .Some(op) {
+        p.bump()
+        let right = parse_add(mut p)?
+        return node(op, [left, right], at)
+    }
+    if p.is_kw("is") {
+        p.bump()
+        let negated = p.is_kw("not")
+        if negated { p.bump() }
+        if !p.is_kw("null") { fail p.expected("`null` after `is`") }
+        let end = p.at() + 4
+        p.bump()
+        let n = node(.IsNull, [left], at)
+        n.len = end - at
+        return if negated { node(.Not, [n], at) } else { n }
+    }
+    // `not in`, `not like`, `not between`.
+    let negated = p.is_kw("not") && (kw_at(p, p.i + 1, "in") || kw_at(p, p.i + 1, "like") || kw_at(p, p.i + 1, "ilike") || kw_at(p, p.i + 1, "between"))
+    if negated { p.bump() }
+    let n: Option<Node> = .None
+    if p.is_kw("in") {
+        p.bump()
+        p.expect_sym("(", "`(` to start the list after `in`")?
+        let args: Vec<Node> = [left]
+        loop {
+            args.push(parse_add(mut p)?)
+            if p.is_sym(",") {
+                p.bump()
+                continue
+            }
+            break
+        }
+        let end = p.at() + 1
+        p.expect_sym(")", "`,` or `)` to end the list")?
+        let m = node(.In, args, at)
+        m.len = end - at
+        n = .Some(m)
+    } else if p.is_kw("like") || p.is_kw("ilike") {
+        let op: Op = if p.is_kw("like") { .Like } else { .ILike }
+        p.bump()
+        let pattern = parse_add(mut p)?
+        n = .Some(node(op, [left, pattern], at))
+    } else if p.is_kw("between") {
+        p.bump()
+        let lo = parse_add(mut p)?
+        if !p.is_kw("and") { fail p.expected("`and` in `between ... and ...`") }
+        p.bump()
+        let hi = parse_add(mut p)?
+        n = .Some(node(.Between, [left, lo, hi], at))
+    } else {
+        return left
+    }
+    let m = n ?? (fail p.expected("a comparison"))
+    if negated { node(.Not, [m], at) } else { m }
+}
+
+priv fn parse_add(mut p: Parser) -> Node fails { Error } {
+    let left = parse_mul(mut p)?
+    loop {
+        let op: Op = if p.is_sym("+") { .Add } else if p.is_sym("-") { .Sub } else if p.is_sym("||") { .Concat } else { break }
+        p.bump()
+        let right = parse_mul(mut p)?
+        let at = left.at
+        left = node(op, [left, right], at)
+    }
+    left
+}
+
+priv fn parse_mul(mut p: Parser) -> Node fails { Error } {
+    let left = parse_unary(mut p)?
+    loop {
+        let op: Op = if p.is_sym("*") { .Mul } else if p.is_sym("/") { .Div } else if p.is_sym("%") { .Mod } else { break }
+        p.bump()
+        let right = parse_unary(mut p)?
+        let at = left.at
+        left = node(op, [left, right], at)
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> Node fails { Error } {
+    if p.is_sym("-") {
+        let at = p.at()
+        p.bump()
+        let arg = parse_unary(mut p)?
+        // Fold a negative number so `-9223372036854775808` and `x = -1` stay literals.
+        if arg.op == .Lit {
+            if arg.value is .Float(x) { return leaf(.Lit, .Float(-x), 0, at, arg.at + arg.len - at) }
+            if arg.value is .Int(i) {
+                if i > std.i64.MIN { return leaf(.Lit, .Int(-i), 0, at, arg.at + arg.len - at) }
+            }
+        }
+        return node(.Neg, [arg], at)
+    }
+    if p.is_sym("+") {
+        p.bump()
+        return parse_unary(mut p)?
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_primary(mut p: Parser) -> Node fails { Error } {
+    let t = p.toks[p.i].clone()
+    match t.tok {
+        .Num(text) => {
+            p.bump()
+            let v: gtx.table.Value = if (try { std.num.parse_i64(text)? }).ok() is .Some(i) {
+                .Int(i)
+            } else {
+                .Float((try { std.num.parse_f64(text)? }).ok() ?? 0.0)
+            }
+            leaf(.Lit, v, 0, t.at, t.len)
+        },
+        .Text(s) => {
+            p.bump()
+            leaf(.Lit, .Str(s), 0, t.at, t.len)
+        },
+        .Quoted(name) => {
+            p.bump()
+            field(p, name, true, t.at, t.len)?
+        },
+        .Name(name) => {
+            let lower = std.text.ascii_lower_str(name)
+            if lower == "true" || lower == "false" || lower == "null" {
+                p.bump()
+                let v: gtx.table.Value = if lower == "null" { .Null } else { .Bool(lower == "true") }
+                return leaf(.Lit, v, 0, t.at, t.len)
+            }
+            for r in ["and", "or", "not", "in", "like", "ilike", "is", "between"] {
+                if lower == r { fail p.expected("a value") }
+            }
+            p.bump()
+            if p.is_sym("(") { return call(mut p, name, t.at)? }
+            field(p, name, false, t.at, t.len)?
+        },
+        .Sym(s) => {
+            if s != "(" { fail p.expected("a value") }
+            let open = t.at
+            p.bump()
+            let inner = parse_or(mut p)?
+            if !p.is_sym(")") {
+                let e = p.expected("`)`")
+                let col = open + 1
+                e.message.push(" to close the `(` at column $col")
+                fail e
+            }
+            p.bump()
+            inner
+        },
+        .End => fail p.expected("a value"),
+    }
+}
+
+priv fn call(mut p: Parser, name: str, at: u64) -> Node fails { Error } {
+    p.bump()
+    let args: Vec<Node> = []
+    if !p.is_sym(")") {
+        loop {
+            args.push(parse_or(mut p)?)
+            if p.is_sym(",") {
+                p.bump()
+                continue
+            }
+            break
+        }
+    }
+    let end = p.at() + 1
+    p.expect_sym(")", "`,` or `)` to end the arguments")?
+    let f = match lookup(name, args.len()) {
+        .Ok(f) => f,
+        .Err(message) => {
+            let bytes: [u8] = name
+            fail err("expr-function", message, at, bytes.len())
+        },
+    }
+    let n = node(.Call(f), args, at)
+    n.len = end - at
+    n
+}
+
+/// The field called `name`: exactly when quoted, else without regard to case unless that
+/// matches more than one.
+priv fn field(p: Parser, name: str, quoted: bool, at: u64, len: u64) -> Node fails { Error } {
+    let names: Vec<str> = []
+    for f in p.fields { names.push(f.name.clone()) }
+    for i in 0..names.len() {
+        if names[i] == name { return leaf(.Field, .Null, i, at, len) }
+    }
+    if !quoted {
+        let found: Vec<u64> = []
+        for i in 0..names.len() {
+            if std.text.eq_ignore_ascii_case(names[i], name) { found.push(i) }
+        }
+        if found.len() == 1 { return leaf(.Field, .Null, found[0], at, len) }
+        if found.len() > 1 {
+            let a = names[found[0]]
+            let b = names[found[1]]
+            fail err("expr-field", "`$name` could be `$a` or `$b`; write the one you mean in double quotes", at, len)
+        }
+    }
+    let hint = if gtx.table.closest(name, names) is .Some(c) {
+        "; did you mean `$c`?"
+    } else if quoted {
+        "; double quotes name a field, so for text use single quotes: '$name'"
+    } else {
+        "; for text, use single quotes: '$name'"
+    }
+    fail err("expr-field", "there is no field `$name`$hint", at, len)
+}
+
+/// A compiled expression: parsed, with its fields found and its types checked against a layer.
+/// It evaluates against that layer or any other with the same fields in the same order.
+@derive(Eq, Show)
+pub struct Expr {
+    pub source: str
+    root: Node
+    /// The type of the result as far as the fields' types tell; `.Null` when only the data can.
+    pub kind: gtx.table.FieldType
+}
+
+/// Compiles `source` against the fields of `l`.
+pub fn Expr.compile(source: str, l: gtx.table.Layer) -> Expr fails { Error } {
+    let p = Parser { toks: lex(source)?, i: 0, fields: l.fields.clone() }
+    let root = parse_or(mut p)?
+    if p.tok() != .End {
+        let t = p.toks[p.i]
+        let found = t.tok.describe()
+        let hint = if cmp_op(p) != .None { "; join comparisons with `and`" } else { "" }
+        fail err("expr-syntax", "expected the end of the expression, found $found$hint", t.at, t.len)
+    }
+    let kind = check(root, source, p.fields)?
+    Expr { source: source.clone(), root, kind }
+}
+
+/// Compiles a filter: an expression that is true or false.
+pub fn Expr.condition(source: str, l: gtx.table.Layer) -> Expr fails { Error } {
+    let e = Expr.compile(source, l)?
+    if e.kind != .Null && e.kind != .Bool {
+        let what = type_word(e.kind)
+        fail err("expr-type", "a filter must be true or false, but this is $what; compare it with something", e.root.at, e.root.len)
+    }
+    e
+}
+
+/// The names of the fields the expression reads, in order of first use.
+pub fn Expr.fields(e: Expr, l: gtx.table.Layer) -> Vec<str> {
+    let cols: Vec<u64> = []
+    collect_fields(e.root, mut cols)
+    let out: Vec<str> = []
+    for c in cols {
+        if c < l.fields.len() { out.push(l.fields[c].name.clone()) }
+    }
+    out
+}
+
+priv fn collect_fields(n: Node, mut cols: Vec<u64>) {
+    if n.op == .Field && !cols.contains(n.col) { cols.push(n.col) }
+    for a in n.args { collect_fields(a, mut cols) }
+}
+
+/// Types fall into four families that compare among themselves: numbers, text (strings and
+/// JSON), booleans, and unknown (null), which goes with anything.
+priv fn family(t: gtx.table.FieldType) -> u8 {
+    match t {
+        .Null => 0,
+        .Int | .Float => 1,
+        .Str | .Json => 2,
+        .Bool => 3,
+    }
+}
+
+priv fn type_word(t: gtx.table.FieldType) -> str {
+    match t {
+        .Null => "null",
+        .Int | .Float => "a number",
+        .Str => "text",
+        .Json => "JSON",
+        .Bool => "true or false",
+    }
+}
+
+priv fn snippet(n: Node, source: str) -> str {
+    let s = text_between(source, n.at, n.at + n.len)
+    if n.op == .Lit { s } else { "`$s`" }
+}
+
+priv fn type_error(n: Node, source: str, message: str) -> Error { err("expr-type", message.clone(), n.at, n.len) }
+
+/// Checks that every operation gets values it can work with; the type of the result.
+priv fn check(n: Node, source: str, fields: [gtx.table.Field]) -> gtx.table.FieldType fails { Error } {
+    let kinds: Vec<gtx.table.FieldType> = []
+    for a in n.args { kinds.push(check(a, source, fields)?) }
+    let sym = n.op.symbol()
+    match n.op {
+        .Lit => n.value.kind(),
+        .Field => fields[n.col].kind,
+        .Neg => {
+            want(n.args[0], kinds[0], 1, "`-`", source)?
+            kinds[0]
+        },
+        .Not | .And | .Or => {
+            for i in 0..kinds.len() { want(n.args[i], kinds[i], 3, "`$sym`", source)? }
+            .Bool
+        },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .In | .Between => {
+            for i in 1..kinds.len() {
+                let a = family(kinds[0])
+                let b = family(kinds[i])
+                if a != 0 && b != 0 && a != b {
+                    let l = snippet(n.args[0], source)
+                    let r = snippet(n.args[i], source)
+                    let lw = type_word(kinds[0])
+                    let rw = type_word(kinds[i])
+                    let hint = if a == 1 && b == 2 && n.args[i].op == .Lit { "; write numbers without quotes" } else { "" }
+                    fail type_error(n, source, "cannot compare $l ($lw) with $r ($rw)$hint")
+                }
+            }
+            .Bool
+        },
+        .Add | .Sub | .Mul | .Div | .Mod => {
+            for i in 0..2 {
+                if family(kinds[i]) == 2 && n.op == .Add {
+                    let s = snippet(n.args[i], source)
+                    fail type_error(n.args[i], source, "`+` adds numbers, but $s is text; join text with `||`")
+                }
+                want(n.args[i], kinds[i], 1, "`$sym`", source)?
+            }
+            if n.op == .Div { .Float } else if kinds[0] == .Int && kinds[1] == .Int { .Int } else if kinds[0] == .Null || kinds[1] == .Null { .Null } else { .Float }
+        },
+        .Concat => .Str,
+        .Like | .ILike => {
+            want(n.args[0], kinds[0], 2, "`$sym`", source)?
+            want(n.args[1], kinds[1], 2, "`$sym`", source)?
+            .Bool
+        },
+        .IsNull => .Bool,
+        .Call(f) => match f {
+            .Lower | .Upper | .Trim => {
+                want(n.args[0], kinds[0], 2, "`${f.name()}`", source)?
+                .Str
+            },
+            .TextLength => {
+                want(n.args[0], kinds[0], 2, "`length` of text", source)?
+                .Int
+            },
+            .Abs => {
+                want(n.args[0], kinds[0], 1, "`abs`", source)?
+                kinds[0]
+            },
+            .Round | .Floor | .Ceil | .Sqrt => {
+                for i in 0..kinds.len() { want(n.args[i], kinds[i], 1, "`${f.name()}`", source)? }
+                if f == .Sqrt || kinds.len() == 2 { .Float } else { .Int }
+            },
+            .Coalesce => {
+                let t: gtx.table.FieldType = .Null
+                for k in kinds { t = t.widen(k) }
+                t
+            },
+            .Concat | .GeometryType => .Str,
+            .Area | .Length | .X | .Y => .Float,
+            .NumPoints => .Int,
+            .IsEmpty | .IsValid => .Bool,
+        },
+    }
+}
+
+/// Fails unless `kind` is in `family` (or unknown).
+priv fn want(n: Node, kind: gtx.table.FieldType, fam: u8, what: str, source: str) fails { Error } {
+    let f = family(kind)
+    if f == 0 || f == fam { return }
+    let s = snippet(n, source)
+    let needs = if fam == 1 { "numbers" } else if fam == 2 { "text" } else { "true or false values" }
+    let is = type_word(kind)
+    fail type_error(n, source, "$what needs $needs, but $s is $is")
+}

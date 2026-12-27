@@ -1,0 +1,137 @@
+namespace gtx.expr
+
+priv fn towns() -> gtx.table.Layer fails { gtx.table.Error } {
+    let l = gtx.table.Layer.new("towns", gtx.crs.Crs.wgs84())
+    l.geoms.push(.Point(gtx.geom.xy(2.35, 48.85)))
+    l.geoms.push(.Point(gtx.geom.xy(10.75, 59.91)))
+    l.geoms.push(.Empty)
+    l.geoms.push(.Polygon([[gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 0.0)]]))
+    for _ in 0..4 { l.ids.push(.Null) }
+    l.add_column("NAME", [.Str("Paris"), .Str("Oslo"), .Str("Nowhere"), .Null])?
+    l.add_column("pop", [.Int(2100000), .Float(709000.5), .Null, .Int(12)])?
+    l.add_column("capital", [.Bool(true), .Bool(true), .Bool(false), .Null])?
+    l.add_column("Pop 2020", [.Int(1), .Int(2), .Int(3), .Int(4)])?
+    l
+}
+
+priv fn value_of(text: str) -> gtx.table.Value fails { Error, gtx.table.Error } {
+    let l = towns()?
+    Expr.compile(text, l)?.eval(l, 0)
+}
+
+priv fn rows(text: str) -> Vec<u64> fails { Error, gtx.table.Error } {
+    let l = towns()?
+    let e = Expr.condition(text, l)?
+    let out: Vec<u64> = []
+    for i in 0..l.len() {
+        if e.holds(l, i) { out.push(i) }
+    }
+    out
+}
+
+priv fn error_of(text: str) -> Error {
+    let l = (try { towns()? }).ok() ?? gtx.table.Layer.new("none", gtx.crs.Crs.wgs84())
+    try {
+        let _ = Expr.condition(text, l)?
+        Error { code: "none", message: "", at: 0, len: 0 }
+    } catch {
+        e => e,
+    }
+}
+
+test "arithmetic and literals" {
+    assert value_of("1 + 2 * 3")? == .Int(7)
+    assert value_of("(1 + 2) * 3")? == .Int(9)
+    assert value_of("7 / 2")? == .Float(3.5)
+    assert value_of("7 % 3")? == .Int(1)
+    assert value_of("-7.5 % 2")? == .Float(-1.5)
+    assert value_of("1 / 0")? == .Null
+    assert value_of("2e3 - 1")? == .Float(1999.0)
+    assert value_of("9223372036854775807 + 1")? == .Float(9223372036854775808.0)
+    assert value_of("-pop")? == .Int(-2100000)
+    assert value_of("'it''s' || ' ' || NAME")? == .Str("it's Paris")
+    assert value_of("null + 1")? == .Null
+}
+
+test "comparisons and logic follow SQL" {
+    assert rows("pop > 1000")? == [0, 1]
+    assert rows("pop >= 12 and pop < 1000000")? == [1, 3]
+    assert rows("name = 'Oslo' or pop = 12")? == [1, 3]
+    assert rows("not capital")? == [2]
+    assert rows("capital is null")? == [3]
+    assert rows("NAME is not null and not (pop is null)")? == [0, 1]
+    assert rows("pop between 10 and 1000000")? == [1, 3]
+    assert rows("pop not between 10 and 1000000")? == [0]
+    assert rows("name in ('Paris', 'Nowhere')")? == [0, 2]
+    assert rows("name not in ('Paris', 'Nowhere')")? == [1]
+    assert rows("\"Pop 2020\" <> 2")? == [0, 2, 3]
+    assert rows("name like 'O%'")? == [1]
+    assert rows("name like '%r%'")? == [0, 2]
+    assert rows("name like 'P_r_s'")? == [0]
+    assert rows("name ilike 'p%'")? == [0]
+    assert rows("name like 'p%'")? == []
+    assert rows("capital = true")? == [0, 1]
+    // A null on one side of `or` does not hide a true on the other.
+    assert value_of("null or true")? == .Bool(true)
+    assert value_of("null and false")? == .Bool(false)
+    assert value_of("null and true")? == .Null
+}
+
+test "function calls" {
+    assert value_of("upper(name)")? == .Str("PARIS")
+    assert value_of("LOWER(NAME)")? == .Str("paris")
+    assert value_of("length('héllo')")? == .Int(5)
+    assert value_of("round(2.5)")? == .Int(3)
+    assert value_of("round(pop / 3, 2)")? == .Float(700000.0)
+    assert value_of("round(1.23456, 2)")? == .Float(1.23)
+    assert value_of("floor(-1.5)")? == .Int(-2)
+    assert value_of("ceil(1.2)")? == .Int(2)
+    assert value_of("sqrt(-1)")? == .Null
+    assert value_of("abs(-3)")? == .Int(3)
+    assert value_of("coalesce(null, null, 'x')")? == .Str("x")
+    assert value_of("concat(name, '-', null, 1)")? == .Str("Paris-1")
+    assert value_of("x()")? == .Float(2.35)
+    assert value_of("geometry_type()")? == .Str("Point")
+    assert value_of("is_valid()")? == .Bool(true)
+    assert rows("is_empty()")? == [2]
+    assert rows("area() > 6e9 and area() < 6.3e9")? == [3]
+    assert rows("geometry_type() = 'Polygon' and num_points() = 4")? == [3]
+}
+
+test "errors point at the problem" {
+    let e = error_of("NAM = 'Paris'")
+    assert e.code == "expr-field"
+    assert e.message == "there is no field `NAM`; did you mean `NAME`?"
+    assert e.show("NAM = 'Paris'") == "there is no field `NAM`; did you mean `NAME`?\n  NAM = 'Paris'\n  ^^^"
+    let q = error_of("NAME = \"Paris\"")
+    assert q.message == "there is no field `Paris`; double quotes name a field, so for text use single quotes: 'Paris'"
+    assert q.at == 7 && q.len == 7
+    let t = error_of("pop > '1000'")
+    assert t.code == "expr-type"
+    assert t.message == "cannot compare `pop` (a number) with '1000' (text); write numbers without quotes"
+    assert t.at == 0 && t.len == 12
+    assert error_of("NAME + 1").message == "`+` adds numbers, but `NAME` is text; join text with `||`"
+    assert error_of("pop").message == "a filter must be true or false, but this is a number; compare it with something"
+    assert error_of("pop > 1 && pop < 5").message == "`&` is not part of an expression; use `and`"
+    assert error_of("pop >").message == "the expression ends early; expected a value"
+    assert error_of("(pop > 1").message == "the expression ends early; expected `)` to close the `(` at column 1"
+    assert error_of("1 < pop < 5").message == "expected the end of the expression, found `<`; join comparisons with `and`"
+    assert error_of("lenght(NAME) > 3").message == "there is no function `lenght`; did you mean `length`?"
+    assert error_of("round(1, 2, 3) = 1").message == "`round` is called as round(x) or round(x, digits)"
+    assert error_of("upper(pop) = 'X'").message == "`upper` needs text, but `pop` is a number"
+    assert error_of("name = 'Paris").message == "this text never closes; end it with '"
+    assert error_of("pop > 3km").message == "`3km` is not a number"
+    assert error_of("pop and capital").message == "`and` needs true or false values, but `pop` is a number"
+    let caret = error_of("pop > 1 and NAME like 5")
+    assert caret.show("pop > 1 and NAME like 5") == "`like` needs text, but 5 is a number\n  pop > 1 and NAME like 5\n                        ^"
+}
+
+test "filtering a layer" {
+    let l = towns()?
+    let f = filter(l, "pop > 1000")?
+    assert f.len() == 2
+    assert f.value(1, "NAME") == .Str("Oslo")
+    let e = Expr.compile("pop * 2 + \"Pop 2020\"", l)?
+    assert e.fields(l) == ["pop", "Pop 2020"]
+    assert e.kind == .Float
+}

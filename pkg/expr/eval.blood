@@ -1,0 +1,250 @@
+/// Evaluating compiled expressions against a layer's rows.
+///
+/// Nulls follow SQL: an operation on a null is null, except that `false and null` is false,
+/// `true or null` is true, `is null` is true or false, and `coalesce` and `concat` skip them.
+/// Operations that have no answer (dividing by zero, the square root of a negative number) are
+/// null too.
+namespace gtx.expr
+
+/// The value of the expression for row `row` of `l`.
+pub fn Expr.eval(e: Expr, l: gtx.table.Layer, row: u64) -> gtx.table.Value { eval(e.root, l, row) }
+
+/// Whether the expression is true for row `row`: false when it is false or null.
+pub fn Expr.holds(e: Expr, l: gtx.table.Layer, row: u64) -> bool { eval(e.root, l, row) == .Bool(true) }
+
+/// The rows of `l` for which `condition` holds.
+pub fn filter(l: gtx.table.Layer, condition: str) -> gtx.table.Layer fails { Error } {
+    let e = Expr.condition(condition, l)?
+    let rows: Vec<u64> = []
+    for i in 0..l.len() {
+        if e.holds(l, i) { rows.push(i) }
+    }
+    l.take(rows)
+}
+
+priv fn truth(v: gtx.table.Value) -> Option<bool> { if v is .Bool(b) { .Some(b) } else { .None } }
+
+priv fn of_truth(t: Option<bool>) -> gtx.table.Value { if t is .Some(b) { .Bool(b) } else { .Null } }
+
+/// JSON compares with text as its text.
+priv fn as_text(move v: gtx.table.Value) -> gtx.table.Value {
+    match v {
+        .Json(s) => .Str(s),
+        other => other,
+    }
+}
+
+priv fn text_of(v: gtx.table.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Json(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn compare(a: gtx.table.Value, b: gtx.table.Value) -> Option<Ordering> { as_text(a.clone()).compare(as_text(b.clone())) }
+
+/// A float as an int when it is a whole number in range, as `round` and `floor` give.
+priv fn whole(x: f64) -> gtx.table.Value {
+    if !x.is_finite() { return .Null }
+    if x >= -9.2e18 && x <= 9.2e18 { return .Int(x.to_i64()) }
+    .Float(x)
+}
+
+priv fn arith(op: Op, a: gtx.table.Value, b: gtx.table.Value) -> gtx.table.Value {
+    if a is .Int(i) {
+        if b is .Int(j) {
+            if op == .Mod { return if j == 0 { .Null } else { .Int(i % j) } }
+            let exact: Option<i64> = match op {
+                .Add => (try { i.checked_add(j)? }).ok(),
+                .Sub => (try { i.checked_sub(j)? }).ok(),
+                .Mul => (try { i.checked_mul(j)? }).ok(),
+                _ => .None,
+            }
+            if exact is .Some(k) { return .Int(k) }
+        }
+    }
+    let x = a.as_f64() ?? (return .Null)
+    let y = b.as_f64() ?? (return .Null)
+    let r = match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => if y == 0.0 { return .Null } else { x / y },
+        .Mod => if y == 0.0 { return .Null } else { x - y * std.f64.trunc(x / y) },
+        _ => return .Null,
+    }
+    if r.is_finite() { .Float(r) } else { .Null }
+}
+
+/// Whether `s` matches the SQL pattern `p`: `%` matches any run of characters and `_` any
+/// one character.
+priv fn like(s: str, p: str) -> bool {
+    let any = std.text.Char(37u32)
+    let one = std.text.Char(95u32)
+    let cs: Vec<std.text.Char> = []
+    for c in s.chars() { cs.push(c) }
+    let ps: Vec<std.text.Char> = []
+    for c in p.chars() { ps.push(c) }
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where to resume after the last `%`: the pattern position past it and the text position
+    // it has grown to.
+    let star: u64 = std.u64.MAX
+    let mark: u64 = 0
+    while i < cs.len() {
+        if j < ps.len() && ps[j] == any {
+            star = j
+            j += 1
+            mark = i
+        } else if j < ps.len() && (ps[j] == one || ps[j] == cs[i]) {
+            i += 1
+            j += 1
+        } else if star != std.u64.MAX {
+            j = star + 1
+            mark += 1
+            i = mark
+        } else {
+            return false
+        }
+    }
+    while j < ps.len() && ps[j] == any { j += 1 }
+    j == ps.len()
+}
+
+priv fn eval(n: Node, l: gtx.table.Layer, row: u64) -> gtx.table.Value {
+    match n.op {
+        .Lit => n.value.clone(),
+        .Field => l.columns[n.col][row].clone(),
+        .Neg => match eval(n.args[0], l, row) {
+            .Int(i) => if i == std.i64.MIN { .Float(-(i.to_f64())) } else { .Int(-i) },
+            .Float(x) => .Float(-x),
+            _ => .Null,
+        },
+        .Not => of_truth(if truth(eval(n.args[0], l, row)) is .Some(b) { .Some(!b) } else { .None }),
+        .And => {
+            let a = truth(eval(n.args[0], l, row))
+            if a == .Some(false) { return .Bool(false) }
+            let b = truth(eval(n.args[1], l, row))
+            if b == .Some(false) { return .Bool(false) }
+            if a == .Some(true) && b == .Some(true) { .Bool(true) } else { .Null }
+        },
+        .Or => {
+            let a = truth(eval(n.args[0], l, row))
+            if a == .Some(true) { return .Bool(true) }
+            let b = truth(eval(n.args[1], l, row))
+            if b == .Some(true) { return .Bool(true) }
+            if a == .Some(false) && b == .Some(false) { .Bool(false) } else { .Null }
+        },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let a = eval(n.args[0], l, row)
+            let b = eval(n.args[1], l, row)
+            let o = compare(a, b) ?? (return .Null)
+            .Bool(match n.op {
+                .Eq => o == .Equal,
+                .Ne => o != .Equal,
+                .Lt => o == .Less,
+                .Le => o != .Greater,
+                .Gt => o == .Greater,
+                _ => o != .Less,
+            })
+        },
+        .Between => {
+            let a = eval(n.args[0], l, row)
+            let lo = compare(a, eval(n.args[1], l, row))
+            let hi = compare(a, eval(n.args[2], l, row))
+            let above: Option<bool> = if lo is .Some(o) { .Some(o != .Less) } else { .None }
+            let below: Option<bool> = if hi is .Some(o) { .Some(o != .Greater) } else { .None }
+            if above == .Some(false) || below == .Some(false) { return .Bool(false) }
+            if above == .Some(true) && below == .Some(true) { .Bool(true) } else { .Null }
+        },
+        .In => {
+            let a = eval(n.args[0], l, row)
+            if a.is_null() { return .Null }
+            let unknown = false
+            for i in 1..n.args.len() {
+                match compare(a, eval(n.args[i], l, row)) {
+                    .Some(.Equal) => return .Bool(true),
+                    .Some(_) => {},
+                    .None => unknown = true,
+                }
+            }
+            if unknown { .Null } else { .Bool(false) }
+        },
+        .Add | .Sub | .Mul | .Div | .Mod => arith(n.op, eval(n.args[0], l, row), eval(n.args[1], l, row)),
+        .Concat => {
+            let a = eval(n.args[0], l, row)
+            let b = eval(n.args[1], l, row)
+            if a.is_null() || b.is_null() { return .Null }
+            .Str("${a.to_text()}${b.to_text()}")
+        },
+        .Like | .ILike => {
+            let s = text_of(eval(n.args[0], l, row)) ?? (return .Null)
+            let p = text_of(eval(n.args[1], l, row)) ?? (return .Null)
+            .Bool(if n.op == .ILike { like(std.text.lower(s), std.text.lower(p)) } else { like(s, p) })
+        },
+        .IsNull => .Bool(eval(n.args[0], l, row).is_null()),
+        .Call(f) => call_fn(f, n, l, row),
+    }
+}
+
+priv fn call_fn(f: Func, n: Node, l: gtx.table.Layer, row: u64) -> gtx.table.Value {
+    let g = l.geoms[row]
+    let geographic = l.crs.is_geographic()
+    match f {
+        .Lower | .Upper | .Trim => {
+            let s = text_of(eval(n.args[0], l, row)) ?? (return .Null)
+            .Str(match f {
+                .Lower => std.text.lower(s),
+                .Upper => std.text.upper(s),
+                _ => std.text.trim(s),
+            })
+        },
+        .TextLength => {
+            let s = text_of(eval(n.args[0], l, row)) ?? (return .Null)
+            .Int(std.text.char_count(s).to_i64())
+        },
+        .Abs => match eval(n.args[0], l, row) {
+            .Int(i) => if i == std.i64.MIN { .Float(-(i.to_f64())) } else if i < 0 { .Int(-i) } else { .Int(i) },
+            .Float(x) => .Float(std.f64.abs(x)),
+            _ => .Null,
+        },
+        .Round | .Floor | .Ceil | .Sqrt => {
+            let v = eval(n.args[0], l, row)
+            if f != .Sqrt && v is .Int(_) && n.args.len() == 1 { return v }
+            let x = v.as_f64() ?? (return .Null)
+            match f {
+                .Sqrt => if x < 0.0 { .Null } else { .Float(std.f64.sqrt(x)) },
+                .Floor => whole(std.f64.floor(x)),
+                .Ceil => whole(std.f64.ceil(x)),
+                _ => {
+                    if n.args.len() == 1 { return whole(std.f64.round(x)) }
+                    let d = eval(n.args[1], l, row).as_f64() ?? (return .Null)
+                    let scale = std.f64.pow(10.0, std.f64.trunc(d))
+                    let r = std.f64.round(x * scale) / scale
+                    if r.is_finite() { .Float(r) } else { .Float(x) }
+                },
+            }
+        },
+        .Coalesce => {
+            for a in n.args {
+                let v = eval(a, l, row)
+                if !v.is_null() { return v }
+            }
+            .Null
+        },
+        .Concat => {
+            let out: str = ""
+            for a in n.args { out.push(eval(a, l, row).to_text()) }
+            .Str(out)
+        },
+        .Area => if g.is_empty() { .Null } else { .Float(if geographic { g.sphere_area() } else { g.area() }) },
+        .Length => if g.is_empty() { .Null } else { .Float(if geographic { g.sphere_length() } else { g.length() }) },
+        .NumPoints => .Int(g.num_coords().to_i64()),
+        .GeometryType => if g.is_empty() { .Null } else { .Str(g.kind().name()) },
+        .X => if g is .Point(p) { .Float(p.x) } else { .Null },
+        .Y => if g is .Point(p) { .Float(p.y) } else { .Null },
+        .IsEmpty => .Bool(g.is_empty()),
+        .IsValid => .Bool(g.is_valid(gtx.geom.ValidOptions { geographic })),
+    }
+}
