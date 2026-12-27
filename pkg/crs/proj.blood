@@ -1,0 +1,812 @@
+/// Projection math: the forward and inverse equations of each method, after PROJ's own (the
+/// ellipsoidal forms wherever PROJ has them). Angles are radians inside; `Proj.forward` and
+/// `Proj.inverse` take and return degrees.
+///
+/// Transverse Mercator uses Krüger's series to sixth order in n (Karney 2011), good to well
+/// under a millimetre within 4000 km of the central meridian. Inverses that PROJ computes with a
+/// truncated series (the authalic latitude) are solved exactly here, by Newton's method.
+namespace gtx.crs
+
+/// The projection methods GroundTruth implements, by their PROJ names.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    /// Longitude and latitude, unprojected.
+    LonLat
+    Merc
+    Tmerc
+    Laea
+    Aea
+    Lcc
+    Stere
+    Eqearth
+    Moll
+    Natearth
+    Eqc
+    Cea
+    Ortho
+}
+
+pub fn Method.all() -> Vec<Method> {
+    [.LonLat, .Merc, .Tmerc, .Laea, .Aea, .Lcc, .Stere, .Eqearth, .Moll, .Natearth, .Eqc, .Cea, .Ortho]
+}
+
+/// The PROJ name, as in `+proj=merc`.
+pub fn Method.proj_name(m: Method) -> str {
+    match m {
+        .LonLat => "longlat",
+        .Merc => "merc",
+        .Tmerc => "tmerc",
+        .Laea => "laea",
+        .Aea => "aea",
+        .Lcc => "lcc",
+        .Stere => "stere",
+        .Eqearth => "eqearth",
+        .Moll => "moll",
+        .Natearth => "natearth",
+        .Eqc => "eqc",
+        .Cea => "cea",
+        .Ortho => "ortho",
+    }
+}
+
+pub fn Method.title(m: Method) -> str {
+    match m {
+        .LonLat => "Longitude/latitude",
+        .Merc => "Mercator",
+        .Tmerc => "Transverse Mercator",
+        .Laea => "Lambert Azimuthal Equal Area",
+        .Aea => "Albers Equal Area",
+        .Lcc => "Lambert Conformal Conic",
+        .Stere => "Polar Stereographic",
+        .Eqearth => "Equal Earth",
+        .Moll => "Mollweide",
+        .Natearth => "Natural Earth",
+        .Eqc => "Equidistant Cylindrical",
+        .Cea => "Cylindrical Equal Area",
+        .Ortho => "Orthographic",
+    }
+}
+
+/// The method for a `+proj=` name, including PROJ's aliases.
+priv fn method_named(name: str) -> Option<Method> {
+    for m in Method.all() {
+        if m.proj_name() == name { return .Some(m) }
+    }
+    if name == "latlong" || name == "lonlat" || name == "latlon" { return .Some(.LonLat) }
+    if name == "etmerc" { return .Some(.Tmerc) }
+    .None
+}
+
+/// The numeric parameters of a projection, with PROJ's names and defaults. Angles are degrees.
+@derive(Eq, Show)
+pub struct Params {
+    pub lat_0: f64
+    pub lon_0: f64
+    pub lat_1: f64
+    /// The second standard parallel of a conic; unset for a one-parallel (tangent) cone.
+    pub lat_2: Option<f64>
+    /// The latitude of true scale, for the methods that take one.
+    pub lat_ts: Option<f64>
+    pub k_0: f64
+    /// False easting and northing, always in metres (as in PROJ).
+    pub x_0: f64
+    pub y_0: f64
+    /// Metres per unit of the projected coordinates.
+    pub to_meter: f64
+}
+
+pub fn Params.defaults() -> Params {
+    Params { lat_0: 0.0, lon_0: 0.0, lat_1: 0.0, lat_2: .None, lat_ts: .None, k_0: 1.0, x_0: 0.0, y_0: 0.0, to_meter: 1.0 }
+}
+
+priv const EPS10: f64 = 1e-10
+
+priv fn pt(x: f64, y: f64) -> gtx.geom.Coord { gtx.geom.xy(x, y) }
+
+priv fn nan_pt() -> gtx.geom.Coord { gtx.geom.xy(std.f64.NAN, std.f64.NAN) }
+
+priv fn rad(d: f64) -> f64 { d * (std.f64.PI / 180.0) }
+
+priv fn deg(r: f64) -> f64 { r * (180.0 / std.f64.PI) }
+
+priv fn asinh(x: f64) -> f64 {
+    let y = x.abs()
+    let r = std.f64.log1p(y * (1.0 + y / (std.f64.hypot(1.0, y) + 1.0)))
+    if x < 0.0 { -r } else { r }
+}
+
+priv fn atanh(x: f64) -> f64 {
+    let y = x.abs()
+    let r = 0.5 * std.f64.log1p(2.0 * y / (1.0 - y))
+    if x < 0.0 { -r } else { r }
+}
+
+/// A longitude difference wrapped into -pi..pi. Values a rounding step past either end are left
+/// alone, so -180 stays -180.
+priv fn adjlon(l: f64) -> f64 {
+    if !l.is_finite() { return l }
+    let x = l
+    while x > std.f64.PI + 1e-12 {
+        x -= std.f64.TAU
+    }
+    while x < -std.f64.PI - 1e-12 {
+        x += std.f64.TAU
+    }
+    x
+}
+
+/// The radius of the parallel through a latitude, over `a`.
+priv fn msfn(sinphi: f64, cosphi: f64, es: f64) -> f64 { cosphi / std.f64.sqrt(1.0 - es * sinphi * sinphi) }
+
+/// Snyder's t: tan(pi/4 - phi/2) over the conformal correction.
+priv fn tsfn(phi: f64, sinphi: f64, e: f64) -> f64 {
+    let con = e * sinphi
+    std.f64.tan(0.5 * (std.f64.HALF_PI - phi)) / std.f64.pow((1.0 - con) / (1.0 + con), 0.5 * e)
+}
+
+/// The tangent of the conformal latitude, from `tau`, the tangent of the geodetic latitude.
+priv fn taupf(tau: f64, e: f64) -> f64 {
+    let tau1 = std.f64.hypot(1.0, tau)
+    let sig = std.f64.sinh(e * atanh(e * tau / tau1))
+    std.f64.hypot(1.0, sig) * tau - sig * tau1
+}
+
+/// The inverse of `taupf`, by Newton's method (Karney 2011, eqs. 19-21).
+priv fn tauf(taup: f64, e: f64, es: f64) -> f64 {
+    if !taup.is_finite() { return taup }
+    let e2m = 1.0 - es
+    let tau = if taup.abs() > 70.0 { taup * std.f64.exp(e * atanh(e)) } else { taup / e2m }
+    let tol = 1.5e-9 * std.f64.max(1.0, taup.abs())
+    let i: u64 = 0
+    while i < 5 {
+        let taupa = taupf(tau, e)
+        let dtau = (taup - taupa) * (1.0 + e2m * tau * tau) / (e2m * std.f64.hypot(1.0, tau) * std.f64.hypot(1.0, taupa))
+        tau += dtau
+        if !(dtau.abs() >= tol) { break }
+        i += 1
+    }
+    tau
+}
+
+/// The latitude whose Snyder t is `ts`.
+priv fn phi2(ts: f64, e: f64, es: f64) -> f64 { std.f64.atan(tauf((1.0 / ts - ts) / 2.0, e, es)) }
+
+/// Snyder's q, the authalic function of a latitude, from its sine. It is 2 sin(phi) on a sphere,
+/// and odd, so q(-1) is exactly -q(1).
+priv fn qsfn(sinphi: f64, e: f64, one_es: f64) -> f64 {
+    if e < 1e-7 { return 2.0 * sinphi }
+    let con = e * sinphi
+    one_es * (sinphi / (1.0 - con * con) + atanh(con) / e)
+}
+
+/// The latitude whose authalic latitude has sine `sinb` and cosine `cosb`: the authalic series as
+/// a start, then Newton's method on q. Callers pass the cosine directly because near the poles
+/// sqrt(1 - sin^2) loses half its digits. Within about 0.06 degrees of a pole the series alone is
+/// better than 1e-11 radians, and Newton's method on q is ill-conditioned, so it is skipped.
+priv fn authlat(sinb: f64, cosb: f64, e: f64, es: f64, qp: f64) -> f64 {
+    let beta = std.f64.atan2(sinb, cosb)
+    if e < 1e-7 { return beta }
+    let e4 = es * es
+    let e6 = e4 * es
+    let t = 2.0 * beta
+    let phi = beta + (es / 3.0 + 31.0 * e4 / 180.0 + 517.0 * e6 / 5040.0) * std.f64.sin(t)
+    phi += (23.0 * e4 / 360.0 + 251.0 * e6 / 3780.0) * std.f64.sin(2.0 * t)
+    phi += 761.0 * e6 / 45360.0 * std.f64.sin(3.0 * t)
+    if cosb.abs() < 1e-3 { return phi }
+    let q = qp * sinb / std.f64.hypot(sinb, cosb)
+    let one_es = 1.0 - es
+    let i: u64 = 0
+    while i < 4 {
+        let sp = std.f64.sin(phi)
+        let cp = std.f64.cos(phi)
+        let con = e * sp
+        let com = 1.0 - con * con
+        let dphi = 0.5 * com * com / cp * (q / one_es - sp / com - atanh(con) / e)
+        phi += dphi
+        if dphi.abs() < 1e-15 { break }
+        i += 1
+    }
+    phi
+}
+
+/// The latitude whose q is `q`, for callers with nothing better than q itself.
+priv fn authlat_q(q: f64, e: f64, es: f64, qp: f64) -> f64 {
+    let s = std.f64.clamp(q / qp, -1.0, 1.0)
+    authlat(s, std.f64.sqrt((1.0 - s) * (1.0 + s)), e, es, qp)
+}
+
+/// A CRS's projection, set up for repeated use: the constants each method derives once.
+pub struct Proj {
+    method: Method
+    a: f64
+    e: f64
+    es: f64
+    lam0: f64
+    phi0: f64
+    k0: f64
+    x0: f64
+    y0: f64
+    to_meter: f64
+    /// 1 or -1 for a north or south polar aspect, 0 otherwise.
+    pole: i64
+    qp: f64
+    rq: f64
+    dd: f64
+    xmf: f64
+    ymf: f64
+    sinb1: f64
+    cosb1: f64
+    n: f64
+    c: f64
+    rho0: f64
+    akm1: f64
+    sinph0: f64
+    cosph0: f64
+    nu0: f64
+    rc: f64
+    /// Transverse Mercator: the rectifying radius over `a`, the origin's xi, and the series.
+    tm_a: f64
+    xi0: f64
+    alpha: Vec<f64>
+    beta: Vec<f64>
+}
+
+priv fn bad_params(move message: str) -> Error { Error { code: "crs-syntax", message } }
+
+/// Sets up the projection for `method` on `ell` with `p`, checking the parameters.
+pub fn Proj.new(method: Method, ell: Ellipsoid, p: Params) -> Proj fails { Error } {
+    let es = ell.es()
+    let e = std.f64.sqrt(es)
+    if !(ell.a > 0.0) || !(es >= 0.0 && es < 1.0) { fail bad_params("the ellipsoid needs a > 0 and 0 <= e < 1") }
+    if !(p.to_meter > 0.0) { fail bad_params("+units or +to_meter must be positive") }
+    if !(p.k_0 > 0.0) { fail bad_params("+k_0 must be positive") }
+    if p.lat_0.abs() > 90.0 || p.lat_1.abs() > 90.0 || (p.lat_2 ?? 0.0).abs() > 90.0 || (p.lat_ts ?? 0.0).abs() > 90.0 {
+        fail bad_params("latitudes must be within -90..90")
+    }
+    let q = Proj {
+        method
+        a: ell.a
+        e
+        es
+        lam0: rad(p.lon_0)
+        phi0: rad(p.lat_0)
+        k0: p.k_0
+        x0: p.x_0
+        y0: p.y_0
+        to_meter: p.to_meter
+        pole: 0
+        qp: qsfn(1.0, e, 1.0 - es)
+        rq: 0.0
+        dd: 0.0
+        xmf: 0.0
+        ymf: 0.0
+        sinb1: 0.0
+        cosb1: 0.0
+        n: 0.0
+        c: 0.0
+        rho0: 0.0
+        akm1: 0.0
+        sinph0: 0.0
+        cosph0: 0.0
+        nu0: 0.0
+        rc: 0.0
+        tm_a: 0.0
+        xi0: 0.0
+        alpha: []
+        beta: []
+    }
+    let polar = (q.phi0.abs() - std.f64.HALF_PI).abs() < EPS10
+    if polar { q.pole = if q.phi0 < 0.0 { -1 } else { 1 } }
+    match method {
+        .LonLat => {},
+        .Merc => {
+            if p.lat_ts is .Some(ts) {
+                let t = rad(ts).abs()
+                if t >= std.f64.HALF_PI - EPS10 { fail bad_params("+lat_ts must be off the poles for Mercator") }
+                q.k0 = msfn(std.f64.sin(t), std.f64.cos(t), es)
+            }
+        },
+        .Tmerc => setup_tmerc(mut q, ell),
+        .Laea => {
+            if !polar {
+                let sinphi = std.f64.sin(q.phi0)
+                q.rq = std.f64.sqrt(0.5 * q.qp)
+                q.sinb1 = qsfn(sinphi, e, 1.0 - es) / q.qp
+                q.cosb1 = std.f64.sqrt(1.0 - q.sinb1 * q.sinb1)
+                q.dd = std.f64.cos(q.phi0) / (std.f64.sqrt(1.0 - es * sinphi * sinphi) * q.rq * q.cosb1)
+                q.xmf = q.rq * q.dd
+                q.ymf = q.rq / q.dd
+            }
+        },
+        .Aea => setup_aea(mut q, p)?,
+        .Lcc => setup_lcc(mut q, p)?,
+        .Stere => {
+            if !polar { fail Error { code: "crs-unsupported", message: "only the polar stereographic (+lat_0=90 or -90) is implemented so far" } }
+            let phits = if p.lat_ts is .Some(ts) { rad(ts).abs() } else { std.f64.HALF_PI }
+            if (phits - std.f64.HALF_PI).abs() < EPS10 {
+                q.akm1 = 2.0 * q.k0 / std.f64.sqrt(std.f64.pow(1.0 + e, 1.0 + e) * std.f64.pow(1.0 - e, 1.0 - e))
+            } else {
+                let t = std.f64.sin(phits)
+                q.akm1 = std.f64.cos(phits) / tsfn(phits, t, e) / std.f64.sqrt(1.0 - es * t * t)
+            }
+        },
+        .Eqearth => q.rq = std.f64.sqrt(0.5 * q.qp),
+        .Moll | .Natearth => {
+            // Spherical methods use the semi-major axis as the radius, as PROJ does.
+            q.e = 0.0
+            q.es = 0.0
+        },
+        .Eqc => {
+            q.rc = std.f64.cos(rad(p.lat_ts ?? 0.0))
+            q.e = 0.0
+            q.es = 0.0
+        },
+        .Cea => {
+            if p.lat_ts is .Some(ts) {
+                let t = rad(ts)
+                q.k0 = std.f64.cos(t)
+                if es != 0.0 { q.k0 /= std.f64.sqrt(1.0 - es * std.f64.sin(t) * std.f64.sin(t)) }
+            }
+        },
+        .Ortho => {
+            q.sinph0 = std.f64.sin(q.phi0)
+            q.cosph0 = std.f64.cos(q.phi0)
+            q.nu0 = 1.0 / std.f64.sqrt(1.0 - es * q.sinph0 * q.sinph0)
+        },
+    }
+    q
+}
+
+/// Krüger's series coefficients to sixth order in the third flattening (Karney 2011, eqs. 35-36).
+priv fn setup_tmerc(mut q: Proj, ell: Ellipsoid) {
+    let f = if ell.rf == 0.0 { 0.0 } else { 1.0 / ell.rf }
+    let n = f / (2.0 - f)
+    let n2 = n * n
+    let n3 = n2 * n
+    let n4 = n3 * n
+    let n5 = n4 * n
+    let n6 = n5 * n
+    q.tm_a = (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0) / (1.0 + n)
+    q.alpha = [
+        n / 2.0 - 2.0 * n2 / 3.0 + 5.0 * n3 / 16.0 + 41.0 * n4 / 180.0 - 127.0 * n5 / 288.0 + 7891.0 * n6 / 37800.0,
+        13.0 * n2 / 48.0 - 3.0 * n3 / 5.0 + 557.0 * n4 / 1440.0 + 281.0 * n5 / 630.0 - 1983433.0 * n6 / 1935360.0,
+        61.0 * n3 / 240.0 - 103.0 * n4 / 140.0 + 15061.0 * n5 / 26880.0 + 167603.0 * n6 / 181440.0,
+        49561.0 * n4 / 161280.0 - 179.0 * n5 / 168.0 + 6601661.0 * n6 / 7257600.0,
+        34729.0 * n5 / 80640.0 - 3418889.0 * n6 / 1995840.0,
+        212378941.0 * n6 / 319334400.0,
+    ]
+    q.beta = [
+        n / 2.0 - 2.0 * n2 / 3.0 + 37.0 * n3 / 96.0 - n4 / 360.0 - 81.0 * n5 / 512.0 + 96199.0 * n6 / 604800.0,
+        n2 / 48.0 + n3 / 15.0 - 437.0 * n4 / 1440.0 + 46.0 * n5 / 105.0 - 1118711.0 * n6 / 3870720.0,
+        17.0 * n3 / 480.0 - 37.0 * n4 / 840.0 - 209.0 * n5 / 4480.0 + 5569.0 * n6 / 90720.0,
+        4397.0 * n4 / 161280.0 - 11.0 * n5 / 504.0 - 830251.0 * n6 / 7257600.0,
+        4583.0 * n5 / 161280.0 - 108847.0 * n6 / 3991680.0,
+        20648693.0 * n6 / 638668800.0,
+    ]
+    // The origin's xi: the rectifying latitude of lat_0, from its conformal latitude.
+    let xip = std.f64.atan(taupf(std.f64.tan(q.phi0), q.e))
+    let xi = xip
+    let k = 2.0
+    for a in q.alpha {
+        xi += a * std.f64.sin(k * xip)
+        k += 2.0
+    }
+    q.xi0 = xi
+}
+
+/// The two standard parallels of a conic, in radians, after checking them.
+priv fn conic_parallels(p: Params) -> (f64, f64) fails { Error } {
+    let phi1 = rad(p.lat_1)
+    let phi2 = rad(p.lat_2 ?? p.lat_1)
+    if (phi1 + phi2).abs() < EPS10 { fail bad_params("the standard parallels must not be symmetric about the equator") }
+    (phi1, phi2)
+}
+
+priv fn setup_aea(mut q: Proj, p: Params) fails { Error } {
+    let ps = conic_parallels(p)?
+    let one_es = 1.0 - q.es
+    let sinphi = std.f64.sin(ps.0)
+    let m1 = msfn(sinphi, std.f64.cos(ps.0), q.es)
+    let ml1 = qsfn(sinphi, q.e, one_es)
+    let n = sinphi
+    if (ps.0 - ps.1).abs() >= EPS10 {
+        let s2 = std.f64.sin(ps.1)
+        let m2 = msfn(s2, std.f64.cos(ps.1), q.es)
+        let ml2 = qsfn(s2, q.e, one_es)
+        if ml2 == ml1 { fail bad_params("the standard parallels give a degenerate cone") }
+        n = (m1 * m1 - m2 * m2) / (ml2 - ml1)
+    }
+    q.n = n
+    q.c = m1 * m1 + n * ml1
+    q.dd = 1.0 / n
+    q.rho0 = q.dd * std.f64.sqrt(q.c - n * qsfn(std.f64.sin(q.phi0), q.e, one_es))
+}
+
+priv fn setup_lcc(mut q: Proj, p: Params) fails { Error } {
+    let ps = conic_parallels(p)?
+    let sinphi = std.f64.sin(ps.0)
+    let m1 = msfn(sinphi, std.f64.cos(ps.0), q.es)
+    let ml1 = tsfn(ps.0, sinphi, q.e)
+    let n = sinphi
+    if (ps.0 - ps.1).abs() >= EPS10 {
+        let s2 = std.f64.sin(ps.1)
+        n = std.f64.ln(m1 / msfn(s2, std.f64.cos(ps.1), q.es)) / std.f64.ln(ml1 / tsfn(ps.1, s2, q.e))
+    }
+    if n == 0.0 || !n.is_finite() { fail bad_params("the standard parallels give a degenerate cone") }
+    q.n = n
+    q.c = m1 * std.f64.pow(ml1, -n) / n
+    q.rho0 = if q.pole != 0 { 0.0 } else { q.c * std.f64.pow(tsfn(q.phi0, std.f64.sin(q.phi0), q.e), n) }
+}
+
+/// Projects a longitude/latitude (degrees, on this CRS's datum) to x/y in the CRS's units.
+/// Points outside the method's domain come back as NaN.
+pub fn Proj.forward(p: Proj, lon: f64, lat: f64) -> gtx.geom.Coord {
+    if p.method == .LonLat { return pt(lon, lat) }
+    if !lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 + 1e-10 { return nan_pt() }
+    let phi = rad(std.f64.clamp(lat, -90.0, 90.0))
+    let lam = adjlon(rad(lon) - p.lam0)
+    let r = match p.method {
+        .LonLat => pt(lam, phi),
+        .Merc => merc_fwd(p, phi, lam),
+        .Tmerc => tmerc_fwd(p, phi, lam),
+        .Laea => laea_fwd(p, phi, lam),
+        .Aea => aea_fwd(p, phi, lam),
+        .Lcc => lcc_fwd(p, phi, lam),
+        .Stere => stere_fwd(p, phi, lam),
+        .Eqearth => eqearth_fwd(p, phi, lam),
+        .Moll => moll_fwd(phi, lam),
+        .Natearth => natearth_fwd(phi, lam),
+        .Eqc => pt(p.rc * lam, phi - p.phi0),
+        .Cea => pt(p.k0 * lam, 0.5 * qsfn(std.f64.sin(phi), p.e, 1.0 - p.es) / p.k0),
+        .Ortho => ortho_fwd(p, phi, lam),
+    }
+    if !r.is_finite() { return nan_pt() }
+    pt((p.a * r.x + p.x0) / p.to_meter, (p.a * r.y + p.y0) / p.to_meter)
+}
+
+/// The longitude/latitude (degrees) of a projected x/y. Points outside the projected area come
+/// back as NaN.
+pub fn Proj.inverse(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
+    if p.method == .LonLat { return pt(x, y) }
+    if !x.is_finite() || !y.is_finite() { return nan_pt() }
+    let xn = (x * p.to_meter - p.x0) / p.a
+    let yn = (y * p.to_meter - p.y0) / p.a
+    let r = match p.method {
+        .LonLat => pt(xn, yn),
+        .Merc => pt(xn / p.k0, std.f64.atan(tauf(std.f64.sinh(yn / p.k0), p.e, p.es))),
+        .Tmerc => tmerc_inv(p, xn, yn),
+        .Laea => laea_inv(p, xn, yn),
+        .Aea => aea_inv(p, xn, yn),
+        .Lcc => lcc_inv(p, xn, yn),
+        .Stere => stere_inv(p, xn, yn),
+        .Eqearth => eqearth_inv(p, xn, yn),
+        .Moll => moll_inv(xn, yn),
+        .Natearth => natearth_inv(xn, yn),
+        .Eqc => pt(xn / p.rc, yn + p.phi0),
+        .Cea => pt(xn / p.k0, authlat_q(2.0 * yn * p.k0, p.e, p.es, p.qp)),
+        .Ortho => ortho_inv(p, xn, yn),
+    }
+    if !r.is_finite() || r.y.abs() > std.f64.HALF_PI + 1e-12 { return nan_pt() }
+    pt(deg(adjlon(r.x + p.lam0)), deg(r.y))
+}
+
+priv fn merc_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    if phi.abs() > std.f64.HALF_PI - EPS10 { return nan_pt() }
+    pt(p.k0 * lam, p.k0 * asinh(taupf(std.f64.tan(phi), p.e)))
+}
+
+/// PROJ's limit on the normalised easting of the Transverse Mercator, about 150 degrees of
+/// longitude from the central meridian at the equator.
+priv const TMERC_ETA_MAX: f64 = 2.623395162778
+
+priv fn tmerc_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let cl = std.f64.cos(lam)
+    let taup = taupf(std.f64.tan(phi), p.e)
+    let xip = std.f64.atan2(taup, cl)
+    let etap = asinh(std.f64.sin(lam) / std.f64.hypot(taup, cl))
+    let xi = xip
+    let eta = etap
+    let k = 2.0
+    for a in p.alpha {
+        xi += a * std.f64.sin(k * xip) * std.f64.cosh(k * etap)
+        eta += a * std.f64.cos(k * xip) * std.f64.sinh(k * etap)
+        k += 2.0
+    }
+    if eta.abs() > TMERC_ETA_MAX { return nan_pt() }
+    pt(p.k0 * p.tm_a * eta, p.k0 * p.tm_a * (xi - p.xi0))
+}
+
+priv fn tmerc_inv(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
+    let xi = y / (p.k0 * p.tm_a) + p.xi0
+    let eta = x / (p.k0 * p.tm_a)
+    if eta.abs() > TMERC_ETA_MAX { return nan_pt() }
+    let xip = xi
+    let etap = eta
+    let k = 2.0
+    for b in p.beta {
+        xip -= b * std.f64.sin(k * xi) * std.f64.cosh(k * eta)
+        etap -= b * std.f64.cos(k * xi) * std.f64.sinh(k * eta)
+        k += 2.0
+    }
+    let s = std.f64.sinh(etap)
+    let c = std.f64.cos(xip)
+    let taup = std.f64.sin(xip) / std.f64.hypot(s, c)
+    pt(std.f64.atan2(s, c), std.f64.atan(tauf(taup, p.e, p.es)))
+}
+
+priv fn laea_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let q = qsfn(std.f64.sin(phi), p.e, 1.0 - p.es)
+    let sl = std.f64.sin(lam)
+    let cl = std.f64.cos(lam)
+    if p.pole != 0 {
+        let r = if p.pole > 0 { p.qp - q } else { p.qp + q }
+        if r < 0.0 { return nan_pt() }
+        let b = std.f64.sqrt(r)
+        return pt(b * sl, if p.pole > 0 { -b * cl } else { b * cl })
+    }
+    let sinb = q / p.qp
+    let cosb = std.f64.sqrt(std.f64.max(0.0, 1.0 - sinb * sinb))
+    let d = 1.0 + p.sinb1 * sinb + p.cosb1 * cosb * cl
+    if d < EPS10 { return nan_pt() }
+    let b = std.f64.sqrt(2.0 / d)
+    pt(p.xmf * b * cosb * sl, p.ymf * b * (p.cosb1 * sinb - p.sinb1 * cosb * cl))
+}
+
+priv fn laea_inv(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
+    if p.pole != 0 {
+        let yy = if p.pole > 0 { -y } else { y }
+        let r = x * x + yy * yy
+        if r == 0.0 { return pt(0.0, p.phi0) }
+        let rr = r / p.qp
+        if rr > 2.0 + EPS10 { return nan_pt() }
+        let ab = 1.0 - rr
+        let s = if p.pole > 0 { ab } else { -ab }
+        let cb = std.f64.sqrt(std.f64.max(0.0, rr * (2.0 - rr)))
+        return pt(std.f64.atan2(x, yy), authlat(s, cb, p.e, p.es, p.qp))
+    }
+    let xd = x / p.dd
+    let yd = y * p.dd
+    let rho = std.f64.hypot(xd, yd)
+    if rho < EPS10 { return pt(0.0, p.phi0) }
+    let t = 0.5 * rho / p.rq
+    if t > 1.0 + EPS10 { return nan_pt() }
+    let ce = 2.0 * std.f64.asin(std.f64.min(t, 1.0))
+    let sce = std.f64.sin(ce)
+    let cce = std.f64.cos(ce)
+    let ab = cce * p.sinb1 + yd * sce * p.cosb1 / rho
+    let ce_x = xd * sce / rho
+    let ce_y = p.cosb1 * cce - yd * p.sinb1 * sce / rho
+    pt(std.f64.atan2(ce_x, ce_y), authlat(ab, std.f64.hypot(ce_x, ce_y), p.e, p.es, p.qp))
+}
+
+priv fn aea_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let r = p.c - p.n * qsfn(std.f64.sin(phi), p.e, 1.0 - p.es)
+    if r < 0.0 { return nan_pt() }
+    let rho = p.dd * std.f64.sqrt(r)
+    let nl = p.n * lam
+    pt(rho * std.f64.sin(nl), p.rho0 - rho * std.f64.cos(nl))
+}
+
+priv fn aea_inv(p: Proj, x0: f64, y0: f64) -> gtx.geom.Coord {
+    let x = x0
+    let y = p.rho0 - y0
+    let rho = std.f64.hypot(x, y)
+    if rho == 0.0 { return pt(0.0, if p.n > 0.0 { std.f64.HALF_PI } else { -std.f64.HALF_PI }) }
+    if p.n < 0.0 {
+        rho = -rho
+        x = -x
+        y = -y
+    }
+    let r = rho / p.dd
+    let q = (p.c - r * r) / p.n
+    let phi = if (p.qp - q.abs()).abs() > 1e-7 { authlat_q(q, p.e, p.es, p.qp) } else if q < 0.0 { -std.f64.HALF_PI } else { std.f64.HALF_PI }
+    pt(std.f64.atan2(x, y) / p.n, phi)
+}
+
+priv fn lcc_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let rho = 0.0
+    if (phi.abs() - std.f64.HALF_PI).abs() < EPS10 {
+        if phi * p.n <= 0.0 { return nan_pt() }
+    } else {
+        rho = p.c * std.f64.pow(tsfn(phi, std.f64.sin(phi), p.e), p.n)
+    }
+    let nl = p.n * lam
+    pt(p.k0 * rho * std.f64.sin(nl), p.k0 * (p.rho0 - rho * std.f64.cos(nl)))
+}
+
+priv fn lcc_inv(p: Proj, x0: f64, y0: f64) -> gtx.geom.Coord {
+    let x = x0 / p.k0
+    let y = p.rho0 - y0 / p.k0
+    let rho = std.f64.hypot(x, y)
+    if rho == 0.0 { return pt(0.0, if p.n > 0.0 { std.f64.HALF_PI } else { -std.f64.HALF_PI }) }
+    if p.n < 0.0 {
+        rho = -rho
+        x = -x
+        y = -y
+    }
+    pt(std.f64.atan2(x, y) / p.n, phi2(std.f64.pow(rho / p.c, 1.0 / p.n), p.e, p.es))
+}
+
+priv fn stere_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let ph = if p.pole < 0 { -phi } else { phi }
+    let cl = if p.pole < 0 { -std.f64.cos(lam) } else { std.f64.cos(lam) }
+    if ph < -std.f64.HALF_PI + EPS10 { return nan_pt() }
+    let r = p.akm1 * tsfn(ph, std.f64.sin(ph), p.e)
+    pt(r * std.f64.sin(lam), -r * cl)
+}
+
+priv fn stere_inv(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
+    let rho = std.f64.hypot(x, y)
+    let phi = phi2(rho / p.akm1, p.e, p.es)
+    if rho == 0.0 { return pt(0.0, if p.pole > 0 { phi } else { -phi }) }
+    if p.pole > 0 { pt(std.f64.atan2(x, -y), phi) } else { pt(std.f64.atan2(x, y), -phi) }
+}
+
+// Equal Earth (Šavrič, Patterson and Jenny 2018), on the authalic sphere for an ellipsoid.
+priv const EQE_A1: f64 = 1.340264
+priv const EQE_A2: f64 = -0.081106
+priv const EQE_A3: f64 = 0.000893
+priv const EQE_A4: f64 = 0.003796
+
+priv fn eqe_m() -> f64 { std.f64.sqrt(3.0) / 2.0 }
+
+priv fn eqearth_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let sbeta = std.f64.clamp(qsfn(std.f64.sin(phi), p.e, 1.0 - p.es) / p.qp, -1.0, 1.0)
+    let psi = std.f64.asin(eqe_m() * sbeta)
+    let psi2 = psi * psi
+    let psi6 = psi2 * psi2 * psi2
+    let x = lam * std.f64.cos(psi) / (eqe_m() * (EQE_A1 + 3.0 * EQE_A2 * psi2 + psi6 * (7.0 * EQE_A3 + 9.0 * EQE_A4 * psi2)))
+    let y = psi * (EQE_A1 + EQE_A2 * psi2 + psi6 * (EQE_A3 + EQE_A4 * psi2))
+    pt(x * p.rq, y * p.rq)
+}
+
+priv fn eqearth_inv(p: Proj, x0: f64, y0: f64) -> gtx.geom.Coord {
+    let x = x0 / p.rq
+    let y = y0 / p.rq
+    let yc = std.f64.clamp(y, -1.3173627591574, 1.3173627591574)
+    let i: u64 = 0
+    while i < 12 {
+        let y2 = yc * yc
+        let y6 = y2 * y2 * y2
+        let f = yc * (EQE_A1 + EQE_A2 * y2 + y6 * (EQE_A3 + EQE_A4 * y2)) - y
+        let fder = EQE_A1 + 3.0 * EQE_A2 * y2 + y6 * (7.0 * EQE_A3 + 9.0 * EQE_A4 * y2)
+        let tol = f / fder
+        yc -= tol
+        if tol.abs() < 1e-11 { break }
+        i += 1
+    }
+    let y2 = yc * yc
+    let y6 = y2 * y2 * y2
+    let lam = eqe_m() * x * (EQE_A1 + 3.0 * EQE_A2 * y2 + y6 * (7.0 * EQE_A3 + 9.0 * EQE_A4 * y2)) / std.f64.cos(yc)
+    let sbeta = std.f64.sin(yc) / eqe_m()
+    let third = std.f64.PI / 3.0
+    let a = yc.abs()
+    let gap = std.f64.max(0.0, 2.0 * std.f64.cos(0.5 * (third + a)) * std.f64.sin(0.5 * (third - a)))
+    let cbeta = std.f64.sqrt(gap * (eqe_m() + std.f64.sin(a))) / eqe_m()
+    pt(lam, authlat(sbeta, cbeta, p.e, p.es, p.qp))
+}
+
+priv fn moll_fwd(phi: f64, lam: f64) -> gtx.geom.Coord {
+    let k = std.f64.PI * std.f64.sin(phi)
+    let th = phi
+    let i: u64 = 0
+    let done = false
+    while i < 30 {
+        let v = (th + std.f64.sin(th) - k) / (1.0 + std.f64.cos(th))
+        th -= v
+        if v.abs() < 1e-7 {
+            done = true
+            break
+        }
+        i += 1
+    }
+    let t = if done { th * 0.5 } else if th < 0.0 { -std.f64.HALF_PI } else { std.f64.HALF_PI }
+    pt(2.0 * std.f64.sqrt(2.0) / std.f64.PI * lam * std.f64.cos(t), std.f64.sqrt(2.0) * std.f64.sin(t))
+}
+
+priv fn moll_inv(x: f64, y: f64) -> gtx.geom.Coord {
+    let s = y / std.f64.sqrt(2.0)
+    if s.abs() > 1.0 + EPS10 { return nan_pt() }
+    let t = std.f64.asin(std.f64.clamp(s, -1.0, 1.0))
+    let lam = x / (2.0 * std.f64.sqrt(2.0) / std.f64.PI * std.f64.cos(t))
+    if lam.abs() > std.f64.PI + EPS10 { return nan_pt() }
+    let t2 = 2.0 * t
+    pt(lam, std.f64.asin(std.f64.clamp((t2 + std.f64.sin(t2)) / std.f64.PI, -1.0, 1.0)))
+}
+
+// Natural Earth (Šavrič, Jenny, Patterson, Petrovič and Hurni 2011).
+priv const NE_A0: f64 = 0.8707
+priv const NE_A1: f64 = -0.131979
+priv const NE_A2: f64 = -0.013791
+priv const NE_A3: f64 = 0.003971
+priv const NE_A4: f64 = -0.001529
+priv const NE_B0: f64 = 1.007226
+priv const NE_B1: f64 = 0.015085
+priv const NE_B2: f64 = -0.044475
+priv const NE_B3: f64 = 0.028874
+priv const NE_B4: f64 = -0.005916
+
+priv fn ne_xscale(phi2: f64) -> f64 {
+    NE_A0 + phi2 * (NE_A1 + phi2 * (NE_A2 + phi2 * phi2 * phi2 * (NE_A3 + phi2 * NE_A4)))
+}
+
+priv fn natearth_fwd(phi: f64, lam: f64) -> gtx.geom.Coord {
+    let phi2 = phi * phi
+    let phi4 = phi2 * phi2
+    pt(lam * ne_xscale(phi2), phi * (NE_B0 + phi2 * (NE_B1 + phi4 * (NE_B2 + NE_B3 * phi2 + NE_B4 * phi4))))
+}
+
+priv fn natearth_inv(x: f64, y: f64) -> gtx.geom.Coord {
+    let max_y = NE_A0 * 0.52 * std.f64.PI
+    let yc = std.f64.clamp(y, -max_y, max_y)
+    let i: u64 = 0
+    while i < 100 {
+        let y2 = yc * yc
+        let y4 = y2 * y2
+        let f = yc * (NE_B0 + y2 * (NE_B1 + y4 * (NE_B2 + NE_B3 * y2 + NE_B4 * y4))) - y
+        let fder = NE_B0 + y2 * (3.0 * NE_B1 + y4 * (7.0 * NE_B2 + 9.0 * NE_B3 * y2 + 11.0 * NE_B4 * y4))
+        let tol = f / fder
+        yc -= tol
+        if tol.abs() < 1e-11 { break }
+        i += 1
+    }
+    let lam = x / ne_xscale(yc * yc)
+    if lam.abs() > std.f64.PI + EPS10 { return nan_pt() }
+    pt(lam, yc)
+}
+
+priv fn ortho_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
+    let sp = std.f64.sin(phi)
+    let cp = std.f64.cos(phi)
+    let cl = std.f64.cos(lam)
+    let sl = std.f64.sin(lam)
+    // Only the hemisphere facing the viewer is drawn.
+    if p.sinph0 * sp + p.cosph0 * cp * cl < -EPS10 { return nan_pt() }
+    if p.es == 0.0 { return pt(cp * sl, p.cosph0 * sp - p.sinph0 * cp * cl) }
+    // EPSG Guidance Note 7-2, 3.3.5.
+    let nu = 1.0 / std.f64.sqrt(1.0 - p.es * sp * sp)
+    pt(nu * cp * sl, nu * (sp * p.cosph0 - cp * p.sinph0 * cl) + p.es * (p.nu0 * p.sinph0 - nu * sp) * p.cosph0)
+}
+
+priv fn ortho_inv(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
+    let s = ortho_sphere_inv(p, x, y)
+    if p.es == 0.0 || !s.is_finite() { return s }
+    // The ellipsoidal inverse: Newton's method on the forward, from the spherical answer.
+    let lam = s.x
+    let phi = s.y
+    let i: u64 = 0
+    while i < 10 {
+        let f = ortho_fwd(p, phi, lam)
+        let h = 1e-7
+        let fl = ortho_fwd(p, phi, lam + h)
+        let fp = ortho_fwd(p, if phi > 0.0 { phi - h } else { phi + h }, lam)
+        let dp = if phi > 0.0 { -h } else { h }
+        let j11 = (fl.x - f.x) / h
+        let j21 = (fl.y - f.y) / h
+        let j12 = (fp.x - f.x) / dp
+        let j22 = (fp.y - f.y) / dp
+        let det = j11 * j22 - j12 * j21
+        if !f.is_finite() || det == 0.0 || !det.is_finite() { break }
+        let ex = x - f.x
+        let ey = y - f.y
+        let dl = (j22 * ex - j12 * ey) / det
+        let dphi = (j11 * ey - j21 * ex) / det
+        lam += dl
+        phi = std.f64.clamp(phi + dphi, -std.f64.HALF_PI, std.f64.HALF_PI)
+        if dl.abs() < 1e-14 && dphi.abs() < 1e-14 { break }
+        i += 1
+    }
+    pt(lam, phi)
+}
+
+priv fn ortho_sphere_inv(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
+    let rh = std.f64.hypot(x, y)
+    if rh > 1.0 + EPS10 { return nan_pt() }
+    if rh <= EPS10 { return pt(0.0, p.phi0) }
+    let sinc = std.f64.min(rh, 1.0)
+    let cosc = std.f64.sqrt(1.0 - sinc * sinc)
+    if p.pole > 0 { return pt(std.f64.atan2(x, -y), std.f64.acos(sinc)) }
+    if p.pole < 0 { return pt(std.f64.atan2(x, y), -std.f64.acos(sinc)) }
+    let phi = std.f64.asin(std.f64.clamp(cosc * p.sinph0 + y * sinc * p.cosph0 / rh, -1.0, 1.0))
+    pt(std.f64.atan2(x * sinc, rh * cosc * p.cosph0 - y * sinc * p.sinph0), phi)
+}

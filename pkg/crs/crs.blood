@@ -1,0 +1,623 @@
+/// Coordinate reference systems: reading them from codes and PROJ strings, the registry, and
+/// transforming coordinates between them.
+///
+/// GroundTruth implements the projection methods itself and checks them against PROJ (see
+/// `oracle_tests.blood`). Datum shifts are not implemented yet: CRSs on datums aligned with
+/// WGS84 to a metre or two (ETRS89, NAD83, GDA94, ...) are treated as WGS84, with a warning, and
+/// any other pair of datums is an error rather than a silent offset.
+namespace gtx.crs
+
+/// Why a CRS could not be read or used. `code` is stable and kebab-case: `crs-syntax`,
+/// `crs-unknown`, `crs-unsupported` or `datum-unsupported`.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// A coordinate reference system.
+@derive(Eq, Show)
+pub struct Crs {
+    /// The authority code (`EPSG:3857`), or empty for a CRS read from a PROJ string.
+    pub code: str
+    pub name: str
+    /// The datum's short name (`WGS84`, `ETRS89`, ...), or empty when only an ellipsoid is known.
+    pub datum: str
+    pub ellipsoid: Ellipsoid
+    pub method: Method
+    pub params: Params
+    /// The area of use, in longitude/latitude degrees.
+    pub area: gtx.geom.Bbox
+}
+
+/// A registry row: what `gtx crs --list` shows, and the PROJ definition behind it.
+priv struct Entry {
+    code: str
+    name: str
+    datum: str
+    proj: str
+    area: gtx.geom.Bbox
+}
+
+/// Longitude/latitude on WGS84, longitude first: what GeoJSON uses.
+pub fn Crs.wgs84() -> Crs {
+    Crs {
+        code: "OGC:CRS84"
+        name: "WGS 84 (CRS84)"
+        datum: "WGS84"
+        ellipsoid: Ellipsoid.wgs84()
+        method: .LonLat
+        params: Params.defaults()
+        area: gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0)
+    }
+}
+
+/// Reads a CRS from any spelling GroundTruth accepts: an authority code (`EPSG:3857`,
+/// `ESRI:54009`, `OGC:CRS84`, or a bare EPSG number), an OGC URN or URI for one, `WGS84`, or a
+/// PROJ string (`+proj=...`).
+///
+/// Geographic CRSs are always longitude first, whatever the authority's axis order: `EPSG:4326`
+/// reads and writes x = longitude, y = latitude, as GeoJSON, shapefiles and most tools do.
+pub fn Crs.parse(text: str) -> Crs fails { Error } {
+    let t = std.text.trim(text)
+    if t.starts_with("+") || t.starts_with("proj=") { return parse_proj(t)? }
+    let code = normalize_code(t)?
+    Crs.from_code(code)?
+}
+
+/// The CRS for a normalised authority code such as `EPSG:32631`.
+pub fn Crs.from_code(code: str) -> Crs fails { Error } {
+    let e = listed_entry(code) ?? utm_entry(code) ?? (fail Error {
+        code: "crs-unknown"
+        message: "$code is not in GroundTruth's registry; run `gtx crs --list` for the codes it knows, or pass a PROJ string"
+    })
+    let c = parse_proj(e.proj)?
+    c.code = e.code
+    c.name = e.name
+    c.datum = e.datum
+    c.area = e.area
+    c
+}
+
+/// Every listed CRS, in display order. UTM zones are left out: they are built on demand.
+pub fn Crs.listed() -> Vec<Crs> {
+    let out: Vec<Crs> = []
+    for code in listed_codes() {
+        if (try { Crs.from_code(code)? }).ok() is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+pub fn Crs.is_geographic(c: Crs) -> bool { c.method == .LonLat }
+
+/// The unit of the coordinates, spelled out.
+pub fn Crs.unit_name(c: Crs) -> str {
+    if c.is_geographic() { return "degree" }
+    let m = c.params.to_meter
+    if m == 1.0 { "metre" } else if m == 1000.0 { "kilometre" } else if m == 0.3048 { "foot" } else if m == 1200.0 / 3937.0 { "US survey foot" } else { "$m m" }
+}
+
+/// `EPSG:3035 (ETRS89-extended / LAEA Europe)`, or the PROJ string when there is no code.
+pub fn Crs.label(c: Crs) -> str {
+    if c.code == "" { return c.proj_string() }
+    if c.name == "" { return c.code.clone() }
+    "${c.code} (${c.name})"
+}
+
+priv fn push_param(mut out: str, key: str, v: f64) {
+    out.push(" +")
+    out.push(key)
+    out.push("=")
+    out.push_f64_shortest_compact(v)
+}
+
+/// The CRS as a PROJ string, with every parameter the method uses.
+pub fn Crs.proj_string(c: Crs) -> str {
+    let p = c.params
+    let out: str = "+proj="
+    out.push(c.method.proj_name())
+    match c.method {
+        .LonLat => {},
+        .Aea | .Lcc => {
+            push_param(mut out, "lat_0", p.lat_0)
+            push_param(mut out, "lon_0", p.lon_0)
+            push_param(mut out, "lat_1", p.lat_1)
+            push_param(mut out, "lat_2", p.lat_2 ?? p.lat_1)
+        },
+        _ => {
+            if c.method != .Moll && c.method != .Natearth && c.method != .Eqearth { push_param(mut out, "lat_0", p.lat_0) }
+            push_param(mut out, "lon_0", p.lon_0)
+        },
+    }
+    if p.lat_ts is .Some(ts) { push_param(mut out, "lat_ts", ts) }
+    if c.method == .Tmerc || c.method == .Lcc || c.method == .Stere || (c.method == .Merc && p.lat_ts == .None) || (c.method == .Cea && p.lat_ts == .None) {
+        push_param(mut out, "k_0", p.k_0)
+    }
+    if !c.is_geographic() {
+        push_param(mut out, "x_0", p.x_0)
+        push_param(mut out, "y_0", p.y_0)
+    }
+    let ell = c.ellipsoid
+    if c.datum == "WGS84" && ell == Ellipsoid.wgs84() {
+        out.push(" +datum=WGS84")
+    } else if c.datum == "NAD83" && ell == Ellipsoid.grs80() {
+        out.push(" +datum=NAD83")
+    } else if ell.is_sphere() {
+        push_param(mut out, "R", ell.a)
+    } else if ell.name != "" {
+        out.push(" +ellps=")
+        out.push(ell.name)
+    } else {
+        push_param(mut out, "a", ell.a)
+        push_param(mut out, "rf", ell.rf)
+    }
+    if !c.is_geographic() {
+        let m = p.to_meter
+        if m == 1.0 { out.push(" +units=m") } else if m == 1000.0 { out.push(" +units=km") } else if m == 0.3048 { out.push(" +units=ft") } else if m == 1200.0 / 3937.0 { out.push(" +units=us-ft") } else { push_param(mut out, "to_meter", m) }
+    }
+    out
+}
+
+/// The projection of `c`, set up for use.
+pub fn Crs.projection(c: Crs) -> Proj fails { Error } { Proj.new(c.method, c.ellipsoid, c.params)? }
+
+priv fn is_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// `AUTH:n` with the number normalised, if `digits` is all digits.
+priv fn auth_code(auth: str, digits: str) -> Option<str> {
+    if !is_digits(digits) { return .None }
+    let n = std.text.parse_u64(digits) ?? (return .None)
+    .Some("$auth:$n")
+}
+
+/// The authority code a spelling stands for, upper-cased, with URNs and URIs reduced to codes.
+priv fn normalize_code(text: str) -> str fails { Error } {
+    let u = text.ascii_upper_str()
+    let crs84: Vec<str> = [
+        "CRS84", "OGC:CRS84", "URN:OGC:DEF:CRS:OGC:1.3:CRS84", "URN:OGC:DEF:CRS:OGC::CRS84",
+        "HTTP://WWW.OPENGIS.NET/DEF/CRS/OGC/1.3/CRS84", "HTTPS://WWW.OPENGIS.NET/DEF/CRS/OGC/1.3/CRS84",
+    ]
+    if crs84.contains(u) { return "OGC:CRS84" }
+    if u == "WGS84" || u == "WGS 84" { return "EPSG:4326" }
+    if auth_code("EPSG", u) is .Some(c) { return c }
+    // urn:ogc:def:crs:EPSG::4326, urn:ogc:def:crs:ESRI:9.9:54009, and the opengis.net URIs.
+    for auth in ["EPSG", "ESRI"] {
+        for prefix in ["URN:OGC:DEF:CRS:$auth:", "HTTP://WWW.OPENGIS.NET/DEF/CRS/$auth/", "HTTPS://WWW.OPENGIS.NET/DEF/CRS/$auth/"] {
+            let rest = u.strip_prefix(prefix) ?? continue
+            let sep = if prefix.starts_with("URN") { ":" } else { "/" }
+            let last = (std.text.rsplit_once(rest, sep) ?? std.text.Pair { before: "", after: rest.clone() }).after
+            if auth_code(auth, last) is .Some(c) { return c }
+        }
+    }
+    for auth in ["EPSG", "ESRI"] {
+        let digits = u.strip_prefix("$auth:") ?? continue
+        if auth_code(auth, digits) is .Some(c) { return c }
+    }
+    fail Error { code: "crs-syntax", message: "`$text` is not a CRS: expected a code like EPSG:4326, an OGC URN, or a PROJ string" }
+}
+
+/// The UTM zones EPSG numbers by zone: WGS 84 north and south, ETRS89 and NAD83.
+priv fn utm_entry(code: str) -> Option<Entry> {
+    let digits = code.strip_prefix("EPSG:") ?? (return .None)
+    let n = std.text.parse_u64(digits) ?? (return .None)
+    let datum = ""
+    let label = ""
+    let zone: u64 = 0
+    let south = false
+    if n >= 32601 && n <= 32660 {
+        datum = "WGS84"
+        label = "WGS 84"
+        zone = n - 32600
+    } else if n >= 32701 && n <= 32760 {
+        datum = "WGS84"
+        label = "WGS 84"
+        zone = n - 32700
+        south = true
+    } else if n >= 25828 && n <= 25838 {
+        datum = "ETRS89"
+        label = "ETRS89"
+        zone = n - 25800
+    } else if n >= 26901 && n <= 26923 {
+        datum = "NAD83"
+        label = "NAD83"
+        zone = n - 26900
+    } else {
+        return .None
+    }
+    let proj: str = "+proj=utm +zone=$zone"
+    if south { proj.push(" +south") }
+    if datum == "ETRS89" { proj.push(" +ellps=GRS80") } else { proj.push(" +datum=$datum") }
+    proj.push(" +units=m")
+    let hemi = if south { "S" } else { "N" }
+    let west = -180.0 + 6.0 * (zone - 1).to_f64()
+    let area = if south { gtx.geom.Bbox.of(west, -80.0, west + 6.0, 0.0) } else { gtx.geom.Bbox.of(west, 0.0, west + 6.0, 84.0) }
+    .Some(Entry { code: code.clone(), name: "$label / UTM zone $zone$hemi", datum, proj, area })
+}
+
+priv fn syntax(move message: str) -> Error { Error { code: "crs-syntax", message } }
+
+priv fn proj_num(key: str, val: str) -> f64 fails { Error } {
+    try { std.num.parse_f64(val)? } catch {
+        std.Malformed { .. } => fail syntax("+$key=$val: expected a number"),
+    }
+}
+
+/// The datums a PROJ string can name, with their ellipsoids.
+priv fn datum_ellipsoid(name: str) -> Option<Ellipsoid> {
+    if name == "WGS84" { return .Some(Ellipsoid.wgs84()) }
+    if name == "NAD83" { return .Some(Ellipsoid.grs80()) }
+    if name == "NAD27" { return Ellipsoid.named("clrk66") }
+    if name == "OSGB36" { return Ellipsoid.named("airy") }
+    if name == "potsdam" { return Ellipsoid.named("bessel") }
+    .None
+}
+
+/// Reads the subset of PROJ strings GroundTruth implements. Unknown parameters are errors, not
+/// silently ignored, so a definition is never half-read.
+priv fn parse_proj(text: str) -> Crs fails { Error } {
+    let method: Option<Method> = .None
+    let utm = false
+    let zone: u64 = 0
+    let south = false
+    let ellps: Option<Ellipsoid> = .None
+    let datum = ""
+    let a: Option<f64> = .None
+    let b: Option<f64> = .None
+    let rf: Option<f64> = .None
+    let r: Option<f64> = .None
+    let lat0_set = false
+    let p = Params.defaults()
+    for tok in std.text.split_whitespace(text) {
+        let t = tok.strip_prefix("+") ?? tok.clone()
+        let kv = std.text.split_once(t, "=") ?? std.text.Pair { before: t.clone(), after: "" }
+        let key = kv.before
+        let val = kv.after
+        if key == "proj" {
+            if val == "utm" {
+                utm = true
+                method = .Some(.Tmerc)
+            } else {
+                method = .Some(method_named(val) ?? (fail Error {
+                    code: "crs-unsupported"
+                    message: "the `$val` projection is not implemented yet; run `gtx crs --methods` for the ones that are"
+                }))
+            }
+        } else if key == "ellps" {
+            ellps = .Some(Ellipsoid.named(val) ?? (fail Error { code: "crs-unsupported", message: "unknown ellipsoid +ellps=$val" }))
+        } else if key == "datum" {
+            ellps = .Some(datum_ellipsoid(val) ?? (fail Error { code: "crs-unsupported", message: "unknown datum +datum=$val" }))
+            datum = val.clone()
+        } else if key == "a" {
+            a = .Some(proj_num(key, val)?)
+        } else if key == "b" {
+            b = .Some(proj_num(key, val)?)
+        } else if key == "rf" {
+            rf = .Some(proj_num(key, val)?)
+        } else if key == "f" {
+            let f = proj_num(key, val)?
+            rf = .Some(if f == 0.0 { 0.0 } else { 1.0 / f })
+        } else if key == "R" {
+            r = .Some(proj_num(key, val)?)
+        } else if key == "lat_0" {
+            p.lat_0 = proj_num(key, val)?
+            lat0_set = true
+        } else if key == "lon_0" {
+            p.lon_0 = proj_num(key, val)?
+        } else if key == "lat_1" {
+            p.lat_1 = proj_num(key, val)?
+        } else if key == "lat_2" {
+            p.lat_2 = .Some(proj_num(key, val)?)
+        } else if key == "lat_ts" {
+            p.lat_ts = .Some(proj_num(key, val)?)
+        } else if key == "k" || key == "k_0" {
+            p.k_0 = proj_num(key, val)?
+        } else if key == "x_0" {
+            p.x_0 = proj_num(key, val)?
+        } else if key == "y_0" {
+            p.y_0 = proj_num(key, val)?
+        } else if key == "zone" {
+            zone = std.text.parse_u64(val) ?? (fail syntax("+zone=$val: expected a zone number 1..60"))
+        } else if key == "south" {
+            south = true
+        } else if key == "units" {
+            p.to_meter = if val == "m" { 1.0 } else if val == "km" { 1000.0 } else if val == "ft" { 0.3048 } else if val == "us-ft" { 1200.0 / 3937.0 } else {
+                fail Error { code: "crs-unsupported", message: "unknown unit +units=$val; GroundTruth knows m, km, ft and us-ft" }
+            }
+        } else if key == "to_meter" {
+            p.to_meter = proj_num(key, val)?
+        } else if key == "towgs84" {
+            for part in std.text.split(val, ",") {
+                if proj_num(key, part)? != 0.0 {
+                    datum = "+towgs84=$val"
+                    break
+                }
+            }
+        } else if key == "nadgrids" {
+            if val != "@null" { datum = "+nadgrids=$val" }
+        } else if key == "pm" {
+            if val != "greenwich" && val != "0" { fail Error { code: "crs-unsupported", message: "prime meridians other than Greenwich are not supported yet" } }
+        } else if key == "axis" {
+            if val != "enu" { fail Error { code: "crs-unsupported", message: "+axis=$val is not supported; GroundTruth keeps x east and y north" } }
+        } else if key == "no_defs" || key == "type" || key == "wktext" || key == "over" || key == "" {
+            // Carry no meaning for coordinates.
+        } else {
+            fail Error { code: "crs-unsupported", message: "+$key is not a PROJ parameter GroundTruth understands" }
+        }
+    }
+    let m = method ?? (fail syntax("a PROJ string needs +proj="))
+    if utm {
+        if zone < 1 || zone > 60 { fail syntax("+proj=utm needs +zone=1..60") }
+        p.lon_0 = 6.0 * zone.to_f64() - 183.0
+        p.lat_0 = 0.0
+        p.k_0 = 0.9996
+        p.x_0 = 500000.0
+        p.y_0 = if south { 10000000.0 } else { 0.0 }
+    }
+    // A one-parallel Lambert conic is centred on its parallel unless told otherwise.
+    if m == .Lcc && !lat0_set { p.lat_0 = p.lat_1 }
+    let ell = if r is .Some(radius) {
+        Ellipsoid.sphere(radius)
+    } else if a is .Some(major) {
+        if b is .Some(minor) {
+            Ellipsoid.from_axes("", major, minor)
+        } else if rf is .Some(inv) {
+            Ellipsoid { name: "", a: major, rf: inv }
+        } else if ellps is .Some(base) {
+            Ellipsoid { name: "", a: major, rf: base.rf }
+        } else {
+            Ellipsoid.sphere(major)
+        }
+    } else {
+        ellps ?? Ellipsoid.grs80()
+    }
+    let c = Crs { code: "", name: "", datum, ellipsoid: ell, method: m, params: p, area: gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0) }
+    // Set the projection up once to check its parameters.
+    let _ = c.projection()?
+    c
+}
+
+/// How datums relate. Each is aligned with WGS84 to within about two metres.
+priv fn wgs84_aligned(datum: str) -> bool {
+    let aligned: Vec<str> = ["WGS84", "ETRS89", "NAD83", "RGF93", "GDA94", "NZGD2000", "SWEREF99"]
+    aligned.contains(datum)
+}
+
+/// The note to attach when `from` and `to` are on different datums, or an error when the gap is
+/// one GroundTruth cannot bridge.
+priv fn datum_note(from: Crs, to: Crs) -> Option<str> fails { Error } {
+    if from.datum == to.datum { return .None }
+    // A CRS with no named datum on a sphere or a WGS84-like ellipsoid is taken as WGS84, as PROJ
+    // does for its "ballpark" transformations.
+    if from.datum == "" { return no_datum_note(from, to) }
+    if to.datum == "" { return no_datum_note(to, from) }
+    if wgs84_aligned(from.datum) && wgs84_aligned(to.datum) {
+        return .Some("${from.datum} and ${to.datum} are treated as the same datum; they differ by up to about 2 m")
+    }
+    fail Error {
+        code: "datum-unsupported"
+        message: "converting from ${from.datum} to ${to.datum} needs a datum shift, which GroundTruth does not do yet"
+    }
+}
+
+priv fn no_datum_note(c: Crs, other: Crs) -> Option<str> {
+    let e = c.ellipsoid
+    if e.is_sphere() || e == Ellipsoid.wgs84() || e == Ellipsoid.grs80() { return .None }
+    .Some("${c.label()} names no datum; its coordinates are taken as ${other.datum}")
+}
+
+/// Converts coordinates from one CRS to another, through longitude/latitude.
+pub struct Transformer {
+    pub source: Crs
+    pub target: Crs
+    /// Approximations made, such as two datums treated as one. Empty when the conversion is
+    /// exact up to floating point.
+    pub warnings: Vec<str>
+    from: Proj
+    to: Proj
+    identity: bool
+}
+
+pub fn Transformer.new(source: Crs, target: Crs) -> Transformer fails { Error } {
+    let warnings: Vec<str> = []
+    if datum_note(source, target)? is .Some(w) { warnings.push(w) }
+    let from = source.projection()?
+    let to = target.projection()?
+    let identity = source.method == target.method && source.params == target.params && source.ellipsoid == target.ellipsoid
+    Transformer { source: source.clone(), target: target.clone(), warnings, from, to, identity }
+}
+
+/// Whether the transform leaves coordinates as they are.
+pub fn Transformer.is_identity(t: Transformer) -> bool { t.identity }
+
+/// One position, or NaN where the target projection does not reach.
+pub fn Transformer.apply(t: Transformer, c: gtx.geom.Coord) -> gtx.geom.Coord {
+    if t.identity { return c }
+    let ll = t.from.inverse(c.x, c.y)
+    t.to.forward(ll.x, ll.y)
+}
+
+/// Every position of a geometry.
+pub fn Transformer.apply_geometry(t: Transformer, g: gtx.geom.Geometry) -> gtx.geom.Geometry {
+    if t.identity { return g.clone() }
+    g.map_coords { c => t.apply(c) }
+}
+
+/// The box holding the transformed outline of `b`, densified so curved edges are covered.
+pub fn Transformer.apply_bbox(t: Transformer, b: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    if b.is_empty() || t.identity { return b }
+    let out = gtx.geom.Bbox.empty()
+    let steps: u64 = 32
+    for i in 0..steps + 1 {
+        let f = i.to_f64() / steps.to_f64()
+        let x = b.minx + f * (b.maxx - b.minx)
+        let y = b.miny + f * (b.maxy - b.miny)
+        out = out.add(t.apply(gtx.geom.xy(x, b.miny)))
+        out = out.add(t.apply(gtx.geom.xy(x, b.maxy)))
+        out = out.add(t.apply(gtx.geom.xy(b.minx, y)))
+        out = out.add(t.apply(gtx.geom.xy(b.maxx, y)))
+    }
+    out
+}
+
+priv fn parse_or_none(text: str) -> Option<Crs> { (try { Crs.parse(text)? }).ok() }
+
+priv fn error_code(text: str) -> str {
+    try {
+        let _ = Crs.parse(text)?
+        "ok"
+    } catch {
+        e => e.code,
+    }
+}
+
+test "codes urns and uris name the same crs" {
+    let want = parse_or_none("EPSG:3035") ?? Crs.wgs84()
+    assert want.name == "ETRS89-extended / LAEA Europe"
+    for s in ["epsg:3035", "3035", " EPSG:3035 ", "urn:ogc:def:crs:EPSG::3035", "urn:ogc:def:crs:EPSG:9.8.1:3035", "http://www.opengis.net/def/crs/EPSG/0/3035"] {
+        assert parse_or_none(s) == .Some(want.clone())
+    }
+    for s in ["CRS84", "OGC:CRS84", "urn:ogc:def:crs:OGC:1.3:CRS84", "http://www.opengis.net/def/crs/OGC/1.3/CRS84"] {
+        assert (parse_or_none(s) ?? Crs.wgs84()).code == "OGC:CRS84"
+    }
+    assert (parse_or_none("WGS84") ?? Crs.wgs84()).code == "EPSG:4326"
+    let moll = parse_or_none("ESRI:54009") ?? Crs.wgs84()
+    assert moll.method == .Moll
+    for s in ["esri:54009", "urn:ogc:def:crs:ESRI::54009", "urn:ogc:def:crs:ESRI:10.1:54009", "https://www.opengis.net/def/crs/ESRI/0/54009"] {
+        assert parse_or_none(s) == .Some(moll.clone())
+    }
+    // The authority is not mixed up with another's.
+    assert error_code("urn:ogc:def:crs:ESRI::3035") == "crs-unknown"
+}
+
+test "utm zones are built on demand" {
+    let z = parse_or_none("EPSG:32733") ?? Crs.wgs84()
+    assert z.name == "WGS 84 / UTM zone 33S"
+    assert z.method == .Tmerc
+    assert z.params.lon_0 == 15.0 && z.params.y_0 == 10000000.0
+    assert z.area == gtx.geom.Bbox.of(12.0, -80.0, 18.0, 0.0)
+    let e = parse_or_none("EPSG:25832") ?? Crs.wgs84()
+    assert e.datum == "ETRS89" && e.ellipsoid == Ellipsoid.grs80()
+    assert error_code("EPSG:32661") == "crs-unknown"
+}
+
+test "proj strings are read strictly" {
+    let c = parse_or_none("+proj=lcc +lat_1=33 +lat_2=45 +lon_0=-96 +datum=NAD83 +units=us-ft +no_defs") ?? Crs.wgs84()
+    assert c.method == .Lcc && c.datum == "NAD83" && c.params.lat_0 == 33.0
+    assert c.unit_name() == "US survey foot"
+    assert c.proj_string() == "+proj=lcc +lat_0=33 +lon_0=-96 +lat_1=33 +lat_2=45 +k_0=1 +x_0=0 +y_0=0 +datum=NAD83 +units=us-ft"
+    let s = parse_or_none("+proj=ortho +lat_0=40 +lon_0=-100 +R=6371000") ?? Crs.wgs84()
+    assert s.ellipsoid.is_sphere() && s.ellipsoid.a == 6371000.0
+    assert error_code("+proj=robin") == "crs-unsupported"
+    assert error_code("+proj=merc +foo=1") == "crs-unsupported"
+    assert error_code("+proj=merc +lon_0=x") == "crs-syntax"
+    assert error_code("+proj=utm") == "crs-syntax"
+    assert error_code("+proj=lcc +lat_1=30 +lat_2=-30") == "crs-syntax"
+    assert error_code("EPSG:999999") == "crs-unknown"
+    assert error_code("hello") == "crs-syntax"
+}
+
+test "listed crss all parse" {
+    let all = Crs.listed()
+    assert all.len() == listed_codes().len()
+    assert all[0].code == "OGC:CRS84" && all[0].is_geographic()
+}
+
+priv fn transformer_of(a: str, b: str) -> Transformer fails { Error } { Transformer.new(Crs.parse(a)?, Crs.parse(b)?)? }
+
+priv fn transform_error(a: str, b: str) -> str {
+    try {
+        let _ = transformer_of(a, b)?
+        "ok"
+    } catch {
+        e => e.code,
+    }
+}
+
+test "datums are bridged only where that is safe" {
+    let t = (try { transformer_of("EPSG:4326", "EPSG:3857")? }).ok()
+    assert t.is_some()
+    if t is .Some(w) {
+        assert w.warnings.len() == 0
+        let c = w.apply(gtx.geom.xy(180.0, 0.0))
+        assert (c.x - 20037508.342789244).abs() < 1e-6
+    }
+    let eu = (try { transformer_of("EPSG:4326", "EPSG:3035")? }).ok()
+    if eu is .Some(w) { assert w.warnings.len() == 1 } else { assert false }
+    assert transform_error("+proj=longlat +datum=NAD27", "EPSG:4326") == "datum-unsupported"
+    assert transform_error("+proj=ortho +lat_0=40 +lon_0=-100 +R=6371000", "EPSG:4326") == "ok"
+    assert transform_error("+proj=longlat +ellps=intl", "EPSG:4326") == "ok"
+}
+
+test "a transform through two projections round trips" {
+    let t = (try { transformer_of("EPSG:3035", "EPSG:32632")? }).ok()
+    let back = (try { transformer_of("EPSG:32632", "EPSG:3035")? }).ok()
+    if t is .Some(f) {
+        if back is .Some(g) {
+            let p = gtx.geom.xy(4321000.0, 3210000.0)
+            let q = g.apply(f.apply(p))
+            assert (q.x - p.x).abs() < 1e-6 && (q.y - p.y).abs() < 1e-6
+        }
+    }
+    assert t.is_some() && back.is_some()
+}
+
+/// Checks a CRS against PROJ's projections of lon/lat points: `v` holds lon, lat, x, y rows.
+/// Forward must agree to 1 mm; the inverse of PROJ's x/y must give back the point to 1e-7
+/// degrees (PROJ's own inverses use truncated series in places, so the reference is the input),
+/// and our own forward and inverse must round trip to 1e-9 degrees.
+priv fn check_vectors(spec: str, v: Vec<f64>) needs { std.r#test.Asserts } {
+    let crs = try { Crs.parse(spec)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    let p = try { crs.projection()? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    // At the poles PROJ itself is good only to a few decimetres: it takes the cosine of the
+    // authalic latitude as sqrt(1 - sin^2), and several methods are flat in latitude there, so a
+    // millimetre in y is many in latitude. Pole points get 0.5 m forward and 1e-5 degrees inverse;
+    // GroundTruth's own round trip is held to 1e-9 degrees everywhere.
+    let tol = 1e-3 / crs.params.to_meter
+    let pole_tol = 0.5 / crs.params.to_meter
+    let bad: str = ""
+    let i: u64 = 0
+    while i + 3 < v.len() {
+        let lon = v[i]
+        let lat = v[i + 1]
+        let x = v[i + 2]
+        let y = v[i + 3]
+        i += 4
+        let near_pole = lat.abs() > 89.999
+        let ftol = if near_pole { pole_tol } else { tol }
+        let f = p.forward(lon, lat)
+        if !((f.x - x).abs() <= ftol && (f.y - y).abs() <= ftol) {
+            bad.push("forward($lon, $lat) = (${f.x}, ${f.y}), PROJ (${x}, ${y}); ")
+        }
+        let itol = if near_pole { 1e-5 } else { 1e-7 }
+        let g = p.inverse(x, y)
+        let dlon = (g.x - lon).abs()
+        if dlon > 180.0 { dlon = 360.0 - dlon }
+        if !((g.y - lat).abs() <= itol && (near_pole || dlon <= 1e-7)) {
+            bad.push("inverse(${x}, ${y}) = (${g.x}, ${g.y}), want ($lon, $lat); ")
+        }
+        let h = p.inverse(f.x, f.y)
+        let dl = (h.x - lon).abs()
+        if dl > 180.0 { dl = 360.0 - dl }
+        if !((h.y - lat).abs() <= 1e-9 && (near_pole || dl <= 1e-9)) {
+            bad.push("round trip ($lon, $lat) -> (${h.x}, ${h.y}); ")
+        }
+    }
+    assert bad == ""
+}

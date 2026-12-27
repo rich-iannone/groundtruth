@@ -1,0 +1,58 @@
+/// Ellipsoids, with the PROJ names and defining constants.
+namespace gtx.crs
+
+/// A reference ellipsoid: semi-major axis `a` in metres and inverse flattening `rf` (0 for a
+/// sphere). `name` is the PROJ `+ellps=` name, or empty for one given by its numbers.
+@derive(Eq, Show)
+pub struct Ellipsoid {
+    pub name: str
+    pub a: f64
+    pub rf: f64
+}
+
+pub fn Ellipsoid.wgs84() -> Ellipsoid { Ellipsoid { name: "WGS84", a: 6378137.0, rf: 298.257223563 } }
+
+pub fn Ellipsoid.grs80() -> Ellipsoid { Ellipsoid { name: "GRS80", a: 6378137.0, rf: 298.257222101 } }
+
+pub fn Ellipsoid.sphere(r: f64) -> Ellipsoid { Ellipsoid { name: "", a: r, rf: 0.0 } }
+
+/// The ellipsoid from its semi-axes, as PROJ's `+a` and `+b`.
+pub fn Ellipsoid.from_axes(move name: str, a: f64, b: f64) -> Ellipsoid {
+    let rf = if a == b { 0.0 } else { a / (a - b) }
+    Ellipsoid { name, a, rf }
+}
+
+/// The ellipsoid PROJ knows as `+ellps=name`, for the names GroundTruth carries.
+pub fn Ellipsoid.named(name: str) -> Option<Ellipsoid> {
+    if name == "WGS84" { return .Some(Ellipsoid.wgs84()) }
+    if name == "GRS80" { return .Some(Ellipsoid.grs80()) }
+    if name == "sphere" { return .Some(Ellipsoid { name: "sphere", a: 6370997.0, rf: 0.0 }) }
+    if name == "clrk66" { return .Some(Ellipsoid.from_axes("clrk66", 6378206.4, 6356583.8)) }
+    if name == "intl" { return .Some(Ellipsoid { name: "intl", a: 6378388.0, rf: 297.0 }) }
+    if name == "bessel" { return .Some(Ellipsoid { name: "bessel", a: 6377397.155, rf: 299.1528128 }) }
+    if name == "airy" { return .Some(Ellipsoid { name: "airy", a: 6377563.396, rf: 299.3249646 }) }
+    if name == "krass" { return .Some(Ellipsoid { name: "krass", a: 6378245.0, rf: 298.3 }) }
+    .None
+}
+
+pub fn Ellipsoid.is_sphere(e: Ellipsoid) -> bool { e.rf == 0.0 }
+
+/// The first eccentricity squared.
+pub fn Ellipsoid.es(e: Ellipsoid) -> f64 {
+    if e.rf == 0.0 { return 0.0 }
+    let f = 1.0 / e.rf
+    f * (2.0 - f)
+}
+
+/// The semi-minor axis.
+pub fn Ellipsoid.b(e: Ellipsoid) -> f64 { if e.rf == 0.0 { e.a } else { e.a * (1.0 - 1.0 / e.rf) } }
+
+test "ellipsoid constants" {
+    let w = Ellipsoid.wgs84()
+    assert (w.es() - 0.00669437999014).abs() < 1e-14
+    assert (w.b() - 6356752.314245).abs() < 1e-6
+    let c = Ellipsoid.named("clrk66") ?? Ellipsoid.sphere(0.0)
+    assert (c.b() - 6356583.8).abs() < 1e-6
+    assert (Ellipsoid.named("sphere") ?? w).is_sphere()
+    assert Ellipsoid.named("nope") == .None
+}
