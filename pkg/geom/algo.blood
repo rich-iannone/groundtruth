@@ -1,0 +1,808 @@
+/// Planar algorithms: orientation, point-in-polygon, segment intersection, simplification,
+/// the pole of inaccessibility and clipping to a rectangle.
+///
+/// TODO(robust): `orient2d` uses plain floating point. Shewchuk's adaptive predicate replaces it
+/// before topology-heavy operations (overlay, buffer) land.
+namespace gtx.geom
+
+/// Twice the signed area of the triangle `a b c`: positive when `c` is left of `a -> b`.
+pub fn orient2d(a: Coord, b: Coord, c: Coord) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Where a point lies relative to an area.
+@derive(Copy, Eq, Show)
+pub enum Location {
+    Inside
+    Boundary
+    Outside
+}
+
+priv fn on_segment(p: Coord, a: Coord, b: Coord) -> bool {
+    orient2d(a, b, p) == 0.0
+        && p.x >= std.f64.min(a.x, b.x) && p.x <= std.f64.max(a.x, b.x)
+        && p.y >= std.f64.min(a.y, b.y) && p.y <= std.f64.max(a.y, b.y)
+}
+
+/// The location of `p` relative to a closed ring, by crossing number.
+pub fn locate_in_ring(p: Coord, ring: [Coord]) -> Location {
+    let inside = false
+    for i in 1..ring.len() {
+        let a = ring[i - 1]
+        let b = ring[i]
+        if on_segment(p, a, b) { return .Boundary }
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x { inside = !inside }
+        }
+    }
+    if inside { .Inside } else { .Outside }
+}
+
+/// The location of `p` relative to a polygon: inside the shell and outside every hole.
+pub fn locate_in_polygon(p: Coord, rings: [Vec<Coord>]) -> Location {
+    if rings.len() == 0 { return .Outside }
+    let at = locate_in_ring(p, rings[0])
+    if at != .Inside { return at }
+    for i in 1..rings.len() {
+        let h = locate_in_ring(p, rings[i])
+        if h == .Boundary { return .Boundary }
+        if h == .Inside { return .Outside }
+    }
+    .Inside
+}
+
+/// Whether `p` is inside or on the boundary of an areal geometry.
+pub fn Geometry.covers_point(g: Geometry, p: Coord) -> bool {
+    match g {
+        .Polygon(rings) => locate_in_polygon(p, rings) != .Outside,
+        .MultiPolygon(polys) => {
+            for poly in polys {
+                if locate_in_polygon(p, poly) != .Outside { return true }
+            }
+            false
+        },
+        .Collection(parts) => {
+            for part in parts {
+                if part.covers_point(p) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// How two segments meet.
+@derive(Copy, Eq, Show)
+pub enum Crossing {
+    /// They share no point.
+    Disjoint
+    /// They cross at one point interior to both.
+    Proper(Coord)
+    /// They share one point that is an endpoint of at least one of them.
+    Touch(Coord)
+    /// They are collinear and share more than one point.
+    Overlap
+}
+
+priv fn sgn(x: f64) -> i64 { if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 } }
+
+/// Classifies the meeting of segments `a b` and `c d`.
+pub fn segment_crossing(a: Coord, b: Coord, c: Coord, d: Coord) -> Crossing {
+    let d1 = sgn(orient2d(c, d, a))
+    let d2 = sgn(orient2d(c, d, b))
+    let d3 = sgn(orient2d(a, b, c))
+    let d4 = sgn(orient2d(a, b, d))
+    if d1 * d2 < 0 && d3 * d4 < 0 {
+        let t = orient2d(c, d, a) / (orient2d(c, d, a) - orient2d(c, d, b))
+        return .Proper(xy(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)))
+    }
+    if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 {
+        // Collinear: count the shared points.
+        let shared: Vec<Coord> = []
+        for p in [a, b] {
+            if on_segment(p, c, d) && !shared.contains(p) { shared.push(p) }
+        }
+        for p in [c, d] {
+            if on_segment(p, a, b) && !shared.contains(p) { shared.push(p) }
+        }
+        if shared.len() == 0 { return .Disjoint }
+        if shared.len() == 1 { return .Touch(shared[0]) }
+        return .Overlap
+    }
+    if d1 == 0 && on_segment(a, c, d) { return .Touch(a) }
+    if d2 == 0 && on_segment(b, c, d) { return .Touch(b) }
+    if d3 == 0 && on_segment(c, a, b) { return .Touch(c) }
+    if d4 == 0 && on_segment(d, a, b) { return .Touch(d) }
+    .Disjoint
+}
+
+priv fn seg_dist2(p: Coord, a: Coord, b: Coord) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    let t = if l2 == 0.0 { 0.0 } else { std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0) }
+    let ex = a.x + t * dx - p.x
+    let ey = a.y + t * dy - p.y
+    ex * ex + ey * ey
+}
+
+/// The Douglas-Peucker keep-flags for `pts` at tolerance `tol`.
+priv fn dp_marks(pts: [Coord], tol: f64) -> Vec<bool> {
+    let n = pts.len()
+    let keep = Vec.filled(n, false)
+    if n == 0 { return keep }
+    keep[0] = true
+    keep[n - 1] = true
+    let tol2 = tol * tol
+    // An explicit stack of (first, last) spans keeps deep inputs off the call stack.
+    let stack: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try stack.pop()).ok() is .Some(span) {
+        let first = span.0
+        let last = span.1
+        if last <= first + 1 { continue }
+        let best = 0.0
+        let at = first
+        for i in first + 1..last {
+            let d = seg_dist2(pts[i], pts[first], pts[last])
+            if d > best {
+                best = d
+                at = i
+            }
+        }
+        if best > tol2 {
+            keep[at] = true
+            stack.push((first, at))
+            stack.push((at, last))
+        }
+    }
+    keep
+}
+
+priv fn simplify_path(pts: [Coord], tol: f64) -> Vec<Coord> {
+    let keep = dp_marks(pts, tol)
+    let out: Vec<Coord> = []
+    for i in 0..pts.len() {
+        if keep[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+/// A ring simplified while staying a valid ring: closed, with at least four positions. A ring
+/// that would collapse keeps its farthest-apart vertices instead.
+priv fn simplify_ring(ring: [Coord], tol: f64) -> Vec<Coord> {
+    let n = ring.len()
+    if n <= 4 { return ring.to_vec() }
+    // Split at the vertex farthest from the start, so a closed ring is two open paths.
+    let far = 0
+    let best = 0.0
+    for i in 1..n - 1 {
+        let dx = ring[i].x - ring[0].x
+        let dy = ring[i].y - ring[0].y
+        let d = dx * dx + dy * dy
+        if d > best {
+            best = d
+            far = i
+        }
+    }
+    if far == 0 { return ring.to_vec() }
+    let a = simplify_path(ring[0..far + 1], tol)
+    let b = simplify_path(ring[far..n], tol)
+    let out = a
+    for i in 1..b.len() {
+        out.push(b[i])
+    }
+    if out.len() >= 4 { return out }
+    // Too few: keep the vertex farthest from the chord on each side.
+    let left = far_from_chord(ring, 0, far)
+    let right = far_from_chord(ring, far, n - 1)
+    let fixed: Vec<Coord> = []
+    for i in 0..n {
+        if i == 0 || i == far || i == n - 1 || i == left || i == right { fixed.push(ring[i]) }
+    }
+    fixed
+}
+
+priv fn far_from_chord(pts: [Coord], first: u64, last: u64) -> u64 {
+    let at = first
+    let best = -1.0
+    for i in first + 1..last {
+        let d = seg_dist2(pts[i], pts[first], pts[last])
+        if d > best {
+            best = d
+            at = i
+        }
+    }
+    at
+}
+
+priv fn simplify_rings(rings: Vec<Vec<Coord>>, tol: f64) -> Vec<Vec<Coord>> {
+    let out: Vec<Vec<Coord>> = []
+    for r in rings {
+        out.push(simplify_ring(r, tol))
+    }
+    out
+}
+
+/// Douglas-Peucker simplification at tolerance `tol` (coordinate units). Lines keep their ends;
+/// rings stay closed with at least four positions. Points are unchanged. This does not guard
+/// against new self-intersections; validate afterwards when that matters.
+pub fn Geometry.simplify(g: Geometry, tol: f64) -> Geometry {
+    match g {
+        .LineString(pts) => .LineString(simplify_path(pts, tol)),
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<Coord>> = []
+            for l in lines {
+                out.push(simplify_path(l, tol))
+            }
+            .MultiLineString(out)
+        },
+        .Polygon(rings) => .Polygon(simplify_rings(rings, tol)),
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<Coord>>> = []
+            for p in polys {
+                out.push(simplify_rings(p, tol))
+            }
+            .MultiPolygon(out)
+        },
+        .Collection(parts) => {
+            let out: Vec<Geometry> = []
+            for p in parts {
+                out.push(p.simplify(tol))
+            }
+            .Collection(out)
+        },
+        _ => g.clone(),
+    }
+}
+
+/// The signed distance from `p` to a polygon's boundary: positive inside.
+priv fn polygon_signed_dist(p: Coord, rings: [Vec<Coord>]) -> f64 {
+    let inside = false
+    let best = std.f64.INFINITY
+    for r in rings {
+        for i in 1..r.len() {
+            let a = r[i - 1]
+            let b = r[i]
+            if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                inside = !inside
+            }
+            best = std.f64.min(best, seg_dist2(p, a, b))
+        }
+    }
+    let d = std.f64.sqrt(best)
+    if inside { d } else { -d }
+}
+
+/// One square of the polylabel search: centre, half-size, distance and the best it could hold.
+@derive(Copy)
+priv struct Cell {
+    x: f64
+    y: f64
+    h: f64
+    d: f64
+    max: f64
+}
+
+priv fn cell_new(x: f64, y: f64, h: f64, rings: [Vec<Coord>]) -> Cell {
+    let d = polygon_signed_dist(xy(x, y), rings)
+    Cell { x, y, h, d, max: d + h * std.f64.sqrt(2.0) }
+}
+
+/// A max-heap of cells keyed by `max`.
+priv fn heap_push(mut heap: Vec<Cell>, c: Cell) {
+    heap.push(c)
+    let i = heap.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if heap[parent].max >= heap[i].max { break }
+        let t = heap[parent]
+        heap[parent] = heap[i]
+        heap[i] = t
+        i = parent
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<Cell>) -> Cell {
+    let top = heap[0]
+    let last = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    if heap.len() > 0 {
+        heap[0] = last
+        let i: u64 = 0
+        loop {
+            let l = 2 * i + 1
+            let r = l + 1
+            let big = i
+            if l < heap.len() && heap[l].max > heap[big].max { big = l }
+            if r < heap.len() && heap[r].max > heap[big].max { big = r }
+            if big == i { break }
+            let t = heap[big]
+            heap[big] = heap[i]
+            heap[i] = t
+            i = big
+        }
+    }
+    top
+}
+
+/// The pole of inaccessibility of a polygon (Agafonkin's polylabel): the interior point
+/// farthest from the boundary, found to within `precision`. It is where a label fits best.
+pub fn polylabel(rings: [Vec<Coord>], precision: f64) -> Coord {
+    if rings.len() == 0 || rings[0].len() == 0 { return xy(std.f64.NAN, std.f64.NAN) }
+    let b = bbox_of(rings[0])
+    let w = b.width()
+    let h = b.height()
+    let size = std.f64.min(w, h)
+    if size == 0.0 { return xy(b.minx, b.miny) }
+    let half = size / 2.0
+    let heap: Vec<Cell> = []
+    let x = b.minx
+    while x < b.maxx {
+        let y = b.miny
+        while y < b.maxy {
+            heap_push(mut heap, cell_new(x + half, y + half, half, rings))
+            y += size
+        }
+        x += size
+    }
+    // Seed with the area centroid and the bbox centre; either may already be good.
+    let best = cell_new(b.minx + w / 2.0, b.miny + h / 2.0, 0.0, rings)
+    let c = Geometry.Polygon(rings.to_vec()).centroid() ?? xy(b.minx, b.miny)
+    let cc = cell_new(c.x, c.y, 0.0, rings)
+    if cc.d > best.d { best = cc }
+    let probes: u64 = 0
+    while heap.len() > 0 && probes < 100_000 {
+        let cell = heap_pop(mut heap)
+        probes += 1
+        if cell.d > best.d { best = cell }
+        if cell.max - best.d <= precision { continue }
+        let q = cell.h / 2.0
+        heap_push(mut heap, cell_new(cell.x - q, cell.y - q, q, rings))
+        heap_push(mut heap, cell_new(cell.x + q, cell.y - q, q, rings))
+        heap_push(mut heap, cell_new(cell.x - q, cell.y + q, q, rings))
+        heap_push(mut heap, cell_new(cell.x + q, cell.y + q, q, rings))
+    }
+    xy(best.x, best.y)
+}
+
+/// The label point of an areal geometry: the polylabel of its largest polygon.
+pub fn Geometry.label_point(g: Geometry, precision: f64) -> Option<Coord> {
+    match g {
+        .Polygon(rings) => .Some(polylabel(rings, precision)),
+        .MultiPolygon(polys) => {
+            let best: u64 = 0
+            let area = -1.0
+            for i in 0..polys.len() {
+                let a = polygon_area(polys[i])
+                if a > area {
+                    area = a
+                    best = i
+                }
+            }
+            if polys.len() == 0 { .None } else { .Some(polylabel(polys[best], precision)) }
+        },
+        _ => g.centroid(),
+    }
+}
+
+// Clipping: Sutherland-Hodgman for rings, Liang-Barsky for lines. Both are exact inside the
+// rectangle; a clipped ring may gain degenerate edges along the rectangle's border, so clip to
+// a rectangle a little larger than what is shown.
+
+priv fn inside_edge(p: Coord, edge: u64, b: Bbox) -> bool {
+    match edge {
+        0 => p.x >= b.minx,
+        1 => p.x <= b.maxx,
+        2 => p.y >= b.miny,
+        _ => p.y <= b.maxy,
+    }
+}
+
+priv fn cut_edge(p: Coord, q: Coord, edge: u64, b: Bbox) -> Coord {
+    match edge {
+        0 => xy(b.minx, p.y + (q.y - p.y) * (b.minx - p.x) / (q.x - p.x)),
+        1 => xy(b.maxx, p.y + (q.y - p.y) * (b.maxx - p.x) / (q.x - p.x)),
+        2 => xy(p.x + (q.x - p.x) * (b.miny - p.y) / (q.y - p.y), b.miny),
+        _ => xy(p.x + (q.x - p.x) * (b.maxy - p.y) / (q.y - p.y), b.maxy),
+    }
+}
+
+/// A closed ring clipped to `b`. The result is closed, or empty when nothing is left.
+pub fn clip_ring(ring: [Coord], b: Bbox) -> Vec<Coord> {
+    let cur: Vec<Coord> = ring.to_vec()
+    // Work on the open ring.
+    if cur.len() > 1 && cur[0] == cur[cur.len() - 1] { cur.truncate(cur.len() - 1) }
+    for edge in 0u64..4 {
+        if cur.len() == 0 { break }
+        let next: Vec<Coord> = Vec.with_capacity(cur.len() + 4)
+        let prev = cur[cur.len() - 1]
+        for p in cur {
+            let pin = inside_edge(p, edge, b)
+            if pin {
+                if !inside_edge(prev, edge, b) { next.push(cut_edge(prev, p, edge, b)) }
+                next.push(p)
+            } else if inside_edge(prev, edge, b) {
+                next.push(cut_edge(prev, p, edge, b))
+            }
+            prev = p
+        }
+        cur = next
+    }
+    if cur.len() < 3 { return [] }
+    cur.push(cur[0])
+    cur
+}
+
+/// A line clipped to `b`: the pieces that lie inside, in order.
+pub fn clip_line(pts: [Coord], b: Bbox) -> Vec<Vec<Coord>> {
+    let out: Vec<Vec<Coord>> = []
+    let cur: Vec<Coord> = []
+    for i in 1..pts.len() {
+        let p = pts[i - 1]
+        let q = pts[i]
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let t0 = 0.0
+        let t1 = 1.0
+        let ok = true
+        for k in 0u64..4 {
+            let pk = if k == 0 { -dx } else if k == 1 { dx } else if k == 2 { -dy } else { dy }
+            let qk = if k == 0 { p.x - b.minx } else if k == 1 { b.maxx - p.x } else if k == 2 { p.y - b.miny } else { b.maxy - p.y }
+            if pk == 0.0 {
+                if qk < 0.0 { ok = false }
+            } else {
+                let r = qk / pk
+                if pk < 0.0 {
+                    if r > t1 { ok = false } else if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { ok = false } else if r < t1 { t1 = r }
+                }
+            }
+        }
+        if !ok {
+            if cur.len() > 1 { out.push(std.mem.take(mut cur)) } else { cur.clear() }
+            continue
+        }
+        // Ends that are not cut stay exact, so that the pieces join up.
+        let a = if t0 == 0.0 { p } else { xy(p.x + t0 * dx, p.y + t0 * dy) }
+        let c = if t1 == 1.0 { q } else { xy(p.x + t1 * dx, p.y + t1 * dy) }
+        if cur.len() == 0 || cur[cur.len() - 1] != a {
+            if cur.len() > 1 { out.push(std.mem.take(mut cur)) } else { cur.clear() }
+            cur.push(a)
+        }
+        cur.push(c)
+        if t1 < 1.0 {
+            if cur.len() > 1 { out.push(std.mem.take(mut cur)) } else { cur.clear() }
+        }
+    }
+    if cur.len() > 1 { out.push(cur) }
+    out
+}
+
+// Clipping whole polygons: each ring is cut into the pieces that lie inside the rectangle, and
+// the pieces are joined by walking the rectangle's border counter-clockwise from where each
+// leaves to where the next enters (as GEOS's RectangleIntersection does). Unlike clip_ring,
+// this keeps concave polygons that the rectangle cuts in two as two polygons.
+
+/// How far along the border of `b` the point `c` is, walking counter-clockwise from the
+/// bottom-left corner. Points a rounding error off the border go to the nearest side.
+priv fn border_t(c: Coord, b: Bbox) -> f64 {
+    let w = b.width()
+    let h = b.height()
+    let bottom = (c.y - b.miny).abs()
+    let right = (c.x - b.maxx).abs()
+    let top = (c.y - b.maxy).abs()
+    let left = (c.x - b.minx).abs()
+    let m = std.f64.min(std.f64.min(bottom, right), std.f64.min(top, left))
+    if m == bottom {
+        std.f64.clamp(c.x - b.minx, 0.0, w)
+    } else if m == right {
+        w + std.f64.clamp(c.y - b.miny, 0.0, h)
+    } else if m == top {
+        w + h + std.f64.clamp(b.maxx - c.x, 0.0, w)
+    } else {
+        2.0 * w + h + std.f64.clamp(b.maxy - c.y, 0.0, h)
+    }
+}
+
+/// `x` wrapped into `[0, p)`.
+priv fn wrap_to(x: f64, p: f64) -> f64 {
+    let r = x - p * std.f64.floor(x / p)
+    if r >= p { r - p } else { r }
+}
+
+priv fn push_distinct(mut out: Vec<Coord>, c: Coord) {
+    if out.len() == 0 || out[out.len() - 1] != c { out.push(c) }
+}
+
+/// `ring` as a closed ring turning the given way: counter-clockwise for shells.
+priv fn turned(ring: [Coord], ccw: bool) -> Vec<Coord> {
+    let out: Vec<Coord> = ring.to_vec()
+    if ring_is_ccw(out) != ccw { out.reverse() }
+    if out.len() > 0 && out[0] != out[out.len() - 1] { out.push(out[0]) }
+    out
+}
+
+/// The pieces of polygon `rings` (shell first) inside `b`, as polygons pushed onto `out`.
+priv fn clip_polygon(rings: [Vec<Coord>], b: Bbox, mut out: Vec<Vec<Vec<Coord>>>) {
+    if rings.len() == 0 || !(b.width() > 0.0) || !(b.height() > 0.0) { return }
+    let pb = bbox_of(rings[0])
+    if !pb.intersects(b) { return }
+    if pb.minx >= b.minx && pb.maxx <= b.maxx && pb.miny >= b.miny && pb.maxy <= b.maxy {
+        out.push(rings.to_vec())
+        return
+    }
+    let mid = xy((b.minx + b.maxx) / 2.0, (b.miny + b.maxy) / 2.0)
+    let pieces: Vec<Vec<Coord>> = []
+    // Holes wholly inside the box, and whether the shell holds the whole box.
+    let holes: Vec<Vec<Coord>> = []
+    let covers = false
+    for i in 0..rings.len() {
+        let ring = turned(rings[i], i == 0)
+        if ring.len() < 4 { continue }
+        let open = ring.len() - 1
+        let start: u64 = open
+        for k in 0..open {
+            if !b.contains(ring[k]) {
+                start = k
+                break
+            }
+        }
+        if start == open {
+            holes.push(ring)
+            continue
+        }
+        // Start outside, so that no piece runs across the ring's first position.
+        let pts: Vec<Coord> = Vec.with_capacity(ring.len())
+        for k in 0..open { pts.push(ring[(start + k) % open]) }
+        pts.push(ring[start])
+        let any = false
+        for piece in clip_line(pts, b) {
+            let kept: Vec<Coord> = []
+            for c in piece { push_distinct(mut kept, c) }
+            if kept.len() >= 2 {
+                pieces.push(kept)
+                any = true
+            }
+        }
+        if any { continue }
+        // The ring does not reach into the box, so the box is wholly inside it or outside it.
+        let holds = locate_in_ring(mid, ring) == .Inside
+        if i == 0 {
+            if !holds { return }
+            covers = true
+        } else if holds {
+            return
+        }
+    }
+    let w = b.width()
+    let h = b.height()
+    let perimeter = 2.0 * (w + h)
+    let corners: Vec<Coord> = [xy(b.minx, b.miny), xy(b.maxx, b.miny), xy(b.maxx, b.maxy), xy(b.minx, b.maxy)]
+    let corner_ts: Vec<f64> = [0.0, w, w + h, 2.0 * w + h]
+    let starts: Vec<f64> = []
+    let ends: Vec<f64> = []
+    for p in pieces {
+        starts.push(border_t(p[0], b))
+        ends.push(border_t(p[p.len() - 1], b))
+    }
+    let shells: Vec<Vec<Coord>> = []
+    if pieces.len() == 0 && covers {
+        shells.push([corners[0], corners[1], corners[2], corners[3], corners[0]])
+    }
+    let used: Vec<bool> = Vec.filled(pieces.len(), false)
+    for first in 0..pieces.len() {
+        if used[first] { continue }
+        let ring: Vec<Coord> = []
+        let cur = first
+        let closed = false
+        let steps: u64 = 0
+        while steps <= pieces.len() {
+            steps += 1
+            used[cur] = true
+            for c in pieces[cur] { push_distinct(mut ring, c) }
+            let te = ends[cur]
+            // The next piece to enter, counter-clockwise from where this one leaves.
+            let next = first
+            let best = perimeter
+            for k in 0..pieces.len() {
+                if used[k] && k != first { continue }
+                let d = wrap_to(starts[k] - te, perimeter)
+                if d < best {
+                    best = d
+                    next = k
+                }
+            }
+            // The corners passed on the way, in order.
+            let order: Vec<u64> = [0, 1, 2, 3]
+            order.sort_by { x, y => wrap_to(corner_ts[x] - te, perimeter).cmp(wrap_to(corner_ts[y] - te, perimeter)) }
+            for k in order {
+                let d = wrap_to(corner_ts[k] - te, perimeter)
+                if d > 0.0 && d < best { push_distinct(mut ring, corners[k]) }
+            }
+            if next == first {
+                closed = true
+                break
+            }
+            cur = next
+        }
+        if !closed { continue }
+        if ring[0] != ring[ring.len() - 1] { ring.push(ring[0]) }
+        if ring.len() >= 4 && ring_signed_area(ring).abs() > 0.0 { shells.push(ring) }
+    }
+    // Each hole goes in the smallest shell holding it.
+    let polys: Vec<Vec<Vec<Coord>>> = []
+    for s in shells { polys.push([s.clone()]) }
+    for hole in holes {
+        let best: Option<u64> = .None
+        let best_area = 0.0
+        for k in 0..polys.len() {
+            if locate_in_ring(hole[0], polys[k][0]) != .Inside { continue }
+            let a = ring_signed_area(polys[k][0]).abs()
+            if best == .None || a < best_area {
+                best = .Some(k)
+                best_area = a
+            }
+        }
+        if best is .Some(k) { polys[k].push(hole.clone()) }
+    }
+    for p in polys { out.push(p.clone()) }
+}
+
+/// `g` clipped to `b`: points outside are dropped, lines are cut where they cross the border,
+/// and polygons keep only the parts inside it, as separate polygons where the box cuts one in
+/// two. Shells come out counter-clockwise and holes clockwise; what is left of a polygon is
+/// valid when the polygon was. Nothing left is `Empty`.
+pub fn Geometry.clip_bbox(g: Geometry, b: Bbox) -> Geometry {
+    match g {
+        .Empty => .Empty,
+        .Point(c) => if b.contains(c) { .Point(c) } else { .Empty },
+        .MultiPoint(pts) => {
+            let out: Vec<Coord> = []
+            for c in pts {
+                if b.contains(c) { out.push(c) }
+            }
+            if out.len() == 0 { .Empty } else { .MultiPoint(out) }
+        },
+        .LineString(pts) => {
+            let lines = Geometry.MultiLineString([pts.clone()]).clip_bbox(b)
+            if lines is .MultiLineString(ls) && ls.len() == 1 { .LineString(ls[0].clone()) } else { lines }
+        },
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<Coord>> = []
+            for l in lines {
+                for piece in clip_line(l, b) {
+                    let kept: Vec<Coord> = []
+                    for c in piece { push_distinct(mut kept, c) }
+                    if kept.len() >= 2 { out.push(kept) }
+                }
+            }
+            if out.len() == 0 { .Empty } else { .MultiLineString(out) }
+        },
+        .Polygon(rings) => {
+            let out: Vec<Vec<Vec<Coord>>> = []
+            clip_polygon(rings, b, mut out)
+            if out.len() == 0 { .Empty } else if out.len() == 1 { .Polygon(out[0].clone()) } else { .MultiPolygon(out) }
+        },
+        .MultiPolygon(parts) => {
+            let out: Vec<Vec<Vec<Coord>>> = []
+            for p in parts { clip_polygon(p, b, mut out) }
+            if out.len() == 0 { .Empty } else { .MultiPolygon(out) }
+        },
+        .Collection(parts) => {
+            let out: Vec<Geometry> = []
+            for p in parts {
+                let q = p.clip_bbox(b)
+                if !(q is .Empty) { out.push(q) }
+            }
+            if out.len() == 0 { .Empty } else { .Collection(out) }
+        },
+    }
+}
+
+priv fn unit_square() -> Vec<Vec<Coord>> {
+    [[xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0), xy(0.0, 1.0), xy(0.0, 0.0)]]
+}
+
+test "point in polygon with a hole" {
+    let shell: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let hole: Vec<Coord> = [xy(4.0, 4.0), xy(6.0, 4.0), xy(6.0, 6.0), xy(4.0, 6.0), xy(4.0, 4.0)]
+    let rings: Vec<Vec<Coord>> = [shell, hole]
+    assert locate_in_polygon(xy(1.0, 1.0), rings) == .Inside
+    assert locate_in_polygon(xy(5.0, 5.0), rings) == .Outside
+    assert locate_in_polygon(xy(4.0, 5.0), rings) == .Boundary
+    assert locate_in_polygon(xy(11.0, 5.0), rings) == .Outside
+    assert locate_in_polygon(xy(10.0, 3.0), rings) == .Boundary
+}
+
+test "segments cross, touch, overlap or miss" {
+    assert segment_crossing(xy(0.0, 0.0), xy(2.0, 2.0), xy(0.0, 2.0), xy(2.0, 0.0)) == .Proper(xy(1.0, 1.0))
+    assert segment_crossing(xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0)) == .Touch(xy(1.0, 0.0))
+    assert segment_crossing(xy(0.0, 0.0), xy(2.0, 0.0), xy(1.0, 0.0), xy(3.0, 0.0)) == .Overlap
+    assert segment_crossing(xy(0.0, 0.0), xy(1.0, 0.0), xy(2.0, 0.0), xy(3.0, 0.0)) == .Disjoint
+    assert segment_crossing(xy(0.0, 0.0), xy(1.0, 1.0), xy(0.0, 1.0), xy(0.2, 0.9)) == .Disjoint
+}
+
+test "douglas peucker drops near-collinear points" {
+    let g = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 0.01), xy(2.0, -0.01), xy(3.0, 5.0), xy(4.0, 6.0), xy(5.0, 7.0)])
+    let s = g.simplify(0.1)
+    assert s == Geometry.LineString([xy(0.0, 0.0), xy(2.0, -0.01), xy(3.0, 5.0), xy(5.0, 7.0)])
+}
+
+test "simplified rings stay rings" {
+    let ring: Vec<Coord> = [xy(0.0, 0.0), xy(5.0, 0.001), xy(10.0, 0.0), xy(10.0, 10.0), xy(5.0, 10.001), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let s = Geometry.Polygon([ring]).simplify(1.0)
+    assert s == Geometry.Polygon(unit_square_scaled(10.0))
+    let tiny = Geometry.Polygon([[xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 0.001), xy(0.0, 0.001), xy(0.0, 0.0)]]).simplify(5.0)
+    assert tiny.num_coords() >= 4
+}
+
+priv fn unit_square_scaled(k: f64) -> Vec<Vec<Coord>> {
+    let sq = unit_square()
+    let out: Vec<Coord> = []
+    for c in sq[0] {
+        out.push(xy(c.x * k, c.y * k))
+    }
+    [out]
+}
+
+test "polylabel finds the fat part of an L" {
+    // An L: a 10x2 bar along the bottom and a 2x10 bar up the left; the corner square is
+    // fattest, but the bars are equally thin, so the label lands within the corner region.
+    let l: Vec<Vec<Coord>> = [[xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 2.0), xy(2.0, 2.0), xy(2.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]]
+    let p = polylabel(l, 0.01)
+    assert locate_in_polygon(p, l) == .Inside
+    assert polygon_signed_dist(p, l) >= 0.99
+    let sq = polylabel(unit_square(), 0.001)
+    assert (sq.x - 0.5).abs() < 0.01 && (sq.y - 0.5).abs() < 0.01
+}
+
+test "clip a ring and a line to a box" {
+    let b = Bbox.of(0.5, -1.0, 2.0, 2.0)
+    let r = clip_ring(unit_square()[0], b)
+    assert Geometry.Polygon([r]).area() == 0.5
+    let pieces = clip_line([xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 3.0), xy(3.0, 3.0)], Bbox.of(0.5, -1.0, 2.0, 2.0))
+    assert pieces.len() == 1
+    assert pieces[0] == [xy(0.5, 0.0), xy(1.0, 0.0), xy(1.0, 2.0)]
+    let two = clip_line([xy(0.0, 1.0), xy(3.0, 1.0), xy(3.0, 1.5), xy(0.0, 1.5)], Bbox.of(1.0, 0.0, 2.0, 2.0))
+    assert two.len() == 2
+}
+
+test "polygons clip to a box as polygons" {
+    let opts = ValidOptions { geographic: false }
+    // A U whose two prongs the box cuts apart.
+    let u: Vec<Coord> = [
+        xy(0.0, 0.0), xy(30.0, 0.0), xy(30.0, 30.0), xy(20.0, 30.0), xy(20.0, 10.0),
+        xy(10.0, 10.0), xy(10.0, 30.0), xy(0.0, 30.0), xy(0.0, 0.0),
+    ]
+    let prongs = Geometry.Polygon([u.clone()]).clip_bbox(Bbox.of(-5.0, 20.0, 35.0, 40.0))
+    assert prongs.kind() == .MultiPolygon && prongs.num_parts() == 2
+    assert prongs.area() == 200.0 && prongs.is_valid(opts)
+    // Turned the other way round, the U clips the same.
+    let back: Vec<Coord> = u.clone()
+    back.reverse()
+    assert Geometry.Polygon([back]).clip_bbox(Bbox.of(-5.0, 20.0, 35.0, 40.0)).area() == 200.0
+    // A hole across the border becomes a notch; one inside stays a hole.
+    let big: Vec<Coord> = [xy(-10.0, -10.0), xy(20.0, -10.0), xy(20.0, 20.0), xy(-10.0, 20.0), xy(-10.0, -10.0)]
+    let across: Vec<Coord> = [xy(8.0, 4.0), xy(8.0, 6.0), xy(12.0, 6.0), xy(12.0, 4.0), xy(8.0, 4.0)]
+    let inside: Vec<Coord> = [xy(2.0, 2.0), xy(2.0, 3.0), xy(3.0, 3.0), xy(3.0, 2.0), xy(2.0, 2.0)]
+    let box = Bbox.of(0.0, 0.0, 10.0, 10.0)
+    let notched = Geometry.Polygon([big.clone(), across.clone(), inside.clone()]).clip_bbox(box)
+    let .Polygon(rings) = notched else { fail std.Malformed { at: 0 } }
+    assert rings.len() == 2 && notched.area() == 95.0 && notched.is_valid(opts)
+    assert ring_is_ccw(rings[0]) && !ring_is_ccw(rings[1])
+    // A shell around the box gives the box; a hole around it, nothing.
+    assert Geometry.Polygon([big.clone()]).clip_bbox(Bbox.of(0.0, 0.0, 1.0, 1.0)).area() == 1.0
+    assert Geometry.Polygon([big.clone(), across.clone()]).clip_bbox(Bbox.of(9.0, 4.5, 11.0, 5.5)) == .Empty
+    assert Geometry.Polygon([big]).clip_bbox(Bbox.of(30.0, 30.0, 40.0, 40.0)) == .Empty
+    // Positions the box does not cut come through exactly: -1.208603 + (-0.127454 - -1.208603)
+    // is not -0.127454 in floating point.
+    let coast: Vec<Coord> = [xy(-2.169914, 35.168396), xy(-1.208603, 35.714849), xy(-0.127454, 35.888662), xy(0.503877, 36.301273)]
+    let kept = Geometry.LineString(coast.clone()).clip_bbox(Bbox.of(-10.0, 30.0, 10.0, 40.0))
+    assert kept == .LineString(coast)
+    // Lines are cut at the border, points kept or dropped.
+    let line = Geometry.LineString([xy(-5.0, 5.0), xy(15.0, 5.0), xy(15.0, 7.0), xy(-5.0, 7.0)]).clip_bbox(box)
+    assert line.kind() == .MultiLineString && line.num_parts() == 2 && line.length() == 20.0
+    assert Geometry.MultiPoint([xy(1.0, 1.0), xy(11.0, 1.0)]).clip_bbox(box) == .MultiPoint([xy(1.0, 1.0)])
+}

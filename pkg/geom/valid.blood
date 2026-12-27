@@ -1,0 +1,374 @@
+/// Validity checks, after OGC Simple Features with the GeoJSON (RFC 7946) conventions on top.
+///
+/// Errors make a geometry invalid: non-finite coordinates, too few points, unclosed rings,
+/// self-intersecting rings, crossing rings, holes outside their shell, and overlapping parts of
+/// a multipolygon. Warnings flag things that are legal but likely unintended: repeated points,
+/// clockwise shells (RFC 7946 wants shells counter-clockwise and holes clockwise), geographic
+/// coordinates out of range, and empty geometries.
+///
+/// Not yet checked: holes nested in holes, and rings that touch in a way that disconnects the
+/// interior. Both need the noded overlay graph that comes with the robust predicates.
+namespace gtx.geom
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error
+    Warning
+}
+
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+    }
+}
+
+/// One finding. `code` is stable and kebab-case; `message` is for people; `at` is the first
+/// position involved, when there is one.
+@derive(Eq, Show)
+pub struct Issue {
+    pub code: str
+    pub severity: Severity
+    pub message: str
+    pub at: Option<Coord>
+}
+
+priv fn issue(move code: str, severity: Severity, move message: str, at: Option<Coord>) -> Issue {
+    Issue { code, severity, message, at }
+}
+
+/// What a check needs to know about the data.
+@derive(Copy, Eq, Show)
+pub struct ValidOptions {
+    /// The coordinates are longitude/latitude degrees.
+    pub geographic: bool
+}
+
+/// Every issue with `g`, errors and warnings together, in the order found.
+pub fn Geometry.validate(g: Geometry, options: ValidOptions) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    if g.is_empty() {
+        out.push(issue("empty", .Warning, "the geometry is empty", .None))
+        return out
+    }
+    check_coords(g, options, mut out)
+    check_parts(g, mut out)
+    out
+}
+
+pub fn Geometry.is_valid(g: Geometry, options: ValidOptions) -> bool {
+    for i in g.validate(options) {
+        if i.severity == .Error { return false }
+    }
+    true
+}
+
+priv fn check_coords(g: Geometry, opts: ValidOptions, mut out: Vec<Issue>) {
+    let bad: Option<Coord> = .None
+    let wide: Option<Coord> = .None
+    g.each_coord { c =>
+        if bad == .None && !c.is_finite() { bad = .Some(c) }
+        if opts.geographic && wide == .None && c.is_finite() && (c.x.abs() > 180.0 || c.y.abs() > 90.0) {
+            wide = .Some(c)
+        }
+    }
+    if bad is .Some(c) { out.push(issue("non-finite", .Error, "a coordinate is NaN or infinite", .Some(c))) }
+    if wide is .Some(c) {
+        out.push(issue("out-of-range", .Warning, "a longitude is outside -180..180 or a latitude outside -90..90", .Some(c)))
+    }
+}
+
+priv fn check_parts(g: Geometry, mut out: Vec<Issue>) {
+    match g {
+        .LineString(pts) => check_line(pts, mut out),
+        .MultiLineString(lines) => for l in lines { check_line(l, mut out) },
+        .Polygon(rings) => check_polygon(rings, mut out),
+        .MultiPolygon(polys) => {
+            for p in polys {
+                check_polygon(p, mut out)
+            }
+            check_overlaps(polys, mut out)
+        },
+        .Collection(parts) => for p in parts { check_parts(p, mut out) },
+        _ => {},
+    }
+}
+
+/// The positions with consecutive repeats removed.
+priv fn dedup(pts: [Coord]) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        if out.len() == 0 || out[out.len() - 1] != c { out.push(c) }
+    }
+    out
+}
+
+priv fn check_repeats(pts: [Coord], mut out: Vec<Issue>) {
+    for i in 1..pts.len() {
+        if pts[i] == pts[i - 1] {
+            out.push(issue("duplicate-points", .Warning, "consecutive positions repeat", .Some(pts[i])))
+            return
+        }
+    }
+}
+
+priv fn check_line(pts: [Coord], mut out: Vec<Issue>) {
+    check_repeats(pts, mut out)
+    if dedup(pts).len() < 2 {
+        let at: Option<Coord> = if pts.len() > 0 { .Some(pts[0]) } else { .None }
+        out.push(issue("too-few-points", .Error, "a line needs at least two distinct positions", at))
+    }
+}
+
+priv fn check_polygon(rings: [Vec<Coord>], mut out: Vec<Issue>) {
+    let ok = true
+    for i in 0..rings.len() {
+        let r = rings[i]
+        let what = if i == 0 { "the shell" } else { "a hole" }
+        if r.len() == 0 { continue }
+        if r[0] != r[r.len() - 1] {
+            out.push(issue("ring-not-closed", .Error, "$what does not end where it starts", .Some(r[0])))
+            ok = false
+        }
+        check_repeats(r, mut out)
+        // Four positions, closed: at least three distinct corners.
+        let d = dedup(r)
+        let corners = if d.len() > 1 && d[0] == d[d.len() - 1] { d.len() - 1 } else { d.len() }
+        if r.len() < 4 || corners < 3 {
+            out.push(issue("too-few-points", .Error, "$what needs at least three distinct corners", .Some(r[0])))
+            ok = false
+            continue
+        }
+        // A ring with no net area (a bowtie, say) has no orientation to speak of.
+        let area = ring_signed_area(r)
+        let ccw = area > 0.0
+        if i == 0 && area < 0.0 {
+            out.push(issue("wrong-orientation", .Warning, "the shell runs clockwise; RFC 7946 wants counter-clockwise", .Some(r[0])))
+        }
+        if i > 0 && ccw {
+            out.push(issue("wrong-orientation", .Warning, "a hole runs counter-clockwise; RFC 7946 wants clockwise", .Some(r[0])))
+        }
+    }
+    if !ok { return }
+    check_crossings(rings, mut out)
+    for i in 1..rings.len() {
+        if hole_outside(rings[0], rings[i]) is .Some(c) {
+            out.push(issue("hole-outside-shell", .Error, "a hole lies outside its shell", .Some(c)))
+        }
+    }
+}
+
+/// The first vertex of `hole` that is clearly outside `shell`, judged by a vertex that is not on
+/// the shell's boundary.
+priv fn hole_outside(shell: [Coord], hole: [Coord]) -> Option<Coord> {
+    for c in hole {
+        let at = locate_in_ring(c, shell)
+        if at == .Boundary { continue }
+        if at == .Outside { return .Some(c) }
+        return .None
+    }
+    .None
+}
+
+/// One edge for the sweep, with the ring and edge index it came from.
+priv struct Seg {
+    a: Coord
+    b: Coord
+    ring: u64
+    idx: u64
+    /// The number of edges in the ring, to spot the closing pair.
+    of: u64
+    minx: f64
+    maxx: f64
+}
+
+priv fn ring_segs(rings: [Vec<Coord>], base: u64, mut segs: Vec<Seg>) {
+    for ri in 0..rings.len() {
+        let r = dedup(rings[ri])
+        let n = r.len() - 1
+        for i in 0..n {
+            let a = r[i]
+            let b = r[i + 1]
+            segs.push(Seg { a, b, ring: base + ri, idx: i, of: n, minx: std.f64.min(a.x, b.x), maxx: std.f64.max(a.x, b.x) })
+        }
+    }
+}
+
+priv fn adjacent(s: Seg, t: Seg) -> bool {
+    if s.ring != t.ring { return false }
+    let lo = std.num.min(s.idx.to_i64(), t.idx.to_i64())
+    let hi = std.num.max(s.idx.to_i64(), t.idx.to_i64())
+    hi - lo == 1 || (lo == 0 && hi.to_u64() == s.of - 1)
+}
+
+/// The pairs of edges that overlap in x, by a sweep over edges sorted on their left end.
+priv fn sweep_pairs(mut segs: Vec<Seg>, f: |Seg, Seg| -> bool) {
+    segs.sort_by { s, t => s.minx.cmp(t.minx) }
+    for i in 0..segs.len() {
+        let s = segs[i]
+        let sminy = std.f64.min(s.a.y, s.b.y)
+        let smaxy = std.f64.max(s.a.y, s.b.y)
+        let j = i + 1
+        while j < segs.len() && segs[j].minx <= s.maxx {
+            let t = segs[j]
+            j += 1
+            if std.f64.max(t.a.y, t.b.y) < sminy || std.f64.min(t.a.y, t.b.y) > smaxy { continue }
+            if !f(s, t) { return }
+        }
+    }
+}
+
+priv fn check_crossings(rings: [Vec<Coord>], mut out: Vec<Issue>) {
+    let segs: Vec<Seg> = []
+    ring_segs(rings, 0, mut segs)
+    let selfx: Option<Coord> = .None
+    let crossx: Option<Coord> = .None
+    sweep_pairs(mut segs) { s, t =>
+        let x = segment_crossing(s.a, s.b, t.a, t.b)
+        if s.ring == t.ring {
+            if adjacent(s, t) {
+                // Neighbours share a vertex; only a fold back along the same line is wrong.
+                if x == .Overlap && selfx == .None { selfx = .Some(if s.b == t.a { s.b } else { s.a }) }
+            } else if selfx == .None {
+                match x {
+                    .Proper(c) | .Touch(c) => selfx = .Some(c),
+                    .Overlap => selfx = .Some(s.a),
+                    .Disjoint => {},
+                }
+            }
+        } else if crossx == .None {
+            match x {
+                .Proper(c) => crossx = .Some(c),
+                .Overlap => crossx = .Some(s.a),
+                _ => {},
+            }
+        }
+        selfx == .None || crossx == .None
+    }
+    if selfx is .Some(c) { out.push(issue("self-intersection", .Error, "a ring crosses or touches itself", .Some(c))) }
+    if crossx is .Some(c) { out.push(issue("ring-crossing", .Error, "two rings of a polygon cross", .Some(c))) }
+}
+
+/// Parts of a multipolygon must not overlap: their shells may touch at points but not cross,
+/// and no shell may sit inside another part.
+priv fn check_overlaps(polys: [Vec<Vec<Coord>>], mut out: Vec<Issue>) {
+    let shells: Vec<Vec<Coord>> = []
+    for p in polys {
+        if p.len() == 0 || p[0].len() < 4 { return }
+        shells.push(p[0].clone())
+    }
+    let segs: Vec<Seg> = []
+    ring_segs(shells, 0, mut segs)
+    let hit: Option<Coord> = .None
+    sweep_pairs(mut segs) { s, t =>
+        if s.ring != t.ring {
+            match segment_crossing(s.a, s.b, t.a, t.b) {
+                .Proper(c) => hit = .Some(c),
+                .Overlap => hit = .Some(s.a),
+                _ => {},
+            }
+        }
+        hit == .None
+    }
+    if hit == .None {
+        let boxes: Vec<Bbox> = []
+        for s in shells {
+            boxes.push(bbox_of(s))
+        }
+        for i in 0..polys.len() {
+            for j in 0..polys.len() {
+                if i == j || !boxes[i].intersects(boxes[j]) { continue }
+                if inner_vertex(shells[j], polys[i]) is .Some(c) {
+                    hit = .Some(c)
+                    break
+                }
+            }
+            if hit != .None { break }
+        }
+    }
+    if hit is .Some(c) { out.push(issue("parts-overlap", .Error, "two polygons of a multipolygon overlap or share an edge", .Some(c))) }
+}
+
+/// A vertex of `ring` strictly inside `poly`, if any.
+priv fn inner_vertex(ring: [Coord], poly: [Vec<Coord>]) -> Option<Coord> {
+    for c in ring {
+        let at = locate_in_polygon(c, poly)
+        if at == .Inside { return .Some(c) }
+        if at == .Outside { return .None }
+    }
+    .None
+}
+
+priv fn codes(g: Geometry, geographic: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in g.validate(ValidOptions { geographic }) {
+        out.push(i.code.clone())
+    }
+    out
+}
+
+priv fn sq(x0: f64, y0: f64, s: f64) -> Vec<Coord> {
+    [xy(x0, y0), xy(x0 + s, y0), xy(x0 + s, y0 + s), xy(x0, y0 + s), xy(x0, y0)]
+}
+
+priv fn reversed(r: Vec<Coord>) -> Vec<Coord> {
+    let out: Vec<Coord> = []
+    let i = r.len()
+    while i > 0 {
+        i -= 1
+        out.push(r[i])
+    }
+    out
+}
+
+test "a clean polygon has no issues" {
+    let g = Geometry.Polygon([sq(0.0, 0.0, 10.0), reversed(sq(2.0, 2.0, 2.0))])
+    assert codes(g, true).len() == 0
+    assert g.is_valid(ValidOptions { geographic: true })
+}
+
+test "a bowtie intersects itself" {
+    let g = Geometry.Polygon([[xy(0.0, 0.0), xy(2.0, 2.0), xy(2.0, 0.0), xy(0.0, 2.0), xy(0.0, 0.0)]])
+    let issues = g.validate(ValidOptions { geographic: false })
+    assert issues.len() == 1
+    assert issues[0].code == "self-intersection"
+    assert issues[0].at == .Some(xy(1.0, 1.0))
+}
+
+test "structural errors are reported" {
+    let open = Geometry.Polygon([[xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0), xy(0.0, 1.0)]])
+    assert codes(open, false).contains("ring-not-closed")
+    let outside = Geometry.Polygon([sq(0.0, 0.0, 1.0), reversed(sq(5.0, 5.0, 1.0))])
+    assert codes(outside, false) == ["hole-outside-shell"]
+    let short = Geometry.LineString([xy(1.0, 1.0), xy(1.0, 1.0)])
+    assert codes(short, false) == ["duplicate-points", "too-few-points"]
+    let nan = Geometry.Point(xy(std.f64.NAN, 0.0))
+    assert codes(nan, false) == ["non-finite"]
+}
+
+test "warnings do not make a geometry invalid" {
+    let cw = Geometry.Polygon([reversed(sq(0.0, 0.0, 1.0))])
+    assert codes(cw, false) == ["wrong-orientation"]
+    assert cw.is_valid(ValidOptions { geographic: false })
+    let far = Geometry.Point(xy(200.0, 0.0))
+    assert codes(far, true) == ["out-of-range"]
+    assert codes(far, false).len() == 0
+    assert codes(Geometry.Empty, false) == ["empty"]
+}
+
+test "crossing rings and overlapping parts" {
+    let cross = Geometry.Polygon([sq(0.0, 0.0, 4.0), reversed(sq(3.0, 1.0, 2.0))])
+    assert codes(cross, false) == ["ring-crossing"]
+    // A clockwise hole that touches the shell at one corner.
+    let touch = Geometry.Polygon([sq(0.0, 0.0, 4.0), [xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 1.0), xy(0.0, 0.0)]])
+    assert codes(touch, false).len() == 0
+    let overlap = Geometry.MultiPolygon([[sq(0.0, 0.0, 2.0)], [sq(1.0, 1.0, 2.0)]])
+    assert codes(overlap, false) == ["parts-overlap"]
+    let nested = Geometry.MultiPolygon([[sq(0.0, 0.0, 10.0)], [sq(1.0, 1.0, 2.0)]])
+    assert codes(nested, false) == ["parts-overlap"]
+    // Parts may meet at a point, but sharing an edge makes them one polygon (OGC).
+    let corner = Geometry.MultiPolygon([[sq(0.0, 0.0, 1.0)], [sq(1.0, 1.0, 1.0)]])
+    assert codes(corner, false).len() == 0
+    let edge = Geometry.MultiPolygon([[sq(0.0, 0.0, 1.0)], [sq(1.0, 0.0, 1.0)]])
+    assert codes(edge, false) == ["parts-overlap"]
+}

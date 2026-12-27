@@ -1,0 +1,329 @@
+/// Geometry values: coordinates, bounding boxes and the OGC Simple Features geometry types.
+///
+/// A geometry holds XY coordinates only for now. Readers drop Z and M ordinates and say so.
+/// `Empty` stands for both an empty geometry and a missing (null) one.
+namespace gtx.geom
+
+/// One XY position. In a geographic CRS, `x` is longitude and `y` is latitude, in degrees.
+@derive(Copy, Eq, Show)
+pub struct Coord {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn xy(x: f64, y: f64) -> Coord { Coord { x, y } }
+
+pub fn Coord.is_finite(c: Coord) -> bool { c.x.is_finite() && c.y.is_finite() }
+
+/// An axis-aligned box. An empty box has `min > max` and absorbs whatever is added to it.
+@derive(Copy, Eq, Show)
+pub struct Bbox {
+    pub minx: f64
+    pub miny: f64
+    pub maxx: f64
+    pub maxy: f64
+}
+
+pub fn Bbox.empty() -> Bbox {
+    Bbox { minx: std.f64.INFINITY, miny: std.f64.INFINITY, maxx: std.f64.NEG_INFINITY, maxy: std.f64.NEG_INFINITY }
+}
+
+pub fn Bbox.of(minx: f64, miny: f64, maxx: f64, maxy: f64) -> Bbox { Bbox { minx, miny, maxx, maxy } }
+
+pub fn Bbox.is_empty(b: Bbox) -> bool { !(b.minx <= b.maxx && b.miny <= b.maxy) }
+
+pub fn Bbox.width(b: Bbox) -> f64 { if b.is_empty() { 0.0 } else { b.maxx - b.minx } }
+
+pub fn Bbox.height(b: Bbox) -> f64 { if b.is_empty() { 0.0 } else { b.maxy - b.miny } }
+
+/// The box grown to hold `c`. Non-finite coordinates are ignored.
+pub fn Bbox.add(b: Bbox, c: Coord) -> Bbox {
+    if !c.is_finite() { return b }
+    Bbox {
+        minx: std.f64.min(b.minx, c.x)
+        miny: std.f64.min(b.miny, c.y)
+        maxx: std.f64.max(b.maxx, c.x)
+        maxy: std.f64.max(b.maxy, c.y)
+    }
+}
+
+pub fn Bbox.union(a: Bbox, b: Bbox) -> Bbox {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Bbox {
+        minx: std.f64.min(a.minx, b.minx)
+        miny: std.f64.min(a.miny, b.miny)
+        maxx: std.f64.max(a.maxx, b.maxx)
+        maxy: std.f64.max(a.maxy, b.maxy)
+    }
+}
+
+pub fn Bbox.intersects(a: Bbox, b: Bbox) -> bool {
+    !a.is_empty() && !b.is_empty() && a.minx <= b.maxx && b.minx <= a.maxx && a.miny <= b.maxy && b.miny <= a.maxy
+}
+
+pub fn Bbox.contains(b: Bbox, c: Coord) -> bool {
+    c.x >= b.minx && c.x <= b.maxx && c.y >= b.miny && c.y <= b.maxy
+}
+
+/// The box grown by `d` on every side.
+pub fn Bbox.expand(b: Bbox, d: f64) -> Bbox {
+    if b.is_empty() { return b }
+    Bbox { minx: b.minx - d, miny: b.miny - d, maxx: b.maxx + d, maxy: b.maxy + d }
+}
+
+/// The OGC geometry type names, in the order GeoJSON and WKT use them.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Empty
+    Point
+    MultiPoint
+    LineString
+    MultiLineString
+    Polygon
+    MultiPolygon
+    GeometryCollection
+}
+
+/// The OGC name (`"MultiPolygon"`); `Empty` names itself `"Empty"`.
+pub fn Kind.name(t: Kind) -> str {
+    match t {
+        .Empty => "Empty",
+        .Point => "Point",
+        .MultiPoint => "MultiPoint",
+        .LineString => "LineString",
+        .MultiLineString => "MultiLineString",
+        .Polygon => "Polygon",
+        .MultiPolygon => "MultiPolygon",
+        .GeometryCollection => "GeometryCollection",
+    }
+}
+
+/// 0 for points, 1 for lines, 2 for polygons; -1 for empty. A collection takes its highest part.
+pub fn Kind.dimension(t: Kind) -> i64 {
+    match t {
+        .Empty => -1,
+        .Point | .MultiPoint => 0,
+        .LineString | .MultiLineString => 1,
+        .Polygon | .MultiPolygon => 2,
+        .GeometryCollection => 2,
+    }
+}
+
+/// A geometry. A polygon is a list of rings: the shell, then any holes. Each ring is closed
+/// (its last coordinate repeats its first).
+@derive(Eq, Show)
+pub enum Geometry {
+    Empty
+    Point(Coord)
+    MultiPoint(Vec<Coord>)
+    LineString(Vec<Coord>)
+    MultiLineString(Vec<Vec<Coord>>)
+    Polygon(Vec<Vec<Coord>>)
+    MultiPolygon(Vec<Vec<Vec<Coord>>>)
+    Collection(Vec<Geometry>)
+}
+
+pub fn Geometry.kind(g: Geometry) -> Kind {
+    match g {
+        .Empty => .Empty,
+        .Point(_) => .Point,
+        .MultiPoint(_) => .MultiPoint,
+        .LineString(_) => .LineString,
+        .MultiLineString(_) => .MultiLineString,
+        .Polygon(_) => .Polygon,
+        .MultiPolygon(_) => .MultiPolygon,
+        .Collection(_) => .GeometryCollection,
+    }
+}
+
+/// The topological dimension: the highest dimension of any non-empty part, or -1.
+pub fn Geometry.dimension(g: Geometry) -> i64 {
+    match g {
+        .Collection(parts) => {
+            let d: i64 = -1
+            for p in parts {
+                d = std.num.max(d, p.dimension())
+            }
+            d
+        },
+        _ => if g.is_empty() { -1 } else { g.kind().dimension() },
+    }
+}
+
+pub fn Geometry.is_empty(g: Geometry) -> bool { g.num_coords() == 0 }
+
+pub fn Geometry.num_coords(g: Geometry) -> u64 {
+    match g {
+        .Empty => 0,
+        .Point(_) => 1,
+        .MultiPoint(pts) => pts.len(),
+        .LineString(pts) => pts.len(),
+        .MultiLineString(lines) => count_nested(lines),
+        .Polygon(rings) => count_nested(rings),
+        .MultiPolygon(polys) => {
+            let n: u64 = 0
+            for p in polys {
+                n += count_nested(p)
+            }
+            n
+        },
+        .Collection(parts) => {
+            let n: u64 = 0
+            for p in parts {
+                n += p.num_coords()
+            }
+            n
+        },
+    }
+}
+
+/// The number of top-level parts: 1 for a single geometry, the member count for a multi.
+pub fn Geometry.num_parts(g: Geometry) -> u64 {
+    match g {
+        .Empty => 0,
+        .MultiPoint(pts) => pts.len(),
+        .MultiLineString(lines) => lines.len(),
+        .MultiPolygon(polys) => polys.len(),
+        .Collection(parts) => parts.len(),
+        _ => 1,
+    }
+}
+
+priv fn count_nested(xs: Vec<Vec<Coord>>) -> u64 {
+    let n: u64 = 0
+    for x in xs {
+        n += x.len()
+    }
+    n
+}
+
+pub fn Geometry.bbox(g: Geometry) -> Bbox {
+    match g {
+        .Empty => Bbox.empty(),
+        .Point(c) => Bbox.empty().add(c),
+        .MultiPoint(pts) => bbox_of(pts),
+        .LineString(pts) => bbox_of(pts),
+        .MultiLineString(lines) => bbox_nested(lines),
+        .Polygon(rings) => if rings.len() > 0 { bbox_of(rings[0]) } else { Bbox.empty() },
+        .MultiPolygon(polys) => {
+            let b = Bbox.empty()
+            for p in polys {
+                if p.len() > 0 { b = b.union(bbox_of(p[0])) }
+            }
+            b
+        },
+        .Collection(parts) => {
+            let b = Bbox.empty()
+            for p in parts {
+                b = b.union(p.bbox())
+            }
+            b
+        },
+    }
+}
+
+pub fn bbox_of(pts: [Coord]) -> Bbox {
+    let b = Bbox.empty()
+    for c in pts {
+        b = b.add(c)
+    }
+    b
+}
+
+priv fn bbox_nested(xs: Vec<Vec<Coord>>) -> Bbox {
+    let b = Bbox.empty()
+    for x in xs {
+        b = b.union(bbox_of(x))
+    }
+    b
+}
+
+/// The geometry with `f` applied to every coordinate.
+pub fn Geometry.map_coords(g: Geometry, f: Coord -> Coord) -> Geometry {
+    match g {
+        .Empty => .Empty,
+        .Point(c) => .Point(f(c)),
+        .MultiPoint(pts) => .MultiPoint(map_vec(pts, f)),
+        .LineString(pts) => .LineString(map_vec(pts, f)),
+        .MultiLineString(lines) => .MultiLineString(map_nested(lines, f)),
+        .Polygon(rings) => .Polygon(map_nested(rings, f)),
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<Coord>>> = Vec.with_capacity(polys.len())
+            for p in polys {
+                out.push(map_nested(p, f))
+            }
+            .MultiPolygon(out)
+        },
+        .Collection(parts) => {
+            let out: Vec<Geometry> = Vec.with_capacity(parts.len())
+            for p in parts {
+                out.push(p.map_coords(f))
+            }
+            .Collection(out)
+        },
+    }
+}
+
+priv fn map_vec(pts: Vec<Coord>, f: Coord -> Coord) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        out.push(f(c))
+    }
+    out
+}
+
+priv fn map_nested(xs: Vec<Vec<Coord>>, f: Coord -> Coord) -> Vec<Vec<Coord>> {
+    let out: Vec<Vec<Coord>> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(map_vec(x, f))
+    }
+    out
+}
+
+/// Calls `f` on every coordinate, in storage order.
+pub fn Geometry.each_coord(g: Geometry, f: Coord -> ()) {
+    match g {
+        .Empty => {},
+        .Point(c) => f(c),
+        .MultiPoint(pts) => for c in pts { f(c) },
+        .LineString(pts) => for c in pts { f(c) },
+        .MultiLineString(lines) => for l in lines { for c in l { f(c) } },
+        .Polygon(rings) => for r in rings { for c in r { f(c) } },
+        .MultiPolygon(polys) => for p in polys { for r in p { for c in r { f(c) } } },
+        .Collection(parts) => for p in parts { p.each_coord(f) },
+    }
+}
+
+test "bbox of a polygon uses its shell" {
+    let shell: Vec<Coord> = [xy(0.0, 0.0), xy(4.0, 0.0), xy(4.0, 3.0), xy(0.0, 3.0), xy(0.0, 0.0)]
+    let g = Geometry.Polygon([shell])
+    let b = g.bbox()
+    assert b == Bbox.of(0.0, 0.0, 4.0, 3.0)
+    assert g.num_coords() == 5
+    assert g.kind() == Kind.Polygon
+    assert g.dimension() == 2
+}
+
+test "empty boxes absorb and never intersect" {
+    let e = Bbox.empty()
+    assert e.is_empty()
+    assert !e.intersects(Bbox.of(0.0, 0.0, 1.0, 1.0))
+    let b = e.add(xy(2.0, 3.0))
+    assert b == Bbox.of(2.0, 3.0, 2.0, 3.0)
+    assert b.union(e) == b
+    assert e.add(xy(std.f64.NAN, 1.0)).is_empty()
+}
+
+test "map_coords shifts every vertex" {
+    let g = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0)])
+    let moved = g.map_coords { c => xy(c.x + 10.0, c.y) }
+    assert moved == Geometry.LineString([xy(10.0, 0.0), xy(11.0, 1.0)])
+}
+
+test "collection dimension is its highest part" {
+    let g = Geometry.Collection([Geometry.Point(xy(1.0, 1.0)), Geometry.LineString([xy(0.0, 0.0), xy(1.0, 0.0)])])
+    assert g.dimension() == 1
+    assert Geometry.Collection([]).dimension() == -1
+    assert Geometry.Empty.is_empty()
+}

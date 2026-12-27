@@ -1,0 +1,416 @@
+/// Measures: planar area, length and centroid, and spherical area and length.
+///
+/// Planar measures are in the units of the coordinates. Spherical measures treat coordinates as
+/// longitude/latitude degrees on a sphere of radius [[EARTH_RADIUS]] with great-circle edges;
+/// they are within about 0.5% of the ellipsoidal (Karney) values, which come later.
+namespace gtx.geom
+
+/// The mean Earth radius (IUGG R1), in metres.
+pub const EARTH_RADIUS: f64 = 6371008.8
+
+/// Twice the signed area of a closed ring by the shoelace formula; positive when counter-clockwise.
+priv fn ring_area2(ring: [Coord]) -> f64 {
+    let n = ring.len()
+    if n < 3 { return 0.0 }
+    // Shift by the first vertex so large coordinates keep their precision.
+    let ox = ring[0].x
+    let oy = ring[0].y
+    let s = 0.0
+    for i in 0..n - 1 {
+        let a = ring[i]
+        let b = ring[i + 1]
+        s += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy)
+    }
+    s
+}
+
+/// The signed area of a closed ring: positive when counter-clockwise.
+pub fn ring_signed_area(ring: [Coord]) -> f64 { ring_area2(ring) / 2.0 }
+
+pub fn ring_is_ccw(ring: [Coord]) -> bool { ring_area2(ring) > 0.0 }
+
+priv fn polygon_area(rings: Vec<Vec<Coord>>) -> f64 {
+    let t = 0.0
+    for i in 0..rings.len() {
+        let a = ring_signed_area(rings[i]).abs()
+        if i == 0 { t += a } else { t -= a }
+    }
+    t
+}
+
+/// The planar area: shells minus holes. Points and lines have none.
+pub fn Geometry.area(g: Geometry) -> f64 {
+    match g {
+        .Polygon(rings) => polygon_area(rings),
+        .MultiPolygon(polys) => {
+            let t = 0.0
+            for p in polys {
+                t += polygon_area(p)
+            }
+            t
+        },
+        .Collection(parts) => {
+            let t = 0.0
+            for p in parts {
+                t += p.area()
+            }
+            t
+        },
+        _ => 0.0,
+    }
+}
+
+pub fn path_length(pts: [Coord]) -> f64 {
+    let t = 0.0
+    for i in 1..pts.len() {
+        t += std.f64.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+    }
+    t
+}
+
+/// The planar length of lines, or the perimeter of polygons (every ring counts).
+pub fn Geometry.length(g: Geometry) -> f64 {
+    match g {
+        .LineString(pts) => path_length(pts),
+        .MultiLineString(lines) => {
+            let t = 0.0
+            for l in lines {
+                t += path_length(l)
+            }
+            t
+        },
+        .Polygon(rings) => {
+            let t = 0.0
+            for r in rings {
+                t += path_length(r)
+            }
+            t
+        },
+        .MultiPolygon(polys) => {
+            let t = 0.0
+            for p in polys {
+                for r in p {
+                    t += path_length(r)
+                }
+            }
+            t
+        },
+        .Collection(parts) => {
+            let t = 0.0
+            for p in parts {
+                t += p.length()
+            }
+            t
+        },
+        _ => 0.0,
+    }
+}
+
+/// Running sums for a centroid: weight and weighted coordinates, per dimension.
+@derive(Copy)
+priv struct Moments {
+    w: f64
+    sx: f64
+    sy: f64
+}
+
+priv fn moments_zero() -> Moments { Moments { w: 0.0, sx: 0.0, sy: 0.0 } }
+
+priv fn moments_add(a: Moments, b: Moments) -> Moments { Moments { w: a.w + b.w, sx: a.sx + b.sx, sy: a.sy + b.sy } }
+
+priv fn point_moments(pts: [Coord]) -> Moments {
+    let m = moments_zero()
+    for c in pts {
+        if c.is_finite() { m = Moments { w: m.w + 1.0, sx: m.sx + c.x, sy: m.sy + c.y } }
+    }
+    m
+}
+
+priv fn line_moments(pts: [Coord]) -> Moments {
+    let m = moments_zero()
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let l = std.f64.hypot(b.x - a.x, b.y - a.y)
+        m = Moments { w: m.w + l, sx: m.sx + l * (a.x + b.x) / 2.0, sy: m.sy + l * (a.y + b.y) / 2.0 }
+    }
+    m
+}
+
+/// Area moments of one ring, signed by orientation, relative to `o` for precision.
+priv fn ring_moments(ring: [Coord], o: Coord) -> Moments {
+    let a2 = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    for i in 1..ring.len() {
+        let ax = ring[i - 1].x - o.x
+        let ay = ring[i - 1].y - o.y
+        let bx = ring[i].x - o.x
+        let by = ring[i].y - o.y
+        let cross = ax * by - bx * ay
+        a2 += cross
+        cx += (ax + bx) * cross
+        cy += (ay + by) * cross
+    }
+    // area = a2 / 2; centroid sums are (cx, cy) / (3 * a2), so weight-times-coord is cx / 6.
+    Moments { w: a2 / 2.0, sx: cx / 6.0 + o.x * a2 / 2.0, sy: cy / 6.0 + o.y * a2 / 2.0 }
+}
+
+priv fn polygon_moments(rings: Vec<Vec<Coord>>) -> Moments {
+    let m = moments_zero()
+    if rings.len() == 0 || rings[0].len() == 0 { return m }
+    let o = rings[0][0]
+    for i in 0..rings.len() {
+        let r = ring_moments(rings[i], o)
+        // Shells add and holes subtract, whatever their winding.
+        let s = if (i == 0) == (r.w >= 0.0) { 1.0 } else { -1.0 }
+        m = Moments { w: m.w + s * r.w, sx: m.sx + s * r.sx, sy: m.sy + s * r.sy }
+    }
+    m
+}
+
+/// The moments of `pts` read as a path of dimension `dim` (1 for a line, 0 for its vertices).
+priv fn path_moments(pts: [Coord], dim: i64) -> Moments {
+    if dim == 1 { line_moments(pts) } else if dim == 0 { point_moments(pts) } else { moments_zero() }
+}
+
+/// The moments of the parts of `g` at dimension `dim`. Lower dimensions see the boundary, so a
+/// collapsed polygon still has a line or point centroid.
+priv fn moments_of(g: Geometry, dim: i64) -> Moments {
+    match g {
+        .Point(c) => if dim == 0 { point_moments([c]) } else { moments_zero() },
+        .MultiPoint(pts) => if dim == 0 { point_moments(pts) } else { moments_zero() },
+        .LineString(pts) => path_moments(pts, dim),
+        .MultiLineString(lines) => {
+            let m = moments_zero()
+            for l in lines {
+                m = moments_add(m, path_moments(l, dim))
+            }
+            m
+        },
+        .Polygon(rings) => if dim == 2 { polygon_moments(rings) } else { rings_moments(rings, dim) },
+        .MultiPolygon(polys) => {
+            let m = moments_zero()
+            for p in polys {
+                m = moments_add(m, if dim == 2 { polygon_moments(p) } else { rings_moments(p, dim) })
+            }
+            m
+        },
+        .Collection(parts) => {
+            let m = moments_zero()
+            for p in parts {
+                m = moments_add(m, moments_of(p, dim))
+            }
+            m
+        },
+        .Empty => moments_zero(),
+    }
+}
+
+priv fn rings_moments(rings: Vec<Vec<Coord>>, dim: i64) -> Moments {
+    let m = moments_zero()
+    for r in rings {
+        // A closed ring repeats its first vertex; count it once as a point.
+        let n = if dim == 0 && r.len() > 1 { r.len() - 1 } else { r.len() }
+        m = moments_add(m, path_moments(r.view_of()[0..n], dim))
+    }
+    m
+}
+
+/// The centroid, weighted within the highest dimension present (as GEOS does): the area
+/// centroid of polygons, the length-weighted midpoint of lines, or the mean of points.
+/// A degenerate polygon or line falls back to the next dimension down.
+pub fn Geometry.centroid(g: Geometry) -> Option<Coord> {
+    loop (dim: i64 = g.dimension()) {
+        if dim < 0 { break .None }
+        let m = moments_of(g, dim)
+        if m.w != 0.0 { break .Some(xy(m.sx / m.w, m.sy / m.w)) }
+        continue(dim - 1)
+    }
+}
+
+priv fn rad(d: f64) -> f64 { d * std.f64.PI / 180.0 }
+
+/// The great-circle distance between two lon/lat points, in metres on the mean sphere.
+pub fn haversine(a: Coord, b: Coord) -> f64 {
+    let p1 = rad(a.y)
+    let p2 = rad(b.y)
+    let dp = p2 - p1
+    let dl = rad(b.x - a.x)
+    let s1 = std.f64.sin(dp / 2.0)
+    let s2 = std.f64.sin(dl / 2.0)
+    let h = s1 * s1 + std.f64.cos(p1) * std.f64.cos(p2) * s2 * s2
+    2.0 * EARTH_RADIUS * std.f64.asin(std.f64.sqrt(std.f64.min(1.0, h)))
+}
+
+priv fn sphere_path_length(pts: [Coord]) -> f64 {
+    let t = 0.0
+    for i in 1..pts.len() {
+        t += haversine(pts[i - 1], pts[i])
+    }
+    t
+}
+
+/// The area of a closed lon/lat ring with great-circle edges, in steradians: the smaller of the
+/// two parts of the sphere it divides.
+priv fn ring_area(ring: [Coord]) -> f64 {
+    // Each edge adds the signed area between it and the equator; `turn` sums the longitude.
+    let e = 0.0
+    let turn = 0.0
+    for i in 1..ring.len() {
+        let a = ring[i - 1]
+        let b = ring[i]
+        let dl = rad(b.x - a.x)
+        // Wrap so an edge never runs the long way round.
+        if dl > std.f64.PI { dl -= 2.0 * std.f64.PI }
+        if dl < -std.f64.PI { dl += 2.0 * std.f64.PI }
+        let t1 = std.f64.tan(rad(a.y) / 2.0)
+        let t2 = std.f64.tan(rad(b.y) / 2.0)
+        e += 2.0 * std.f64.atan2(std.f64.tan(dl / 2.0) * (t1 + t2), 1.0 + t1 * t2)
+        turn += dl
+    }
+    let a = e.abs()
+    if turn.abs() > std.f64.PI {
+        // A ring that goes once round a pole, like Antarctica's, leaves the area between it and
+        // the equator: its sides are a hemisphere less that and a hemisphere more.
+        2.0 * std.f64.PI - a
+    } else if a > 2.0 * std.f64.PI {
+        // A ring whose area passes a hemisphere encloses the other side.
+        4.0 * std.f64.PI - a
+    } else {
+        a
+    }
+}
+
+priv fn sphere_polygon_area(rings: Vec<Vec<Coord>>) -> f64 {
+    let t = 0.0
+    for i in 0..rings.len() {
+        let a = ring_area(rings[i])
+        if i == 0 { t += a } else { t -= a }
+    }
+    t * EARTH_RADIUS * EARTH_RADIUS
+}
+
+/// The area of a lon/lat geometry on the mean sphere, in square metres.
+pub fn Geometry.sphere_area(g: Geometry) -> f64 {
+    match g {
+        .Polygon(rings) => sphere_polygon_area(rings),
+        .MultiPolygon(polys) => {
+            let t = 0.0
+            for p in polys {
+                t += sphere_polygon_area(p)
+            }
+            t
+        },
+        .Collection(parts) => {
+            let t = 0.0
+            for p in parts {
+                t += p.sphere_area()
+            }
+            t
+        },
+        _ => 0.0,
+    }
+}
+
+/// The length (or perimeter) of a lon/lat geometry on the mean sphere, in metres.
+pub fn Geometry.sphere_length(g: Geometry) -> f64 {
+    match g {
+        .LineString(pts) => sphere_path_length(pts),
+        .MultiLineString(lines) => {
+            let t = 0.0
+            for l in lines {
+                t += sphere_path_length(l)
+            }
+            t
+        },
+        .Polygon(rings) => {
+            let t = 0.0
+            for r in rings {
+                t += sphere_path_length(r)
+            }
+            t
+        },
+        .MultiPolygon(polys) => {
+            let t = 0.0
+            for p in polys {
+                for r in p {
+                    t += sphere_path_length(r)
+                }
+            }
+            t
+        },
+        .Collection(parts) => {
+            let t = 0.0
+            for p in parts {
+                t += p.sphere_length()
+            }
+            t
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn square_with_hole() -> Geometry {
+    let shell: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let hole: Vec<Coord> = [xy(2.0, 2.0), xy(2.0, 4.0), xy(4.0, 4.0), xy(4.0, 2.0), xy(2.0, 2.0)]
+    Geometry.Polygon([shell, hole])
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "polygon area subtracts holes" {
+    let g = square_with_hole()
+    assert g.area() == 96.0
+    assert g.length() == 48.0
+}
+
+test "ring orientation" {
+    let ccw: Vec<Coord> = [xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0), xy(0.0, 0.0)]
+    assert ring_is_ccw(ccw)
+    assert ring_signed_area(ccw) == 0.5
+}
+
+test "centroid of a holed square shifts away from the hole" {
+    let c = square_with_hole().centroid() ?? xy(0.0, 0.0)
+    // Shell moment 100 * (5, 5) minus hole moment 4 * (3, 3), over 96.
+    assert near(c.x, (500.0 - 12.0) / 96.0, 1e-12)
+    assert near(c.y, (500.0 - 12.0) / 96.0, 1e-12)
+}
+
+test "centroid of a line and of points" {
+    let l = Geometry.LineString([xy(0.0, 0.0), xy(2.0, 0.0), xy(2.0, 2.0)])
+    let c = l.centroid() ?? xy(-1.0, -1.0)
+    assert near(c.x, 1.5, 1e-12) && near(c.y, 0.5, 1e-12)
+    let p = Geometry.MultiPoint([xy(0.0, 0.0), xy(4.0, 2.0)])
+    assert p.centroid() == .Some(xy(2.0, 1.0))
+    assert Geometry.Empty.centroid() == .None
+}
+
+test "a collapsed polygon falls back to its boundary" {
+    let flat = Geometry.Polygon([[xy(0.0, 0.0), xy(2.0, 0.0), xy(0.0, 0.0)]])
+    assert flat.centroid() == .Some(xy(1.0, 0.0))
+}
+
+test "spherical measures agree with an exact sphere" {
+    // One degree of latitude along a meridian.
+    assert near(haversine(xy(0.0, 0.0), xy(0.0, 1.0)), EARTH_RADIUS * std.f64.PI / 180.0, 1e-6)
+    // The octant (0..90 E, 0..90 N) is one eighth of the sphere.
+    let oct = Geometry.Polygon([[xy(0.0, 0.0), xy(90.0, 0.0), xy(0.0, 90.0), xy(0.0, 0.0)]])
+    let want = 4.0 * std.f64.PI * EARTH_RADIUS * EARTH_RADIUS / 8.0
+    assert near(oct.sphere_area(), want, want * 1e-12)
+    // A cap south of 60 S, drawn as data like Natural Earth's Antarctica draws it: round the
+    // pole at 60 S, down the antimeridian, and back along the pole.
+    let ring: Vec<Coord> = []
+    for i in 0..37 { ring.push(xy(-180.0 + 10.0 * i.to_f64(), -60.0)) }
+    ring.push(xy(180.0, -90.0))
+    ring.push(xy(-180.0, -90.0))
+    ring.push(xy(-180.0, -60.0))
+    let cap = 2.0 * std.f64.PI * EARTH_RADIUS * EARTH_RADIUS * (1.0 - std.f64.sin(rad(60.0)))
+    // Great-circle edges bulge towards the pole, so the cap is a little smaller.
+    let south = Geometry.Polygon([ring.clone()]).sphere_area()
+    assert south < cap && south > cap * 0.99
+    let reversed = ring.clone()
+    reversed.reverse()
+    assert near(Geometry.Polygon([reversed]).sphere_area(), south, south * 1e-12)
+}

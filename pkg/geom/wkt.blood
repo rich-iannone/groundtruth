@@ -1,0 +1,421 @@
+/// Well-Known Text: reading and writing OGC WKT, plus the `SRID=n;` prefix of EWKT.
+///
+/// The reader takes any case and any spacing, accepts `Z`, `M` and `ZM` geometries and keeps
+/// only X and Y (it reports that it dropped ordinates), and reads both `MULTIPOINT (1 2, 3 4)`
+/// and `MULTIPOINT ((1 2), (3 4))`. The writer produces the GEOS spelling: `POINT (1 2)`, with
+/// the shortest numbers that read back exactly.
+namespace gtx.geom
+
+/// A WKT syntax error at byte offset `at`.
+@derive(Eq, Show)
+pub struct WktError {
+    pub at: u64
+    pub message: str
+}
+
+/// What the reader found.
+@derive(Eq, Show)
+pub struct WktRead {
+    pub geom: Geometry
+    /// The SRID of an EWKT prefix (`SRID=4326;POINT (1 2)`).
+    pub srid: Option<i64>
+    /// Z or M ordinates were present and dropped.
+    pub dropped_dims: bool
+}
+
+/// The reader's position, and whether it has dropped ordinates so far.
+@derive(Copy)
+priv struct Rd {
+    pos: u64
+    dropped: bool
+}
+
+priv fn wkt_fail(r: Rd, message: str) -> WktError { WktError { at: r.pos, message: message.clone() } }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+priv fn skip_ws(s: [u8], mut r: Rd) {
+    while r.pos < s.len() && is_space(s[r.pos]) {
+        r.pos += 1
+    }
+}
+
+/// The next byte after any spaces, or 0 at the end.
+priv fn peek(s: [u8], mut r: Rd) -> u8 {
+    skip_ws(s, mut r)
+    if r.pos < s.len() { s[r.pos] } else { 0 }
+}
+
+priv fn expect(s: [u8], mut r: Rd, c: u8, what: str) fails { WktError } {
+    if peek(s, mut r) != c { fail wkt_fail(r, "expected $what") }
+    r.pos += 1
+}
+
+/// The next word, upper-cased; empty if the next token is not a word.
+priv fn word(s: [u8], mut r: Rd) -> str {
+    skip_ws(s, mut r)
+    let start = r.pos
+    while r.pos < s.len() && is_alpha(s[r.pos]) {
+        r.pos += 1
+    }
+    // Only ASCII letters were taken, so the bytes are valid UTF-8.
+    let w = std.text.from_utf8_slice(s[start..r.pos]) ?? ""
+    w.ascii_upper_str()
+}
+
+/// Whether the next word is `w`; consumes it if so.
+priv fn take_word(s: [u8], mut r: Rd, w: str) -> bool {
+    let save = r.pos
+    if word(s, mut r) == w { return true }
+    r.pos = save
+    false
+}
+
+priv fn number(s: [u8], mut r: Rd) -> f64 fails { WktError } {
+    skip_ws(s, mut r)
+    let start = r.pos
+    while r.pos < s.len() {
+        let c = s[r.pos]
+        let ok = (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'
+        if !ok { break }
+        r.pos += 1
+    }
+    if start == r.pos { fail wkt_fail(r, "expected a number") }
+    try { std.num.parse_f64_bytes(s[start..r.pos])? } catch {
+        std.Malformed { .. } => fail WktError { at: start, message: "malformed number" },
+    }
+}
+
+/// One position: two or more numbers. Ordinates past Y are read and dropped.
+priv fn coord(s: [u8], mut r: Rd) -> Coord fails { WktError } {
+    let x = number(s, mut r)?
+    let y = number(s, mut r)?
+    loop {
+        let c = peek(s, mut r)
+        if c == ',' || c == ')' || c == 0 { break }
+        let _ = number(s, mut r)?
+        r.dropped = true
+    }
+    xy(x, y)
+}
+
+/// `(x y, x y, ...)`, or `EMPTY` for no positions.
+priv fn coord_list(s: [u8], mut r: Rd) -> Vec<Coord> fails { WktError } {
+    let out: Vec<Coord> = []
+    if take_word(s, mut r, "EMPTY") { return out }
+    expect(s, mut r, '(', "`(`")?
+    loop {
+        out.push(coord(s, mut r)?)
+        if peek(s, mut r) == ',' {
+            r.pos += 1
+            continue
+        }
+        break
+    }
+    expect(s, mut r, ')', "`)` or `,`")?
+    out
+}
+
+/// `((...), (...))`: the rings of a polygon or the lines of a multilinestring.
+priv fn coord_lists(s: [u8], mut r: Rd) -> Vec<Vec<Coord>> fails { WktError } {
+    let out: Vec<Vec<Coord>> = []
+    if take_word(s, mut r, "EMPTY") { return out }
+    expect(s, mut r, '(', "`(`")?
+    loop {
+        out.push(coord_list(s, mut r)?)
+        if peek(s, mut r) == ',' {
+            r.pos += 1
+            continue
+        }
+        break
+    }
+    expect(s, mut r, ')', "`)` or `,`")?
+    out
+}
+
+/// The points of a multipoint, bare or each in parentheses.
+priv fn point_list(s: [u8], mut r: Rd) -> Vec<Coord> fails { WktError } {
+    let out: Vec<Coord> = []
+    if take_word(s, mut r, "EMPTY") { return out }
+    expect(s, mut r, '(', "`(`")?
+    loop {
+        if peek(s, mut r) == '(' {
+            r.pos += 1
+            out.push(coord(s, mut r)?)
+            expect(s, mut r, ')', "`)`")?
+        } else if !take_word(s, mut r, "EMPTY") {
+            out.push(coord(s, mut r)?)
+        }
+        if peek(s, mut r) == ',' {
+            r.pos += 1
+            continue
+        }
+        break
+    }
+    expect(s, mut r, ')', "`)` or `,`")?
+    out
+}
+
+priv fn known_type(name: str) -> bool {
+    for t in ["POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION"] {
+        if name == t { return true }
+    }
+    false
+}
+
+/// Skips a dimension marker: `Z`, `M` or `ZM`, or the same as a suffix of the type name.
+priv fn dims(s: [u8], mut r: Rd, name: str) -> str {
+    if !known_type(name) {
+        for suffix in ["ZM", "Z", "M"] {
+            let base = name.strip_suffix(suffix) ?? ""
+            if known_type(base) {
+                r.dropped = true
+                return base
+            }
+        }
+    }
+    for marker in ["ZM", "Z", "M"] {
+        if take_word(s, mut r, marker) {
+            r.dropped = true
+            break
+        }
+    }
+    name.clone()
+}
+
+priv fn geometry(s: [u8], mut r: Rd) -> Geometry fails { WktError } {
+    skip_ws(s, mut r)
+    let start = r.pos
+    let w = word(s, mut r)
+    let name = dims(s, mut r, w)
+    if name == "POINT" {
+        if take_word(s, mut r, "EMPTY") { return .Empty }
+        expect(s, mut r, '(', "`(`")?
+        let c = coord(s, mut r)?
+        expect(s, mut r, ')', "`)`")?
+        return .Point(c)
+    }
+    if name == "LINESTRING" { return .LineString(coord_list(s, mut r)?) }
+    if name == "POLYGON" { return .Polygon(coord_lists(s, mut r)?) }
+    if name == "MULTIPOINT" { return .MultiPoint(point_list(s, mut r)?) }
+    if name == "MULTILINESTRING" { return .MultiLineString(coord_lists(s, mut r)?) }
+    if name == "MULTIPOLYGON" {
+        let polys: Vec<Vec<Vec<Coord>>> = []
+        if take_word(s, mut r, "EMPTY") { return .MultiPolygon(polys) }
+        expect(s, mut r, '(', "`(`")?
+        loop {
+            polys.push(coord_lists(s, mut r)?)
+            if peek(s, mut r) == ',' {
+                r.pos += 1
+                continue
+            }
+            break
+        }
+        expect(s, mut r, ')', "`)` or `,`")?
+        return .MultiPolygon(polys)
+    }
+    if name == "GEOMETRYCOLLECTION" {
+        let parts: Vec<Geometry> = []
+        if take_word(s, mut r, "EMPTY") { return .Collection(parts) }
+        expect(s, mut r, '(', "`(`")?
+        loop {
+            parts.push(geometry(s, mut r)?)
+            if peek(s, mut r) == ',' {
+                r.pos += 1
+                continue
+            }
+            break
+        }
+        expect(s, mut r, ')', "`)` or `,`")?
+        return .Collection(parts)
+    }
+    let what = if name == "" { "a geometry type" } else { "a geometry type, not `$name`" }
+    fail WktError { at: start, message: "expected $what" }
+}
+
+/// Reads one WKT or EWKT geometry. Trailing text other than spaces or a `;` is an error.
+pub fn read_wkt(text: [u8]) -> WktRead fails { WktError } {
+    let r = Rd { pos: 0, dropped: false }
+    let srid: Option<i64> = .None
+    let save = r.pos
+    if take_word(text, mut r, "SRID") && peek(text, mut r) == '=' {
+        r.pos += 1
+        let n = number(text, mut r)?
+        srid = .Some(n.to_i64())
+        expect(text, mut r, ';', "`;` after the SRID")?
+    } else {
+        r.pos = save
+    }
+    let g = geometry(text, mut r)?
+    let c = peek(text, mut r)
+    if c == ';' { r.pos += 1 }
+    if peek(text, mut r) != 0 { fail wkt_fail(r, "unexpected text after the geometry") }
+    WktRead { geom: g, srid, dropped_dims: r.dropped }
+}
+
+/// The geometry of a WKT string, dropping any SRID and extra ordinates.
+pub fn Geometry.from_wkt(text: [u8]) -> Geometry fails { WktError } { read_wkt(text)?.geom }
+
+/// How to write numbers: the shortest exact spelling, or at most `decimals` places.
+@derive(Copy, Eq, Show)
+pub enum Digits {
+    Shortest
+    Fixed(u8)
+}
+
+pub fn push_num(mut out: str, x: f64, digits: Digits) {
+    match digits {
+        .Shortest => out.push_f64_shortest_compact(x),
+        .Fixed(d) => out.push_f64_trimmed(x, d),
+    }
+}
+
+priv fn push_coord(mut out: str, c: Coord, digits: Digits) {
+    push_num(mut out, c.x, digits)
+    out.push(" ")
+    push_num(mut out, c.y, digits)
+}
+
+priv fn push_coords(mut out: str, pts: [Coord], digits: Digits) {
+    if pts.len() == 0 {
+        out.push("EMPTY")
+        return
+    }
+    out.push("(")
+    for i in 0..pts.len() {
+        if i > 0 { out.push(", ") }
+        push_coord(mut out, pts[i], digits)
+    }
+    out.push(")")
+}
+
+priv fn push_lists(mut out: str, xs: [Vec<Coord>], digits: Digits) {
+    if xs.len() == 0 {
+        out.push("EMPTY")
+        return
+    }
+    out.push("(")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(", ") }
+        push_coords(mut out, xs[i], digits)
+    }
+    out.push(")")
+}
+
+/// Appends the WKT of `g`.
+pub fn push_wkt(mut out: str, g: Geometry, digits: Digits) {
+    match g {
+        .Empty => out.push("POINT EMPTY"),
+        .Point(c) => {
+            out.push("POINT (")
+            push_coord(mut out, c, digits)
+            out.push(")")
+        },
+        .MultiPoint(pts) => {
+            out.push("MULTIPOINT ")
+            if pts.len() == 0 {
+                out.push("EMPTY")
+                return
+            }
+            out.push("(")
+            for i in 0..pts.len() {
+                if i > 0 { out.push(", ") }
+                out.push("(")
+                push_coord(mut out, pts[i], digits)
+                out.push(")")
+            }
+            out.push(")")
+        },
+        .LineString(pts) => {
+            out.push("LINESTRING ")
+            push_coords(mut out, pts, digits)
+        },
+        .MultiLineString(lines) => {
+            out.push("MULTILINESTRING ")
+            push_lists(mut out, lines, digits)
+        },
+        .Polygon(rings) => {
+            out.push("POLYGON ")
+            push_lists(mut out, rings, digits)
+        },
+        .MultiPolygon(polys) => {
+            out.push("MULTIPOLYGON ")
+            if polys.len() == 0 {
+                out.push("EMPTY")
+                return
+            }
+            out.push("(")
+            for i in 0..polys.len() {
+                if i > 0 { out.push(", ") }
+                push_lists(mut out, polys[i], digits)
+            }
+            out.push(")")
+        },
+        .Collection(parts) => {
+            out.push("GEOMETRYCOLLECTION ")
+            if parts.len() == 0 {
+                out.push("EMPTY")
+                return
+            }
+            out.push("(")
+            for i in 0..parts.len() {
+                if i > 0 { out.push(", ") }
+                push_wkt(mut out, parts[i], digits)
+            }
+            out.push(")")
+        },
+    }
+}
+
+/// The WKT of `g`, with the shortest exact numbers.
+pub fn Geometry.to_wkt(g: Geometry) -> str {
+    let out: str = ""
+    push_wkt(mut out, g, .Shortest)
+    out
+}
+
+priv fn roundtrip(text: str) -> str {
+    let g = Geometry.from_wkt(text) ?? Geometry.Point(xy(-999.0, -999.0))
+    g.to_wkt()
+}
+
+test "wkt round trips in the GEOS spelling" {
+    assert roundtrip("POINT (1 2)") == "POINT (1 2)"
+    assert roundtrip("point(1.5 -2e3)") == "POINT (1.5 -2000)"
+    assert roundtrip("LINESTRING (0 0, 1 1, 2 0.1)") == "LINESTRING (0 0, 1 1, 2 0.1)"
+    assert roundtrip("POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 1 2, 1 1))") == "POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 1 2, 1 1))"
+    assert roundtrip("MULTIPOINT (1 2, 3 4)") == "MULTIPOINT ((1 2), (3 4))"
+    assert roundtrip("MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))") == "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))"
+    assert roundtrip("GEOMETRYCOLLECTION (POINT (1 2), LINESTRING EMPTY)") == "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING EMPTY)"
+    assert roundtrip("MULTILINESTRING EMPTY") == "MULTILINESTRING EMPTY"
+}
+
+test "extra ordinates and srid prefixes are read and reported" {
+    let r = read_wkt("SRID=4326;POINT Z (1 2 3)") ?? WktRead { geom: .Empty, srid: .None, dropped_dims: false }
+    assert r.geom == Geometry.Point(xy(1.0, 2.0))
+    assert r.srid == .Some(4326)
+    assert r.dropped_dims
+    let m = read_wkt("LINESTRINGM (0 0 9, 1 1 9)") ?? WktRead { geom: .Empty, srid: .None, dropped_dims: false }
+    assert m.geom == Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0)])
+    assert m.dropped_dims
+    let p = read_wkt("POLYGON ((0 0, 1 0, 1 1, 0 0))") ?? WktRead { geom: .Empty, srid: .None, dropped_dims: true }
+    assert !p.dropped_dims
+}
+
+priv fn wkt_error_of(text: str) -> WktError {
+    try {
+        let _ = read_wkt(text)?
+        WktError { at: 0, message: "no error" }
+    } catch {
+        e => e,
+    }
+}
+
+test "wkt errors point at the problem" {
+    assert wkt_error_of("POINT (1)") == WktError { at: 8, message: "expected a number" }
+    assert wkt_error_of("CIRCLE (1 2)") == WktError { at: 0, message: "expected a geometry type, not `CIRCLE`" }
+    assert wkt_error_of("POINT (1 2) x") == WktError { at: 12, message: "unexpected text after the geometry" }
+    assert wkt_error_of("LINESTRING (0 0, 1 1") == WktError { at: 20, message: "expected `)` or `,`" }
+}
