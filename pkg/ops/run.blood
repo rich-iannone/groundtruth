@@ -1,0 +1,584 @@
+/// Running operations: reading their parameters from text, and what each one does.
+namespace gtx.ops
+
+/// What an operation gave back.
+@derive(Eq, Show)
+pub struct Outcome {
+    /// The new layer; the input, unchanged, for reports.
+    pub layer: gtx.table.Layer
+    /// What was done or found, as a JSON object.
+    pub report: str
+    /// The same for people: lines ending in newlines, empty when there is nothing to say.
+    pub text: str
+    pub warnings: Vec<str>
+    /// False when a check found errors.
+    pub ok: bool
+}
+
+/// A parameter's value.
+@derive(Eq, Show)
+priv enum Arg {
+    Unset
+    Text(str)
+    Number(f64)
+    Flag(bool)
+    Crs(gtx.crs.Crs)
+    Bbox(gtx.geom.Bbox)
+    Fields(Vec<str>)
+}
+
+/// An operation's parameters, by name.
+priv struct Args {
+    names: Vec<str>
+    values: Vec<Arg>
+}
+
+priv fn bad(move message: str) -> Error { Error { code: "param-invalid", message } }
+
+priv fn number_of(text: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(std.text.trim(text))?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The value of parameter `p` written as `text`.
+priv fn read_arg(o: Op, p: Param, text: str) -> Arg fails { Error } {
+    let what = "`${o.command}` `${p.name}`"
+    match p.kind {
+        .Text | .Expr => .Text(text.clone()),
+        .Number => {
+            let x = number_of(text) ?? fail bad("$what must be a number, not `$text`")
+            if !x.is_finite() { fail bad("$what must be a finite number, not `$text`") }
+            .Number(x)
+        },
+        .Flag => {
+            let t = std.text.lower(std.text.trim(text))
+            if t == "" || t == "true" || t == "yes" || t == "1" {
+                .Flag(true)
+            } else if t == "false" || t == "no" || t == "0" {
+                .Flag(false)
+            } else {
+                fail bad("$what is true or false, not `$text`")
+            }
+        },
+        .Crs => {
+            let c = try { gtx.crs.Crs.parse(std.text.trim(text))? } catch { gtx.crs.Error { message, .. } => fail bad("$what: $message") }
+            .Crs(c)
+        },
+        .Bbox => {
+            let parts = std.text.split(text, ",")
+            let xs: Vec<f64> = []
+            for part in parts {
+                if number_of(part) is .Some(x) { xs.push(x) }
+            }
+            if parts.len() != 4 || xs.len() != 4 { fail bad("$what is four numbers, `minx,miny,maxx,maxy`, not `$text`") }
+            if !(xs[0] <= xs[2]) || !(xs[1] <= xs[3]) { fail bad("$what runs from its minimums to its maximums, so `$text` is the wrong way round") }
+            .Bbox(gtx.geom.Bbox.of(xs[0], xs[1], xs[2], xs[3]))
+        },
+        .Fields => {
+            let names: Vec<str> = []
+            for part in std.text.split(text, ",") {
+                let n = std.text.trim(part)
+                if n != "" { names.push(n) }
+            }
+            if names.len() == 0 { fail bad("$what needs at least one field name") }
+            .Fields(names)
+        },
+        .Choice(words) => {
+            let t = std.text.trim(text)
+            if !words.contains(t) {
+                let hint = if gtx.table.closest(t, words) is .Some(c) { "; did you mean `$c`?" } else { "" }
+                fail bad("$what is one of ${std.text.join(words, ", ")}, not `$t`$hint")
+            }
+            .Text(t)
+        },
+    }
+}
+
+/// `args` read against the parameters of `o`, with defaults filled in.
+priv fn bind(o: Op, args: [(str, str)]) -> Args fails { Error } {
+    let names: Vec<str> = []
+    for p in o.params { names.push(p.name.clone()) }
+    for (name, _) in args {
+        if names.contains(name) { continue }
+        let hint = if gtx.table.closest(name, names) is .Some(c) {
+            "; did you mean `$c`?"
+        } else if names.len() == 0 {
+            "; it takes none"
+        } else {
+            "; it takes ${std.text.join(names, ", ")}"
+        }
+        fail Error { code: "param-unknown", message: "`${o.command}` has no parameter `$name`$hint" }
+    }
+    let values: Vec<Arg> = []
+    for p in o.params {
+        let given: Option<str> = .None
+        for (name, text) in args {
+            if name == p.name {
+                if given != .None { fail Error { code: "param-repeated", message: "`${o.command}` `${p.name}` is given twice" } }
+                given = .Some(text.clone())
+            }
+        }
+        if given is .Some(t) {
+            values.push(read_arg(o, p, t)?)
+        } else if p.required {
+            fail Error { code: "param-missing", message: "`${o.command}` needs `${p.name}`: ${p.doc}" }
+        } else if p.default != "" {
+            values.push(read_arg(o, p, p.default)?)
+        } else {
+            values.push(.Unset)
+        }
+    }
+    Args { names, values }
+}
+
+priv fn arg(a: Args, name: str) -> Arg {
+    for i in 0..a.names.len() {
+        if a.names[i] == name { return a.values[i].clone() }
+    }
+    .Unset
+}
+
+priv fn text_arg(a: Args, name: str) -> str { if arg(a, name) is .Text(t) { t } else { "" } }
+
+priv fn crs_arg(a: Args, name: str) -> Option<gtx.crs.Crs> { if arg(a, name) is .Crs(c) { .Some(c) } else { .None } }
+
+/// A number for JSON: null when it is not finite.
+priv fn push_json_num(mut out: str, x: f64) {
+    if x.is_finite() { out.push_f64_shortest_compact(x) } else { out.push("null") }
+}
+
+/// A number for people: to `decimals` places, without trailing zeros.
+priv fn shown(x: f64, decimals: u8) -> str {
+    let out: str = ""
+    out.push_f64_trimmed(x, decimals)
+    if out == "-0" { "0" } else { out }
+}
+
+/// `text` padded with spaces to `width` characters.
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    let n = std.text.char_count(text)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+/// The start of a report: `{"op":"vector.clip@1"`.
+priv fn report_start(o: Op) -> str {
+    let out: str = "{\"op\":"
+    gtx.table.push_json_str(mut out, o.key())
+    out
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Runs the operation called `name` on `input`, with parameters written as on the command line.
+pub fn run(name: str, input: gtx.table.Layer, args: [(str, str)]) -> Outcome fails { Error } {
+    let o = find(name)?
+    let a = bind(o, args)?
+    let c = o.command
+    if c == "info" { return info(o, input) }
+    if c == "convert" { return converted(o, input) }
+    if c == "reproject" { return reproject(o, input, a)? }
+    if c == "filter" { return filter(o, input, a)? }
+    if c == "select" { return select(o, input, a)? }
+    if c == "clip" { return clip(o, input, a)? }
+    if c == "simplify" { return simplify(o, input, a)? }
+    if c == "validate" { return validate(o, input) }
+    if c == "centroid" { return centroid(o, input, a) }
+    if c == "area" || c == "length" { return measure(o, input, a)? }
+    fail Error { code: "op-unknown", message: "`${o.key()}` is registered but cannot run yet" }
+}
+
+/// An outcome for a layer operation: how many features went in and came out.
+priv fn layer_outcome(o: Op, input: gtx.table.Layer, move layer: gtx.table.Layer, extra: str, move text: str, move warnings: Vec<str>) -> Outcome {
+    let report = report_start(o)
+    report.push(",\"features_in\":${input.len()},\"features_out\":${layer.len()}")
+    report.push(extra)
+    report.push("}")
+    Outcome { layer, report, text, warnings, ok: true }
+}
+
+// ---- info
+
+priv fn info(o: Op, l: gtx.table.Layer) -> Outcome {
+    let geographic = l.crs.is_geographic()
+    let digits: u8 = if geographic { 6 } else { 2 }
+    let b = l.bbox()
+    let kinds = l.kind_counts()
+    let nulls: Vec<u64> = []
+    for col in l.columns {
+        let n: u64 = 0
+        for v in col {
+            if v.is_null() { n += 1 }
+        }
+        nulls.push(n)
+    }
+    // JSON.
+    let r = report_start(o)
+    r.push(",\"name\":")
+    gtx.table.push_json_str(mut r, l.name)
+    r.push(",\"features\":${l.len()},\"crs\":{\"code\":")
+    gtx.table.push_json_str(mut r, l.crs.code)
+    r.push(",\"name\":")
+    gtx.table.push_json_str(mut r, l.crs.name)
+    r.push(",\"geographic\":$geographic,\"unit\":")
+    gtx.table.push_json_str(mut r, l.crs.unit_name())
+    r.push(",\"proj\":")
+    gtx.table.push_json_str(mut r, l.crs.proj_string())
+    r.push("},\"bbox\":")
+    if b.is_empty() {
+        r.push("null")
+    } else {
+        r.push("[")
+        push_json_num(mut r, b.minx)
+        r.push(",")
+        push_json_num(mut r, b.miny)
+        r.push(",")
+        push_json_num(mut r, b.maxx)
+        r.push(",")
+        push_json_num(mut r, b.maxy)
+        r.push("]")
+    }
+    r.push(",\"geometry\":{")
+    for i in 0..kinds.len() {
+        if i > 0 { r.push(",") }
+        gtx.table.push_json_str(mut r, kinds[i].kind.name())
+        r.push(":${kinds[i].count}")
+    }
+    r.push("},\"fields\":[")
+    for i in 0..l.fields.len() {
+        if i > 0 { r.push(",") }
+        r.push("{\"name\":")
+        gtx.table.push_json_str(mut r, l.fields[i].name)
+        r.push(",\"type\":\"${l.fields[i].kind.name()}\",\"nulls\":${nulls[i]}}")
+    }
+    r.push("]}")
+    // Text.
+    let t: str = "${l.name}\n"
+    t.push("  features  ${l.len()}\n")
+    let ks: Vec<str> = []
+    for k in kinds { ks.push("${k.kind.name()} ${k.count}") }
+    t.push("  geometry  ${if ks.len() == 0 { "none" } else { std.text.join(ks, ", ") }}\n")
+    t.push("  crs       ${l.crs.label()}, in ${l.crs.unit_name()}s\n")
+    if !b.is_empty() {
+        t.push("  extent    ${shown(b.minx, digits)}, ${shown(b.miny, digits)}, ${shown(b.maxx, digits)}, ${shown(b.maxy, digits)}\n")
+    }
+    if l.fields.len() == 0 {
+        t.push("  fields    none\n")
+    } else {
+        let w: u64 = 0
+        for f in l.fields { w = std.num.max(w, std.text.char_count(f.name)) }
+        for i in 0..l.fields.len() {
+            let f = l.fields[i]
+            let head = if i == 0 { "  fields    " } else { "            " }
+            let null_note = if nulls[i] == 0 { "" } else if nulls[i] == l.len() { "  all null" } else { "  ${nulls[i]} null" }
+            let kind = if null_note == "" { f.kind.name() } else { padded(f.kind.name(), 6) }
+            t.push("$head${padded(f.name, w)}  $kind$null_note\n")
+        }
+    }
+    let empty: Vec<str> = []
+    Outcome { layer: l.clone(), report: r, text: t, warnings: empty, ok: true }
+}
+
+priv fn converted(o: Op, l: gtx.table.Layer) -> Outcome {
+    layer_outcome(o, l, l.clone(), "", "", [])
+}
+
+// ---- reproject
+
+/// The longitude/latitude extent of `l`, or empty when it cannot be found.
+priv fn lonlat_bbox(l: gtx.table.Layer) -> gtx.geom.Bbox {
+    let b = l.bbox()
+    if b.is_empty() || l.crs.is_geographic() { return b }
+    let t = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch { gtx.crs.Error { .. } => return gtx.geom.Bbox.empty() }
+    t.apply_bbox(b)
+}
+
+priv fn finite_geometry(g: gtx.geom.Geometry) -> bool {
+    let ok = true
+    g.each_coord { c => if !c.is_finite() { ok = false } }
+    ok
+}
+
+priv fn reproject(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let to = crs_arg(a, "to") ?? fail Error { code: "param-missing", message: "`reproject` needs `to`" }
+    let source = l.clone()
+    let warnings: Vec<str> = []
+    if crs_arg(a, "from") is .Some(from) { source.crs = from }
+    let t = try { gtx.crs.Transformer.new(source.crs, to)? } catch {
+        gtx.crs.Error { message, .. } => fail Error { code: "reproject-crs", message: "cannot transform ${source.crs.label()} to ${to.label()}: $message" }
+    }
+    for w in t.warnings { warnings.push(w.clone()) }
+    let ll = lonlat_bbox(source)
+    let area = to.area
+    if !ll.is_empty() && !area.is_empty() {
+        let e = 1e-6
+        if ll.minx < area.minx - e || ll.maxx > area.maxx + e || ll.miny < area.miny - e || ll.maxy > area.maxy + e {
+            warnings.push("the data reaches beyond the area ${to.label()} is meant for (longitude ${shown(area.minx, 2)} to ${shown(area.maxx, 2)}, latitude ${shown(area.miny, 2)} to ${shown(area.maxy, 2)}), where it distorts more")
+        }
+    }
+    let out = source.clone()
+    out.crs = to.clone()
+    let lost: u64 = 0
+    if !t.is_identity() {
+        for i in 0..out.geoms.len() {
+            let g = t.apply_geometry(source.geoms[i])
+            if !finite_geometry(g) {
+                g = .Empty
+                lost += 1
+            }
+            out.geoms[i] = g
+        }
+    }
+    if lost > 0 {
+        let has = if lost == 1 { "has" } else { "have" }
+        warnings.push("${plural(lost, "feature", "features")} $has positions that ${to.label()} cannot show (such as the far side of a globe), so ${if lost == 1 { "it is" } else { "they are" }} left empty")
+    }
+    let extra: str = ",\"crs\":"
+    gtx.table.push_json_str(mut extra, if to.code == "" { to.proj_string() } else { to.code.clone() })
+    extra.push(",\"emptied\":$lost")
+    layer_outcome(o, l, out, extra, "", warnings)
+}
+
+// ---- filter and select
+
+priv fn filter(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let cond = text_arg(a, "where")
+    let out = try { gtx.expr.filter(l, cond)? } catch {
+        gtx.expr.Error { code, message, at, len } => fail Error { code: "filter-where", message: gtx.expr.Error { code, message, at, len }.show(cond) }
+    }
+    let text = "kept ${out.len()} of ${plural(l.len(), "feature", "features")}\n"
+    layer_outcome(o, l, out, "", text, [])
+}
+
+priv fn select(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let names = if arg(a, "fields") is .Fields(f) { f } else { [] }
+    let out = try { l.select(names)? } catch { gtx.table.Error { message, .. } => fail Error { code: "select-field", message } }
+    layer_outcome(o, l, out, "", "", [])
+}
+
+// ---- clip and simplify
+
+priv fn clip(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let b = if arg(a, "bbox") is .Bbox(b) { b } else { gtx.geom.Bbox.empty() }
+    if crs_arg(a, "crs") is .Some(given) {
+        if given != l.crs {
+            let t = try { gtx.crs.Transformer.new(given, l.crs)? } catch {
+                gtx.crs.Error { message, .. } => fail Error { code: "clip-crs", message: "cannot put the box in the layer's CRS, ${l.crs.label()}: $message" }
+            }
+            b = t.apply_bbox(b)
+        }
+    }
+    let rows: Vec<u64> = []
+    let geoms: Vec<gtx.geom.Geometry> = []
+    let cut: u64 = 0
+    for i in 0..l.len() {
+        let g = l.geoms[i]
+        let gb = g.bbox()
+        if gb.is_empty() || !gb.intersects(b) { continue }
+        let inside = gb.minx >= b.minx && gb.maxx <= b.maxx && gb.miny >= b.miny && gb.maxy <= b.maxy
+        let kept = if inside { g.clone() } else { g.clip_bbox(b) }
+        if kept is .Empty { continue }
+        if !inside { cut += 1 }
+        rows.push(i)
+        geoms.push(kept)
+    }
+    let out = l.take(rows)
+    out.geoms = geoms
+    let text = "kept ${out.len()} of ${plural(l.len(), "feature", "features")}; cut ${plural(cut, "feature", "features")} at the box's edge\n"
+    layer_outcome(o, l, out, ",\"cut\":$cut", text, [])
+}
+
+priv fn simplify(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let tol = if arg(a, "tolerance") is .Number(x) { x } else { 0.0 }
+    if tol < 0.0 { fail bad("`simplify` `tolerance` cannot be negative") }
+    let out = l.clone()
+    let before: u64 = 0
+    let after: u64 = 0
+    for i in 0..out.geoms.len() {
+        before += out.geoms[i].num_coords()
+        out.geoms[i] = l.geoms[i].simplify(tol)
+        after += out.geoms[i].num_coords()
+    }
+    let warnings: Vec<str> = []
+    if l.crs.is_geographic() && tol >= 1.0 {
+        warnings.push("the tolerance is in degrees, and ${shown(tol, 6)} degrees is more than 100 km at the equator")
+    }
+    let text = "positions: $before before, $after after\n"
+    layer_outcome(o, l, out, ",\"positions_in\":$before,\"positions_out\":$after", text, warnings)
+}
+
+// ---- validate
+
+/// `feature 12`, with its id and name when it has them.
+priv fn feature_label(l: gtx.table.Layer, row: u64) -> str {
+    let out = "feature $row"
+    if !l.ids[row].is_null() { out.push(" (id ${l.ids[row].to_text()})") }
+    for f in l.fields {
+        if std.text.lower(f.name) == "name" {
+            if l.value(row, f.name) is .Str(s) { out.push(" \"$s\"") }
+            break
+        }
+    }
+    out
+}
+
+priv fn validate(o: Op, l: gtx.table.Layer) -> Outcome {
+    let opts = gtx.geom.ValidOptions { geographic: l.crs.is_geographic() }
+    let r = report_start(o)
+    r.push(",\"features\":${l.len()},\"issues\":[")
+    let with_errors: u64 = 0
+    let with_warnings: u64 = 0
+    let error_lines: Vec<str> = []
+    // Warnings are summed up by code: the code, its message, and the features.
+    let warn_codes: Vec<str> = []
+    let warn_messages: Vec<str> = []
+    let warn_rows: Vec<Vec<u64>> = []
+    let first = true
+    for row in 0..l.len() {
+        let issues = l.geoms[row].validate(opts)
+        let has_error = false
+        let has_warning = false
+        for is in issues {
+            if !first { r.push(",") }
+            first = false
+            r.push("{\"feature\":$row,\"id\":")
+            l.ids[row].push_json(mut r)
+            r.push(",\"code\":")
+            gtx.table.push_json_str(mut r, is.code)
+            r.push(",\"severity\":\"${is.severity.name()}\",\"message\":")
+            gtx.table.push_json_str(mut r, is.message)
+            r.push(",\"at\":")
+            if is.at is .Some(c) {
+                r.push("[")
+                push_json_num(mut r, c.x)
+                r.push(",")
+                push_json_num(mut r, c.y)
+                r.push("]")
+            } else {
+                r.push("null")
+            }
+            r.push("}")
+            if is.severity == .Error {
+                has_error = true
+                let at = if is.at is .Some(c) { " at ${shown(c.x, 6)}, ${shown(c.y, 6)}" } else { "" }
+                error_lines.push("  ${feature_label(l, row)}: ${is.code}: ${is.message}$at\n")
+            } else {
+                has_warning = true
+                let k = warn_codes.len()
+                for j in 0..warn_codes.len() {
+                    if warn_codes[j] == is.code && warn_messages[j] == is.message { k = j }
+                }
+                if k == warn_codes.len() {
+                    warn_codes.push(is.code.clone())
+                    warn_messages.push(is.message.clone())
+                    warn_rows.push([])
+                }
+                if !warn_rows[k].contains(row) { warn_rows[k].push(row) }
+            }
+        }
+        if has_error { with_errors += 1 }
+        if has_warning { with_warnings += 1 }
+    }
+    r.push("],\"with_errors\":$with_errors,\"with_warnings\":$with_warnings,\"valid\":${with_errors == 0}}")
+    let t = "${l.name}: ${plural(l.len(), "feature", "features")}"
+    if with_errors == 0 && with_warnings == 0 {
+        t.push(", all valid\n")
+    } else {
+        let e = if with_errors == 0 { "none" } else { "$with_errors" }
+        let w = if with_warnings == 0 { "none" } else { "$with_warnings" }
+        t.push(", $e with errors, $w with warnings\n")
+    }
+    let shown_max: u64 = 20
+    if error_lines.len() > 0 {
+        t.push("errors\n")
+        for i in 0..std.num.min(error_lines.len(), shown_max) { t.push(error_lines[i]) }
+        if error_lines.len() > shown_max { t.push("  and ${error_lines.len() - shown_max} more (`--json` lists them all)\n") }
+    }
+    if warn_codes.len() > 0 {
+        t.push("warnings\n")
+        for j in 0..warn_codes.len() {
+            let rows = warn_rows[j]
+            let which = if rows.len() == 1 { feature_label(l, rows[0]) } else { "${rows.len()} features, the first ${feature_label(l, rows[0])}" }
+            t.push("  ${warn_codes[j]}: ${warn_messages[j]}: $which\n")
+        }
+    }
+    let empty: Vec<str> = []
+    Outcome { layer: l.clone(), report: r, text: t, warnings: empty, ok: with_errors == 0 }
+}
+
+// ---- centroid
+
+priv fn centroid(o: Op, l: gtx.table.Layer, a: Args) -> Outcome {
+    let inside = arg(a, "inside") == .Flag(true)
+    let out = l.clone()
+    let none: u64 = 0
+    for i in 0..out.geoms.len() {
+        let g = l.geoms[i]
+        let b = g.bbox()
+        let precision = if b.is_empty() { 1.0 } else { std.f64.max(std.f64.max(b.width(), b.height()) / 1000.0, 1e-9) }
+        let c = if inside { g.label_point(precision) } else { g.centroid() }
+        out.geoms[i] = if c is .Some(p) { .Point(p) } else { .Empty }
+        if c == .None { none += 1 }
+    }
+    let warnings: Vec<str> = []
+    if none > 0 { warnings.push("${plural(none, "feature has", "features have")} no geometry, so no centroid") }
+    if !inside && l.crs.is_geographic() {
+        let any_area = false
+        for k in l.kind_counts() {
+            if k.kind.dimension() > 0 { any_area = true }
+        }
+        if any_area { warnings.push("centroids are found in longitude/latitude as if it were flat, which shifts them for features hundreds of kilometres across") }
+    }
+    layer_outcome(o, l, out, "", "", warnings)
+}
+
+// ---- area and length
+
+priv fn measure(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let is_area = o.command == "area"
+    let field = text_arg(a, "field")
+    let unit = text_arg(a, "unit")
+    let method = text_arg(a, "method")
+    if field == "" { fail bad("`${o.command}` `field` cannot be empty") }
+    if l.field_index(field) != .None { fail Error { code: "field-exists", message: "`${l.name}` already has a field `$field`; name another with `field`" } }
+    let scale = if unit == "km2" { 1e-6 } else if unit == "ha" { 1e-4 } else if unit == "km" { 1e-3 } else { 1.0 }
+    let geoms: Vec<gtx.geom.Geometry> = []
+    let to_m = 1.0
+    if method == "planar" {
+        if l.crs.is_geographic() {
+            fail Error { code: "measure-planar", message: "planar ${o.command}s need projected coordinates, and ${l.crs.label()} is in degrees; reproject first, or measure with `method` geodesic" }
+        }
+        to_m = l.crs.params.to_meter
+        geoms = l.geoms.clone()
+    } else if l.crs.is_geographic() {
+        geoms = l.geoms.clone()
+    } else {
+        let t = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch {
+            gtx.crs.Error { message, .. } => fail Error { code: "measure-crs", message: "cannot find longitudes and latitudes in ${l.crs.label()}: $message" }
+        }
+        for g in l.geoms { geoms.push(t.apply_geometry(g)) }
+    }
+    let values: Vec<gtx.table.Value> = []
+    let total = 0.0
+    for g in geoms {
+        let m = if method == "planar" {
+            if is_area { g.area() * to_m * to_m } else { g.length() * to_m }
+        } else {
+            if is_area { g.sphere_area() } else { g.sphere_length() }
+        }
+        let v = m * scale
+        total += v
+        values.push(.Float(v))
+    }
+    let out = l.clone()
+    try { out.add_column(field.clone(), values)? } catch { gtx.table.Error { message, .. } => fail Error { code: "field-exists", message } }
+    let extra: str = ",\"field\":"
+    gtx.table.push_json_str(mut extra, field)
+    extra.push(",\"unit\":\"$unit\",\"method\":\"$method\",\"total\":")
+    push_json_num(mut extra, total)
+    let text = "added `$field` ($unit, $method); the total is ${shown(total, 2)} $unit\n"
+    layer_outcome(o, l, out, extra, text, [])
+}

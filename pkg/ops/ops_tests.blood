@@ -1,0 +1,310 @@
+namespace gtx.ops
+
+priv fn ne(name: str) -> gtx.table.Layer needs { std.sys.Fs } fails { gtx.io.geojson.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read("tests/fixtures/ne/$name.geojson")?
+    gtx.io.geojson.read(bytes, name.clone())?.layer
+}
+
+priv fn prop(key: str, move value: gtx.table.Value) -> gtx.table.Prop { gtx.table.Prop { key: key.clone(), value } }
+
+/// Three towns at the origin and one off to the east.
+priv fn towns() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("towns", gtx.crs.Crs.wgs84())
+    let rows: Vec<(str, str, i64, f64)> = [("Ava", "city", 5000, 0.0), ("Bo", "town", 500, 0.0), ("Cy", "hamlet", 50, 0.0), ("Di", "town", 800, 40.0)]
+    for (name, kind, pop, x) in rows {
+        b.push(.Point(gtx.geom.xy(x, 0.0)), .Null, [prop("name", .Str(name.clone())), prop("kind", .Str(kind.clone())), prop("pop", .Int(pop))])
+    }
+    b.finish()
+}
+
+priv fn square() -> Vec<gtx.geom.Coord> {
+    [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(0.0, 0.0)]
+}
+
+/// A one-degree square on the equator and a degree of the equator.
+priv fn shapes() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("shapes", gtx.crs.Crs.wgs84())
+    b.push(.Polygon([square()]), .Int(1), [prop("name", .Str("square"))])
+    b.push(.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)]), .Int(2), [prop("name", .Str("line"))])
+    b.finish()
+}
+
+/// A U, whose centroid is outside it.
+priv fn u_shape() -> gtx.geom.Geometry {
+    .Polygon([[
+        gtx.geom.xy(0.0, 0.0), gtx.geom.xy(3.0, 0.0), gtx.geom.xy(3.0, 3.0), gtx.geom.xy(2.0, 3.0), gtx.geom.xy(2.0, 1.0),
+        gtx.geom.xy(1.0, 1.0), gtx.geom.xy(1.0, 3.0), gtx.geom.xy(0.0, 3.0), gtx.geom.xy(0.0, 0.0),
+    ]])
+}
+
+priv fn op_error(name: str, l: gtx.table.Layer, args: [(str, str)]) -> Error {
+    try {
+        let _ = run(name, l, args)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn find_error(name: str) -> Error {
+    try {
+        let _ = find(name)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn point_of(g: gtx.geom.Geometry) -> gtx.geom.Coord {
+    if g is .Point(c) { c } else { gtx.geom.xy(std.f64.NAN, std.f64.NAN) }
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) { x.as_f64() ?? std.f64.NAN } else { std.f64.NAN }
+}
+
+test "the registry has one entry per command, each with a JSON Schema" {
+    let ops = registry()
+    let commands: Vec<str> = []
+    let ids: Vec<str> = []
+    for o in ops {
+        assert !commands.contains(o.command) && !ids.contains(o.id)
+        commands.push(o.command.clone())
+        ids.push(o.id.clone())
+        let s = std.json.Value.parse(o.schema())?
+        assert s.get("$$schema")?.as_str() == .Some("https://json-schema.org/draft/2020-12/schema")
+        assert s.get("title")?.as_str() == .Some(o.key())
+        assert s.get("properties")?.len() == o.params.len()
+        assert s.get("additionalProperties")? == .Bool(false)
+    }
+    let clip = find("clip")?.schema()
+    assert std.text.contains(clip, "\"required\":[\"bbox\"]")
+    assert std.text.contains(clip, "\"bbox\":{\"description\":\"The box to keep.\",\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4}")
+    assert std.text.contains(find("area")?.schema(), "\"enum\":[\"m2\",\"km2\",\"ha\"],\"default\":\"m2\"")
+    assert std.text.contains(find("centroid")?.schema(), "\"type\":\"boolean\",\"default\":false")
+    let all = std.json.Value.parse(registry_json())?
+    assert all.len() == ops.len()
+    let info = all.at(0)?
+    assert info.get("key")?.as_str() == .Some("layer.info@1")
+    assert info.get("output")?.as_str() == .Some("report")
+    assert info.get("hints")?.get("readOnly")? == .Bool(true)
+    assert all.at(5)?.get("hints")?.get("readOnly")? == .Bool(false)
+}
+
+test "operations are found by command, id or key" {
+    assert find("clip")?.id == "vector.clip"
+    assert find("vector.clip")?.command == "clip"
+    assert find("vector.clip@1")?.key() == "vector.clip@1"
+    let v = find_error("vector.clip@2")
+    assert v.code == "op-version"
+    assert v.message == "`vector.clip` has no version 2; the current one is vector.clip@1"
+    let u = find_error("clp")
+    assert u.code == "op-unknown"
+    assert u.message == "there is no operation `clp`; did you mean `clip`?"
+    assert find_error("frobnicate").message == "there is no operation `frobnicate`"
+}
+
+test "parameters are checked against the registry" {
+    let t = towns()
+    let unknown = op_error("clip", t, [("box", "0,0,1,1")])
+    assert unknown.code == "param-unknown"
+    assert unknown.message == "`clip` has no parameter `box`; did you mean `bbox`?"
+    assert op_error("info", t, [("x", "1")]).message == "`info` has no parameter `x`; it takes none"
+    assert op_error("clip", t, [("zzz", "1")]).message == "`clip` has no parameter `zzz`; it takes bbox, crs"
+    let none: Vec<(str, str)> = []
+    let missing = op_error("clip", t, none)
+    assert missing.code == "param-missing"
+    assert missing.message == "`clip` needs `bbox`: The box to keep."
+    assert op_error("clip", t, [("bbox", "0,0,1,1"), ("bbox", "0,0,2,2")]).code == "param-repeated"
+    let short = op_error("clip", t, [("bbox", "0,0,1")])
+    assert short.code == "param-invalid"
+    assert short.message == "`clip` `bbox` is four numbers, `minx,miny,maxx,maxy`, not `0,0,1`"
+    let backwards = op_error("clip", t, [("bbox", "1,0,0,1")]).message
+    assert backwards.starts_with("`clip` `bbox` runs from its minimums to its maximums") && std.text.contains(backwards, "wrong way round")
+    assert op_error("simplify", t, [("tolerance", "abc")]).message == "`simplify` `tolerance` must be a number, not `abc`"
+    assert op_error("simplify", t, [("tolerance", "-1")]).message == "`simplify` `tolerance` cannot be negative"
+    assert op_error("area", t, [("unit", "km3")]).message == "`area` `unit` is one of m2, km2, ha, not `km3`; did you mean `km2`?"
+    assert op_error("centroid", t, [("inside", "maybe")]).message == "`centroid` `inside` is true or false, not `maybe`"
+    let crs = op_error("reproject", t, [("to", "EPSG:999999")])
+    assert crs.code == "param-invalid" && crs.message.starts_with("`reproject` `to`: ")
+}
+
+test "info describes a layer for people and as JSON" {
+    let t = towns()
+    let r = run("info", t, [])?
+    assert r.ok && r.layer == t && r.warnings.len() == 0
+    assert r.text == "towns\n  features  4\n  geometry  Point 4\n  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees\n  extent    0, 0, 40, 0\n  fields    name  string\n            kind  string\n            pop   int\n"
+    let j = std.json.Value.parse(r.report)?
+    assert j.get("op")?.as_str() == .Some("layer.info@1")
+    assert num(j, "features") == 4.0
+    assert j.get("crs")?.get("code")?.as_str() == .Some("OGC:CRS84")
+    assert j.get("crs")?.get("geographic")? == .Bool(true)
+    assert j.get("bbox")?.len() == 4 && j.get("bbox")?.at(2)?.as_f64() == .Some(40.0)
+    assert num(j.get("geometry")?, "Point") == 4.0
+    assert j.get("fields")?.at(2)?.get("type")?.as_str() == .Some("int")
+    // Nulls are counted.
+    let b = gtx.table.Builder.new("gaps", gtx.crs.Crs.wgs84())
+    b.push(.Empty, .Null, [prop("a", .Int(1)), prop("note", .Null)])
+    b.push(.Empty, .Null, [prop("a", .Null)])
+    let gaps = run("info", b.finish(), [])?
+    assert std.text.contains(gaps.text, "  geometry  Empty 2\n")
+    assert std.text.contains(gaps.text, "  fields    a     int     1 null\n            note  null    all null\n")
+}
+
+test "filter and select keep rows and fields" {
+    let t = towns()
+    let f = run("filter", t, [("where", "pop > 600")])?
+    assert f.layer.len() == 2 && f.text == "kept 2 of 4 features\n"
+    assert f.report == "{\"op\":\"table.filter@1\",\"features_in\":4,\"features_out\":2}"
+    let bad = op_error("filter", t, [("where", "popp > 1")])
+    assert bad.code == "filter-where" && std.text.contains(bad.message, "popp")
+    let s = run("select", t, [("fields", "pop, name")])?
+    assert s.layer.fields.len() == 2 && s.layer.fields[0].name == "pop" && s.layer.fields[1].name == "name"
+    let missing = op_error("select", t, [("fields", "nme")])
+    assert missing.code == "select-field" && std.text.contains(missing.message, "nme")
+    assert run("convert", t, [])?.layer == t
+}
+
+test "clip keeps what is inside the box" {
+    let t = towns()
+    let c = run("clip", t, [("bbox", "-1,-1,1,1")])?
+    assert c.layer.len() == 3
+    assert c.report == "{\"op\":\"vector.clip@1\",\"features_in\":4,\"features_out\":3,\"cut\":0}"
+    // The box can be given in another CRS: here about 1.8 degrees each way, in metres.
+    let m = run("clip", t, [("bbox", "-200000,-200000,200000,200000"), ("crs", "EPSG:3857")])?
+    assert m.layer.len() == 3
+    let s = run("clip", shapes(), [("bbox", "0.5,-1,2,2")])?
+    assert s.layer.len() == 2 && s.text == "kept 2 of 2 features; cut 2 features at the box's edge\n"
+    assert s.layer.geoms[0].area() == 0.5
+    assert s.layer.geoms[1] == .LineString([gtx.geom.xy(0.5, 0.0), gtx.geom.xy(1.0, 0.0)])
+    assert s.layer.value(0, "name") == .Str("square")
+}
+
+test "reproject transforms coordinates and warns where it should" {
+    let t = towns()
+    let m = run("reproject", t, [("to", "EPSG:3857")])?
+    assert m.layer.crs.code == "EPSG:3857" && m.warnings.len() == 0
+    let di = point_of(m.layer.geoms[3])
+    assert near(di.x, 6378137.0 * 40.0 * std.f64.PI / 180.0, 1e-6) && near(di.y, 0.0, 1e-6)
+    assert std.text.contains(m.report, "\"crs\":\"EPSG:3857\",\"emptied\":0")
+    let back = run("reproject", m.layer, [("to", "OGC:CRS84")])?
+    let di2 = point_of(back.layer.geoms[3])
+    assert near(di2.x, 40.0, 1e-9) && near(di2.y, 0.0, 1e-9)
+    // `from` says what the coordinates are when the data has it wrong: these are metres.
+    let from = run("reproject", t, [("to", "OGC:CRS84"), ("from", "EPSG:3857")])?
+    assert near(point_of(from.layer.geoms[3]).x, 40.0 / 6378137.0 * 180.0 / std.f64.PI, 1e-12)
+    // Europe's CRS is meant for Europe.
+    let laea = run("reproject", t, [("to", "EPSG:3035")])?
+    let beyond = for w in laea.warnings {
+        if w.starts_with("the data reaches beyond the area EPSG:3035") { break true }
+    } else {
+        false
+    }
+    assert beyond
+    // A globe centred on the far side cannot show the towns.
+    let far = run("reproject", t, [("to", "+proj=ortho +lat_0=0 +lon_0=180")])?
+    assert far.layer.geoms[0] == .Empty && far.layer.geoms[3] == .Empty
+    assert far.warnings.len() == 1 && far.warnings[0].starts_with("4 features have positions that +proj=ortho")
+    assert std.text.contains(far.report, "\"emptied\":4")
+}
+
+test "simplify drops positions and warns about tolerances in degrees" {
+    provide { std.sys.Host } {
+        let countries = ne("countries")?
+        let s = run("simplify", countries, [("tolerance", "0.5")])?
+        let j = std.json.Value.parse(s.report)?
+        let before = num(j, "positions_in")
+        let after = num(j, "positions_out")
+        assert after < before * 0.5 && after > before * 0.1
+        assert s.warnings.len() == 0
+        let coarse = run("simplify", countries, [("tolerance", "1")])?
+        assert coarse.warnings == ["the tolerance is in degrees, and 1 degrees is more than 100 km at the equator"]
+    }
+}
+
+test "validate finds errors and sums up warnings" {
+    let t = towns()
+    let ok = run("validate", t, [])?
+    assert ok.ok && ok.text == "towns: 4 features, all valid\n"
+    assert std.text.contains(ok.report, "\"issues\":[],\"with_errors\":0,\"with_warnings\":0,\"valid\":true}")
+    let b = gtx.table.Builder.new("bad", gtx.crs.Crs.wgs84())
+    let bowtie: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(0.0, 0.0)]
+    b.push(.Polygon([bowtie]), .Str("b1"), [prop("name", .Str("bowtie"))])
+    b.push(.Point(gtx.geom.xy(200.0, 0.0)), .Null, [prop("name", .Str("far"))])
+    let bad = run("validate", b.finish(), [])?
+    assert !bad.ok
+    assert std.text.contains(bad.text, "bad: 2 features, 1 with errors, 1 with warnings\nerrors\n")
+    assert std.text.contains(bad.text, "  feature 0 (id b1) \"bowtie\": self-intersection: a ring crosses or touches itself at 0.5, 0.5\n")
+    assert std.text.contains(bad.text, "warnings\n  out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 1 \"far\"\n")
+    let j = std.json.Value.parse(bad.report)?
+    assert j.get("issues")?.at(0)?.get("id")?.as_str() == .Some("b1")
+    assert j.get("valid")? == .Bool(false)
+    provide { std.sys.Host } {
+        // Natural Earth's shells run clockwise, and two of its 1:110m countries cross themselves.
+        let countries = run("validate", ne("countries")?, [])?
+        assert !countries.ok
+        assert countries.text.starts_with("countries: 177 features, 2 with errors, 177 with warnings\n")
+        assert std.text.contains(countries.text, "  feature 4 \"United States of America\": self-intersection")
+        assert std.text.contains(countries.text, "  feature 14 \"Sudan\": self-intersection")
+        assert std.text.contains(countries.text, "  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 \"Fiji\"\n")
+        // Clipping orients what it cuts, and makes nothing invalid.
+        let europe = run("clip", ne("countries")?, [("bbox", "-10,35,30,60")])?
+        let checked = run("validate", europe.layer, [])?
+        assert checked.ok && std.text.contains(checked.text, " features, none with errors, ")
+    }
+}
+
+test "centroids, and points inside for labels" {
+    let s = run("centroid", shapes(), [])?
+    assert point_of(s.layer.geoms[1]) == gtx.geom.xy(0.5, 0.0)
+    let c = point_of(s.layer.geoms[0])
+    assert near(c.x, 0.5, 1e-12) && near(c.y, 0.5, 1e-12)
+    assert s.warnings.len() == 1 && s.warnings[0].starts_with("centroids are found in longitude/latitude as if it were flat")
+    // Points have nothing to warn about.
+    assert run("centroid", towns(), [])?.warnings.len() == 0
+    let b = gtx.table.Builder.new("u", gtx.crs.Crs.parse("EPSG:3857")?)
+    b.push(u_shape(), .Null, [])
+    b.push(.Empty, .Null, [])
+    let l = b.finish()
+    let ring = if l.geoms[0] is .Polygon(rs) { rs[0].clone() } else { [] }
+    let middle = run("centroid", l, [])?
+    assert gtx.geom.locate_in_ring(point_of(middle.layer.geoms[0]), ring) == .Outside
+    assert middle.layer.geoms[1] == .Empty
+    assert middle.warnings == ["1 feature has no geometry, so no centroid"]
+    let inside = run("centroid", l, [("inside", "")])?
+    assert gtx.geom.locate_in_ring(point_of(inside.layer.geoms[0]), ring) == .Inside
+}
+
+test "area and length are measured on the globe or in the plane" {
+    let s = shapes()
+    let a = run("area", s, [("unit", "km2")])?
+    let sq = a.layer.value(0, "area").as_f64() ?? 0.0
+    // A degree square at the equator is about 12,364 km2 on the mean sphere.
+    assert near(sq, 12364.0, 5.0)
+    assert a.layer.value(1, "area") == .Float(0.0)
+    assert std.text.contains(a.report, "\"field\":\"area\",\"unit\":\"km2\",\"method\":\"geodesic\",\"total\":")
+    let l = run("length", s, [("unit", "km"), ("field", "len")])?
+    assert near(l.layer.value(1, "len").as_f64() ?? 0.0, gtx.geom.EARTH_RADIUS * std.f64.PI / 180.0 / 1000.0, 1e-9)
+    assert l.text.starts_with("added `len` (km, geodesic); the total is ")
+    let planar = op_error("area", s, [("method", "planar")])
+    assert planar.code == "measure-planar"
+    assert op_error("area", s, [("field", "name")]).code == "field-exists"
+    // In Web Mercator the plane stretches the square; measured on the globe it is the same.
+    let m = run("reproject", s, [("to", "EPSG:3857")])?.layer
+    let flat = run("area", m, [("unit", "km2"), ("method", "planar")])?.layer.value(0, "area").as_f64() ?? 0.0
+    assert near(flat, 12392.8, 1.0)
+    let round = run("area", m, [("unit", "km2")])?.layer.value(0, "area").as_f64() ?? 0.0
+    assert near(round, sq, sq * 1e-9)
+    let ha = run("area", s, [("unit", "ha")])?.layer.value(0, "area").as_f64() ?? 0.0
+    assert near(ha, sq * 100.0, 1e-6)
+    provide { std.sys.Host } {
+        // The land, Antarctica included: about 147 million km2 at this scale.
+        let world = run("area", ne("countries")?, [("unit", "km2")])?
+        let total = num(std.json.Value.parse(world.report)?, "total")
+        assert total > 1.46e8 && total < 1.49e8
+        let rivers = run("length", ne("rivers")?, [("unit", "km")])?
+        assert num(std.json.Value.parse(rivers.report)?, "total") > 30000.0
+    }
+}

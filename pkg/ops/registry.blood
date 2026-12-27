@@ -1,0 +1,235 @@
+/// The operation registry. Every capability is an operation with a stable id and version, typed
+/// parameters and hints about what it does; the CLI's commands and flags, its help, and the
+/// JSON Schema that agents and other front ends read are all made from this one list.
+namespace gtx.ops
+
+/// A failure: `code` is stable and kebab-case; `message` is for people.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// What a parameter takes. On the command line every kind is written as text; in JSON, `Bbox`
+/// and `Fields` are arrays, `Number` a number and `Flag` a boolean.
+@derive(Eq, Show)
+pub enum Kind {
+    Text
+    Number
+    Flag
+    /// An authority code (`EPSG:3857`), `OGC:CRS84`, or a PROJ string.
+    Crs
+    /// `minx,miny,maxx,maxy`.
+    Bbox
+    /// Field names, comma-separated.
+    Fields
+    /// A condition in the expression language: `pop > 1e6 and continent = 'Asia'`.
+    Expr
+    /// One of a few words.
+    Choice(Vec<str>)
+}
+
+/// How a parameter is shown in usage lines.
+pub fn Kind.metavar(k: Kind) -> str {
+    match k {
+        .Text => "TEXT",
+        .Number => "N",
+        .Flag => "",
+        .Crs => "CRS",
+        .Bbox => "MINX,MINY,MAXX,MAXY",
+        .Fields => "FIELD,...",
+        .Expr => "EXPR",
+        .Choice(words) => std.text.join(words, "|"),
+    }
+}
+
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub kind: Kind
+    pub required: bool
+    /// The value used when none is given, written as on the command line; empty for none.
+    pub default: str
+    pub doc: str
+}
+
+/// What an operation gives back: a new layer, or a report on the one it was given.
+@derive(Copy, Eq, Show)
+pub enum Output {
+    Layer
+    Report
+}
+
+@derive(Eq, Show)
+pub struct Op {
+    /// `vector.clip`: the area, then the verb.
+    pub id: str
+    /// Bumped when a change to the parameters would break existing uses.
+    pub version: u64
+    /// The `gtx` subcommand.
+    pub command: str
+    pub summary: str
+    pub params: Vec<Param>
+    pub output: Output
+    /// Reports leave their input as it was and write nothing.
+    pub read_only: bool
+    /// Running twice on the same input gives the same output.
+    pub idempotent: bool
+}
+
+/// `vector.clip@1`.
+pub fn Op.key(op: Op) -> str { "${op.id}@${op.version}" }
+
+priv fn param(name: str, kind: Kind, required: bool, default: str, doc: str) -> Param {
+    Param { name: name.clone(), kind: kind.clone(), required, default: default.clone(), doc: doc.clone() }
+}
+
+priv fn op(id: str, command: str, output: Output, summary: str, params: Vec<Param>) -> Op {
+    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), output, read_only: output == .Report, idempotent: true }
+}
+
+/// Every operation, in the order `gtx ops` lists them.
+pub fn registry() -> Vec<Op> {
+    [
+        op("layer.info", "info", .Report, "Describes a layer: its features, geometry types, extent, CRS and fields.", []),
+        op("layer.convert", "convert", .Layer, "Copies a layer unchanged, so that it can be written in another format.", []),
+        op("crs.reproject", "reproject", .Layer, "Transforms coordinates to another coordinate reference system.", [
+            param("to", .Crs, true, "", "The CRS to transform to."),
+            param("from", .Crs, false, "", "The CRS the coordinates are in, when the data does not say or says it wrongly."),
+        ]),
+        op("table.filter", "filter", .Layer, "Keeps the features for which a condition holds.", [
+            param("where", .Expr, true, "", "The condition, such as `pop_est > 1e7 and continent = 'Asia'`."),
+        ]),
+        op("table.select", "select", .Layer, "Keeps only the named fields, in the order given.", [
+            param("fields", .Fields, true, "", "The fields to keep."),
+        ]),
+        op("vector.clip", "clip", .Layer, "Keeps the parts of features inside a bounding box; features with nothing inside are dropped.", [
+            param("bbox", .Bbox, true, "", "The box to keep."),
+            param("crs", .Crs, false, "", "The CRS the box is given in, when it is not the layer's."),
+        ]),
+        op("vector.simplify", "simplify", .Layer, "Simplifies lines and polygons with the Douglas-Peucker algorithm.", [
+            param("tolerance", .Number, true, "", "How far a simplified line may stray from the original, in the layer's units."),
+        ]),
+        op("vector.validate", "validate", .Report, "Checks every geometry against the OGC Simple Features rules and for suspect coordinates.", []),
+        op("vector.centroid", "centroid", .Layer, "Replaces each geometry with its centroid.", [
+            param("inside", .Flag, false, "false", "Use a point inside each polygon (its pole of inaccessibility) instead, for labels."),
+        ]),
+        op("vector.area", "area", .Layer, "Adds a field with the area of each feature.", [
+            param("field", .Text, false, "area", "The field to add."),
+            param("unit", .Choice(["m2", "km2", "ha"]), false, "m2", "The unit of the area."),
+            param("method", .Choice(["geodesic", "planar"]), false, "geodesic", "Measure on the globe (a sphere for now, within about 0.5% of the ellipsoid), or in the plane of the layer's projected CRS."),
+        ]),
+        op("vector.length", "length", .Layer, "Adds a field with the length of each feature's lines, or the perimeter of its polygons.", [
+            param("field", .Text, false, "length", "The field to add."),
+            param("unit", .Choice(["m", "km"]), false, "m", "The unit of the length."),
+            param("method", .Choice(["geodesic", "planar"]), false, "geodesic", "Measure on the globe (a sphere for now, within about 0.5% of the ellipsoid), or in the plane of the layer's projected CRS."),
+        ]),
+    ]
+}
+
+/// The operation called `name`: its command (`clip`), id (`vector.clip`) or key
+/// (`vector.clip@1`).
+pub fn find(name: str) -> Op fails { Error } {
+    let names: Vec<str> = []
+    for o in registry() {
+        if o.command == name || o.id == name || o.key() == name { return o.clone() }
+        names.push(o.command.clone())
+    }
+    let at = std.text.split(name, "@")
+    if at.len() == 2 {
+        for o in registry() {
+            if o.id == at[0] { fail Error { code: "op-version", message: "`${o.id}` has no version ${at[1]}; the current one is ${o.key()}" } }
+        }
+    }
+    let hint = if gtx.table.closest(name, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    fail Error { code: "op-unknown", message: "there is no operation `$name`$hint" }
+}
+
+/// A parameter's default as a JSON value.
+priv fn push_default(mut out: str, p: Param) {
+    match p.kind {
+        .Number | .Flag => out.push(p.default),
+        _ => gtx.table.push_json_str(mut out, p.default),
+    }
+}
+
+/// The JSON Schema of a parameter's value.
+priv fn push_param_schema(mut out: str, p: Param) {
+    out.push("{\"description\":")
+    gtx.table.push_json_str(mut out, p.doc)
+    match p.kind {
+        .Text => out.push(",\"type\":\"string\""),
+        .Number => out.push(",\"type\":\"number\""),
+        .Flag => out.push(",\"type\":\"boolean\""),
+        .Crs => out.push(",\"type\":\"string\",\"examples\":[\"EPSG:3857\",\"OGC:CRS84\",\"+proj=ortho +lat_0=40 +lon_0=-100\"]"),
+        .Bbox => out.push(",\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4"),
+        .Fields => out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1"),
+        .Expr => out.push(",\"type\":\"string\""),
+        .Choice(words) => {
+            out.push(",\"type\":\"string\",\"enum\":[")
+            for i in 0..words.len() {
+                if i > 0 { out.push(",") }
+                gtx.table.push_json_str(mut out, words[i])
+            }
+            out.push("]")
+        },
+    }
+    if p.default != "" {
+        out.push(",\"default\":")
+        push_default(mut out, p)
+    }
+    out.push("}")
+}
+
+/// The JSON Schema (draft 2020-12) of an operation's parameters.
+pub fn Op.schema(op: Op) -> str {
+    let out: str = "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":"
+    gtx.table.push_json_str(mut out, op.key())
+    out.push(",\"description\":")
+    gtx.table.push_json_str(mut out, op.summary)
+    out.push(",\"type\":\"object\",\"properties\":{")
+    for i in 0..op.params.len() {
+        if i > 0 { out.push(",") }
+        gtx.table.push_json_str(mut out, op.params[i].name)
+        out.push(":")
+        push_param_schema(mut out, op.params[i])
+    }
+    out.push("},\"required\":[")
+    let first = true
+    for p in op.params {
+        if !p.required { continue }
+        if !first { out.push(",") }
+        first = false
+        gtx.table.push_json_str(mut out, p.name)
+    }
+    out.push("],\"additionalProperties\":false}")
+    out
+}
+
+/// An operation as JSON: what `gtx ops --json` lists.
+pub fn Op.to_json(op: Op) -> str {
+    let out: str = "{\"id\":"
+    gtx.table.push_json_str(mut out, op.id)
+    out.push(",\"version\":${op.version},\"key\":")
+    gtx.table.push_json_str(mut out, op.key())
+    out.push(",\"command\":")
+    gtx.table.push_json_str(mut out, op.command)
+    out.push(",\"summary\":")
+    gtx.table.push_json_str(mut out, op.summary)
+    let output = if op.output == .Layer { "layer" } else { "report" }
+    out.push(",\"output\":\"$output\",\"hints\":{\"readOnly\":${op.read_only},\"destructive\":false,\"idempotent\":${op.idempotent},\"deterministic\":true}")
+    out.push(",\"params\":${op.schema()}}")
+    out
+}
+
+/// The whole registry as a JSON array.
+pub fn registry_json() -> str {
+    let out: str = "["
+    let ops = registry()
+    for i in 0..ops.len() {
+        out.push(if i == 0 { "\n" } else { ",\n" })
+        out.push(ops[i].to_json())
+    }
+    out.push("\n]\n")
+    out
+}
