@@ -1,0 +1,1174 @@
+/// Well-Known Text for coordinate reference systems: reading WKT 1, in the OGC, GDAL and ESRI
+/// dialects, and WKT 2, and writing ESRI WKT 1, the dialect of a shapefile's `.prj`, as PROJ
+/// writes it.
+///
+/// The reader is as strict as `parse_proj`: a method, parameter, unit or prime meridian it does
+/// not know is an error, never a guess. A CRS that is in the registry comes back with its code,
+/// whether the WKT names the code or only matches the definition, so `EPSG:3035` written by any
+/// tool reads back as `EPSG:3035`.
+namespace gtx.crs
+
+/// A WKT node: a keyword and its children or, with an empty `key`, a value: a number, a quoted
+/// string without its quotes, or a bare word such as `east`.
+@derive(Eq, Show)
+priv struct Wkt {
+    /// The keyword, upper-cased.
+    key: str
+    /// The keyword as written, or the value.
+    text: str
+    kids: Vec<Wkt>
+}
+
+@derive(Copy)
+priv struct WktPos {
+    pos: u64
+}
+
+priv fn wkt_bad(r: WktPos, what: str) -> Error { syntax("the WKT is malformed at byte ${r.pos}: $what") }
+
+priv fn wkt_skip(s: [u8], mut r: WktPos) {
+    while r.pos < s.len() && std.text.is_ascii_space(s[r.pos]) {
+        r.pos += 1
+    }
+}
+
+/// The next byte after any spaces, or 0 at the end.
+priv fn wkt_peek(s: [u8], mut r: WktPos) -> u8 {
+    wkt_skip(s, mut r)
+    if r.pos < s.len() { s[r.pos] } else { 0 }
+}
+
+priv fn wkt_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn wkt_number_byte(b: u8) -> bool { std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E' }
+
+/// The node at `r`: a keyword with its children in brackets or parentheses, or a value.
+priv fn wkt_node(s: [u8], mut r: WktPos, depth: u64) -> Wkt fails { Error } {
+    if depth > 32 { fail wkt_bad(r, "it is nested too deeply") }
+    let c = wkt_peek(s, mut r)
+    if c == 0 { fail wkt_bad(r, "it ends early") }
+    if c == '"' {
+        r.pos += 1
+        let bytes: Vec<u8> = []
+        loop {
+            if r.pos >= s.len() { fail wkt_bad(r, "a quoted string never closes") }
+            let b = s[r.pos]
+            r.pos += 1
+            if b != '"' {
+                bytes.push(b)
+            } else if r.pos < s.len() && s[r.pos] == '"' {
+                // `""` is a quote inside the string.
+                bytes.push(b)
+                r.pos += 1
+            } else {
+                break
+            }
+        }
+        return Wkt { key: "", text: std.text.from_utf8_lossy(bytes), kids: [] }
+    }
+    let start = r.pos
+    if std.text.is_ascii_digit(c) || c == '-' || c == '+' || c == '.' {
+        while r.pos < s.len() && wkt_number_byte(s[r.pos]) {
+            r.pos += 1
+        }
+        return Wkt { key: "", text: std.text.from_utf8_slice(s[start..r.pos]) ?? "", kids: [] }
+    }
+    while r.pos < s.len() && wkt_word_byte(s[r.pos]) {
+        r.pos += 1
+    }
+    if r.pos == start { fail wkt_bad(r, "expected a keyword or a value") }
+    // Only ASCII letters, digits and `_` were taken, so the bytes are valid UTF-8.
+    let word = std.text.from_utf8_slice(s[start..r.pos]) ?? ""
+    let open = wkt_peek(s, mut r)
+    if open != '[' && open != '(' { return Wkt { key: "", text: word, kids: [] } }
+    let close: u8 = if open == '[' { ']' } else { ')' }
+    r.pos += 1
+    let kids: Vec<Wkt> = []
+    if wkt_peek(s, mut r) == close {
+        r.pos += 1
+    } else {
+        loop {
+            kids.push(wkt_node(s, mut r, depth + 1)?)
+            let next = wkt_peek(s, mut r)
+            if next == close {
+                r.pos += 1
+                break
+            }
+            if next == 0 { fail wkt_bad(r, "`$word` is never closed") }
+            if next != ',' { fail wkt_bad(r, if close == ']' { "expected `,` or `]`" } else { "expected `,` or `)`" }) }
+            r.pos += 1
+        }
+    }
+    let key = word.ascii_upper_str()
+    Wkt { key, text: word, kids }
+}
+
+/// The tree of `text`, which must be one keyword with its children.
+priv fn wkt_parse(text: str) -> Wkt fails { Error } {
+    let s: [u8] = text
+    let r = WktPos { pos: 0 }
+    let root = wkt_node(s, mut r, 0)?
+    if wkt_peek(s, mut r) != 0 { fail wkt_bad(r, "there is more after the CRS") }
+    if root.key == "" { fail syntax("WKT must begin with a keyword such as GEOGCS or PROJCRS") }
+    root
+}
+
+/// The first child of `n` that is one of the keywords `keys`.
+priv fn wkt_child(n: Wkt, keys: Vec<str>) -> Option<Wkt> {
+    for k in n.kids {
+        if k.key != "" && keys.contains(k.key) { return .Some(k.clone()) }
+    }
+    .None
+}
+
+/// The first child of `n` that is a keyword.
+priv fn wkt_first_keyword(n: Wkt) -> Option<Wkt> {
+    for k in n.kids {
+        if k.key != "" { return .Some(k.clone()) }
+    }
+    .None
+}
+
+/// The `i`th value of `n`, counting from 0, or empty.
+priv fn wkt_value(n: Wkt, i: u64) -> str {
+    let seen: u64 = 0
+    for k in n.kids {
+        if k.key != "" { continue }
+        if seen == i { return k.text.clone() }
+        seen += 1
+    }
+    ""
+}
+
+priv fn wkt_name(n: Wkt) -> str { wkt_value(n, 0) }
+
+/// The `i`th value of `n`, as a number.
+priv fn wkt_num(n: Wkt, i: u64) -> f64 fails { Error } {
+    let v = wkt_value(n, i)
+    if v == "" { fail syntax("${n.text} is missing a number") }
+    try { std.num.parse_f64(v)? } catch {
+        std.Malformed { .. } => fail syntax("${n.text}: expected a number, found `$v`"),
+    }
+}
+
+/// The unit of `n` with one of the keywords `keys`, or else that of its first axis, which is
+/// where WKT 2 often puts it.
+priv fn wkt_unit(n: Wkt, keys: Vec<str>) -> Option<Wkt> {
+    if wkt_child(n, keys) is .Some(u) { return .Some(u) }
+    let axis = wkt_child(n, ["AXIS"]) ?? (return .None)
+    wkt_child(axis, keys)
+}
+
+/// A name folded for matching: lower case, letters and digits only, with each run of anything
+/// else as one `_`, and none at either end. `Latitude of 1st standard parallel` is
+/// `latitude_of_1st_standard_parallel`.
+priv fn wkt_norm(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    let s: [u8] = name
+    for b in s {
+        if std.text.is_ascii_alnum(b) {
+            if gap && out.len() > 0 { out.push("_") }
+            gap = false
+            std.text.push_byte(mut out, std.text.ascii_lower(b))
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+/// A name as ESRI WKT spells it, after PROJ: letters, digits, `+` and `-` kept, each run of
+/// anything else as one `_`, and none at either end. `WGS 84 / UTM zone 31N` is
+/// `WGS_84_UTM_zone_31N`.
+priv fn esri_name(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    let s: [u8] = name
+    for b in s {
+        if std.text.is_ascii_alnum(b) || b == '+' || b == '-' {
+            if gap && out.len() > 0 { out.push("_") }
+            gap = false
+            std.text.push_byte(mut out, b)
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+/// Reads a CRS from WKT: WKT 1 as OGC, GDAL and ESRI write it (a shapefile's `.prj` is ESRI's),
+/// or WKT 2. A CRS in the registry comes back as the registry has it, with its code, whether the
+/// WKT names the code or only has the same definition. A compound CRS gives its horizontal part,
+/// and a bound CRS its source CRS. Geocentric, vertical and engineering CRSs are
+/// `crs-unsupported`.
+///
+/// Axis order is ignored, as it is for codes: x is always east (longitude) and y north
+/// (latitude).
+pub fn Crs.from_wkt(text: str) -> Crs fails { Error } {
+    let root = wkt_parse(text)?
+    let n = wkt_horizontal(root)?
+    let c = wkt_crs(n)?
+    wkt_identify(n, c)
+}
+
+/// The horizontal CRS within a compound or bound CRS, or `n` itself.
+priv fn wkt_horizontal(n: Wkt) -> Wkt fails { Error } {
+    if n.key == "COMPD_CS" || n.key == "COMPOUNDCRS" {
+        let first = wkt_first_keyword(n) ?? (fail syntax("${n.text} has no CRS in it"))
+        return wkt_horizontal(first)?
+    }
+    if n.key == "BOUNDCRS" {
+        let source = wkt_child(n, ["SOURCECRS"]) ?? (fail syntax("BOUNDCRS has no SOURCECRS"))
+        let inner = wkt_first_keyword(source) ?? (fail syntax("SOURCECRS has no CRS in it"))
+        return wkt_horizontal(inner)?
+    }
+    n.clone()
+}
+
+priv fn wkt_unsupported(move message: str) -> Error { Error { code: "crs-unsupported", message } }
+
+priv fn wkt_world() -> gtx.geom.Bbox { gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0) }
+
+/// The CRS that a WKT node defines, before it is matched against the registry.
+priv fn wkt_crs(n: Wkt) -> Crs fails { Error } {
+    let geographic: Vec<str> = ["GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"]
+    let other: Vec<str> = [
+        "VERT_CS", "VERTCRS", "VERTICALCRS", "ENGCRS", "ENGINEERINGCRS", "LOCAL_CS", "TIMECRS", "PARAMETRICCRS",
+        "DERIVEDPROJCRS", "DERIVEDGEOGCRS", "DERIVEDGEODCRS", "FITTED_CS",
+    ]
+    let c = if geographic.contains(n.key) {
+        wkt_geographic(n)?
+    } else if n.key == "PROJCS" {
+        wkt1_projected(n)?
+    } else if n.key == "PROJCRS" || n.key == "PROJECTEDCRS" {
+        wkt2_projected(n)?
+    } else if n.key == "GEOCCS" {
+        fail wkt_unsupported("geocentric CRSs are not supported; GroundTruth reads geographic and projected CRSs")
+    } else if other.contains(n.key) {
+        fail wkt_unsupported("`${n.text}` CRSs are not supported; GroundTruth reads geographic and projected CRSs")
+    } else {
+        fail syntax("`${n.text}` is not a WKT CRS")
+    }
+    let name = wkt_name(n)
+    if wkt_norm(name) != "unknown" { c.name = name }
+    c.area = wkt_area(n)
+    c
+}
+
+/// The area of use from a WKT 2 `BBOX`, or the whole world.
+priv fn wkt_area(n: Wkt) -> gtx.geom.Bbox {
+    let b = wkt_child(n, ["BBOX"])
+    if !b.is_some() {
+        if wkt_child(n, ["USAGE"]) is .Some(u) { b = wkt_child(u, ["BBOX"]) }
+    }
+    let bb = b ?? (return wkt_world())
+    let got = (try {
+        let south = wkt_num(bb, 0)?
+        let west = wkt_num(bb, 1)?
+        let north = wkt_num(bb, 2)?
+        let east = wkt_num(bb, 3)?
+        // An area across the antimeridian is taken as all longitudes.
+        if west > east { gtx.geom.Bbox.of(-180.0, south, 180.0, north) } else { gtx.geom.Bbox.of(west, south, east, north) }
+    }).ok()
+    got ?? wkt_world()
+}
+
+/// What a geographic CRS gives the CRSs built on it.
+priv struct WktGeog {
+    datum: str
+    ell: Ellipsoid
+    /// Degrees per unit of its angles.
+    angle: f64
+}
+
+/// The datum, ellipsoid and angle unit of a geographic CRS, alone or as a projected CRS's base.
+priv fn wkt_geog(n: Wkt) -> WktGeog fails { Error } {
+    let d = wkt_child(n, ["DATUM", "GEODETICDATUM", "TRF", "ENSEMBLE", "DATUMENSEMBLE"]) ?? (fail syntax("${n.text} has no DATUM"))
+    let sph = wkt_child(d, ["SPHEROID", "ELLIPSOID"]) ?? wkt_child(n, ["SPHEROID", "ELLIPSOID"]) ?? (fail syntax("${n.text} has no ELLIPSOID"))
+    let a = wkt_num(sph, 1)?
+    let rf = wkt_num(sph, 2)?
+    if wkt_child(sph, ["LENGTHUNIT", "UNIT"]) is .Some(u) { a *= wkt_num(u, 1)? }
+    if wkt_child(n, ["PRIMEM", "PRIMEMERIDIAN"]) is .Some(pm) {
+        if wkt_num(pm, 1)? != 0.0 { fail wkt_unsupported("prime meridians other than Greenwich are not supported yet") }
+    }
+    let angle = 1.0
+    if wkt_unit(n, ["ANGLEUNIT", "UNIT"]) is .Some(u) { angle = wkt_degrees(wkt_num(u, 1)?) }
+    WktGeog { datum: wkt_datum(wkt_name(d)), ell: wkt_ellipsoid(a, rf), angle }
+}
+
+priv fn wkt_geographic(n: Wkt) -> Crs fails { Error } {
+    if wkt_child(n, ["CS"]) is .Some(cs) {
+        if wkt_norm(wkt_value(cs, 0)) == "cartesian" {
+            fail wkt_unsupported("geocentric CRSs are not supported; GroundTruth reads geographic and projected CRSs")
+        }
+    }
+    let g = wkt_geog(n)?
+    if g.angle != 1.0 { fail wkt_unsupported("the CRS's angles are not in degrees, and GroundTruth reads longitude and latitude in degrees") }
+    Crs { code: "", name: "", datum: g.datum.clone(), ellipsoid: g.ell.clone(), method: .LonLat, params: Params.defaults(), area: wkt_world() }
+}
+
+/// The ellipsoid with semi-major axis `a` and inverse flattening `rf`, by its PROJ name when it
+/// is one GroundTruth knows.
+priv fn wkt_ellipsoid(a: f64, rf: f64) -> Ellipsoid {
+    for name in ["WGS84", "GRS80", "airy", "clrk66", "intl", "bessel", "krass", "sphere"] {
+        let e = Ellipsoid.named(name) ?? continue
+        if (e.a - a).abs() <= 1e-9 * a && (e.rf - rf).abs() <= 1e-10 * rf { return e }
+    }
+    if rf == 0.0 { Ellipsoid.sphere(a) } else { Ellipsoid { name: "", a, rf } }
+}
+
+/// GroundTruth's short name for a WKT datum: `D_WGS_1984`, `WGS_1984` and `World Geodetic
+/// System 1984 ensemble` are all `WGS84`. An unknown datum is empty, and any other keeps its
+/// name, less ESRI's `D_`.
+priv fn wkt_datum(name: str) -> str {
+    let n = wkt_norm(name)
+    let key = n.strip_prefix("d_") ?? n.clone()
+    if key == "" || key == "unknown" || key.starts_with("unknown_based_on_") || key.starts_with("not_specified") { return "" }
+    // The short name, then the spellings of the datum's name, folded.
+    let table: Vec<str> = [
+        "WGS84 wgs84 wgs_84 wgs_1984 world_geodetic_system_1984",
+        "ETRS89 etrs89 etrs_1989 european_terrestrial_reference_system_1989 euref_fin",
+        "NAD83 nad83 nad_1983 north_american_1983 north_american_datum_1983",
+        "NAD27 nad27 nad_1927 north_american_1927 north_american_datum_1927",
+        "RGF93 rgf93 rgf93_v1 rgf_1993 reseau_geodesique_francais_1993 reseau_geodesique_francais_1993_v1",
+        "GDA94 gda94 gda_1994 geocentric_datum_of_australia_1994",
+        "GDA2020 gda2020 gda_2020 geocentric_datum_of_australia_2020",
+        "NZGD2000 nzgd2000 nzgd_2000 new_zealand_geodetic_datum_2000",
+        "SWEREF99 sweref99 sweref_99 swedish_reference_frame_1999",
+        "OSGB36 osgb36 osgb_1936 ordnance_survey_of_great_britain_1936",
+        "potsdam dhdn deutsches_hauptdreiecksnetz",
+    ]
+    for row in table {
+        let words = std.text.split_whitespace(row)
+        for i in 1..words.len() {
+            if key == words[i] || key == "${words[i]}_ensemble" { return words[0].clone() }
+        }
+    }
+    let raw = std.text.trim(name)
+    raw.strip_prefix("D_") ?? raw.clone()
+}
+
+/// A length unit in metres, snapped to a common unit when it is that unit as WKT rounds it:
+/// `0.304800609601219` is the US survey foot, 1200/3937 m.
+priv fn wkt_snap_metres(m: f64) -> f64 {
+    for u in [1.0f64, 1000.0, 0.3048, 1200.0 / 3937.0] {
+        if (m - u).abs() <= 1e-12 * u { return u }
+    }
+    m
+}
+
+/// Degrees per unit of an angle unit given in radians per unit: exactly 1 for the degree.
+priv fn wkt_degrees(radians: f64) -> f64 {
+    let degree = std.f64.PI / 180.0
+    if (radians - degree).abs() <= 1e-12 * degree { 1.0 } else { radians / degree }
+}
+
+/// `v` units of `unit` metres, in metres; exact for the US survey foot, so that 984250 ftUS is
+/// 300000 m.
+priv fn wkt_metres(v: f64, unit: f64) -> f64 { if unit == 1200.0 / 3937.0 { v * 1200.0 / 3937.0 } else { v * unit } }
+
+/// `m` metres in units of `unit` metres: the inverse of `wkt_metres`.
+priv fn esri_length(m: f64, unit: f64) -> f64 { if unit == 1200.0 / 3937.0 { m * 3937.0 / 1200.0 } else { m / unit } }
+
+/// The parameters of a projection as the WKT gives them, in degrees and metres.
+priv struct WktParams {
+    x_0: f64
+    y_0: f64
+    lon_0: f64
+    lat_0: Option<f64>
+    sp1: Option<f64>
+    sp2: Option<f64>
+    k: Option<f64>
+    aux: Option<f64>
+    /// The longitude was given as a centre, as in ESRI's spherical orthographic.
+    centre: bool
+    /// The first parameter GroundTruth does not know, if any.
+    unknown: str
+}
+
+priv fn wkt_params() -> WktParams {
+    WktParams { x_0: 0.0, y_0: 0.0, lon_0: 0.0, lat_0: .None, sp1: .None, sp2: .None, k: .None, aux: .None, centre: false, unknown: "" }
+}
+
+/// Records one `PARAMETER`, with `v` converted by the unit that applies to it: `angle` degrees,
+/// `length` metres, or `scale`, per unit.
+priv fn wkt_param(mut ps: WktParams, name: str, v: f64, angle: f64, length: f64, scale: f64) {
+    let n = wkt_norm(name)
+    let x_0: Vec<str> = ["false_easting", "easting_at_false_origin", "easting_at_projection_centre"]
+    let y_0: Vec<str> = ["false_northing", "northing_at_false_origin", "northing_at_projection_centre"]
+    let lon_0: Vec<str> = [
+        "central_meridian", "longitude_of_center", "longitude_of_centre", "longitude_of_origin", "longitude_of_natural_origin",
+        "longitude_of_false_origin", "longitude_of_projection_centre",
+    ]
+    let lat_0: Vec<str> = [
+        "latitude_of_origin", "latitude_of_center", "latitude_of_centre", "latitude_of_natural_origin", "latitude_of_false_origin",
+        "latitude_of_projection_centre",
+    ]
+    let sp1: Vec<str> = ["standard_parallel_1", "latitude_of_1st_standard_parallel", "latitude_of_standard_parallel", "standard_parallel"]
+    let sp2: Vec<str> = ["standard_parallel_2", "latitude_of_2nd_standard_parallel"]
+    let k: Vec<str> = ["scale_factor", "scale_factor_at_natural_origin", "scale_factor_at_projection_centre"]
+    if x_0.contains(n) {
+        ps.x_0 = wkt_metres(v, length)
+    } else if y_0.contains(n) {
+        ps.y_0 = wkt_metres(v, length)
+    } else if lon_0.contains(n) {
+        ps.lon_0 = v * angle
+        if n.ends_with("_center") || n.ends_with("_centre") { ps.centre = true }
+    } else if lat_0.contains(n) {
+        ps.lat_0 = .Some(v * angle)
+    } else if sp1.contains(n) {
+        ps.sp1 = .Some(v * angle)
+    } else if sp2.contains(n) {
+        ps.sp2 = .Some(v * angle)
+    } else if k.contains(n) {
+        ps.k = .Some(v * scale)
+    } else if n == "auxiliary_sphere_type" {
+        ps.aux = .Some(v)
+    } else if ps.unknown == "" {
+        ps.unknown = name.clone()
+    }
+}
+
+/// A WKT 1 `PROJCS`, from its `PROJECTION` and `PARAMETER`s or, where GDAL has written one, its
+/// PROJ string.
+priv fn wkt1_projected(n: Wkt) -> Crs fails { Error } {
+    let base = wkt_child(n, ["GEOGCS"]) ?? (fail syntax("PROJCS has no GEOGCS"))
+    let g = wkt_geog(base)?
+    let to_meter = 1.0
+    if wkt_child(n, ["UNIT"]) is .Some(u) { to_meter = wkt_snap_metres(wkt_num(u, 1)?) }
+    if wkt_child(n, ["EXTENSION"]) is .Some(x) {
+        if wkt_norm(wkt_value(x, 0)) == "proj4" {
+            let c = parse_proj(wkt_value(x, 1))?
+            if g.datum != "" { c.datum = g.datum.clone() }
+            return c
+        }
+    }
+    let projection = wkt_child(n, ["PROJECTION"]) ?? (fail syntax("PROJCS has no PROJECTION"))
+    let ps = wkt_params()
+    for k in n.kids {
+        if k.key == "PARAMETER" { wkt_param(mut ps, wkt_name(k), wkt_num(k, 1)?, g.angle, to_meter, 1.0) }
+    }
+    wkt_method(wkt_name(projection), ps, g, to_meter)?
+}
+
+/// A WKT 2 `PROJCRS`, whose parameters each carry their own unit.
+priv fn wkt2_projected(n: Wkt) -> Crs fails { Error } {
+    let base = wkt_child(n, ["BASEGEOGCRS", "BASEGEODCRS"]) ?? (fail syntax("PROJCRS has no BASEGEOGCRS"))
+    let g = wkt_geog(base)?
+    let conversion = wkt_child(n, ["CONVERSION", "DERIVINGCONVERSION"]) ?? (fail syntax("PROJCRS has no CONVERSION"))
+    let method = wkt_child(conversion, ["METHOD", "PROJECTION"]) ?? (fail syntax("CONVERSION has no METHOD"))
+    let to_meter = 1.0
+    if wkt_unit(n, ["LENGTHUNIT", "UNIT"]) is .Some(u) { to_meter = wkt_snap_metres(wkt_num(u, 1)?) }
+    let ps = wkt_params()
+    for k in conversion.kids {
+        if k.key != "PARAMETER" { continue }
+        let angle = g.angle
+        let length = to_meter
+        let scale = 1.0
+        if wkt_child(k, ["ANGLEUNIT"]) is .Some(u) { angle = wkt_degrees(wkt_num(u, 1)?) }
+        if wkt_child(k, ["LENGTHUNIT"]) is .Some(u) { length = wkt_snap_metres(wkt_num(u, 1)?) }
+        if wkt_child(k, ["SCALEUNIT"]) is .Some(u) { scale = wkt_num(u, 1)? }
+        if wkt_child(k, ["UNIT"]) is .Some(u) {
+            // A unit of no stated kind is the kind the parameter needs.
+            let f = wkt_num(u, 1)?
+            angle = wkt_degrees(f)
+            length = wkt_snap_metres(f)
+            scale = f
+        }
+        wkt_param(mut ps, wkt_name(k), wkt_num(k, 1)?, angle, length, scale)
+    }
+    wkt_method(wkt_name(method), ps, g, to_meter)?
+}
+
+/// The CRS for a WKT projection method and its parameters, on the geographic CRS `g`. Names are
+/// matched folded, so `Lambert Conic Conformal (2SP)` and `Lambert_Conformal_Conic_2SP` are
+/// alike.
+priv fn wkt_method(name: str, ps: WktParams, g: WktGeog, to_meter: f64) -> Crs fails { Error } {
+    let m = wkt_norm(name)
+    let p = Params.defaults()
+    p.x_0 = ps.x_0
+    p.y_0 = ps.y_0
+    p.lon_0 = ps.lon_0
+    p.lat_0 = ps.lat_0 ?? 0.0
+    p.k_0 = ps.k ?? 1.0
+    p.to_meter = to_meter
+    let ell = g.ell.clone()
+    let method: Method = .LonLat
+    let lcc: Vec<str> = [
+        "lambert_conformal_conic", "lambert_conformal_conic_1sp", "lambert_conformal_conic_2sp", "lambert_conic_conformal_1sp",
+        "lambert_conic_conformal_2sp",
+    ]
+    let eqc: Vec<str> = ["equirectangular", "equidistant_cylindrical", "equidistant_cylindrical_spherical", "plate_carree"]
+    if m == "transverse_mercator" || m == "gauss_kruger" {
+        method = .Tmerc
+    } else if m == "mercator_1sp" || m == "mercator_variant_a" || (m == "mercator" && ps.sp1 == .None) {
+        method = .Merc
+        p.lat_0 = 0.0
+    } else if m == "mercator_2sp" || m == "mercator_variant_b" || m == "mercator" {
+        method = .Merc
+        p.lat_0 = 0.0
+        p.lat_ts = .Some(ps.sp1 ?? 0.0)
+    } else if m == "popular_visualisation_pseudo_mercator" || m == "pseudo_mercator" || m == "mercator_auxiliary_sphere" {
+        // Spherical Mercator on the ellipsoid's semi-major axis, as web maps draw it.
+        if (ps.aux ?? 0.0) != 0.0 { fail wkt_unsupported("Mercator_Auxiliary_Sphere is supported only with an Auxiliary_Sphere_Type of 0") }
+        method = .Merc
+        p.lat_0 = 0.0
+        ell = Ellipsoid.sphere(ell.a)
+        if (ps.sp1 ?? 0.0) != 0.0 { p.lat_ts = ps.sp1 }
+    } else if m == "lambert_azimuthal_equal_area" {
+        method = .Laea
+    } else if m == "albers" || m == "albers_conic_equal_area" || m == "albers_equal_area" {
+        method = .Aea
+        p.lat_1 = ps.sp1 ?? 0.0
+        p.lat_2 = .Some(ps.sp2 ?? p.lat_1)
+    } else if lcc.contains(m) {
+        method = .Lcc
+        if m.ends_with("2sp") || (!m.ends_with("1sp") && ps.sp2 != .None) {
+            p.lat_1 = ps.sp1 ?? 0.0
+            p.lat_2 = .Some(ps.sp2 ?? p.lat_1)
+        } else {
+            // One parallel, the latitude of origin unless it is given apart from it.
+            p.lat_1 = ps.sp1 ?? p.lat_0
+            p.lat_0 = ps.lat_0 ?? p.lat_1
+        }
+    } else if m == "stereographic_north_pole" || m == "stereographic_south_pole" {
+        method = .Stere
+        p.lat_0 = if m == "stereographic_north_pole" { 90.0 } else { -90.0 }
+        p.lat_ts = .Some(ps.sp1 ?? p.lat_0)
+    } else if m == "polar_stereographic_variant_b" {
+        method = .Stere
+        let ts = ps.sp1 ?? 90.0
+        p.lat_0 = if ts < 0.0 { -90.0 } else { 90.0 }
+        p.lat_ts = .Some(ts)
+    } else if m == "polar_stereographic" && (ps.lat_0 ?? 90.0).abs() != 90.0 {
+        // GDAL's WKT 1 gives the latitude of true scale as the latitude of origin.
+        method = .Stere
+        let ts = ps.lat_0 ?? 90.0
+        p.lat_0 = if ts < 0.0 { -90.0 } else { 90.0 }
+        p.lat_ts = .Some(ts)
+    } else if m == "polar_stereographic" || m == "polar_stereographic_variant_a" || m == "stereographic" {
+        method = .Stere
+    } else if m == "equal_earth" {
+        method = .Eqearth
+        p.lat_0 = 0.0
+    } else if m == "mollweide" {
+        method = .Moll
+        p.lat_0 = 0.0
+    } else if m == "natural_earth" {
+        method = .Natearth
+        p.lat_0 = 0.0
+    } else if eqc.contains(m) {
+        method = .Eqc
+        p.lat_ts = .Some(ps.sp1 ?? 0.0)
+    } else if m == "cylindrical_equal_area" || m == "lambert_cylindrical_equal_area" || m == "behrmann" {
+        method = .Cea
+        p.lat_0 = 0.0
+        p.lat_ts = .Some(ps.sp1 ?? (if m == "behrmann" { 30.0 } else { 0.0 }))
+    } else if m == "orthographic" || m == "orthographic_spherical" {
+        method = .Ortho
+        // ESRI's orthographic, centred rather than with an origin, is spherical.
+        if m == "orthographic_spherical" || ps.centre { ell = Ellipsoid.sphere(ell.a) }
+    } else {
+        fail wkt_unsupported("the WKT projection `$name` is not one GroundTruth implements yet")
+    }
+    if ps.unknown != "" { fail wkt_unsupported("the WKT parameter `${ps.unknown}` is not one GroundTruth understands") }
+    let c = Crs { code: "", name: "", datum: g.datum.clone(), ellipsoid: ell, method, params: p, area: wkt_world() }
+    // Set the projection up once to check its parameters.
+    let _ = c.projection()?
+    c
+}
+
+/// The registry's CRS for `c`, when it has one: the code the WKT names, if that has the same
+/// definition; else a CRS with the same name and definition; else the first with the same
+/// definition. Otherwise `c` itself.
+priv fn wkt_identify(n: Wkt, c: Crs) -> Crs {
+    if wkt_child(n, ["ID", "AUTHORITY"]) is .Some(id) {
+        let code = "${wkt_value(id, 0)}:${wkt_value(id, 1)}"
+        if (try { Crs.from_code(normalize_code(code)?)? }).ok() is .Some(k) {
+            if same_definition(k, c) { return k }
+        }
+    }
+    let candidates = wkt_candidates(c)
+    for k in candidates {
+        if (k.name == c.name || esri_crs_name(k) == c.name) && same_definition(k, c) { return k.clone() }
+    }
+    for k in candidates {
+        if same_definition(k, c) { return k.clone() }
+    }
+    c.clone()
+}
+
+/// The registry CRSs that `c` could be: the listed ones with its method, OGC:CRS84 aside, so
+/// that longitude and latitude on WGS84 is EPSG:4326, as ESRI software calls it; and for a
+/// Transverse Mercator, the UTM zones on its central meridian.
+priv fn wkt_candidates(c: Crs) -> Vec<Crs> {
+    let out: Vec<Crs> = []
+    for k in Crs.listed() {
+        if k.code != "OGC:CRS84" && k.method == c.method { out.push(k.clone()) }
+    }
+    if c.method == .Tmerc {
+        for zone in 1..61 {
+            if 6.0 * zone.to_f64() - 183.0 != c.params.lon_0 { continue }
+            for base in [32600u64, 32700, 25800, 26900] {
+                if (try { Crs.from_code("EPSG:${base + zone}")? }).ok() is .Some(k) { out.push(k) }
+            }
+        }
+    }
+    out
+}
+
+/// Whether two CRSs are the same but for their names and areas: the same method and datum, and
+/// projections that compute the same coordinates.
+priv fn same_definition(a: Crs, b: Crs) -> bool {
+    if a.method != b.method || a.datum != b.datum { return false }
+    let p = (try { a.projection()? }).ok() ?? (return false)
+    let q = (try { b.projection()? }).ok() ?? (return false)
+    same_projection(p, q)
+}
+
+/// The CRS as ESRI WKT 1, the dialect of a shapefile's `.prj`: what PROJ writes for a listed
+/// code, and for any other CRS the same spelling, built from its definition. Where PROJ would
+/// name the geographic CRS of a datum without an ESRI code `GCS_unknown`, GroundTruth names it
+/// after the datum.
+pub fn Crs.to_wkt(c: Crs) -> str {
+    if listed_esri_wkt(c.code) is .Some(text) { return text }
+    esri_compose(c)
+}
+
+/// The name ESRI gives a CRS: PROJ's for a listed code, ESRI's own pattern for a UTM zone, and
+/// otherwise the CRS's name in ESRI's spelling, or `unknown`.
+priv fn esri_crs_name(c: Crs) -> str {
+    if listed_esri_wkt(c.code) is .Some(text) {
+        let rest = (std.text.split_once(text, "\"") ?? std.text.Pair { before: "", after: "" }).after
+        return (std.text.split_once(rest, "\"") ?? std.text.Pair { before: "", after: "" }).before
+    }
+    if utm_entry(c.code) is .Some(e) {
+        let zone = (std.text.split_once(e.name, "UTM zone ") ?? std.text.Pair { before: "", after: "" }).after
+        let datum = if c.datum == "ETRS89" { "ETRS_1989" } else if c.datum == "NAD83" { "NAD_1983" } else { "WGS_1984" }
+        return "${datum}_UTM_Zone_$zone"
+    }
+    let n = esri_name(c.name)
+    if n == "" { "unknown" } else { n }
+}
+
+/// ESRI's name for a datum GroundTruth knows by its short name, or empty.
+priv fn esri_datum(datum: str) -> str {
+    if datum == "WGS84" {
+        "D_WGS_1984"
+    } else if datum == "ETRS89" {
+        "D_ETRS_1989"
+    } else if datum == "NAD83" {
+        "D_North_American_1983"
+    } else if datum == "NAD27" {
+        "D_North_American_1927"
+    } else if datum == "RGF93" {
+        "D_RGF_1993"
+    } else if datum == "GDA94" {
+        "D_GDA_1994"
+    } else if datum == "GDA2020" {
+        "D_GDA2020"
+    } else if datum == "NZGD2000" {
+        "D_NZGD_2000"
+    } else if datum == "SWEREF99" {
+        "D_SWEREF99"
+    } else if datum == "OSGB36" {
+        "D_OSGB_1936"
+    } else if datum == "potsdam" {
+        "D_Deutsches_Hauptdreiecksnetz"
+    } else {
+        ""
+    }
+}
+
+/// ESRI's name for an ellipsoid GroundTruth knows by its PROJ name, or empty.
+priv fn esri_spheroid(name: str) -> str {
+    if name == "WGS84" {
+        "WGS_1984"
+    } else if name == "GRS80" {
+        "GRS_1980"
+    } else if name == "airy" {
+        "Airy_1830"
+    } else if name == "clrk66" {
+        "Clarke_1866"
+    } else if name == "intl" {
+        "International_1924_Hayford_1909_1910"
+    } else if name == "bessel" {
+        "Bessel_1841"
+    } else if name == "krass" {
+        "Krassovsky_1942"
+    } else if name == "sphere" {
+        "Normal_Sphere_r_6370997"
+    } else {
+        ""
+    }
+}
+
+/// The ESRI name of the datum of `c`, whose ellipsoid ESRI calls `sph` (empty if it has no
+/// name): PROJ's `D_Unknown_based_on_..._ellipsoid` for a CRS that names no datum.
+priv fn esri_datum_name(c: Crs, sph: str) -> str {
+    let known = esri_datum(c.datum)
+    if known != "" { return known }
+    if c.datum != "" && !c.datum.starts_with("+") {
+        let n = esri_name(c.datum)
+        if n != "" { return "D_$n" }
+    }
+    if sph != "" { "D_Unknown_based_on_${sph}_ellipsoid" } else { "D_unknown" }
+}
+
+/// Appends `s` as a WKT string, in quotes, with any quote in it doubled.
+priv fn wkt_quote(mut out: str, s: str) {
+    out.push("\"")
+    out.push(std.text.replace(s, "\"", "\"\""))
+    out.push("\"")
+}
+
+priv fn esri_geogcs(mut out: str, name: str, datum: str, sph: str, e: Ellipsoid) {
+    out.push("GEOGCS[")
+    wkt_quote(mut out, name)
+    out.push(",DATUM[")
+    wkt_quote(mut out, datum)
+    out.push(",SPHEROID[")
+    wkt_quote(mut out, if sph == "" { "unknown" } else { sph })
+    out.push(",")
+    out.push(wkt_number(e.a))
+    out.push(",")
+    out.push(wkt_number(e.rf))
+    out.push("]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]")
+}
+
+priv fn esri_param(mut out: str, name: str, v: f64) {
+    out.push(",PARAMETER[\"")
+    out.push(name)
+    out.push("\",")
+    out.push(wkt_number(v))
+    out.push("]")
+}
+
+/// `PROJECTION[...]` and the false easting, false northing and central meridian that begin
+/// nearly every ESRI projection's parameters.
+priv fn esri_head(mut out: str, projection: str, fe: f64, fn_: f64, cm: f64) {
+    out.push(",PROJECTION[\"")
+    out.push(projection)
+    out.push("\"]")
+    esri_param(mut out, "False_Easting", fe)
+    esri_param(mut out, "False_Northing", fn_)
+    esri_param(mut out, "Central_Meridian", cm)
+}
+
+/// The latitude, in degrees, at which a normal cylinder's scale is `k` times that on the
+/// equator, for the ellipsoid with eccentricity squared `es`: how ESRI's Mercator and
+/// cylindrical equal area give a scale factor.
+priv fn esri_parallel_of_scale(k: f64, es: f64) -> f64 {
+    if k >= 1.0 { return 0.0 }
+    let s2 = (1.0 - k * k) / (1.0 - k * k * es)
+    std.f64.asin(std.f64.sqrt(s2)) * 180.0 / std.f64.PI
+}
+
+/// ESRI WKT built from the definition of `c`, for a CRS with no listed code.
+priv fn esri_compose(c: Crs) -> str {
+    let e = c.ellipsoid
+    let sph = esri_spheroid(e.name)
+    let datum = esri_datum_name(c, sph)
+    let datum_named = datum != "D_unknown" && !datum.starts_with("D_Unknown_based_on_")
+    let bare = datum.strip_prefix("D_") ?? datum.clone()
+    let geog: str = if datum_named { "GCS_$bare" } else { "GCS_unknown" }
+    let out: str = ""
+    if c.is_geographic() {
+        if c.name.starts_with("GCS_") {
+            geog = c.name.clone()
+        } else if !datum_named && c.name != "" {
+            let n = esri_name(c.name)
+            if n != "" { geog = "GCS_$n" }
+        }
+        esri_geogcs(mut out, geog, datum, sph, e)
+        return out
+    }
+    let p = c.params
+    // Web Mercator is ESRI's Mercator on the auxiliary sphere of the WGS84 ellipsoid.
+    let aux = c.method == .Merc && e.is_sphere() && e.a == 6378137.0 && (c.datum == "WGS84" || c.datum == "")
+    out.push("PROJCS[")
+    wkt_quote(mut out, esri_crs_name(c))
+    out.push(",")
+    if aux {
+        esri_geogcs(mut out, "GCS_WGS_1984", "D_WGS_1984", "WGS_1984", Ellipsoid.wgs84())
+    } else {
+        esri_geogcs(mut out, geog, datum, sph, e)
+    }
+    let unit = p.to_meter
+    let fe = esri_length(p.x_0, unit)
+    let fn_ = esri_length(p.y_0, unit)
+    match c.method {
+        .LonLat => {},
+        .Tmerc => {
+            esri_head(mut out, "Transverse_Mercator", fe, fn_, p.lon_0)
+            esri_param(mut out, "Scale_Factor", p.k_0)
+            esri_param(mut out, "Latitude_Of_Origin", p.lat_0)
+        },
+        .Merc => {
+            if aux {
+                esri_head(mut out, "Mercator_Auxiliary_Sphere", fe, fn_, p.lon_0)
+                esri_param(mut out, "Standard_Parallel_1", p.lat_ts ?? 0.0)
+                esri_param(mut out, "Auxiliary_Sphere_Type", 0.0)
+            } else {
+                esri_head(mut out, "Mercator", fe, fn_, p.lon_0)
+                esri_param(mut out, "Standard_Parallel_1", p.lat_ts ?? esri_parallel_of_scale(p.k_0, e.es()))
+            }
+        },
+        .Laea => {
+            esri_head(mut out, "Lambert_Azimuthal_Equal_Area", fe, fn_, p.lon_0)
+            esri_param(mut out, "Latitude_Of_Origin", p.lat_0)
+        },
+        .Aea => {
+            esri_head(mut out, "Albers", fe, fn_, p.lon_0)
+            esri_param(mut out, "Standard_Parallel_1", p.lat_1)
+            esri_param(mut out, "Standard_Parallel_2", p.lat_2 ?? p.lat_1)
+            esri_param(mut out, "Latitude_Of_Origin", p.lat_0)
+        },
+        .Lcc => {
+            esri_head(mut out, "Lambert_Conformal_Conic", fe, fn_, p.lon_0)
+            esri_param(mut out, "Standard_Parallel_1", p.lat_1)
+            if p.lat_2 is .Some(sp2) { esri_param(mut out, "Standard_Parallel_2", sp2) }
+            if p.lat_2 == .None || p.k_0 != 1.0 { esri_param(mut out, "Scale_Factor", p.k_0) }
+            esri_param(mut out, "Latitude_Of_Origin", p.lat_0)
+        },
+        .Stere => {
+            let ts = p.lat_ts ?? 90.0
+            if ts.abs() != 90.0 {
+                esri_head(mut out, if p.lat_0 > 0.0 { "Stereographic_North_Pole" } else { "Stereographic_South_Pole" }, fe, fn_, p.lon_0)
+                esri_param(mut out, "Standard_Parallel_1", ts)
+            } else {
+                esri_head(mut out, "Stereographic", fe, fn_, p.lon_0)
+                esri_param(mut out, "Scale_Factor", p.k_0)
+                esri_param(mut out, "Latitude_Of_Origin", p.lat_0)
+            }
+        },
+        .Eqearth => esri_head(mut out, "Equal_Earth", fe, fn_, p.lon_0),
+        .Moll => esri_head(mut out, "Mollweide", fe, fn_, p.lon_0),
+        .Natearth => esri_head(mut out, "Natural_Earth", fe, fn_, p.lon_0),
+        .Eqc => {
+            // ESRI's has no latitude of origin, so it moves into the false northing.
+            let fn_eqc = esri_length(p.y_0 - e.a * p.lat_0 * std.f64.PI / 180.0, unit)
+            esri_head(mut out, "Equidistant_Cylindrical", fe, fn_eqc, p.lon_0)
+            esri_param(mut out, "Standard_Parallel_1", p.lat_ts ?? 0.0)
+        },
+        .Cea => {
+            let ts = p.lat_ts ?? esri_parallel_of_scale(p.k_0, e.es())
+            esri_head(mut out, if ts == 30.0 { "Behrmann" } else { "Cylindrical_Equal_Area" }, fe, fn_, p.lon_0)
+            esri_param(mut out, "Standard_Parallel_1", ts)
+        },
+        .Ortho => {
+            out.push(",PROJECTION[\"Orthographic\"]")
+            esri_param(mut out, "Latitude of natural origin", p.lat_0)
+            esri_param(mut out, "Longitude of natural origin", p.lon_0)
+            esri_param(mut out, "False easting", fe)
+            esri_param(mut out, "False northing", fn_)
+        },
+    }
+    out.push(",UNIT[")
+    if unit == 1.0 {
+        out.push("\"Meter\"")
+    } else if unit == 1000.0 {
+        out.push("\"kilometre\"")
+    } else if unit == 0.3048 {
+        out.push("\"foot\"")
+    } else if unit == 1200.0 / 3937.0 {
+        out.push("\"US survey foot\"")
+    } else {
+        out.push("\"unknown\"")
+    }
+    out.push(",")
+    out.push(wkt_number(unit))
+    out.push("]]")
+    out
+}
+
+/// A number as PROJ writes it in ESRI WKT: 15 significant digits, or 14 where 15 leave a run of
+/// nines, with `.0` on a number that has no point: `6378137.0`, `0.0174532925199433`, `1E-05.0`.
+priv fn wkt_number(x: f64) -> str {
+    if x == 0.0 { return "0.0" }
+    let s = wkt_g(x, 15)
+    if std.text.contains(s, "9999999999") { s = wkt_g(x, 14) }
+    if !std.text.contains(s, ".") { s.push(".0") }
+    s
+}
+
+/// `x` as C's `%.{digits}G` writes it: `digits` significant digits less trailing zeros, in
+/// scientific notation when the exponent is below -4 or at least `digits`.
+priv fn wkt_g(x: f64, digits: u64) -> str {
+    if !x.is_finite() { return "$x" }
+    // d.ddde±dd, rounded to the digits wanted.
+    let sci = std.text.fmt_f64_sci(x, digits - 1)
+    let b: [u8] = sci
+    let neg = b[0] == '-'
+    // The digits of the mantissa, as numbers.
+    let mant: Vec<u64> = []
+    let i: u64 = if neg { 1 } else { 0 }
+    while i < b.len() && b[i] != 'e' {
+        if b[i] != '.' { mant.push((b[i] - '0').to_u64()) }
+        i += 1
+    }
+    let exp_neg = i + 1 < b.len() && b[i + 1] == '-'
+    let exp_start = if i + 2 < b.len() { i + 2 } else { b.len() }
+    let exp_digits = std.text.from_utf8_slice(b[exp_start..]) ?? "0"
+    let mag = (std.text.parse_u64(exp_digits) ?? 0).to_i64()
+    let exp = if exp_neg { -mag } else { mag }
+    let n = mant.len()
+    while n > 1 && mant[n - 1] == 0 {
+        n -= 1
+    }
+    let out: str = ""
+    if neg { out.push("-") }
+    if exp < -4 || exp >= digits.to_i64() {
+        out.push("${mant[0]}")
+        if n > 1 {
+            out.push(".")
+            for j in 1..n { out.push("${mant[j]}") }
+        }
+        out.push(if exp < 0 { "E-" } else { "E+" })
+        let e = if exp < 0 { -exp } else { exp }
+        if e < 10 { out.push("0") }
+        out.push("$e")
+    } else if exp >= 0 {
+        let whole = exp.to_u64() + 1
+        for j in 0..whole {
+            out.push(if j < n { "${mant[j]}" } else { "0" })
+        }
+        if n > whole {
+            out.push(".")
+            for j in whole..n { out.push("${mant[j]}") }
+        }
+    } else {
+        out.push("0.")
+        let zeros = (-exp - 1).to_u64()
+        let z: u64 = 0
+        while z < zeros {
+            out.push("0")
+            z += 1
+        }
+        for j in 0..n { out.push("${mant[j]}") }
+    }
+    out
+}
+
+/// Whether `t` begins as WKT does: a keyword, then `[` or `(`.
+priv fn looks_like_wkt(t: str) -> bool {
+    let s: [u8] = t
+    let i: u64 = 0
+    while i < s.len() && wkt_word_byte(s[i]) {
+        i += 1
+    }
+    if i == 0 { return false }
+    while i < s.len() && std.text.is_ascii_space(s[i]) {
+        i += 1
+    }
+    i < s.len() && (s[i] == '[' || s[i] == '(')
+}
+
+/// Checks that `text` reads as the registry's `code`.
+priv fn check_wkt_code(code: str, text: str) needs { std.r#test.Asserts } {
+    let c = try { Crs.from_wkt(text)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    let want = try { Crs.from_code(code)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    if c != want { assert "${c.code} ${c.name} | ${c.datum} ${c.proj_string()}" == "$code ${want.name} | ${want.datum} ${want.proj_string()}" }
+}
+
+/// Checks that the CRS `spec` writes as `text`.
+priv fn check_to_wkt(spec: str, text: str) needs { std.r#test.Asserts } {
+    let c = try { Crs.parse(spec)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    assert c.to_wkt() == text
+}
+
+/// Checks that `text` reads as a CRS with no code and the PROJ string `proj`.
+priv fn check_wkt_proj(proj: str, text: str) needs { std.r#test.Asserts } {
+    let c = try { Crs.from_wkt(text)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    assert c.code == ""
+    assert c.proj_string() == proj
+}
+
+/// Checks that `text` reads as a CRS with the same definition as `spec`.
+priv fn check_wkt_same(spec: str, text: str) needs { std.r#test.Asserts } {
+    let want = try { Crs.parse(spec)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    let c = try { Crs.from_wkt(text)? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    if !same_definition(c, want) {
+        assert "${c.datum} ${c.proj_string()}" == "${want.datum} ${want.proj_string()}"
+        assert false
+    }
+}
+
+priv fn wkt_error(text: str) -> str {
+    try {
+        let _ = Crs.from_wkt(text)?
+        "ok"
+    } catch {
+        e => e.code,
+    }
+}
+
+priv fn wkt_or_none(text: str) -> Option<Crs> { (try { Crs.from_wkt(text)? }).ok() }
+
+priv const WGS84_GEOGCS: str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]"
+
+test "numbers are written as proj writes them in esri wkt" {
+    assert wkt_number(0.0) == "0.0"
+    assert wkt_number(1.0) == "1.0"
+    assert wkt_number(-96.0) == "-96.0"
+    assert wkt_number(6378137.0) == "6378137.0"
+    assert wkt_number(298.257223563) == "298.257223563"
+    assert wkt_number(0.9996) == "0.9996"
+    assert wkt_number(std.f64.PI / 180.0) == "0.0174532925199433"
+    assert wkt_number(1200.0 / 3937.0) == "0.304800609601219"
+    assert wkt_number(40.0 + 1.0 / 6.0) == "40.1666666666667"
+    assert wkt_number(12.3999999999999) == "12.4"
+    assert wkt_number(0.0001) == "0.0001"
+    assert wkt_number(0.00001) == "1E-05.0"
+    assert wkt_number(-0.000012345) == "-1.2345E-05"
+    assert wkt_number(123456789012345.0) == "123456789012345.0"
+    assert wkt_number(1e15) == "1E+15.0"
+    assert wkt_number(1.23456789012345678e17) == "1.23456789012346E+17"
+}
+
+test "malformed wkt is a syntax error that says where" {
+    assert wkt_error("GEOGCS[\"x\"") == "crs-syntax"
+    assert wkt_error("GEOGCS[\"x]") == "crs-syntax"
+    assert wkt_error("GEOGCS[\"x\" \"y\"]") == "crs-syntax"
+    assert wkt_error("$WGS84_GEOGCS junk") == "crs-syntax"
+    assert wkt_error("\"WGS 84\"") == "crs-syntax"
+    assert wkt_error("FOO[]") == "crs-syntax"
+    let deep: str = ""
+    let i: u64 = 0
+    while i < 40 {
+        deep.push("A[")
+        i += 1
+    }
+    assert wkt_error(deep) == "crs-syntax"
+    let msg = try {
+        let _ = Crs.from_wkt("GEOGCS[\"x\",DATUM[\"y\"")?
+        ""
+    } catch {
+        e => e.message,
+    }
+    assert msg == "the WKT is malformed at byte 20: `DATUM` is never closed"
+}
+
+test "wkt that is not a horizontal crs or uses what is not implemented is unsupported" {
+    assert wkt_error("GEOCCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"metre\",1]]") == "crs-unsupported"
+    assert wkt_error("GEODCRS[\"WGS 84\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563]],CS[Cartesian,3],AXIS[\"(X)\",geocentricX]]") == "crs-unsupported"
+    assert wkt_error("VERT_CS[\"NAVD88 height\",VERT_DATUM[\"North American Vertical Datum 1988\",2005],UNIT[\"metre\",1]]") == "crs-unsupported"
+    assert wkt_error("GEOGCS[\"NTF (Paris)\",DATUM[\"NTF\",SPHEROID[\"Clarke 1880 (IGN)\",6378249.2,293.466021293627]],PRIMEM[\"Paris\",2.33722917],UNIT[\"grad\",0.015707963267949]]") == "crs-unsupported"
+    assert wkt_error("GEOGCS[\"x\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"grad\",0.015707963267949]]") == "crs-unsupported"
+    assert wkt_error("PROJCS[\"x\",$WGS84_GEOGCS,PROJECTION[\"Robinson\"],PARAMETER[\"False_Easting\",0],UNIT[\"Meter\",1]]") == "crs-unsupported"
+    assert wkt_error("PROJCS[\"x\",$WGS84_GEOGCS,PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"Azimuth\",30],UNIT[\"Meter\",1]]") == "crs-unsupported"
+    assert wkt_error("PROJCRS[\"x\",BASEGEOGCRS[\"WGS 84\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563]]],CONVERSION[\"x\",METHOD[\"Lambert Azimuthal Equal Area (Spherical)\"]],CS[Cartesian,2],LENGTHUNIT[\"metre\",1]]") == "crs-unsupported"
+    assert wkt_error("PROJCS[\"x\",$WGS84_GEOGCS,PROJECTION[\"Stereographic\"],PARAMETER[\"Latitude_Of_Origin\",45],UNIT[\"Meter\",1]]") == "crs-unsupported"
+}
+
+test "compound and bound crss give their horizontal crs" {
+    let utm = "PROJCS[\"WGS 84 / UTM zone 31N\",$WGS84_GEOGCS,PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"latitude_of_origin\",0],PARAMETER[\"central_meridian\",3],PARAMETER[\"scale_factor\",0.9996],PARAMETER[\"false_easting\",500000],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1]]"
+    let compound = "COMPD_CS[\"WGS 84 / UTM zone 31N + EGM96 height\",$utm,VERT_CS[\"EGM96 height\",VERT_DATUM[\"EGM96 geoid\",2005],UNIT[\"metre\",1]]]"
+    assert (wkt_or_none(compound) ?? Crs.wgs84()).code == "EPSG:32631"
+    let geog = "GEOGCRS[\"WGS 84\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"latitude\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"longitude\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]]]"
+    let bound = "BOUNDCRS[SOURCECRS[$geog],TARGETCRS[$geog],ABRIDGEDTRANSFORMATION[\"x\",METHOD[\"Position Vector transformation (geog2D domain)\"],PARAMETER[\"X-axis translation\",0,ID[\"EPSG\",8605]]]]"
+    assert (wkt_or_none(bound) ?? Crs.wgs84()).code == "EPSG:4326"
+}
+
+test "wkt is read in any case with brackets or parentheses and escaped quotes" {
+    let lower = "geogcs(\"WGS 84\",datum(\"WGS_1984\",spheroid(\"WGS 84\",6378137,298.257223563)),primem(\"Greenwich\",0),unit(\"degree\",0.0174532925199433))"
+    assert (wkt_or_none(lower) ?? Crs.wgs84()).code == "EPSG:4326"
+    let tokyo = "GEOGCS[\"My \"\"best\"\" GCS\",DATUM[\"D_Tokyo\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+    let c = wkt_or_none(tokyo) ?? Crs.wgs84()
+    assert c.code == "" && c.name == "My \"best\" GCS" && c.datum == "Tokyo"
+    assert c.ellipsoid == (Ellipsoid.named("bessel") ?? Ellipsoid.wgs84())
+    assert c.label() == "My \"best\" GCS (+proj=longlat +ellps=bessel)"
+    assert c.to_wkt() == "GEOGCS[\"GCS_Tokyo\",DATUM[\"D_Tokyo\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+}
+
+test "datum names are folded to the short names" {
+    assert wkt_datum("D_WGS_1984") == "WGS84"
+    assert wkt_datum("World Geodetic System 1984 ensemble") == "WGS84"
+    assert wkt_datum("North_American_Datum_1983") == "NAD83"
+    assert wkt_datum("EUREF-FIN") == "ETRS89"
+    assert wkt_datum("Reseau Geodesique Francais 1993 v1") == "RGF93"
+    assert wkt_datum("D_Unknown_based_on_GRS_1980_ellipsoid") == ""
+    assert wkt_datum("unknown") == ""
+    assert wkt_datum("D_Tokyo") == "Tokyo"
+    // Another realisation of a datum is not taken for it.
+    assert wkt_datum("North American Datum 1983 (CSRS)") == "North American Datum 1983 (CSRS)"
+}
+
+test "crs parse reads wkt" {
+    assert (parse_or_none("  $WGS84_GEOGCS\n") ?? Crs.wgs84()).code == "EPSG:4326"
+    assert error_code("GEOGCS") == "crs-syntax"
+    assert error_code("GEOGCS[") == "crs-syntax"
+}
+
+test "an equidistant cylindrical origin moves into the false northing" {
+    let c = parse_or_none("+proj=eqc +lat_0=10 +lon_0=20 +lat_ts=5 +x_0=1000 +y_0=2000 +datum=WGS84") ?? Crs.wgs84()
+    let back = wkt_or_none(c.to_wkt()) ?? Crs.wgs84()
+    assert back.method == .Eqc
+    let p = try { c.projection()? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    let q = try { back.projection()? } catch {
+        e => {
+            assert e.message == ""
+            return
+        },
+    }
+    for lon in [-170.0f64, 0.0, 20.0, 95.5] {
+        for lat in [-80.0f64, 0.0, 10.0, 60.0] {
+            let a = p.forward(lon, lat)
+            let b = q.forward(lon, lat)
+            assert (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6
+        }
+    }
+}
+
+test "every listed crs and utm zone reads back from the wkt it writes" {
+    for c in Crs.listed() {
+        let want = if c.code == "OGC:CRS84" { "EPSG:4326" } else if c.code == "ESRI:102100" { "EPSG:3857" } else { c.code.clone() }
+        let got = try { Crs.from_wkt(c.to_wkt())? } catch {
+            e => {
+                assert e.message == ""
+                return
+            },
+        }
+        assert got.code == want
+    }
+    for code in ["EPSG:32601", "EPSG:32760", "EPSG:25828", "EPSG:26923"] {
+        let z = parse_or_none(code) ?? Crs.wgs84()
+        assert (wkt_or_none(z.to_wkt()) ?? Crs.wgs84()).code == code
+    }
+}

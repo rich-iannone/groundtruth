@@ -357,6 +357,31 @@ pub fn Proj.new(method: Method, ell: Ellipsoid, p: Params) -> Proj fails { Error
     q
 }
 
+/// Whether two projections compute the same coordinates: the same method and aspect, and every
+/// constant equal but for rounding, so that a CRS read from WKT matches the registry's.
+priv fn same_projection(p: Proj, q: Proj) -> bool {
+    if p.method != q.method || p.pole != q.pole || p.alpha.len() != q.alpha.len() || p.beta.len() != q.beta.len() { return false }
+    let xs: Vec<f64> = [
+        p.a, p.e, p.es, p.lam0, p.phi0, p.k0, p.x0, p.y0, p.to_meter, p.qp, p.rq, p.dd, p.xmf, p.ymf, p.sinb1, p.cosb1, p.n, p.c,
+        p.rho0, p.akm1, p.sinph0, p.cosph0, p.nu0, p.rc, p.tm_a, p.xi0,
+    ]
+    let ys: Vec<f64> = [
+        q.a, q.e, q.es, q.lam0, q.phi0, q.k0, q.x0, q.y0, q.to_meter, q.qp, q.rq, q.dd, q.xmf, q.ymf, q.sinb1, q.cosb1, q.n, q.c,
+        q.rho0, q.akm1, q.sinph0, q.cosph0, q.nu0, q.rc, q.tm_a, q.xi0,
+    ]
+    for v in p.alpha { xs.push(v) }
+    for v in p.beta { xs.push(v) }
+    for v in q.alpha { ys.push(v) }
+    for v in q.beta { ys.push(v) }
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let y = ys[i]
+        if x.is_nan() && y.is_nan() { continue }
+        if !((x - y).abs() <= 1e-11 * std.f64.max(1.0, std.f64.max(x.abs(), y.abs()))) { return false }
+    }
+    true
+}
+
 /// Krüger's series coefficients to sixth order in the third flattening (Karney 2011, eqs. 35-36).
 priv fn setup_tmerc(mut q: Proj, ell: Ellipsoid) {
     let f = if ell.rf == 0.0 { 0.0 } else { 1.0 / ell.rf }
