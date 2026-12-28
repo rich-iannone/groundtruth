@@ -1,0 +1,147 @@
+---
+title: "Quickstart"
+guide-section: "Getting Started"
+lightbox: auto
+---
+
+# Quickstart
+
+This page takes a first look at a layer, checks it, cuts out a region and draws a map of it. Run
+the commands in the scratch directory from [Installation](installation.qmd).
+
+## Look at a Layer
+
+`gtx info` describes a layer: how many features it has, their geometry types, its CRS, its extent
+and its fields.
+
+```{.bash filename="Terminal"}
+gtx info countries.geojson
+```
+
+```text
+countries
+  features  177
+  geometry  Polygon 148, MultiPolygon 29
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -180, -90, 180, 83.64513
+  fields    NAME        string
+            NAME_LONG   string
+            ADM0_A3     string
+            ISO_A2      string
+            ISO_A3      string
+            CONTINENT   string
+            REGION_UN   string
+            SUBREGION   string
+            POP_EST     float
+            GDP_MD      int
+            ECONOMY     string
+            INCOME_GRP  string
+            MAPCOLOR7   int
+            MAPCOLOR9   int
+            LABELRANK   int
+            LABEL_X     float
+            LABEL_Y     float
+```
+
+The layer is named after its file. GeoJSON is longitude and latitude on WGS 84, so its CRS is
+`OGC:CRS84` unless the file says otherwise.
+
+## Check It
+
+`gtx validate` checks every geometry. Errors make a geometry invalid. Warnings flag things that
+are allowed but often a mistake.
+
+```{.bash filename="Terminal"}
+gtx validate countries.geojson
+```
+
+```text
+countries: 177 features, 2 with errors, 177 with warnings
+errors
+  feature 4 "United States of America": self-intersection: a ring crosses or touches itself at -140.986, 69.712
+  feature 14 "Sudan": self-intersection: a ring crosses or touches itself at 33.963393, 9.464285
+warnings
+  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 "Fiji"
+  duplicate-points: consecutive positions repeat: 4 features, the first feature 4 "United States of America"
+  wrong-orientation: a hole runs counter-clockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
+```
+
+Natural Earth has two real flaws, on the border between Alaska and Canada and in Sudan.
+`validate` exits with status 1 whenever a geometry has errors, so a script can stop there.
+[Checking Geometry](checking-geometry.qmd) covers every check.
+
+## Cut Out a Region
+
+`gtx clip` keeps what lies inside a bounding box, given as west, south, east, north. Countries
+that cross the edge of the box are cut along it.
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+```
+
+```text
+kept 53 of 177 features; cut 14 features at the box's edge
+wrote europe.geojson (53 features)
+```
+
+The summary goes to standard error. Without an output file, the layer itself would go to standard
+output, ready to pipe into another command.
+
+## Draw a Map
+
+`gtx render` draws layers as SVG or PNG. Here the map is drawn in EPSG:3035, the equal-area CRS
+used for European statistics:
+
+```{.bash filename="Terminal"}
+gtx render europe.geojson -o europe.svg --crs EPSG:3035 --width 800
+```
+
+```text
+warning: source `europe`: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m
+wrote europe.svg: 800 × 750 px, in EPSG:3035 (ETRS89-extended / LAEA Europe)
+```
+
+![Europe, clipped from the world's countries and drawn in EPSG:3035](images/europe.svg){fig-alt="A map of Europe's countries in an azimuthal equal-area projection, labelled with their names. The eastern edge is the straight line of the 45th meridian, where the clip cut Russia, Turkey and their neighbours."}
+
+There is no style, so `render` uses its default: plain colours, and labels from a field that looks
+like a name. The 45th meridian, the east side of the clip box, is a straight line in this
+projection. The 34th parallel, the south side, is a curve. The warning concerns datums, which
+GroundTruth does not shift between yet; see
+[Coordinate Reference Systems](coordinate-reference-systems.qmd).
+
+## Pipe Commands Together
+
+Every layer command reads from standard input when its INPUT is `-`. This pipe keeps the cities of
+more than ten million people, then keeps three of their fields and writes them as TSV:
+
+```{.bash filename="Terminal"}
+gtx filter places.csv --where "pop_max > 1e7" | gtx select - big.tsv --fields name,adm0name,pop_max
+```
+
+```text
+kept 17 of 243 features
+wrote big.tsv (17 features)
+```
+
+```{.bash filename="Terminal"}
+head -4 big.tsv
+```
+
+```text
+name	adm0name	pop_max	longitude	latitude
+Dhaka	Bangladesh	12797394	90.406634	23.725006
+Manila	Philippines	11100000	120.980271	14.606105
+Ōsaka	Japan	11294000	135.458199	34.751981
+```
+
+When the CSV is read, each row becomes a point from its `longitude` and `latitude` columns. When
+a layer of points is written to CSV or TSV, the coordinates go into `longitude` and `latitude`
+columns. That is why they appear here, even though `select` did not name them.
+
+## Next
+
+- [Reading and Writing Layers](reading-and-writing-layers.qmd) covers the formats and how the
+  commands fit together.
+- [Filtering and Selecting](filtering-and-selecting.qmd) covers the expression language used by
+  `--where`.
+- [Drawing Maps](drawing-maps.qmd) covers styles and projections.
