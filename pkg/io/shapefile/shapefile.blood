@@ -1,0 +1,138 @@
+/// Reading and writing ESRI shapefiles: the geometry in the `.shp` and its index, the `.shx`;
+/// the attributes in the `.dbf`; the CRS in the `.prj`, as ESRI WKT; and the `.dbf`'s text
+/// encoding in the `.cpg`.
+///
+/// Reading goes through the `.shp` in order and needs no `.shx`. Polygons are put together
+/// from their rings as GDAL does: clockwise rings are shells, and each counter-clockwise ring
+/// is a hole in the smallest shell holding it, or a shell of its own when none does. A part of
+/// a line or polygon record is a single geometry, and more than one a multi-geometry; a
+/// multipoint record stays a multipoint. Z and M values are dropped, with a warning.
+///
+/// Writing gives every file. A shapefile holds one kind of geometry, so a layer that mixes
+/// points, lines and polygons, or has collections, is an error. Shells are written clockwise
+/// and holes counter-clockwise, as the format requires. The `.dbf` is UTF-8, which the `.cpg`
+/// says; field names are cut to the 10 bytes the format allows, and kept apart.
+namespace gtx.io.shapefile
+
+/// Why a shapefile could not be read or written. `code` is `shapefile-invalid` for files that
+/// are not a shapefile or are damaged, `shapefile-geometry` for a layer whose geometry a
+/// shapefile cannot hold, `shapefile-limit` for one too large for the format, or a `gtx.crs`
+/// code for a `.prj` that GroundTruth cannot read.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// The files of a shapefile, as bytes. Only the `.shp` is needed to read one; without a
+/// `.dbf` the features have no attributes, and without a `.prj` the CRS is taken to be
+/// OGC:CRS84. The `.shx` is not read.
+@derive(Eq, Show)
+pub struct Files {
+    pub shp: Vec<u8>
+    pub shx: Option<Vec<u8>>
+    pub dbf: Option<Vec<u8>>
+    pub prj: Option<Vec<u8>>
+    pub cpg: Option<Vec<u8>>
+}
+
+/// The extensions of a shapefile's files, the `.shp` first, without their dots.
+pub fn extensions() -> Vec<str> { ["shp", "shx", "dbf", "prj", "cpg"] }
+
+/// How to read a shapefile.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The CRS of the coordinates, taken instead of the `.prj`.
+    pub crs: Option<gtx.crs.Crs>
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None } }
+
+/// A layer read from a shapefile, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// A layer as a shapefile's files, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub shp: Vec<u8>
+    pub shx: Vec<u8>
+    pub dbf: Vec<u8>
+    pub prj: str
+    pub cpg: str
+    pub warnings: Vec<str>
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "shapefile-invalid", message } }
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Reads a shapefile into a layer called `name`.
+pub fn read(files: Files, move name: str, options: ReadOptions) -> Read fails { Error } {
+    let warnings: Vec<str> = []
+    let shapes = read_shp(files.shp)?
+    let crs = if options.crs is .Some(c) {
+        c.clone()
+    } else if files.prj is .Some(prj) {
+        let text = std.text.trim(std.text.from_utf8_lossy(prj.clone()))
+        try { gtx.crs.Crs.from_wkt(text)? } catch {
+            gtx.crs.Error { code, message } => fail Error { code, message: "the .prj: $message" },
+        }
+    } else {
+        warnings.push("there is no .prj to say what CRS the shapefile is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)")
+        gtx.crs.Crs.wgs84()
+    }
+    let l = gtx.table.Layer.new(name, crs)
+    if files.dbf is .Some(dbf) {
+        let table = read_dbf(dbf, files.cpg, mut warnings)?
+        for f in table.fields {
+            l.fields.push(f.clone())
+            l.columns.push([])
+        }
+        let n = std.num.min(shapes.geoms.len(), table.deleted.len())
+        if shapes.geoms.len() != table.deleted.len() {
+            warnings.push("the .shp has ${shapes.geoms.len()} records and the .dbf ${table.deleted.len()}; the first $n of each were read")
+        }
+        let deleted: u64 = 0
+        for i in 0..n {
+            if table.deleted[i] {
+                deleted += 1
+                continue
+            }
+            l.geoms.push(shapes.geoms[i].clone())
+            l.ids.push(.Null)
+            for c in 0..table.fields.len() {
+                l.columns[c].push(table.columns[c][i].clone())
+            }
+        }
+        if deleted > 0 { warnings.push("left out ${plural(deleted, "record", "records")} marked deleted in the .dbf") }
+    } else {
+        warnings.push("there is no .dbf, so the features have no attributes")
+        for g in shapes.geoms {
+            l.geoms.push(g.clone())
+            l.ids.push(.Null)
+        }
+    }
+    if shapes.zm > 0 { warnings.push("${plural(shapes.zm, "record has", "records have")} Z or M values; GroundTruth keeps x and y only") }
+    if shapes.multipatch > 0 {
+        let what = plural(shapes.multipatch, "record is a multipatch", "records are multipatches")
+        warnings.push("$what, which GroundTruth cannot hold, so the features have no geometry")
+    }
+    Read { layer: l, warnings }
+}
+
+/// Writes `l` as a shapefile.
+pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
+    let warnings: Vec<str> = []
+    let (shp, shx) = write_shp(l)?
+    let dbf = write_dbf(l, mut warnings)?
+    let ids: u64 = 0
+    for id in l.ids {
+        if id != .Null { ids += 1 }
+    }
+    if ids > 0 { warnings.push("${plural(ids, "feature id was", "feature ids were")} dropped; a shapefile has no place for ids") }
+    Written { shp, shx, dbf, prj: l.crs.to_wkt(), cpg: "UTF-8", warnings }
+}

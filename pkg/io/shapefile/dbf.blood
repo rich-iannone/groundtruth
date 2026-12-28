@@ -1,0 +1,404 @@
+/// The `.dbf`, a dBase III table: a 32-byte header, a 32-byte descriptor for each field, then
+/// fixed-width records of text, each starting with a byte that marks it deleted or not.
+///
+/// Character fields read as strings, with the spaces that pad them taken off, and a blank one
+/// as null. Numeric fields read as integers when they have no decimal places and as floats when
+/// they do; dates read as `YYYY-MM-DD` strings, and logicals as booleans. The text is decoded as
+/// the `.cpg` says, or else as the header's language driver says, or else as UTF-8 when it is
+/// valid UTF-8 and as Windows-1252 when it is not.
+namespace gtx.io.shapefile
+
+/// The attributes of a `.dbf`, one column per field, and which records are marked deleted.
+priv struct Table {
+    fields: Vec<gtx.table.Field>
+    columns: Vec<Vec<gtx.table.Value>>
+    deleted: Vec<bool>
+}
+
+@derive(Copy)
+priv enum Encoding {
+    Utf8
+    Windows1252
+}
+
+priv struct Descriptor {
+    name: str
+    kind: u8
+    offset: u64
+    width: u64
+    decimals: u64
+}
+
+/// The encoding a `.cpg` names, or `.None` for one GroundTruth does not read.
+priv fn cpg_encoding(text: str) -> Option<Encoding> {
+    let name = std.text.ascii_upper_str(std.text.trim(text))
+    match name {
+        "UTF-8" | "UTF8" | "65001" => .Some(.Utf8),
+        "1252" | "CP1252" | "WINDOWS-1252" | "ANSI 1252" | "ISO-8859-1" | "ISO8859-1" | "ISO 88591" | "8859-1" | "88591" | "LATIN1" => .Some(.Windows1252),
+        _ => .None,
+    }
+}
+
+priv fn decode(b: [u8], enc: Encoding) -> str {
+    match enc {
+        .Utf8 => std.text.from_utf8_lossy(b),
+        .Windows1252 => std.text.from_windows_1252(b),
+    }
+}
+
+/// `b` without the spaces and NUL bytes that pad it.
+priv fn trim_cell(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || b[from] == 0) { from += 1 }
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == 0) { to -= 1 }
+    b[from..to]
+}
+
+priv fn read_dbf(src: [u8], cpg: Option<Vec<u8>>, mut warnings: Vec<str>) -> Table fails { Error } {
+    if src.len() < 33 { fail invalid("the .dbf is ${src.len()} bytes, shorter than its header") }
+    let r = std.bytes.Reader.new(src)
+    r.seek(4)
+    let count = (r.u32_le() ?? 0).to_u64()
+    let header_len = (r.u16_le() ?? 0).to_u64()
+    let record_len = (r.u16_le() ?? 0).to_u64()
+    if header_len < 33 || header_len > src.len() { fail invalid("the .dbf's header is $header_len bytes, and the file ${src.len()}") }
+    if record_len == 0 { fail invalid("the .dbf's records are 0 bytes long") }
+    let ldid = src[29]
+    // The field descriptors, up to the 0x0D that ends them.
+    let raw: Vec<(u64, u8, u64, u64)> = []
+    let at: u64 = 32
+    let offset: u64 = 1
+    while at + 32 <= header_len && src[at] != 0x0D {
+        let width = src[at + 16].to_u64()
+        raw.push((at, src[at + 11], width, src[at + 17].to_u64()))
+        offset += width
+        at += 32
+    }
+    if offset > record_len { fail invalid("the .dbf's fields take $offset bytes, and its records are $record_len") }
+    let available = (src.len() - header_len) / record_len
+    let n = std.num.min(count, available)
+    if count > available {
+        warnings.push("the .dbf's header says it has $count records, and it holds $available; those were read")
+    }
+    let data = src[header_len..header_len + n * record_len]
+    let enc: Encoding = if cpg is .Some(c) {
+        let text = std.text.from_utf8_lossy(c)
+        if cpg_encoding(text) is .Some(e) {
+            e
+        } else {
+            warnings.push("the .cpg names the encoding `${std.text.trim(text)}`, which GroundTruth does not read; text was read as UTF-8")
+            .Utf8
+        }
+    } else if ldid == 0x03 || ldid == 0x57 {
+        .Windows1252
+    } else if (try { std.bytes.validate_utf8(data)? }).is_ok() {
+        .Utf8
+    } else {
+        warnings.push("the .dbf is not UTF-8, and there is no .cpg to say what it is; its text was read as Windows-1252")
+        .Windows1252
+    }
+    let fields: Vec<Descriptor> = []
+    let start: u64 = 1
+    for (at, kind, width, decimals) in raw {
+        let name_end = at
+        while name_end < at + 11 && src[name_end] != 0 { name_end += 1 }
+        let name = decode(trim_cell(src[at..name_end]), enc)
+        fields.push(Descriptor { name, kind, offset: start, width, decimals })
+        start += width
+    }
+    let t = Table { fields: [], columns: [], deleted: [] }
+    let unread: Vec<str> = []
+    let renamed: Vec<str> = []
+    for f in fields {
+        let kind: gtx.table.FieldType = match f.kind {
+            'C' | 'D' => .Str,
+            'N' | 'F' => if f.decimals == 0 { .Int } else { .Float },
+            'L' => .Bool,
+            _ => {
+                unread.push("`${f.name}` (type `${std.text.from_utf8_lossy([f.kind])}`)")
+                .Null
+            },
+        }
+        let name = f.name.clone()
+        let k: u64 = 1
+        while t_has(t, name) {
+            k += 1
+            name = "${f.name}_$k"
+        }
+        if name != f.name { renamed.push("`${f.name}` as `$name`") }
+        t.fields.push(gtx.table.Field { name, kind })
+        t.columns.push(Vec.with_capacity(n))
+    }
+    let bad: u64 = 0
+    for i in 0..n {
+        let rec = data[i * record_len..(i + 1) * record_len]
+        t.deleted.push(rec[0] == '*')
+        for c in 0..fields.len() {
+            let f = fields[c]
+            let cell = trim_cell(rec[f.offset..f.offset + f.width])
+            let v = cell_value(cell, f, enc, mut bad)
+            t.fields[c].kind = t.fields[c].kind.widen(v.kind())
+            t.columns[c].push(v)
+        }
+    }
+    if renamed.len() > 0 { warnings.push("the .dbf has fields with the same name, so some were renamed: ${std.text.join(renamed, ", ")}") }
+    if unread.len() == 1 {
+        warnings.push("GroundTruth does not read the .dbf's field ${unread[0]}; its values are null")
+    } else if unread.len() > 1 {
+        warnings.push("GroundTruth does not read the .dbf's fields ${std.text.join(unread, ", ")}; their values are null")
+    }
+    if bad == 1 {
+        warnings.push("a value in a numeric field of the .dbf is not a number; it was read as null")
+    } else if bad > 1 {
+        warnings.push("$bad values in numeric fields of the .dbf are not numbers; they were read as null")
+    }
+    t
+}
+
+priv fn t_has(t: Table, name: str) -> bool {
+    for f in t.fields {
+        if f.name == name { return true }
+    }
+    false
+}
+
+/// The value of a cell, with the padding taken off, of field `f`.
+priv fn cell_value(cell: [u8], f: Descriptor, enc: Encoding, mut bad: u64) -> gtx.table.Value {
+    if cell.len() == 0 { return .Null }
+    match f.kind {
+        'C' => .Str(decode(cell, enc)),
+        'N' | 'F' => {
+            // A null number is written as asterisks.
+            if cell[0] == '*' { return .Null }
+            let text = std.text.from_utf8_lossy(cell)
+            if f.decimals == 0 {
+                if (try { std.num.parse_i64(text)? }).ok() is .Some(i) { return .Int(i) }
+            }
+            if (try { std.num.parse_f64(text)? }).ok() is .Some(x) { return .Float(x) }
+            bad += 1
+            .Null
+        },
+        'L' => match cell[0] {
+            'T' | 't' | 'Y' | 'y' => .Bool(true),
+            'F' | 'f' | 'N' | 'n' => .Bool(false),
+            _ => .Null,
+        },
+        'D' => {
+            let text = std.text.from_utf8_lossy(cell)
+            if text == "00000000" { return .Null }
+            let digits = cell.len() == 8
+            for b in cell {
+                if b < '0' || b > '9' { digits = false }
+            }
+            if digits { .Str("${text[0..4]}-${text[4..6]}-${text[6..8]}") } else { .Str(text) }
+        },
+        _ => .Null,
+    }
+}
+
+/// The most fields and the longest record a `.dbf` can have.
+priv const MAX_FIELDS: u64 = 2046
+priv const MAX_RECORD: u64 = 65535
+priv const MAX_TEXT: u64 = 254
+
+/// `name` cut to at most `n` bytes, at a character boundary.
+priv fn cut(name: str, n: u64) -> str {
+    let b: [u8] = name
+    if b.len() <= n { return name.clone() }
+    let end = n
+    // Back up over the continuation bytes of a character cut in two.
+    while end > 0 && (b[end] & 0xC0) == 0x80 { end -= 1 }
+    std.text.from_utf8_lossy(b[..end])
+}
+
+/// The names the layer's fields are written under: cut to the 10 bytes a `.dbf` allows, and
+/// with `_1`, `_2` and so on added to tell apart those that come out the same, case aside.
+priv fn dbf_names(l: gtx.table.Layer, mut warnings: Vec<str>) -> Vec<str> {
+    let used: Vec<str> = []
+    let names: Vec<str> = []
+    let renamed: Vec<str> = []
+    for c in 0..l.fields.len() {
+        let full = l.fields[c].name
+        let base = if full == "" { "field${c + 1}" } else { full.clone() }
+        let name = cut(base, 10)
+        let k: u64 = 0
+        while contains(used, std.text.ascii_upper_str(name)) {
+            k += 1
+            let suffix = "_$k"
+            name = "${cut(base, 10 - suffix.len())}$suffix"
+        }
+        used.push(std.text.ascii_upper_str(name))
+        if name != full { renamed.push("`$full` as `$name`") }
+        names.push(name)
+    }
+    if renamed.len() > 0 {
+        warnings.push("a .dbf field name is at most 10 bytes, so ${plural(renamed.len(), "field was", "fields were")} renamed: ${std.text.join(renamed, ", ")}")
+    }
+    names
+}
+
+priv fn contains(xs: [str], x: str) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// How a field is written: its type, width and decimal places, and the text of each value,
+/// `.None` for null.
+priv struct Column {
+    kind: u8
+    width: u64
+    decimals: u64
+    cells: Vec<Option<str>>
+}
+
+/// The digits after the decimal point of a number's text, before any exponent.
+priv fn fraction_digits(text: str) -> u64 {
+    let n: u64 = 0
+    let after = false
+    let bytes: [u8] = text
+    for b in bytes {
+        if b == '.' {
+            after = true
+        } else if b == 'e' || b == 'E' {
+            break
+        } else if after {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn write_dbf(l: gtx.table.Layer, mut warnings: Vec<str>) -> Vec<u8> fails { Error } {
+    let nf = l.fields.len()
+    if nf > MAX_FIELDS { fail Error { code: "shapefile-limit", message: "the layer has $nf fields; a .dbf holds at most $MAX_FIELDS" } }
+    let names = dbf_names(l, mut warnings)
+    let n = l.len()
+    let cols: Vec<Column> = []
+    let long: u64 = 0
+    let not_finite: u64 = 0
+    let json: Vec<str> = []
+    for c in 0..nf {
+        let kind = l.fields[c].kind
+        let cells: Vec<Option<str>> = Vec.with_capacity(n)
+        let width: u64 = 1
+        let decimals: u64 = 0
+        let code: u8 = 'C'
+        match kind {
+            .Int => {
+                code = 'N'
+                width = 9
+                for v in l.columns[c] {
+                    let cell: Option<str> = if v is .Int(i) { .Some("$i") } else { .None }
+                    if cell is .Some(s) { width = std.num.max(width, s.len()) }
+                    cells.push(cell)
+                }
+            },
+            .Float => {
+                code = 'N'
+                decimals = 1
+                for v in l.columns[c] {
+                    let cell: Option<str> = .None
+                    if v.as_f64() is .Some(x) {
+                        if x.is_finite() {
+                            let s: str = ""
+                            gtx.table.push_float(mut s, x)
+                            width = std.num.max(width, s.len())
+                            decimals = std.num.max(decimals, fraction_digits(s))
+                            cell = .Some(s)
+                        } else {
+                            not_finite += 1
+                        }
+                    }
+                    cells.push(cell)
+                }
+                decimals = std.num.min(decimals, 15)
+                width = std.num.max(width, decimals + 2)
+            },
+            .Bool => {
+                code = 'L'
+                for v in l.columns[c] {
+                    cells.push(match v {
+                        .Bool(b) => .Some(if b { "T" } else { "F" }),
+                        _ => .None,
+                    })
+                }
+            },
+            _ => {
+                if kind == .Json { json.push("`${l.fields[c].name}`") }
+                for v in l.columns[c] {
+                    let cell: Option<str> = .None
+                    if v != .Null {
+                        let s = v.to_text()
+                        if s.len() > MAX_TEXT {
+                            long += 1
+                            s = cut(s, MAX_TEXT)
+                        }
+                        width = std.num.max(width, s.len())
+                        cell = .Some(s)
+                    }
+                    cells.push(cell)
+                }
+            },
+        }
+        cols.push(Column { kind: code, width, decimals, cells })
+    }
+    let record_len: u64 = 1
+    for col in cols { record_len += col.width }
+    if record_len > MAX_RECORD {
+        fail Error { code: "shapefile-limit", message: "the layer's records would be $record_len bytes in the .dbf, which holds at most $MAX_RECORD" }
+    }
+    if n > 4294967295 { fail Error { code: "shapefile-limit", message: "the layer has $n features; a .dbf holds at most 4294967295" } }
+    if json.len() > 0 {
+        let which = if json.len() == 1 { "the field ${json[0]} was" } else { "the fields ${std.text.join(json, ", ")} were" }
+        warnings.push("a .dbf has no JSON type, so $which written as JSON text")
+    }
+    if long > 0 { warnings.push("${plural(long, "text value was", "text values were")} cut to the 254 bytes a .dbf field holds") }
+    if not_finite > 0 {
+        let what = plural(not_finite, "value that is not a finite number was", "values that are not finite numbers were")
+        warnings.push("$what written as null, since a .dbf cannot hold NaN or infinity")
+    }
+    let header_len = 32 + 32 * nf + 1
+    let w = std.bytes.Writer.with_capacity(header_len + n * record_len + 1)
+    w.push_u8(0x03)
+    // A fixed date of last update, so that a layer is always written as the same bytes.
+    w.push_u8(95)
+    w.push_u8(7)
+    w.push_u8(26)
+    w.push_u32_le(n.to_u32())
+    w.push_u16_le(header_len.to_u16())
+    w.push_u16_le(record_len.to_u16())
+    w.resize(32, 0)
+    for c in 0..nf {
+        let at = w.len()
+        w.push_bytes(names[c])
+        w.resize(at + 11, 0)
+        w.push_u8(cols[c].kind)
+        w.resize(at + 16, 0)
+        w.push_u8(cols[c].width.to_u8())
+        w.push_u8(cols[c].decimals.to_u8())
+        w.resize(at + 32, 0)
+    }
+    w.push_u8(0x0D)
+    for i in 0..n {
+        w.push_u8(' ')
+        for col in cols {
+            let at = w.len()
+            if col.cells[i] is .Some(s) {
+                let b: [u8] = s
+                // Numbers are right-aligned, and the rest left-aligned.
+                if col.kind == 'N' { w.resize(at + col.width - b.len(), ' ') }
+                w.push_bytes(b)
+                w.resize(at + col.width, ' ')
+            } else {
+                // A null number is asterisks, a null logical `?`, and null text blank.
+                let fill: u8 = if col.kind == 'N' { '*' } else if col.kind == 'L' { '?' } else { ' ' }
+                w.resize(at + col.width, fill)
+            }
+        }
+    }
+    w.push_u8(0x1A)
+    w.into_vec()
+}

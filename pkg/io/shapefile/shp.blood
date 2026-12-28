@@ -1,0 +1,337 @@
+/// The `.shp` and its index, the `.shx`. Each starts with a 100-byte header giving the shape
+/// type and the extent; the `.shp` then has one record per feature, a big-endian record number
+/// and length followed by the little-endian shape, and the `.shx` the offset and length of each
+/// record. Lengths and offsets count 16-bit words.
+namespace gtx.io.shapefile
+
+priv const SHAPE_NULL: u32 = 0
+priv const SHAPE_POINT: u32 = 1
+priv const SHAPE_POLYLINE: u32 = 3
+priv const SHAPE_POLYGON: u32 = 5
+priv const SHAPE_MULTIPOINT: u32 = 8
+
+/// The largest `.shp` or `.shx` written, in bytes: 2 GB, which readers that take its lengths
+/// as signed 32-bit word counts can still read.
+priv const MAX_FILE: u64 = 2147483647
+
+/// The geometry of each record of a `.shp`, and what reading them met that the layer cannot keep.
+priv struct Shapes {
+    geoms: Vec<gtx.geom.Geometry>
+    zm: u64
+    multipatch: u64
+}
+
+priv fn read_shp(src: [u8]) -> Shapes fails { Error } {
+    let r = std.bytes.Reader.new(src)
+    if src.len() < 100 || r.u32_be() != .Some(9994) {
+        fail invalid("not a shapefile: the .shp does not start with the file code 9994")
+    }
+    r.seek(24)
+    let declared = (r.u32_be() ?? 0).to_u64() * 2
+    let end = if declared >= 100 && declared <= src.len() { declared } else { src.len() }
+    let shapes = Shapes { geoms: [], zm: 0, multipatch: 0 }
+    let pos: u64 = 100
+    while pos < end {
+        let number = shapes.geoms.len() + 1
+        if end - pos < 8 { fail invalid("the .shp ends partway through the header of record $number (at byte $pos)") }
+        r.seek(pos + 4)
+        let size = (r.u32_be() ?? 0).to_u64() * 2
+        if size > end - pos - 8 {
+            fail invalid("record $number (at byte $pos) is $size bytes, and the .shp has ${end - pos - 8} after its header")
+        }
+        let g = try { read_shape(src[pos + 8..pos + 8 + size], mut shapes)? } catch {
+            Error { code, message } => fail Error { code, message: "record $number (at byte $pos): $message" },
+        }
+        shapes.geoms.push(g)
+        pos += 8 + size
+    }
+    shapes
+}
+
+priv fn short_shape() -> Error { invalid("the record ends before its shape does") }
+
+priv fn read_f64(mut r: std.bytes.Reader) -> f64 fails { Error } { std.f64.from_bits(r.u64_le() ?? fail short_shape()) }
+
+priv fn read_points(mut r: std.bytes.Reader, n: u64) -> Vec<gtx.geom.Coord> fails { Error } {
+    if n > r.remaining() / 16 { fail invalid("the record has $n points, more than its ${r.remaining()} bytes hold") }
+    let pts: Vec<gtx.geom.Coord> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let x = read_f64(mut r)?
+        let y = read_f64(mut r)?
+        pts.push(gtx.geom.xy(x, y))
+    }
+    pts
+}
+
+/// The geometry of a record's content. Z and M values, which follow the points, are skipped.
+priv fn read_shape(b: [u8], mut shapes: Shapes) -> gtx.geom.Geometry fails { Error } {
+    let r = std.bytes.Reader.new(b)
+    let t = r.u32_le() ?? fail short_shape()
+    // 11 to 18 add Z (and M) values to 1 to 8, and 21 to 28 add M values.
+    let base = if t > 20 && t < 30 { t - 20 } else if t > 10 && t < 20 { t - 10 } else { t }
+    if base != t { shapes.zm += 1 }
+    match base {
+        SHAPE_NULL => .Empty,
+        SHAPE_POINT => {
+            let x = read_f64(mut r)?
+            let y = read_f64(mut r)?
+            .Point(gtx.geom.xy(x, y))
+        },
+        SHAPE_MULTIPOINT => {
+            r.skip(32) ?? fail short_shape()
+            let n = (r.u32_le() ?? fail short_shape()).to_u64()
+            let pts = read_points(mut r, n)?
+            if n == 0 { .Empty } else { .MultiPoint(pts) }
+        },
+        SHAPE_POLYLINE | SHAPE_POLYGON => {
+            r.skip(32) ?? fail short_shape()
+            let np = (r.u32_le() ?? fail short_shape()).to_u64()
+            let n = (r.u32_le() ?? fail short_shape()).to_u64()
+            if np > r.remaining() / 4 { fail invalid("the record has $np parts, more than its ${r.remaining()} bytes hold") }
+            let starts: Vec<u64> = Vec.with_capacity(np)
+            for _ in 0..np {
+                starts.push((r.u32_le() ?? fail short_shape()).to_u64())
+            }
+            let pts = read_points(mut r, n)?
+            let parts: Vec<Vec<gtx.geom.Coord>> = []
+            for i in 0..np {
+                let from = starts[i]
+                let to = if i + 1 < np { starts[i + 1] } else { n }
+                if from > to || to > n { fail invalid("part ${i + 1} of the record runs from point $from to $to, and it has $n") }
+                if from == to { continue }
+                let part = pts[from..to].to_vec()
+                if base == SHAPE_POLYGON && part[0] != part[part.len() - 1] { part.push(part[0]) }
+                parts.push(part)
+            }
+            if base == SHAPE_POLYGON {
+                polygons(parts)
+            } else if parts.len() == 0 {
+                .Empty
+            } else if parts.len() == 1 {
+                .LineString(parts[0].clone())
+            } else {
+                .MultiLineString(parts)
+            }
+        },
+        31 => {
+            shapes.multipatch += 1
+            .Empty
+        },
+        _ => fail invalid("shape type $t is not one a shapefile has"),
+    }
+}
+
+priv fn box_within(inner: gtx.geom.Bbox, outer: gtx.geom.Bbox) -> bool {
+    inner.minx >= outer.minx && inner.miny >= outer.miny && inner.maxx <= outer.maxx && inner.maxy <= outer.maxy
+}
+
+/// Whether `ring` lies inside `shell`, judged by its first point that is not on the shell.
+priv fn ring_within(ring: [gtx.geom.Coord], shell: [gtx.geom.Coord]) -> bool {
+    for p in ring {
+        match gtx.geom.locate_in_ring(p, shell) {
+            .Inside => return true,
+            .Outside => return false,
+            .Boundary => {},
+        }
+    }
+    true
+}
+
+/// The polygons a record's rings make. Clockwise rings are shells and counter-clockwise rings
+/// holes, each in the smallest shell holding it; a hole in no shell is a shell of its own, as
+/// are all the rings when none is clockwise. Rings keep the direction they are stored in.
+priv fn polygons(move rings: Vec<Vec<gtx.geom.Coord>>) -> gtx.geom.Geometry {
+    if rings.len() == 0 { return .Empty }
+    if rings.len() == 1 { return .Polygon(rings) }
+    let shells: Vec<u64> = []
+    let holes: Vec<u64> = []
+    for i in 0..rings.len() {
+        if gtx.geom.ring_is_ccw(rings[i]) { holes.push(i) } else { shells.push(i) }
+    }
+    if shells.len() == 0 {
+        shells = holes
+        holes = []
+    }
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    let boxes: Vec<gtx.geom.Bbox> = []
+    let areas: Vec<f64> = []
+    for s in shells {
+        polys.push([rings[s].clone()])
+        boxes.push(gtx.geom.bbox_of(rings[s]))
+        areas.push(std.f64.abs(gtx.geom.ring_signed_area(rings[s])))
+    }
+    for h in holes {
+        let hb = gtx.geom.bbox_of(rings[h])
+        let best: Option<u64> = .None
+        for k in 0..shells.len() {
+            if !box_within(hb, boxes[k]) || !ring_within(rings[h], rings[shells[k]]) { continue }
+            if best is .Some(b) {
+                if areas[k] < areas[b] { best = .Some(k) }
+            } else {
+                best = .Some(k)
+            }
+        }
+        if best is .Some(b) { polys[b].push(rings[h].clone()) } else { polys.push([rings[h].clone()]) }
+    }
+    if polys.len() == 1 { .Polygon(polys[0].clone()) } else { .MultiPolygon(polys) }
+}
+
+/// The shape type a layer is written as: points, multipoints when any feature has several,
+/// lines or polygons. A layer of features without geometry is written with the null type.
+priv fn shape_type(l: gtx.table.Layer) -> u32 fails { Error } {
+    let first: Option<u64> = .None
+    let multi = false
+    for i in 0..l.len() {
+        let g = l.geoms[i]
+        if g.is_empty() { continue }
+        let k = g.kind()
+        if k == .GeometryCollection {
+            fail Error { code: "shapefile-geometry", message: "feature ${i + 1} is a GeometryCollection, which a shapefile cannot hold" }
+        }
+        if first is .Some(f) {
+            let fk = l.geoms[f].kind()
+            if fk.dimension() != k.dimension() {
+                fail Error { code: "shapefile-geometry", message: "feature ${f + 1} is a ${fk.name()} and feature ${i + 1} a ${k.name()}; a shapefile holds points, lines or polygons, not a mix" }
+            }
+        } else {
+            first = .Some(i)
+        }
+        if k == .MultiPoint { multi = true }
+    }
+    let .Some(f) = first else { return SHAPE_NULL }
+    match l.geoms[f].kind().dimension() {
+        0 => if multi { SHAPE_MULTIPOINT } else { SHAPE_POINT },
+        1 => SHAPE_POLYLINE,
+        _ => SHAPE_POLYGON,
+    }
+}
+
+priv fn push_f64(mut w: std.bytes.Writer, x: f64) { w.push_u64_le(std.f64.to_bits(x)) }
+
+priv fn push_box(mut w: std.bytes.Writer, b: gtx.geom.Bbox) {
+    let e = b.is_empty()
+    push_f64(mut w, if e { 0.0 } else { b.minx })
+    push_f64(mut w, if e { 0.0 } else { b.miny })
+    push_f64(mut w, if e { 0.0 } else { b.maxx })
+    push_f64(mut w, if e { 0.0 } else { b.maxy })
+}
+
+/// The 100-byte header of a `.shp` or `.shx` of `bytes` bytes.
+priv fn push_header(mut w: std.bytes.Writer, bytes: u64, t: u32, b: gtx.geom.Bbox) {
+    w.push_u32_be(9994)
+    w.resize(24, 0)
+    w.push_u32_be((bytes / 2).to_u32())
+    w.push_u32_le(1000)
+    w.push_u32_le(t)
+    push_box(mut w, b)
+    // The ranges of Z and M values, which GroundTruth does not keep.
+    w.resize(100, 0)
+}
+
+/// The parts a line or polygon is written as. Polygon shells are made clockwise and holes
+/// counter-clockwise, as the format requires.
+priv fn shape_parts(g: gtx.geom.Geometry) -> Vec<Vec<gtx.geom.Coord>> {
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    match g {
+        .LineString(pts) => out.push(pts.clone()),
+        .MultiLineString(parts) => for p in parts {
+            if p.len() > 0 { out.push(p.clone()) }
+        },
+        .Polygon(rings) => push_rings(mut out, rings),
+        .MultiPolygon(polys) => for p in polys { push_rings(mut out, p) },
+        _ => {},
+    }
+    out
+}
+
+priv fn push_rings(mut out: Vec<Vec<gtx.geom.Coord>>, rings: [Vec<gtx.geom.Coord>]) {
+    for i in 0..rings.len() {
+        let ring = rings[i].clone()
+        if ring.len() == 0 { continue }
+        // A shell is clockwise, a hole counter-clockwise.
+        if gtx.geom.ring_is_ccw(ring) == (i == 0) { ring.reverse() }
+        out.push(ring)
+    }
+}
+
+priv fn push_points(mut w: std.bytes.Writer, pts: [gtx.geom.Coord]) {
+    for c in pts {
+        push_f64(mut w, c.x)
+        push_f64(mut w, c.y)
+    }
+}
+
+/// A record's content: the shape of `g` as type `t`, or the null shape. Gives the box around
+/// its points.
+priv fn push_shape(mut w: std.bytes.Writer, g: gtx.geom.Geometry, t: u32) -> gtx.geom.Bbox {
+    if g.is_empty() {
+        w.push_u32_le(SHAPE_NULL)
+        return gtx.geom.Bbox.empty()
+    }
+    w.push_u32_le(t)
+    if t == SHAPE_POINT {
+        let .Point(c) = g else { return gtx.geom.Bbox.empty() }
+        push_points(mut w, [c])
+        return gtx.geom.Bbox.empty().add(c)
+    }
+    if t == SHAPE_MULTIPOINT {
+        let pts: Vec<gtx.geom.Coord> = match g {
+            .Point(c) => [c],
+            .MultiPoint(cs) => cs.clone(),
+            _ => [],
+        }
+        let b = gtx.geom.bbox_of(pts)
+        push_box(mut w, b)
+        w.push_u32_le(pts.len().to_u32())
+        push_points(mut w, pts)
+        return b
+    }
+    let parts = shape_parts(g)
+    let b = gtx.geom.Bbox.empty()
+    let n: u64 = 0
+    for p in parts {
+        b = b.union(gtx.geom.bbox_of(p))
+        n += p.len()
+    }
+    push_box(mut w, b)
+    w.push_u32_le(parts.len().to_u32())
+    w.push_u32_le(n.to_u32())
+    let start: u64 = 0
+    for p in parts {
+        w.push_u32_le(start.to_u32())
+        start += p.len()
+    }
+    for p in parts { push_points(mut w, p) }
+    b
+}
+
+/// The `.shp` and `.shx` of `l`.
+priv fn write_shp(l: gtx.table.Layer) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let t = shape_type(l)?
+    let b = gtx.geom.Bbox.empty()
+    let shp = std.bytes.Writer.new()
+    let shx = std.bytes.Writer.with_capacity(100 + 8 * l.len())
+    shp.resize(100, 0)
+    shx.resize(100, 0)
+    for i in 0..l.len() {
+        let at = shp.len()
+        shp.push_u32_be((i + 1).to_u32())
+        shp.push_u32_be(0)
+        b = b.union(push_shape(mut shp, l.geoms[i], t))
+        let size = shp.len() - at - 8
+        shp.put_u32_be(at + 4, (size / 2).to_u32())
+        shx.push_u32_be((at / 2).to_u32())
+        shx.push_u32_be((size / 2).to_u32())
+        if shp.len() > MAX_FILE {
+            fail Error { code: "shapefile-limit", message: "the .shp would be more than 2 GB, which is as large as a shapefile can be" }
+        }
+    }
+    let bytes = shp.len()
+    let head = std.bytes.Writer.with_capacity(100)
+    push_header(mut head, bytes, t, b)
+    shp.put_bytes(0, head.into_vec())
+    let index = std.bytes.Writer.with_capacity(100)
+    push_header(mut index, shx.len(), t, b)
+    shx.put_bytes(0, index.into_vec())
+    (shp.into_vec(), shx.into_vec())
+}

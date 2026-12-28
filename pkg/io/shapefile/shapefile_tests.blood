@@ -1,0 +1,408 @@
+namespace gtx.io.shapefile
+
+priv fn fixture(name: str, ext: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/gdal/$name.$ext")?
+}
+
+priv fn files(name: str) -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
+    Files {
+        shp: fixture(name, "shp")?
+        shx: .Some(fixture(name, "shx")?)
+        dbf: .Some(fixture(name, "dbf")?)
+        prj: .Some(fixture(name, "prj")?)
+        cpg: .Some(fixture(name, "cpg")?)
+    }
+}
+
+priv fn read_fixture(name: str) -> Read needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    read(files(name)?, name.clone(), ReadOptions.defaults())?
+}
+
+/// The files `w` gives, read back.
+priv fn files_of(w: Written) -> Files {
+    let prj: [u8] = w.prj
+    let cpg: [u8] = w.cpg
+    Files { shp: w.shp.clone(), shx: .Some(w.shx.clone()), dbf: .Some(w.dbf.clone()), prj: .Some(prj.to_vec()), cpg: .Some(cpg.to_vec()) }
+}
+
+priv fn error_of(f: Files) -> Error {
+    try {
+        let _ = read(f, "t", ReadOptions.defaults())?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn write_error(l: gtx.table.Layer) -> Error {
+    try {
+        let _ = write(l)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn kinds_of(l: gtx.table.Layer) -> Vec<gtx.table.FieldType> {
+    let out: Vec<gtx.table.FieldType> = []
+    for f in l.fields {
+        out.push(f.kind)
+    }
+    out
+}
+
+priv fn names_of(l: gtx.table.Layer) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in l.fields {
+        out.push(f.name.clone())
+    }
+    out
+}
+
+priv fn xy(x: f64, y: f64) -> gtx.geom.Coord { gtx.geom.xy(x, y) }
+
+priv fn square(x0: f64, y0: f64, x1: f64, y1: f64, clockwise: bool) -> Vec<gtx.geom.Coord> {
+    if clockwise { [xy(x0, y0), xy(x0, y1), xy(x1, y1), xy(x1, y0), xy(x0, y0)] } else { [xy(x0, y0), xy(x1, y0), xy(x1, y1), xy(x0, y1), xy(x0, y0)] }
+}
+
+test "GDAL's shapefiles read with their fields and CRS" {
+    let countries = provide { std.sys.Host } { read_fixture("countries")? }
+    assert countries.warnings == []
+    let l = countries.layer
+    assert l.name == "countries" && l.len() == 177
+    assert l.crs.code == "EPSG:4326"
+    assert l.fields.len() == 17
+    assert l.fields[0] == gtx.table.Field { name: "NAME", kind: .Str }
+    assert l.fields[8] == gtx.table.Field { name: "POP_EST", kind: .Float }
+    assert l.fields[9] == gtx.table.Field { name: "GDP_MD", kind: .Int }
+    // As GDAL reads them: 29 multipolygons, 288 polygons, and one hole (Lesotho, in South
+    // Africa). Shells are clockwise and holes counter-clockwise, as they are stored.
+    let multi: u64 = 0
+    let polys: u64 = 0
+    let holes: u64 = 0
+    for g in l.geoms {
+        let rings_of: Vec<Vec<Vec<gtx.geom.Coord>>> = match g {
+            .Polygon(rings) => [rings.clone()],
+            .MultiPolygon(ps) => {
+                multi += 1
+                ps.clone()
+            },
+            _ => [],
+        }
+        assert rings_of.len() > 0
+        for rings in rings_of {
+            polys += 1
+            holes += rings.len() - 1
+            assert !gtx.geom.ring_is_ccw(rings[0])
+            for i in 1..rings.len() {
+                assert gtx.geom.ring_is_ccw(rings[i])
+            }
+        }
+    }
+    assert multi == 29 && polys == 288 && holes == 1
+    assert l.value(0, "NAME") != .Null
+    let counts: Vec<u64> = []
+    for name in ["lakes", "rivers", "places"] {
+        let r = provide { std.sys.Host } { read_fixture(name)? }
+        assert r.warnings == []
+        assert r.layer.crs.code == "EPSG:4326"
+        counts.push(r.layer.len())
+    }
+    assert counts == [24, 13, 243]
+    let places = provide { std.sys.Host } { read_fixture("places")? }.layer
+    let lon = places.require_field("longitude")?
+    let lat = places.require_field("latitude")?
+    let tokyo = false
+    for i in 0..places.len() {
+        let x = places.get(i, lon).as_f64() ?? 0.0
+        let y = places.get(i, lat).as_f64() ?? 0.0
+        let .Point(p) = places.geoms[i] else { fail Error { code: "test", message: "not a point" } }
+        assert std.f64.abs(p.x - x) < 0.25 && std.f64.abs(p.y - y) < 0.25
+        if places.value(i, "name") == .Str("Tokyo") { tokyo = true }
+    }
+    assert tokyo
+    let rivers = provide { std.sys.Host } { read_fixture("rivers")? }.layer
+    for g in rivers.geoms {
+        assert g.kind() == .LineString
+    }
+}
+
+test "polygons are put together from their rings, and every .dbf field type reads" {
+    let r = provide { std.sys.Host } { read_fixture("kinds")? }
+    assert r.warnings == []
+    let l = r.layer
+    assert l.len() == 3
+    assert l.geoms[0] == .Polygon([square(0.0, 0.0, 10.0, 10.0, true), square(2.0, 2.0, 4.0, 4.0, false), square(6.0, 6.0, 8.0, 8.0, false)])
+    assert l.geoms[1] == .MultiPolygon([[square(20.0, 0.0, 30.0, 10.0, true), square(22.0, 2.0, 24.0, 4.0, false)], [square(40.0, 0.0, 41.0, 1.0, true)]])
+    assert l.geoms[2] == .Empty
+    assert names_of(l) == ["name", "n", "big", "x", "ok", "day"]
+    assert kinds_of(l) == [.Str, .Int, .Int, .Float, .Bool, .Str]
+    assert l.columns[0] == [.Str("two holes"), .Str("multipolygon"), .Null]
+    assert l.columns[1] == [.Int(1), .Int(-2), .Null]
+    assert l.columns[2] == [.Int(5000000000), .Null, .Int(3)]
+    assert l.columns[3] == [.Float(0.5), .Float(-12.125), .Null]
+    assert l.columns[4] == [.Bool(true), .Bool(false), .Null]
+    assert l.columns[5] == [.Str("2020-01-02"), .Null, .Str("1999-12-31")]
+}
+
+test "rings in no particular order find their shells" {
+    // A hole listed before its shell, a hole in no shell, an island in a hole, and a hole in
+    // the island, which is the smallest shell around it.
+    let rings: Vec<Vec<gtx.geom.Coord>> = [square(5.0, 5.0, 6.0, 6.0, false), square(0.0, 0.0, 10.0, 10.0, true), square(20.0, 20.0, 21.0, 21.0, false), square(1.0, 1.0, 9.0, 9.0, false), square(4.0, 4.0, 7.0, 7.0, true)]
+    assert polygons(rings.clone()) == .MultiPolygon([[rings[1].clone(), rings[3].clone()], [rings[4].clone(), rings[0].clone()], [rings[2].clone()]])
+    // Rings that are all counter-clockwise are all shells.
+    assert polygons([square(0.0, 0.0, 1.0, 1.0, false), square(5.0, 5.0, 6.0, 6.0, false)]) == .MultiPolygon([[square(0.0, 0.0, 1.0, 1.0, false)], [square(5.0, 5.0, 6.0, 6.0, false)]])
+    assert polygons([square(0.0, 0.0, 1.0, 1.0, false)]) == .Polygon([square(0.0, 0.0, 1.0, 1.0, false)])
+}
+
+test "Z values are dropped, with a warning" {
+    let r = provide { std.sys.Host } { read_fixture("z")? }
+    assert r.warnings == ["2 records have Z or M values; GroundTruth keeps x and y only"]
+    assert r.layer.geoms[0] == .LineString([xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 0.0)])
+    assert r.layer.geoms[1] == .MultiLineString([[xy(0.0, 5.0), xy(1.0, 5.0)], [xy(2.0, 5.0), xy(3.0, 5.0)]])
+    assert r.layer.value(1, "name") == .Str("two")
+}
+
+test "text is read as the .cpg says, or as its bytes suggest" {
+    let want: Vec<gtx.table.Value> = [.Str("São Paulo"), .Str("Zürich"), .Str("€ “quotes”")]
+    let f = provide { std.sys.Host } { files("cp1252")? }
+    let r = read(f, "cp1252", ReadOptions.defaults())?
+    assert r.warnings == []
+    assert r.layer.columns[0] == want
+    // Without the .cpg, text that is not UTF-8 is taken to be Windows-1252.
+    let bare = f.clone()
+    bare.cpg = .None
+    let guessed = read(bare, "cp1252", ReadOptions.defaults())?
+    assert guessed.layer.columns[0] == want
+    assert guessed.warnings == ["the .dbf is not UTF-8, and there is no .cpg to say what it is; its text was read as Windows-1252"]
+    // The language driver can say so too.
+    let ldid = bare.clone()
+    let dbf = ldid.dbf ?? []
+    dbf[29] = 0x57
+    ldid.dbf = .Some(dbf)
+    let said = read(ldid, "cp1252", ReadOptions.defaults())?
+    assert said.layer.columns[0] == want && said.warnings == []
+    // A .cpg that names an encoding GroundTruth does not read.
+    let koi = f.clone()
+    koi.cpg = .Some([0x4Bu8, 0x4F, 0x49, 0x38, 0x2D, 0x52, 0x0A])
+    let other = read(koi, "cp1252", ReadOptions.defaults())?
+    assert other.warnings == ["the .cpg names the encoding `KOI8-R`, which GroundTruth does not read; text was read as UTF-8"]
+    assert other.layer.columns[0] != want
+    // UTF-8 without a .cpg is read as UTF-8.
+    let l = gtx.table.Layer.new("t", gtx.crs.Crs.wgs84())
+    l.geoms = [.Point(xy(0.0, 0.0))]
+    l.ids = [.Null]
+    l.add_column("name", [.Str("São Paulo")])?
+    let w = files_of(write(l)?)
+    w.cpg = .None
+    let utf8 = read(w, "t", ReadOptions.defaults())?
+    assert utf8.warnings == [] && utf8.layer.columns[0] == [.Str("São Paulo")]
+}
+
+test "without a .prj the CRS is CRS84, and without a .dbf there are no fields" {
+    let f = provide { std.sys.Host } { files("lakes")? }
+    let no_prj = f.clone()
+    no_prj.prj = .None
+    let r = read(no_prj, "lakes", ReadOptions.defaults())?
+    assert r.layer.crs.code == "OGC:CRS84"
+    assert r.warnings == ["there is no .prj to say what CRS the shapefile is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)"]
+    // A CRS given to the reader is taken instead of the .prj.
+    let given = read(f, "lakes", ReadOptions { crs: .Some(gtx.crs.Crs.parse("EPSG:3857")?) })?
+    assert given.layer.crs.code == "EPSG:3857" && given.warnings == []
+    let bad_prj = f.clone()
+    bad_prj.prj = .Some([0x6Eu8, 0x6F, 0x6E, 0x73, 0x65, 0x6E, 0x73, 0x65])
+    let e = error_of(bad_prj)
+    assert std.text.starts_with(e.message, "the .prj: ")
+    let no_dbf = f.clone()
+    no_dbf.dbf = .None
+    let bare = read(no_dbf, "lakes", ReadOptions.defaults())?
+    assert bare.warnings == ["there is no .dbf, so the features have no attributes"]
+    assert bare.layer.fields == [] && bare.layer.len() == 24
+    assert bare.layer.geoms == read(f, "lakes", ReadOptions.defaults())?.layer.geoms
+}
+
+test "GDAL's shapefiles are written back as the same .shp and .shx" {
+    for name in ["countries", "places", "rivers", "lakes", "kinds"] {
+        let f = provide { std.sys.Host } { files(name)? }
+        let l = read(f, name.clone(), ReadOptions.defaults())?.layer
+        let w = write(l)?
+        assert w.warnings == []
+        assert w.shp == f.shp
+        assert f.shx == .Some(w.shx.clone())
+        assert w.cpg == "UTF-8"
+        let back = read(files_of(w), name.clone(), ReadOptions.defaults())?
+        assert back.warnings == []
+        assert back.layer == l
+    }
+}
+
+test "a .dbf is written with fields of the right type and width" {
+    let l = provide { std.sys.Host } { read_fixture("kinds")? }.layer
+    let dbf = write(l)?.dbf
+    // dBase III, a fixed date, 3 records, 6 fields.
+    assert dbf[0] == 0x03 && dbf[1] == 95 && dbf[2] == 7 && dbf[3] == 26
+    assert dbf[4] == 3 && dbf[8] == 32 + 32 * 6 + 1
+    let types: Vec<u8> = []
+    let widths: Vec<u8> = []
+    let decimals: Vec<u8> = []
+    for i in 0..6u64 {
+        types.push(dbf[32 + 32 * i + 11])
+        widths.push(dbf[32 + 32 * i + 16])
+        decimals.push(dbf[32 + 32 * i + 17])
+    }
+    assert types == ['C', 'N', 'N', 'N', 'L', 'C']
+    assert widths == [12, 9, 10, 7, 1, 10]
+    assert decimals == [0, 0, 0, 3, 0, 0]
+    assert dbf[32 + 32 * 6] == 0x0D && dbf[dbf.len() - 1] == 0x1A
+    // The second record: a blank name is not written, so it is the multipolygon; a null
+    // integer is asterisks, and a null logical `?`.
+    let start = 32 + 32 * 6 + 1
+    let record_len = 1 + 12 + 9 + 10 + 7 + 1 + 10
+    let third = std.text.from_utf8_lossy(dbf[start + 2 * record_len..start + 3 * record_len])
+    assert third == "             *********         3*******?1999-12-31"
+}
+
+priv fn layer_of(geoms: Vec<gtx.geom.Geometry>) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new("t", gtx.crs.Crs.wgs84())
+    for g in geoms {
+        l.geoms.push(g.clone())
+        l.ids.push(.Null)
+    }
+    l
+}
+
+test "a layer is written with what a shapefile cannot keep warned about" {
+    // A counter-clockwise shell with a clockwise hole is rewound.
+    let l = layer_of([.Polygon([square(0.0, 0.0, 10.0, 10.0, false), square(2.0, 2.0, 4.0, 4.0, true)]), .Empty, .MultiPolygon([[square(20.0, 0.0, 21.0, 1.0, false)], [square(30.0, 0.0, 31.0, 1.0, true)]])])
+    l.ids = [.Int(1), .Null, .Str("c")]
+    l.add_column("population_estimate", [.Int(1), .Int(2), .Int(3)])?
+    l.add_column("population_rank", [.Int(-5000000000), .Null, .Int(0)])?
+    l.add_column("POPULATION", [.Float(0.1), .Int(3), .Float(std.f64.NAN)])?
+    l.add_column("tags", [.Json(r#"["a","b"]"#), .Null, .Json("{}")])?
+    let long: str = ""
+    for _ in 0..253 { long.push("a") }
+    long.push("é")
+    l.add_column("text", [.Str(long), .Str(""), .Int(4)])?
+    l.add_column("ok", [.Bool(true), .Null, .Bool(false)])?
+    l.add_column("none", [.Null, .Null, .Null])?
+    let w = write(l)?
+    assert w.warnings == [
+        "a .dbf field name is at most 10 bytes, so 3 fields were renamed: `population_estimate` as `population`, `population_rank` as `populati_1`, `POPULATION` as `POPULATI_2`",
+        "a .dbf has no JSON type, so the field `tags` was written as JSON text",
+        "1 text value was cut to the 254 bytes a .dbf field holds",
+        "1 value that is not a finite number was written as null, since a .dbf cannot hold NaN or infinity",
+        "2 feature ids were dropped; a shapefile has no place for ids",
+    ]
+    let back = read(files_of(w), "t", ReadOptions.defaults())?
+    assert back.warnings == []
+    let r = back.layer
+    assert r.geoms == [.Polygon([square(0.0, 0.0, 10.0, 10.0, true), square(2.0, 2.0, 4.0, 4.0, false)]), .Empty, .MultiPolygon([[square(20.0, 0.0, 21.0, 1.0, true)], [square(30.0, 0.0, 31.0, 1.0, true)]])]
+    assert r.ids == [.Null, .Null, .Null]
+    assert names_of(r) == ["population", "populati_1", "POPULATI_2", "tags", "text", "ok", "none"]
+    // A field with no values is written as text, and read back as such.
+    assert kinds_of(r) == [.Int, .Int, .Float, .Str, .Str, .Bool, .Str]
+    assert r.columns[0] == l.columns[0] && r.columns[1] == l.columns[1] && r.columns[5] == l.columns[5]
+    assert r.columns[2] == [.Float(0.1), .Float(3.0), .Null]
+    assert r.columns[3] == [.Str(r#"["a","b"]"#), .Null, .Str("{}")]
+    // The long text is cut before the `é` rather than through it; an empty string is null.
+    let cut_text: str = ""
+    for _ in 0..253 { cut_text.push("a") }
+    assert r.columns[4] == [.Str(cut_text), .Null, .Str("4")]
+    assert r.columns[6] == [.Null, .Null, .Null]
+}
+
+test "points, multipoints and lines are written as their shape types" {
+    let points = write(layer_of([.Point(xy(1.0, 2.0)), .Point(xy(-3.0, 4.5))]))?
+    assert points.shp[32] == 1 && points.shp.len() == 100 + 2 * 28
+    let back = read(files_of(points), "t", ReadOptions.defaults())?.layer
+    assert back.geoms == [.Point(xy(1.0, 2.0)), .Point(xy(-3.0, 4.5))]
+    // With a multipoint among them, the points are written as multipoints of one.
+    let multi = write(layer_of([.Point(xy(1.0, 2.0)), .MultiPoint([xy(0.0, 0.0), xy(5.0, 5.0)])]))?
+    assert multi.shp[32] == 8
+    assert read(files_of(multi), "t", ReadOptions.defaults())?.layer.geoms == [.MultiPoint([xy(1.0, 2.0)]), .MultiPoint([xy(0.0, 0.0), xy(5.0, 5.0)])]
+    let lines = layer_of([.LineString([xy(0.0, 0.0), xy(1.0, 1.0)]), .MultiLineString([[xy(0.0, 0.0), xy(1.0, 0.0)], [xy(2.0, 2.0), xy(3.0, 3.0)]]), .MultiLineString([[xy(5.0, 5.0), xy(6.0, 6.0)]])])
+    let lw = write(lines)?
+    assert lw.shp[32] == 3
+    let lr = read(files_of(lw), "t", ReadOptions.defaults())?.layer
+    // A multilinestring of one line reads as the line.
+    assert lr.geoms == [lines.geoms[0].clone(), lines.geoms[1].clone(), .LineString([xy(5.0, 5.0), xy(6.0, 6.0)])]
+    // The header's box covers every record.
+    let r = std.bytes.Reader.new(lw.shp)
+    r.seek(36)
+    let box: Vec<f64> = []
+    for _ in 0..4 { box.push(std.f64.from_bits(r.u64_le() ?? 0)) }
+    assert box == [0.0, 0.0, 6.0, 6.0]
+    // A layer with no geometry at all is a null shapefile.
+    let none = write(layer_of([.Empty, .Empty]))?
+    assert none.shp[32] == 0
+    assert read(files_of(none), "t", ReadOptions.defaults())?.layer.geoms == [.Empty, .Empty]
+}
+
+test "layers a shapefile cannot hold are errors" {
+    let mixed = layer_of([.Point(xy(0.0, 0.0)), .Empty, .LineString([xy(0.0, 0.0), xy(1.0, 1.0)])])
+    assert write_error(mixed) == Error { code: "shapefile-geometry", message: "feature 1 is a Point and feature 3 a LineString; a shapefile holds points, lines or polygons, not a mix" }
+    let collection = layer_of([.Collection([.Point(xy(0.0, 0.0))])])
+    assert write_error(collection).code == "shapefile-geometry"
+    let wide = layer_of([.Point(xy(0.0, 0.0))])
+    let long: str = ""
+    for _ in 0..254 { long.push("x") }
+    for i in 0..300 {
+        wide.add_column("f$i", [.Str(long.clone())])?
+    }
+    let e = write_error(wide)
+    assert e.code == "shapefile-limit" && e.message == "the layer's records would be 76201 bytes in the .dbf, which holds at most 65535"
+    let many = layer_of([.Point(xy(0.0, 0.0))])
+    for i in 0..2047 {
+        many.add_column("f$i", [.Int(1)])?
+    }
+    assert write_error(many) == Error { code: "shapefile-limit", message: "the layer has 2047 fields; a .dbf holds at most 2046" }
+}
+
+test "damaged files are errors, or read as far as they go" {
+    let f = provide { std.sys.Host } { files("countries")? }
+    let not = f.clone()
+    not.shp = [0x68u8, 0x65, 0x6C, 0x6C, 0x6F]
+    assert error_of(not) == Error { code: "shapefile-invalid", message: "not a shapefile: the .shp does not start with the file code 9994" }
+    // Cut anywhere, a .shp fails cleanly.
+    for cut in [100u64, 104, 120, 1000, f.shp.len() / 2, f.shp.len() - 1] {
+        let short = f.clone()
+        short.shp = f.shp[..cut].to_vec()
+        if cut == 100 {
+            // A .shp cut after its header has no records; the .dbf has more.
+            let r = read(short, "t", ReadOptions.defaults())?
+            assert r.layer.len() == 0
+            assert r.warnings == ["the .shp has 0 records and the .dbf 177; the first 0 of each were read"]
+        } else {
+            assert error_of(short).code == "shapefile-invalid"
+        }
+    }
+    let typed = f.clone()
+    typed.shp[108] = 99
+    assert error_of(typed).message == "record 1 (at byte 100): shape type 99 is not one a shapefile has"
+    // Bytes overwritten in the middle of the records may read as other values, but never past
+    // the end.
+    for at in [2000u64, 40000, 90000] {
+        let damaged = f.clone()
+        for i in at..at + 64 {
+            damaged.shp[i] = 0xFF
+        }
+        let _ = try { read(damaged, "t", ReadOptions.defaults())? }
+    }
+    // A .dbf cut short is read as far as it goes.
+    let dbf = f.dbf ?? []
+    let cut = f.clone()
+    cut.dbf = .Some(dbf[..dbf.len() / 2].to_vec())
+    let r = read(cut, "t", ReadOptions.defaults())?
+    assert r.layer.len() == 88
+    assert r.warnings == ["the .dbf's header says it has 177 records, and it holds 88; those were read", "the .shp has 177 records and the .dbf 88; the first 88 of each were read"]
+    // Records marked deleted are left out, with their shapes.
+    let deleted = f.clone()
+    let marked = dbf.clone()
+    let header_len = marked[8].to_u64() + 256 * marked[9].to_u64()
+    marked[header_len] = '*'
+    deleted.dbf = .Some(marked)
+    let d = read(deleted, "t", ReadOptions.defaults())?
+    assert d.warnings == ["left out 1 record marked deleted in the .dbf"]
+    let all = read(f, "t", ReadOptions.defaults())?.layer
+    assert d.layer.len() == 176 && d.layer.geoms[0] == all.geoms[1] && d.layer.value(0, "NAME") == all.value(1, "NAME")
+}
