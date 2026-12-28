@@ -1,0 +1,212 @@
+/// The values of the types columnar formats have and layers do not: dates, times and durations
+/// as ISO 8601 text, decimals as floats, UUIDs as text, and JSON text as the value it spells.
+namespace gtx.table
+
+/// `n` in decimal, with zeros in front to `width` digits.
+priv fn padded(n: i64, width: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= width { return digits }
+    "${std.text.repeat("0", width - digits.len())}$digits"
+}
+
+/// `a / b` rounded down, for `b > 0`.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// The date `days` after 1970-01-01, as `YYYY-MM-DD` on the proleptic Gregorian calendar. Years
+/// before 1 are written as ISO 8601 writes them (`0000` is 1 BC, `-0001` 2 BC).
+pub fn date_text(days: i64) -> str {
+    // Howard Hinnant's `civil_from_days`.
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let year = if y < 0 { "-${padded(-y, 4)}" } else { padded(y, 4) }
+    "$year-${padded(m, 2)}-${padded(d, 2)}"
+}
+
+/// The fraction of a second in `frac` ticks of `per_second`, after a `.`, without the zeros at
+/// its end that whole milliseconds and microseconds leave; empty when it is zero.
+priv fn fraction(frac: i64, per_second: i64) -> str {
+    if frac == 0 { return "" }
+    let width: u64 = 0
+    let p: i64 = 1
+    while p < per_second {
+        p *= 10
+        width += 1
+    }
+    let digits = padded(frac, width)
+    while digits.len() > 3 && digits.ends_with("000") {
+        digits = digits[..digits.len() - 3].clone()
+    }
+    ".$digits"
+}
+
+/// `secs` seconds into a day, as `HH:MM:SS`.
+priv fn clock_text(secs: i64) -> str {
+    "${padded(secs / 3600, 2)}:${padded(secs / 60 % 60, 2)}:${padded(secs % 60, 2)}"
+}
+
+/// The instant `ticks` after 1970-01-01T00:00:00, in ticks of `per_second` (1000 for
+/// milliseconds), as ISO 8601: `2020-01-02T03:04:05.678`, with `Z` after it when the instant is
+/// in UTC rather than in a local time the value does not say.
+pub fn timestamp_text(ticks: i64, per_second: i64, utc: bool) -> str {
+    let secs = floor_div(ticks, per_second)
+    let frac = ticks - secs * per_second
+    let days = floor_div(secs, 86400)
+    let z = if utc { "Z" } else { "" }
+    "${date_text(days)}T${clock_text(secs - days * 86400)}${fraction(frac, per_second)}$z"
+}
+
+/// The time of day `ticks` after midnight, in ticks of `per_second`, as `HH:MM:SS` with any
+/// fraction of a second.
+pub fn time_text(ticks: i64, per_second: i64) -> str {
+    let secs = floor_div(ticks, per_second)
+    "${clock_text(secs)}${fraction(ticks - secs * per_second, per_second)}"
+}
+
+/// The span `ticks` long, in ticks of `per_second`, as an ISO 8601 duration in hours, minutes
+/// and seconds: `PT1M30.500S`, `-PT2H`, `PT0S`.
+pub fn duration_text(ticks: i64, per_second: i64) -> str {
+    let mag: u64 = if ticks < 0 { (-(ticks + 1)).to_u64() + 1 } else { ticks.to_u64() }
+    let ps = per_second.to_u64()
+    let secs = mag / ps
+    let frac = (mag % ps).to_i64()
+    let out: str = if ticks < 0 { "-PT" } else { "PT" }
+    let h = secs / 3600
+    let m = secs / 60 % 60
+    let s = secs % 60
+    if h > 0 { out.push("${h}H") }
+    if m > 0 { out.push("${m}M") }
+    if s > 0 || frac > 0 || (h == 0 && m == 0) { out.push("$s${fraction(frac, per_second)}S") }
+    out
+}
+
+/// Sixteen bytes as a UUID: `00112233-4455-6677-8899-aabbccddeeff`. Bytes of another length are
+/// written in hex without dashes.
+pub fn uuid_text(b: [u8]) -> str {
+    let out: str = ""
+    for i in 0..b.len() {
+        if b.len() == 16 && (i == 4 || i == 6 || i == 8 || i == 10) { out.push("-") }
+        std.text.push_hex_u64(mut out, b[i].to_u64(), 2)
+    }
+    out
+}
+
+/// The two's complement integer in `b`, most significant byte first when `big_endian`, divided
+/// by `10^scale`: a decimal, as near as a float comes to it.
+@overflow(wrap)
+pub fn decimal_value(b: [u8], big_endian: bool, scale: i64) -> f64 {
+    let n = b.len()
+    if n == 0 { return 0.0 }
+    let top = if big_endian { b[0] } else { b[n - 1] }
+    let negative = top >= 0x80
+    let x: f64 = 0.0
+    if n <= 8 {
+        // Exactly, then rounded once.
+        let v: u64 = if negative { 0xFFFFFFFFFFFFFFFF } else { 0 }
+        for i in 0..n {
+            let c = if big_endian { b[i] } else { b[n - 1 - i] }
+            v = (v << 8) | c.to_u64()
+        }
+        x = v.to_i64().to_f64()
+    } else {
+        // The magnitude, byte by byte: of the value itself, or of `-(value + 1)`.
+        for i in 0..n {
+            let c = if big_endian { b[i] } else { b[n - 1 - i] }
+            x = x * 256.0 + (if negative { 255 - c } else { c }).to_f64()
+        }
+        if negative { x = -(x + 1.0) }
+    }
+    let p: f64 = 1.0
+    for _ in 0..(if scale > 0 { scale } else { 0 }) {
+        p *= 10.0
+    }
+    x / p
+}
+
+/// The value JSON text spells: null, a bool, a number or a string as itself, and an array or an
+/// object as `Json` with its compact text. `.None` when the text is not JSON.
+pub fn json_value(text: str) -> Option<Value> {
+    let v = (try { std.json.Value.parse(text)? }).ok() ?? (return .None)
+    .Some(match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Str { value } => .Str(value.clone()),
+        .Number { value: _ } => Value.infer(text),
+        _ => .Json(std.json.encode(v)),
+    })
+}
+
+test "dates are on the Gregorian calendar either side of 1970" {
+    assert date_text(0) == "1970-01-01"
+    assert date_text(-1) == "1969-12-31"
+    assert date_text(18263) == "2020-01-02"
+    assert date_text(11016) == "2000-02-29"
+    assert date_text(-719162) == "0001-01-01"
+    assert date_text(-719163) == "0000-12-31"
+    assert date_text(-719529) == "-0001-12-31"
+    assert date_text(2932896) == "9999-12-31"
+}
+
+test "timestamps and times keep their fractions of a second" {
+    assert timestamp_text(1577934245678, 1000, true) == "2020-01-02T03:04:05.678Z"
+    assert timestamp_text(1577934245000006, 1000000, false) == "2020-01-02T03:04:05.000006"
+    assert timestamp_text(1577934245006000, 1000000, false) == "2020-01-02T03:04:05.006"
+    assert timestamp_text(1577934245000000001, 1000000000, true) == "2020-01-02T03:04:05.000000001Z"
+    assert timestamp_text(-1, 1000000000, true) == "1969-12-31T23:59:59.999999999Z"
+    assert timestamp_text(-1000000, 1000000, false) == "1969-12-31T23:59:59"
+    assert timestamp_text(0, 1, true) == "1970-01-01T00:00:00Z"
+    assert time_text(11045000006, 1000000) == "03:04:05.000006"
+    assert time_text(0, 1000) == "00:00:00"
+    assert time_text(86399500, 1000) == "23:59:59.500"
+    assert duration_text(90500, 1000) == "PT1M30.500S"
+    assert duration_text(-1000, 1000) == "-PT1S"
+    assert duration_text(0, 1) == "PT0S"
+    assert duration_text(7200, 1) == "PT2H"
+    assert duration_text(3600000001, 1000000) == "PT1H0.000001S"
+    assert duration_text(-9223372036854775807 - 1, 1000000000) == "-PT2562047H47M16.854775808S"
+}
+
+test "decimals, UUIDs and JSON text read as values" {
+    assert decimal_value([0x00u8, 0x00, 0x00, 0x00, 0x7d], true, 2) == 1.25
+    assert decimal_value([0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF], true, 2) == -0.01
+    assert decimal_value([0xFFu8, 0xFF], false, 0) == -1.0
+    assert decimal_value([0x00u8, 0x49, 0x96, 0x02, 0xd2], true, 2) == 12345678.9
+    // Sixteen bytes, as decimal128 is.
+    let wide: Vec<u8> = []
+    for _ in 0..16 {
+        wide.push(0xFF)
+    }
+    assert decimal_value(wide, true, 0) == -1.0
+    wide[14] = 0xFB
+    wide[15] = 0x2E
+    assert decimal_value(wide, true, 2) == -12.34
+    let positive: Vec<u8> = []
+    for _ in 0..14 {
+        positive.push(0)
+    }
+    positive.push(0x04)
+    positive.push(0xD2)
+    assert decimal_value(positive, true, 2) == 12.34
+    positive.reverse()
+    assert decimal_value(positive, false, 2) == 12.34
+    let id: Vec<u8> = []
+    for i in 0..16 {
+        id.push((i * 17).to_u8())
+    }
+    assert uuid_text(id) == "00112233-4455-6677-8899-aabbccddeeff"
+    assert uuid_text([0xABu8]) == "ab"
+    assert json_value("{\"a\": [1, 2]}") == .Some(.Json("{\"a\":[1,2]}"))
+    assert json_value("12") == .Some(.Int(12))
+    assert json_value("\"x\"") == .Some(.Str("x"))
+    assert json_value("null") == .Some(.Null)
+    assert json_value("{") == .None
+}
