@@ -21,6 +21,8 @@ Wherever a command asks for a CRS, it takes any of these, in any case:
 - **`WGS84`:** short for `EPSG:4326`.
 - **A PROJ string:** such as `"+proj=laea +lat_0=52 +lon_0=10"`, covered below.
 - **WKT:** the Well-Known Text of a shapefile's `.prj`, or of any other tool, also covered below.
+- **PROJJSON:** the JSON that GeoParquet, GeoArrow and pyproj describe a CRS with, covered below
+  too.
 
 Longitude always comes first. EPSG defines `EPSG:4326` with latitude first, but GroundTruth reads
 and writes x as longitude and y as latitude, as GeoJSON, shapefiles and most tools do. That makes
@@ -179,6 +181,36 @@ British_National_Grid
 Shapefiles are written with a `.prj` in the ESRI dialect, as PROJ writes it, and FlatGeobuf files
 have WKT in their header beside the code.
 
+## PROJJSON
+
+PROJJSON is the JSON form of a CRS that PROJ defines. GeoParquet and GeoArrow give a file's CRS in
+it, and pyproj writes it with `CRS.to_json()`. Any text that starts with `{` is read as PROJJSON,
+with the same methods as PROJ strings and WKT. PROJJSON with the `id` of a CRS in the registry
+reads as that code, and any other as its definition:
+
+```{.bash filename="Terminal"}
+python -c "import pyproj; print(pyproj.CRS('+proj=laea +lat_0=64 +lon_0=26 +datum=WGS84 +type=crs').to_json())" > finland.json
+gtx crs "$(cat finland.json)"
+```
+
+```text
+A CRS with no code
+  method     Lambert Azimuthal Equal Area
+  datum      WGS84
+  ellipsoid  WGS84: a = 6378137 m, 1/f = 298.257223563
+  unit       metre
+  area       -180, -90, 180, 90 (west, south, east, north, in degrees)
+  proj       +proj=laea +lat_0=64 +lon_0=26 +x_0=0 +y_0=0 +datum=WGS84 +units=m
+```
+
+GeoParquet and Arrow IPC files are written with the CRS as PROJJSON: as PROJ writes it for a CRS
+in the registry, and built from the definition for any other. pyproj, and so geopandas, read it
+back as the same CRS. A PROJ string is the one exception to watch for. GroundTruth takes the
+ellipsoid a PROJ string does not give to be GRS80, as above, while pyproj takes a PROJ string
+without one to be on WGS 84. The PROJJSON says GRS80, so pyproj reads the file right, but it
+finds that CRS unequal to the PROJ string it was given. Giving `+ellps` or `+datum` in the PROJ
+string makes the two agree.
+
 ## Reprojecting
 
 `gtx reproject` converts every coordinate to the CRS given by `--to`:
@@ -280,8 +312,8 @@ GroundTruth, GDAL and QGIS read the member and get the CRS right. Other software
 which is what the third warning above is about. When a file must work everywhere, reproject it
 back to `OGC:CRS84` before handing it on.
 
-Shapefiles and FlatGeobuf files say their CRS, whatever it is, so they need neither the member
-nor the warning.
+Shapefiles, FlatGeobuf, GeoParquet and Arrow IPC files say their CRS, whatever it is, so they
+need neither the member nor the warning.
 
 CSV has no place for a CRS at all. A layer of points written to CSV in a projected CRS gets `x`
 and `y` columns, and a warning says how to read it back:
@@ -307,7 +339,8 @@ and `latitude`, so the file reads back as points in EPSG:3067.
 
 `--input-crs` gives the CRS of INPUT's coordinates. It is needed for a CSV file in anything but
 longitude and latitude, and for a shapefile with no `.prj`. It overrides what a file says: the
-`crs` member of a GeoJSON file, the `.prj` of a shapefile, or the header of a FlatGeobuf file.
+`crs` member of a GeoJSON file, the `.prj` of a shapefile, the header of a FlatGeobuf file, or
+the metadata of a GeoParquet or Arrow IPC file.
 When a file names a CRS that GroundTruth cannot read, the error says so and suggests
 `--input-crs`, which gets past it. On `reproject`, `--from` does the same as `--input-crs`.
 Neither changes a coordinate: they say what the coordinates already mean.

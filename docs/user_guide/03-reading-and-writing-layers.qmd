@@ -23,6 +23,9 @@ not.
 | TSV | `.tsv` | yes | yes |
 | Shapefile | `.shp`, with the files beside it | yes | yes |
 | [FlatGeobuf](https://flatgeobuf.org) | `.fgb` | yes | yes, with a spatial index |
+| [GeoParquet](https://geoparquet.org) | `.parquet`, `.geoparquet` | yes, versions 0.1 to 2.0 | yes, as 2.0 |
+| Arrow IPC file, or Feather | `.arrow`, `.feather`, `.ipc` | yes | yes, with [GeoArrow](https://geoarrow.org) geometry |
+| Arrow IPC stream | `.arrows` | yes | yes, with GeoArrow geometry |
 
 Asking for a format GroundTruth does not have yet is an error that says so:
 
@@ -31,7 +34,7 @@ gtx info world.gpkg
 ```
 
 ```text
-error[format-unsupported]: GroundTruth cannot read .gpkg files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp) and FlatGeobuf (.fgb) so far
+error[format-unsupported]: GroundTruth cannot read .gpkg files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far
 ```
 
 ## GeoJSON
@@ -269,11 +272,126 @@ Feature ids are dropped when writing, with a warning. When reading, Z and M valu
 and so are binary values, since GroundTruth has no binary type. Curved geometries, and the other
 types GroundTruth cannot hold, are read as empty. Each of these gets a warning.
 
+## GeoParquet
+
+[GeoParquet](https://geoparquet.org) is Parquet, the column-oriented format of data tools, with a
+geometry column and metadata, under the key `geo`, that says how to read it. Its columns are
+compressed, so it is small: Natural Earth's countries are 310 KB as GeoJSON and 125 KB as
+GeoParquet. DuckDB, geopandas, GDAL and QGIS read and write it.
+
+GroundTruth writes GeoParquet 2.0, compressed with ZSTD. The geometry is WKB in a column of
+Parquet's own `GEOMETRY` type, which carries the CRS as PROJJSON. The `geo` metadata gives the CRS
+too, with the geometry types and the extent, so that readers of GeoParquet 1.x read the file as
+well. Integers are written as 64-bit ones, and nested values as their JSON text. Feature ids are
+dropped, with a warning, since GeoParquet has no place for them.
+
+```{.bash filename="Terminal"}
+gtx convert lakes.geojson lakes.parquet
+gtx info lakes.parquet
+```
+
+```text
+wrote lakes.parquet (24 features)
+lakes
+  features  24
+  geometry  Polygon 24
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -124.953634, -16.536406, 109.929807, 66.969298
+  fields    name        string
+            scalerank   int
+            featurecla  string
+```
+
+Every version from 0.1 to 2.0 is read, with the geometry as WKB or in GeoArrow's native
+encodings, which geopandas writes when given `geometry_encoding="geoarrow"`. A file whose geometry
+column is of Parquet's `GEOMETRY` or `GEOGRAPHY` type needs no `geo` metadata. Pages may be
+compressed with any of Parquet's codecs but LZO. Some things in a file have no place in a layer:
+
+- **More geometry columns:** the column the metadata calls primary is the geometry, and any other
+  is read as its WKT text, with a warning.
+- **Covering columns:** the `bbox` column that GeoParquet 1.1 allows only repeats each
+  geometry's box, so it is not read.
+- **Values:** dates, times and timestamps are read as ISO 8601 text, UUIDs as text, decimals as
+  floats, and lists, maps and structs as JSON. Binary columns, and the few other types a layer
+  cannot hold, are dropped, with a warning.
+- **Z and M:** positions keep only x and y, with a warning.
+- **Spherical edges:** a file whose `edges` are `spherical` is read as if its edges were straight
+  in longitude and latitude, with a warning.
+
+The CRS is the one the `geo` metadata gives, or else the one the column's type gives. A file that
+gives neither is in `OGC:CRS84`, as GeoParquet says. A file with `"crs": null`, which says that
+the CRS is unknown, is read as `OGC:CRS84` too, with a warning. So is a file with no metadata at
+all, whose binary column called `geometry` or `wkb_geometry` is read as WKB.
+
+## Arrow IPC
+
+Arrow IPC is [Apache Arrow](https://arrow.apache.org)'s own format: the columns as Arrow holds
+them in memory, so that a reader can use them nearly as they are. It comes in two forms. A file,
+which pyarrow and geopandas call Feather, ends with an index of its record batches. A stream has
+no index, so it can be read as it arrives, as from a pipe. GroundTruth writes a file for
+`.arrow`, `.feather` and `.ipc`, and a stream for `.arrows`. It reads either, whatever the name.
+
+The geometry is written as WKB in a column of [GeoArrow](https://geoarrow.org)'s `geoarrow.wkb`
+type, with the CRS as PROJJSON. The file also has the GeoParquet `geo` metadata, by which
+geopandas reads Feather. Values are written as for GeoParquet, without compression, and feature
+ids are dropped, with a warning.
+
+An Arrow stream hands a layer to Python without a file in between. This script reads one from
+standard input:
+
+```{.python filename="largest.py"}
+import sys
+
+import geopandas as gpd
+import pyarrow.ipc as ipc
+
+africa = gpd.GeoDataFrame.from_arrow(ipc.open_stream(sys.stdin.buffer).read_all())
+print(africa.crs.to_string(), len(africa))
+print(africa.nlargest(3, "POP_EST")[["NAME", "POP_EST"]].to_string(index=False))
+```
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson --where "CONTINENT = 'Africa'" --format arrows --quiet | python largest.py
+```
+
+```text
+OGC:CRS84 51
+    NAME     POP_EST
+ Nigeria 200963599.0
+Ethiopia 112078730.0
+   Egypt 100388073.0
+```
+
+Reading takes geometry as WKB, as WKT, in any of GeoArrow's native encodings, separated or
+interleaved, or as boxes. The geometry column is the one the `geo` metadata calls primary, or
+else the first of a GeoArrow type. The rest is as for GeoParquet: other geometry columns are read
+as WKT text, Z and M values and binary columns are dropped, and edges that are not straight are
+read as if they were, each with a warning. A dictionary-encoded column is read as its values, and
+record batches may be compressed with LZ4 or ZSTD.
+
+The CRS is the one the `geo` metadata gives, or else the one in the geometry column's GeoArrow
+metadata, as PROJJSON, a code, an SRID or WKT. To GeoArrow, a column without a CRS has one that
+is unknown, so a file with neither is read as `OGC:CRS84`, with a warning.
+
+Two kinds of file are not read, and the error says why:
+
+- **Feather version 1:** the format before Arrow IPC. pyarrow writes version 2 unless given
+  `version=1`.
+- **Polars' views:** Polars writes strings and binary values as Arrow's views, which GroundTruth
+  does not read. Given `compat_level=pl.CompatLevel.oldest()`, Polars' `write_ipc` writes them
+  as ordinary strings and binary values instead.
+
+The error for views names the column:
+
+```text
+error[arrow-unsupported]: names.arrow: column `name` holds string views, an Arrow type GroundTruth does not read; Polars writes them unless given `compat_level=pl.CompatLevel.oldest()`
+```
+
 ## Standard Input and Output
 
-An INPUT of `-` reads GeoJSON or FlatGeobuf from standard input. The first bytes say which it is.
-Without an OUTPUT, or with `-` as the OUTPUT,
-the layer goes to standard output as GeoJSON. The summary and any warnings go to standard error,
+An INPUT of `-` reads GeoJSON, FlatGeobuf, GeoParquet or Arrow IPC from standard input. The first
+bytes say which it is. Without an OUTPUT, or with `-` as the OUTPUT, the layer goes to standard
+output as GeoJSON. The summary and any warnings go to standard error,
 so they never mix with the layer. That makes commands easy to pipe together:
 
 ```{.bash filename="Terminal"}
@@ -311,10 +429,10 @@ Mumbai,India,Admin-1 capital,18978000,72.855043,19.018936
 São Paulo,Brazil,Admin-1 capital,18845000,-46.626966,-23.556734
 ```
 
-`--format fgb` sends FlatGeobuf through the pipe instead. FlatGeobuf can be in any CRS, so a
-projected layer goes through it without the warning that RFC 7946 GeoJSON gets. It is binary,
-so it is never written to a terminal; that is an error, and a reminder to give an OUTPUT or a
-pipe:
+`--format fgb` sends FlatGeobuf through the pipe instead, and `--format parquet` and
+`--format arrows` send GeoParquet and Arrow IPC. These can be in any CRS, so a projected layer
+goes through them without the warning that RFC 7946 GeoJSON gets. They are binary, so they are
+never written to a terminal; that is an error, and a reminder to give an OUTPUT or a pipe:
 
 ```{.bash filename="Terminal"}
 gtx clip lakes.geojson --bbox -170,15,-50,75 --format fgb | gtx info -
@@ -348,12 +466,14 @@ These options are the same for every command that writes a layer:
     `.shp`, and the other files are written beside it, in the same case as its extension.
 
 `--format FORMAT`
-:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp` or `fgb`, when OUTPUT's name does not say.
+:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp`, `fgb`, `parquet`, `arrow` or `arrows`, when
+    OUTPUT's name does not say. `arrow` is an Arrow IPC file, and `arrows` a stream.
 
 `--digits N`
 :   Decimal places for coordinates in GeoJSON and CSV. Without it, each coordinate is written in
-    the shortest form that reads back exactly. Field values are written as they are. Shapefiles
-    and FlatGeobuf keep every coordinate as it is, and `--digits` gets a warning there.
+    the shortest form that reads back exactly. Field values are written as they are. Shapefiles,
+    FlatGeobuf, GeoParquet and Arrow IPC keep every coordinate as it is, and `--digits` gets a
+    warning there.
 
 `--rewind`
 :   Winds polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise. It is for
@@ -371,6 +491,8 @@ gtx convert places.csv cities.geojson
 gtx convert countries.geojson countries.geojsonl
 gtx convert countries.geojson countries.shp
 gtx convert countries.shp countries.fgb
+gtx convert countries.fgb countries.parquet
+gtx convert countries.parquet countries.arrow
 gtx convert countries.geojson rewound.geojson --rewind
 ```
 
