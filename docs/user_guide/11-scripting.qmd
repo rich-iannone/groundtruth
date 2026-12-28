@@ -1,0 +1,367 @@
+---
+title: "Scripting"
+guide-section: "Automation"
+---
+
+# Scripting
+
+`gtx` is meant to be called by scripts and programs as much as typed. What it prints always goes
+to the same place: layers, maps and reports to standard output, and everything meant for people
+to standard error. The exit status says whether a command worked. Errors have codes that do not
+change, every operation can give its report as JSON, and `gtx ops` describes the operations
+themselves as data.
+
+## Exit Statuses
+
+| Status | Meaning |
+|--------|---------|
+| 0 | The command worked. |
+| 1 | The command failed, or `validate` found invalid geometry. |
+| 2 | The command is written wrong. |
+
+Status 2 is for a mistake in the command itself, one that running it again will not fix:
+
+- a command or option that does not exist
+- a missing parameter, or one given twice
+- a value the parameter does not take, such as a `--bbox` of three numbers, or a `--where` that
+  is not a condition the layer can test
+- a map whose width or height is out of range
+
+The error is followed by a line that says where to find the command's usage. Status 1 covers
+everything else, such as a file that cannot be read, or a CRS the layer cannot be converted to.
+Nothing is written when a command fails, so an OUTPUT that was there before is left as it was.
+
+A few mistakes in the command have status 1 for now. A CRS that cannot be read has status 2
+when it is a parameter of the operation, as with `reproject --to` or `clip --crs`, but status 1
+when it is `--input-crs` or `render --crs`. A field that is not in the layer has status 2 in
+`--where`, but status 1 in `select --fields`.
+
+`validate` has status 1 both when it finds errors and when it fails, as on a file it cannot
+read. Only in the first case is there a report on standard output, so that tells them apart.
+
+With `set -e`, a shell script stops at the first command that fails, and `set -o pipefail`
+makes a failure anywhere in a pipe count:
+
+```{.bash filename="europe.sh"}
+#!/usr/bin/env bash
+# Draws Europe in its own CRS, and stops at the first command that fails.
+set -euo pipefail
+
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --quiet
+gtx reproject europe.geojson europe-laea.geojson --to EPSG:3035 --quiet
+gtx render europe-laea.geojson -o europe.svg --width 800
+```
+
+## Standard Output and Standard Error
+
+Standard output gets what a command makes:
+
+- the layer, when there is no OUTPUT or the OUTPUT is `-`
+- the map, when `render` has no `-o`
+- the report of `info` and `validate`, and what `crs`, `ops` and `help` print
+- the JSON report, with `--json`
+
+Standard error gets the rest. A command that writes a layer prints a summary of what it did, any
+warnings, and the file it wrote:
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+```
+
+```text
+kept 53 of 177 features; cut 14 features at the box's edge
+wrote europe.geojson (53 features)
+```
+
+Warnings begin `warning:`, and errors `error[`. The other lines are for people, and their wording
+may change, so a script that wants the numbers should use `--json`. `--quiet` leaves out
+everything on standard error but errors.
+
+## Errors
+
+An error is a line of the form `error[CODE]: MESSAGE`:
+
+```text
+error[io]: cannot read `nothere.geojson`: No such file or directory
+```
+
+More lines can follow it: a condition that cannot be read, with a caret under the problem, and,
+for a mistake in the command, where to find its usage:
+
+```text
+error[filter-where]: the expression ends early; expected a value
+  POP_EST >
+           ^
+run `gtx help filter` for usage
+```
+
+The code says what kind of error it is, and does not change. The message is for people, and may
+be reworded, so a script should test the code. These are the codes `gtx` gives:
+
+| Code | Status | What is wrong |
+|------|--------|---------------|
+| `usage` | 2 | the command line: an option that does not exist or has no value, too many INPUTs, or `--json` with nowhere to print |
+| `command-unknown` | 2 | there is no such command |
+| `param-missing` | 2 | a parameter the operation needs is not given, such as `clip` without `--bbox` |
+| `param-repeated` | 2 | a parameter is given twice |
+| `param-invalid` | 2 | a parameter's value is not one it takes |
+| `filter-where` | 2 | `--where` is not a condition the layer can test |
+| `render-size` | 2 | the map's width or height is out of range |
+| `op-version` | 2 | `gtx ops` was asked for a version of an operation that does not exist |
+| `io` | 1 | a file cannot be read or written |
+| `format-unsupported` | 1 | a format GroundTruth cannot read or write yet |
+| `geojson-syntax` | 1 | a GeoJSON file is not JSON |
+| `geojson-invalid` | 1 | a GeoJSON file is JSON, but not GeoJSON |
+| `csv-syntax` | 1 | a CSV file cannot be read, as when a quoted cell never closes |
+| `csv-empty` | 1 | a CSV file has no header row |
+| `csv-column` | 1 | `--wkt`, `--x` or `--y` names a column the file does not have |
+| `crs-syntax` | 1 | a CRS cannot be read |
+| `crs-unknown` | 1 | a code is not in the registry |
+| `crs-unsupported` | 1 | a PROJ string uses a method or parameter GroundTruth does not have |
+| `reproject-crs` | 1 | the layer cannot be converted, as when it needs a datum shift |
+| `clip-crs` | 1 | `clip --crs` cannot be converted to the layer's CRS |
+| `select-field` | 1 | `--fields` names a field the layer does not have |
+| `field-exists` | 1 | `area` or `length` would add a field the layer already has |
+| `measure-planar` | 1 | a planar measurement of a layer in degrees |
+| `measure-crs` | 1 | a geodesic measurement of a layer whose CRS cannot be converted to longitude and latitude |
+
+The codes of `render` are in [Map Styles](map-styles.qmd#errors).
+
+## JSON Reports
+
+`--json` prints an operation's report as one line of JSON on standard output. For `info` and
+`validate` it takes the place of the text report. A command that writes a layer still writes it,
+and prints the report too, so it needs an OUTPUT file, to keep the report and the layer apart.
+Without one, `--json` is an error:
+
+```text
+error[usage]: `--json` prints the report on standard output, where the layer would go; give an OUTPUT file
+run `gtx help area` for usage
+```
+
+Each report has `op`, the operation that made it, and then the members for that operation:
+
+| Command | `op` | Members |
+|---------|------|---------|
+| `info` | `layer.info@1` | `name`, `features`, `crs`, `bbox`, `geometry`, `fields` |
+| `validate` | `vector.validate@1` | `features`, `issues`, `with_errors`, `with_warnings`, `valid` |
+| `convert` | `layer.convert@1` | `features_in`, `features_out` |
+| `filter` | `table.filter@1` | `features_in`, `features_out` |
+| `select` | `table.select@1` | `features_in`, `features_out` |
+| `centroid` | `vector.centroid@1` | `features_in`, `features_out` |
+| `reproject` | `crs.reproject@1` | `features_in`, `features_out`, `crs`, `emptied` |
+| `clip` | `vector.clip@1` | `features_in`, `features_out`, `cut` |
+| `simplify` | `vector.simplify@1` | `features_in`, `features_out`, `positions_in`, `positions_out` |
+| `area` | `vector.area@1` | `features_in`, `features_out`, `field`, `unit`, `method`, `total` |
+| `length` | `vector.length@1` | `features_in`, `features_out`, `field`, `unit`, `method`, `total` |
+
+`cut` is the number of features that crossed the edge of the box, `emptied` the number left empty
+because the CRS cannot show them, and `total` the sum of the new field, in its `unit`. A clip's
+report:
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --json --quiet
+```
+
+```text
+{"op":"vector.clip@1","features_in":177,"features_out":53,"cut":14}
+```
+
+`info` reports the same as its text, shortened here:
+
+```{.bash filename="Terminal"}
+gtx info countries.geojson --json
+```
+
+```text
+{"op":"layer.info@1","name":"countries","features":177,"crs":{"code":"OGC:CRS84","name":"WGS 84 (CRS84)","geographic":true,"unit":"degree","proj":"+proj=longlat +datum=WGS84"},"bbox":[-180,-90,180,83.64513],"geometry":{"Polygon":148,"MultiPolygon":29},"fields":[{"name":"NAME","type":"string","nulls":0}, ...]}
+```
+
+The CRS's `code` and `name` are empty for a CRS from a PROJ string. `bbox` is
+`[minx, miny, maxx, maxy]`, or `null` for a layer with no positions. `geometry` counts the
+features of each geometry type. The report of `validate` is in
+[Checking Geometry](checking-geometry.qmd#reports-for-scripts).
+
+`gtx crs` takes `--json` too: `gtx crs EPSG:3035 --json` describes one CRS, and `gtx crs --json`
+lists the whole registry.
+
+### Using the Reports
+
+[jq](https://jqlang.org) is the usual tool for JSON in the shell. This lists each layer in a
+directory with its number of features and its CRS:
+
+```{.bash filename="Terminal"}
+for f in *.geojson; do
+  gtx info "$f" --json | jq -r '[.name, .features, .crs.code] | @tsv'
+done
+```
+
+```text
+countries	177	OGC:CRS84
+lakes	24	OGC:CRS84
+places	243	OGC:CRS84
+rivers	13	OGC:CRS84
+```
+
+And this lists the features with invalid geometry, leaving out the warnings:
+
+```{.bash filename="Terminal"}
+gtx validate countries.geojson --json | jq -r '.issues[] | select(.severity == "error") | "\(.feature) \(.code)"'
+```
+
+```text
+4 self-intersection
+14 self-intersection
+```
+
+From another language, run `gtx` as a subprocess, test its exit status, and read the report from
+standard output. In Python:
+
+```{.python filename="europe.py"}
+import json
+import subprocess
+
+
+def gtx(*args):
+    """Runs gtx with ARGS, and gives its JSON report, or raises its error."""
+    run = subprocess.run(["gtx", *args, "--json", "--quiet"], capture_output=True, text=True)
+    if run.returncode != 0:
+        raise RuntimeError(run.stderr.strip())
+    return json.loads(run.stdout)
+
+
+clip = gtx("clip", "countries.geojson", "europe.geojson", "--bbox", "-25,34,45,72")
+area = gtx("area", "europe.geojson", "europe-areas.geojson", "--unit", "km2")
+print(f"{clip['features_out']} countries, {clip['cut']} of them cut; {area['total']:,.0f} km²")
+```
+
+```text
+53 countries, 14 of them cut; 9,493,893 km²
+```
+
+## Operations as Data
+
+Every operation is described by GroundTruth's registry of operations: its name, its version,
+what it gives back and the parameters it takes. `gtx ops` lists them, beginning:
+
+```{.bash filename="Terminal"}
+gtx ops
+```
+
+```text
+Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE
+
+  info       Describes a layer: its features, geometry types, extent, CRS and fields.
+             layer.info@1, reports on its input
+  convert    Copies a layer unchanged, so that it can be written in another format.
+             layer.convert@1, writes a layer
+  reproject  Transforms coordinates to another coordinate reference system.
+             crs.reproject@1, writes a layer
+```
+
+Given a command, `gtx ops` prints that operation as JSON, with its parameters as a
+[JSON Schema](https://json-schema.org). Here it is pretty-printed by jq:
+
+```{.bash filename="Terminal"}
+gtx ops clip | jq
+```
+
+```text
+{
+  "id": "vector.clip",
+  "version": 1,
+  "key": "vector.clip@1",
+  "command": "clip",
+  "summary": "Keeps the parts of features inside a bounding box; features with nothing inside are dropped.",
+  "output": "layer",
+  "hints": {
+    "readOnly": false,
+    "destructive": false,
+    "idempotent": true,
+    "deterministic": true
+  },
+  "params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "vector.clip@1",
+    "description": "Keeps the parts of features inside a bounding box; features with nothing inside are dropped.",
+    "type": "object",
+    "properties": {
+      "bbox": {
+        "description": "The box to keep.",
+        "type": "array",
+        "items": {
+          "type": "number"
+        },
+        "minItems": 4,
+        "maxItems": 4
+      },
+      "crs": {
+        "description": "The CRS the box is given in, when it is not the layer's.",
+        "type": "string",
+        "examples": [
+          "EPSG:3857",
+          "OGC:CRS84",
+          "+proj=ortho +lat_0=40 +lon_0=-100"
+        ]
+      }
+    },
+    "required": [
+      "bbox"
+    ],
+    "additionalProperties": false
+  }
+}
+```
+
+`gtx ops --json` gives all eleven operations as one JSON array. That is enough for a program, or
+an AI agent, to learn what `gtx` can do and call it correctly without reading its help.
+
+Each property of `params` is an option of the same name, so `bbox` is `--bbox`. On the command
+line an array is written with commas between its items, as `--bbox -25,34,45,72`, and a boolean
+is an option with no value, such as `centroid --inside`. The options for reading and writing
+layers, such as `--input-crs`, `--format` and `--json`, are the same for every command, and are
+not in the schema.
+
+The `hints` say how an operation behaves:
+
+`readOnly`
+:   The operation writes nothing. It is true for `info` and `validate`, which report on their
+    INPUT.
+
+`destructive`
+:   The operation changes its INPUT. It is false for every operation, since each writes its
+    layer to OUTPUT. An OUTPUT that names a file that is there replaces it, though, even when
+    that file is the INPUT.
+
+`idempotent`
+:   Running the operation again with the same INPUT and parameters gives the same result.
+
+`deterministic`
+:   The result depends only on the INPUT and the parameters.
+
+### Versions
+
+Each operation has an id, such as `vector.clip`, and a version. The version goes up when a change
+to its parameters would break the commands that use it, and the `key`, `vector.clip@1`, has both.
+Reports name the key in `op`. `gtx ops` takes an id or a key as well as a command, and a key
+whose version is not the current one is an error, so a script can check that the operations it
+was written for are still the same:
+
+```{.bash filename="Terminal"}
+gtx ops vector.clip@2
+```
+
+```text
+error[op-version]: `vector.clip` has no version 2; the current one is vector.clip@1
+run `gtx help ops` for usage
+```
+
+`gtx --version` gives the version of `gtx` itself:
+
+```{.bash filename="Terminal"}
+gtx --version
+```
+
+```text
+gtx 0.1.0
+```
