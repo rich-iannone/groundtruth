@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Draws the maps in docs/user_guide/images with the gtx in build/ (built first when it is
+# missing). Each map is drawn by the commands the guide shows for it, run in a scratch
+# directory set up as the guide asks its readers to set theirs up: the Natural Earth layers
+# of tests/fixtures/ne, with the guide's styles beside them.
+#
+# Usage: docs/make-images.sh [--open]
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+images="$root/docs/user_guide/images"
+
+if [[ ! -x "$root/build/gtx" ]]; then
+  echo "building build/gtx" >&2
+  (cd "$root" && blood build gtx.cli.main -o build/gtx)
+fi
+export PATH="$root/build:$PATH"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cp "$root"/tests/fixtures/ne/*.geojson "$root/tests/fixtures/ne/places.csv" \
+  "$root"/docs/user_guide/styles/*.json "$work/"
+mkdir -p "$images"
+cd "$work"
+
+# map FILE COMMAND...: runs the commands, the last of which draws FILE, and keeps FILE. What
+# a command prints is shown only when it fails.
+map() {
+  local file="$1" cmd
+  shift
+  echo "  $file" >&2
+  for cmd in "$@"; do
+    if ! bash -c "$cmd" > .out 2>&1; then
+      echo "failed: $cmd" >&2
+      cat .out >&2
+      exit 1
+    fi
+  done
+  cp "$file" "$images/$file"
+}
+
+echo "maps" >&2
+
+# Quickstart
+map europe.svg \
+  "gtx clip countries.geojson europe.geojson --bbox -25,34,45,72" \
+  "gtx render europe.geojson -o europe.svg --crs EPSG:3035 --width 800"
+
+# Drawing maps
+map countries.svg "gtx render countries.geojson -o countries.svg"
+map layers.svg \
+  "gtx render countries.geojson lakes.geojson rivers.geojson places.geojson -o layers.svg --crs EPSG:8857"
+map globe.png \
+  "gtx render --style world.json -o globe.png --crs \"+proj=ortho +lat_0=30 +lon_0=10\" --width 700"
+map arctic.svg \
+  "gtx render --style world.json -o arctic.svg --crs EPSG:3995 --bbox -180,50,180,90 --width 600"
+map africa.svg \
+  "gtx render --style world.json -o africa.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --width 600"
+map bering.svg \
+  "gtx render --style world.json -o bering.svg --crs \"+proj=laea +lat_0=64 +lon_0=-170\" --bbox 160,55,200,72 --width 600"
+
+# Map styles
+map world.svg "gtx render --style world.json -o world.svg"
+map income.svg "gtx render countries.geojson --style income.json -o income.svg"
+
+# Clipping and simplifying
+map coarse.svg \
+  "gtx simplify countries.geojson coarse.geojson --tolerance 1.5" \
+  "gtx render coarse.geojson -o coarse.svg --crs EPSG:8857"
+
+rm -f .out
+echo "wrote $images" >&2
+if [[ "${1:-}" == "--open" ]]; then
+  open "$images"
+fi
