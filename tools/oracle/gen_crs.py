@@ -71,7 +71,7 @@ def blood_f64(x: float) -> str:
 
 
 def blood_str(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
 
 
 def proj_def(crs: CRS) -> str:
