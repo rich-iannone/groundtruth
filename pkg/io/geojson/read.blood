@@ -50,8 +50,9 @@ priv struct Obj {
     has_features: bool
 }
 
-/// Reads GeoJSON into a layer called `name`.
-pub fn read(src: [u8], move name: str) -> Read fails { Error } {
+/// Reads GeoJSON into a layer called `name`. A `crs` given is taken for the coordinates' CRS,
+/// and the `crs` member, if there is one, is not read.
+pub fn read(src: [u8], move name: str, crs: Option<gtx.crs.Crs> = .None) -> Read fails { Error } {
     let st = State { builder: gtx.table.Builder.new(name, gtx.crs.Crs.wgs84()), extra_dims: 0, crs: .None }
     // RFC 8142 puts a record separator (0x1E) before each text; JSON does not allow it, so it
     // becomes a newline.
@@ -80,13 +81,16 @@ pub fn read(src: [u8], move name: str) -> Read fails { Error } {
     }
     let warnings: Vec<str> = []
     if st.extra_dims > 0 {
-        warnings.push("${st.extra_dims} positions had a third or fourth ordinate (Z or M); GroundTruth keeps x and y only")
+        let what = if st.extra_dims == 1 { "1 position has" } else { "${st.extra_dims} positions have" }
+        warnings.push("$what a third or fourth ordinate (Z or M); GroundTruth keeps x and y only")
     }
-    if st.crs is .Some(text) {
-        let crs = try { gtx.crs.Crs.parse(text)? } catch {
+    if crs is .Some(c) {
+        st.builder.set_crs(c.clone())
+    } else if st.crs is .Some(text) {
+        let member = try { gtx.crs.Crs.parse(text)? } catch {
             gtx.crs.Error { code, message } => fail Error { code, message: "the `crs` member: $message" },
         }
-        st.builder.set_crs(crs)
+        st.builder.set_crs(member)
     }
     Read { layer: st.builder.finish(), warnings }
 }
