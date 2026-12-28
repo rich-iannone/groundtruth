@@ -1,0 +1,250 @@
+/// Writing FlatGeobuf as GDAL writes it: a header with the layer's columns, CRS and extent, a
+/// packed Hilbert R-tree over the features, then the features in the tree's order, so that a
+/// reader can find those in a box without reading the rest.
+///
+/// The index sorts the features along a Hilbert curve, so they are not in the layer's order. A
+/// feature with no geometry cannot be indexed, so a layer with one is written in its own order,
+/// with no index and a warning. Feature ids are dropped, with a warning: FlatGeobuf has nowhere
+/// to keep them.
+namespace gtx.io.flatgeobuf
+
+/// A layer as FlatGeobuf, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+}
+
+/// The column type a field is written as: whole numbers as 32-bit integers when they all fit,
+/// and as 64-bit integers otherwise; a field with no values as strings.
+priv fn column_type(l: gtx.table.Layer, c: u64) -> u8 {
+    match l.fields[c].kind {
+        .Bool => COLUMN_BOOL,
+        .Float => COLUMN_DOUBLE,
+        .Json => COLUMN_JSON,
+        .Null | .Str => COLUMN_STRING,
+        .Int => {
+            for v in l.columns[c] {
+                if v is .Int(i) {
+                    if i < -2147483648 || i > 2147483647 { return COLUMN_LONG }
+                }
+            }
+            COLUMN_INT
+        },
+    }
+}
+
+priv fn geometry_code(k: gtx.geom.Kind) -> u8 {
+    match k {
+        .Empty => GEOMETRY_UNKNOWN,
+        .Point => GEOMETRY_POINT,
+        .MultiPoint => GEOMETRY_MULTIPOINT,
+        .LineString => GEOMETRY_LINESTRING,
+        .MultiLineString => GEOMETRY_MULTILINESTRING,
+        .Polygon => GEOMETRY_POLYGON,
+        .MultiPolygon => GEOMETRY_MULTIPOLYGON,
+        .GeometryCollection => GEOMETRY_COLLECTION,
+    }
+}
+
+/// The geometry type every feature with a geometry has, or `GEOMETRY_UNKNOWN` when they differ
+/// or there are none; each geometry then says its own type.
+priv fn layer_geometry_type(l: gtx.table.Layer) -> u8 {
+    let found: Option<gtx.geom.Kind> = .None
+    for g in l.geoms {
+        if g.is_empty() { continue }
+        let k = g.kind()
+        if found is .Some(f) {
+            if f != k { return GEOMETRY_UNKNOWN }
+        } else {
+            found = .Some(k)
+        }
+    }
+    if found is .Some(f) { geometry_code(f) } else { GEOMETRY_UNKNOWN }
+}
+
+/// Writes `l` as FlatGeobuf.
+pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
+    if l.fields.len() > 65535 {
+        fail Error { code: "flatgeobuf-limit", message: "the layer has ${l.fields.len()} fields; FlatGeobuf holds at most 65535" }
+    }
+    let warnings: Vec<str> = []
+    let types: Vec<u8> = []
+    for c in 0..l.fields.len() {
+        types.push(column_type(l, c))
+    }
+    let kind = layer_geometry_type(l)
+    let n = l.len()
+    let features: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let ids: u64 = 0
+    let empty: u64 = 0
+    for i in 0..n {
+        features.push(fb_finish(feature_blob(l, i, types, kind)))
+        if l.ids[i] != .Null { ids += 1 }
+        if l.geoms[i].is_empty() { empty += 1 }
+    }
+    if ids > 0 { warnings.push("${plural(ids, "feature id was", "feature ids were")} dropped; FlatGeobuf has no place for ids") }
+    let indexed = n > 0 && empty == 0
+    if empty > 0 && empty < n {
+        warnings.push("${plural(empty, "feature has", "features have")} no geometry, so the file has no spatial index and keeps the layer's order")
+    }
+    let order: Vec<u64> = []
+    let index: Vec<u8> = []
+    if indexed {
+        let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(n)
+        for g in l.geoms {
+            boxes.push(g.bbox())
+        }
+        order = gtx.index.hilbert_order(boxes)
+        let leaves: Vec<gtx.index.Node> = Vec.with_capacity(n)
+        let offset: u64 = 0
+        for i in order {
+            leaves.push(gtx.index.Node { bbox: boxes[i], offset })
+            offset += features[i].len()
+        }
+        index = gtx.index.Tree.build(leaves, gtx.index.NODE_SIZE).to_bytes()
+    } else {
+        for i in 0..n {
+            order.push(i)
+        }
+    }
+    let header = fb_finish(header_blob(l, types, kind, indexed))
+    let size = 8 + header.len() + index.len()
+    for f in features {
+        size += f.len()
+    }
+    let w = std.bytes.Writer.with_capacity(size)
+    w.push_bytes(magic())
+    w.push_bytes(header)
+    w.push_bytes(index)
+    for i in order {
+        w.push_bytes(features[i])
+    }
+    Written { bytes: w.into_vec(), warnings }
+}
+
+priv fn header_blob(l: gtx.table.Layer, types: [u8], kind: u8, indexed: bool) -> Blob {
+    let fields: Vec<(u64, Slot)> = []
+    if l.name != "" { fields.push((0, .Ref(fb_build_string(l.name)))) }
+    let b = l.bbox()
+    if !b.is_empty() { fields.push((1, .Ref(fb_build_f64s([b.minx, b.miny, b.maxx, b.maxy])))) }
+    fields.push((2, .U8(kind)))
+    if l.fields.len() > 0 {
+        let columns: Vec<Blob> = []
+        for c in 0..l.fields.len() {
+            columns.push(fb_build_table([(0u64, Slot.Ref(fb_build_string(l.fields[c].name))), (1, .U8(types[c]))]))
+        }
+        fields.push((7, .Ref(fb_build_tables(columns))))
+    }
+    fields.push((8, .U64(l.len())))
+    fields.push((9, .U16(if indexed { gtx.index.NODE_SIZE.to_u16() } else { 0 })))
+    fields.push((10, .Ref(crs_blob(l.crs))))
+    fb_build_table(fields)
+}
+
+/// The CRS as GDAL writes it: the authority and code, with OGC:CRS84 as EPSG:4326 (FlatGeobuf
+/// readers take both as longitude first), the name, and the WKT.
+priv fn crs_blob(c: gtx.crs.Crs) -> Blob {
+    let fields: Vec<(u64, Slot)> = []
+    let code = if c.code == "OGC:CRS84" { "EPSG:4326" } else { c.code.clone() }
+    let bytes: [u8] = code
+    let colon: Option<u64> = for i in 0..bytes.len() {
+        if bytes[i] == ':' { break .Some(i) }
+    } else {
+        .None
+    }
+    if colon is .Some(at) {
+        let org = code[..at].clone()
+        let rest = code[at + 1..].clone()
+        if org != "EPSG" { fields.push((0, .Ref(fb_build_string(org)))) }
+        if (try { std.num.parse_i64(rest)? }).ok() is .Some(n) {
+            fields.push((1, .I32(n.to_i32())))
+        } else {
+            fields.push((5, .Ref(fb_build_string(rest))))
+        }
+    }
+    if c.name != "" { fields.push((2, .Ref(fb_build_string(c.name)))) }
+    fields.push((4, .Ref(fb_build_string(c.to_wkt()))))
+    fb_build_table(fields)
+}
+
+priv fn feature_blob(l: gtx.table.Layer, row: u64, types: [u8], kind: u8) -> Blob {
+    let fields: Vec<(u64, Slot)> = []
+    let g = l.geoms[row]
+    if !g.is_empty() { fields.push((0, .Ref(geometry_blob(g, kind == GEOMETRY_UNKNOWN)))) }
+    let w = std.bytes.Writer.new()
+    for c in 0..types.len() {
+        let v = l.columns[c][row]
+        if v == .Null { continue }
+        w.push_u16_le(c.to_u16())
+        let t = types[c]
+        if t == COLUMN_BOOL {
+            w.push_u8(if v == .Bool(true) { 1 } else { 0 })
+        } else if t == COLUMN_INT || t == COLUMN_LONG {
+            let i: i64 = if v is .Int(x) { x } else { 0 }
+            if t == COLUMN_INT { w.push_u32_le(i.to_u32()) } else { w.push_u64_le(i.to_u64()) }
+        } else if t == COLUMN_DOUBLE {
+            w.push_u64_le(std.f64.to_bits(v.as_f64() ?? 0.0))
+        } else {
+            let text: str = ""
+            if t == COLUMN_JSON { v.push_json(mut text) } else { text = v.to_text() }
+            let tb: [u8] = text
+            w.push_u32_le(tb.len().to_u32())
+            w.push_bytes(tb)
+        }
+    }
+    if w.len() > 0 { fields.push((1, .Ref(fb_build_bytes(w.into_vec())))) }
+    fb_build_table(fields)
+}
+
+/// The coordinates of `parts`, one after another, and where each part ends when there is more
+/// than one.
+priv fn parts_fields(mut fields: Vec<(u64, Slot)>, parts: [Vec<gtx.geom.Coord>]) {
+    let xy: Vec<f64> = []
+    let ends: Vec<u64> = []
+    for p in parts {
+        for c in p {
+            xy.push(c.x)
+            xy.push(c.y)
+        }
+        ends.push(xy.len() / 2)
+    }
+    if ends.len() > 1 { fields.push((0, .Ref(fb_build_u32s(ends)))) }
+    fields.push((1, .Ref(fb_build_f64s(xy))))
+}
+
+/// A geometry that is not empty; `typed` says to give its type, which the header does not when
+/// the features have different types, and which parts always give.
+priv fn geometry_blob(g: gtx.geom.Geometry, typed: bool) -> Blob {
+    let fields: Vec<(u64, Slot)> = []
+    match g {
+        .Empty => {},
+        .Point(c) => fields.push((1, .Ref(fb_build_f64s([c.x, c.y])))),
+        .MultiPoint(pts) | .LineString(pts) => parts_fields(mut fields, [pts.clone()]),
+        .MultiLineString(parts) | .Polygon(parts) => {
+            let kept: Vec<Vec<gtx.geom.Coord>> = []
+            for p in parts {
+                if p.len() > 0 { kept.push(p.clone()) }
+            }
+            parts_fields(mut fields, kept)
+        },
+        .MultiPolygon(polys) => {
+            let blobs: Vec<Blob> = []
+            for p in polys {
+                if p.len() == 0 || p[0].len() == 0 { continue }
+                blobs.push(geometry_blob(.Polygon(p.clone()), true))
+            }
+            fields.push((7, .Ref(fb_build_tables(blobs))))
+        },
+        .Collection(parts) => {
+            let blobs: Vec<Blob> = []
+            for p in parts {
+                if p.is_empty() { continue }
+                blobs.push(geometry_blob(p, true))
+            }
+            fields.push((7, .Ref(fb_build_tables(blobs))))
+        },
+    }
+    if typed { fields.push((6, .U8(geometry_code(g.kind())))) }
+    fb_build_table(fields)
+}

@@ -1,0 +1,409 @@
+/// Reading FlatGeobuf: the header, which gives the columns and the CRS, then the features in
+/// the order they are stored. Given a box, the reader uses the file's index to read only the
+/// features that meet it; a file without an index is read through, testing each geometry.
+///
+/// Z and M values are dropped, with a warning, as are binary values. Curved geometries and the
+/// other types GroundTruth cannot hold (TINs, polyhedral surfaces) are read as empty, with a
+/// warning. Per-feature columns, which FlatGeobuf allows but GDAL never writes, are not read.
+namespace gtx.io.flatgeobuf
+
+/// Why FlatGeobuf could not be read or written. `code` is `flatgeobuf-invalid` for a file that
+/// is not FlatGeobuf or is damaged, `flatgeobuf-limit` for a layer the format cannot hold, or
+/// a `gtx.crs` code for a header CRS that GroundTruth cannot read.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// How to read a file.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The CRS of the coordinates, taken instead of the one in the header.
+    pub crs: Option<gtx.crs.Crs>
+    /// Read only the features whose bounding boxes meet this box, given in the file's CRS.
+    pub bbox: Option<gtx.geom.Bbox>
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .None } }
+
+/// A layer read from FlatGeobuf, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// FlatGeobuf's geometry types, as the header and each geometry store them.
+pub const GEOMETRY_UNKNOWN: u8 = 0
+pub const GEOMETRY_POINT: u8 = 1
+pub const GEOMETRY_LINESTRING: u8 = 2
+pub const GEOMETRY_POLYGON: u8 = 3
+pub const GEOMETRY_MULTIPOINT: u8 = 4
+pub const GEOMETRY_MULTILINESTRING: u8 = 5
+pub const GEOMETRY_MULTIPOLYGON: u8 = 6
+pub const GEOMETRY_COLLECTION: u8 = 7
+
+/// FlatGeobuf's column types.
+pub const COLUMN_BYTE: u8 = 0
+pub const COLUMN_UBYTE: u8 = 1
+pub const COLUMN_BOOL: u8 = 2
+pub const COLUMN_SHORT: u8 = 3
+pub const COLUMN_USHORT: u8 = 4
+pub const COLUMN_INT: u8 = 5
+pub const COLUMN_UINT: u8 = 6
+pub const COLUMN_LONG: u8 = 7
+pub const COLUMN_ULONG: u8 = 8
+pub const COLUMN_FLOAT: u8 = 9
+pub const COLUMN_DOUBLE: u8 = 10
+pub const COLUMN_STRING: u8 = 11
+pub const COLUMN_JSON: u8 = 12
+pub const COLUMN_DATETIME: u8 = 13
+pub const COLUMN_BINARY: u8 = 14
+
+/// The first eight bytes of a file: `fgb`, the major version 3, `fgb`, and a patch version.
+pub fn magic() -> Vec<u8> { [0x66u8, 0x67, 0x62, 0x03, 0x66, 0x67, 0x62, 0x01] }
+
+/// Whether `src` starts as a FlatGeobuf file does, of any version.
+pub fn is_flatgeobuf(src: [u8]) -> bool {
+    src.len() >= 8 && src[0] == 0x66 && src[1] == 0x67 && src[2] == 0x62 && src[4] == 0x66 && src[5] == 0x67 && src[6] == 0x62
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "flatgeobuf-invalid", message } }
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv struct Column {
+    name: str
+    kind: u8
+}
+
+priv struct Header {
+    geometry_type: u8
+    columns: Vec<Column>
+    count: u64
+    node_size: u64
+}
+
+/// What reading the features met that the layer cannot keep.
+priv struct Tally {
+    /// Whether the feature being read has Z or M values.
+    zm_here: bool
+    zm: u64
+    unsupported: u64
+    unsupported_first: str
+    own_columns: u64
+    bad_json: u64
+    binary: u64
+}
+
+/// Reads FlatGeobuf into a layer called `name`.
+pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
+    if !is_flatgeobuf(src) { fail invalid("not FlatGeobuf: the file does not start with `fgb`") }
+    if src[3] != 3 { fail invalid("FlatGeobuf version ${src[3]}; GroundTruth reads version 3") }
+    if src.len() < 12 { fail invalid("the file ends before its header") }
+    let size = fb_u32(src, 8)?
+    if size > src.len() - 12 { fail invalid("the header is $size bytes, and the file has ${src.len() - 12} after the magic number") }
+    let hb = src[12..12 + size]
+    let h = try { header(hb)? } catch {
+        Error { code, message } => fail Error { code, message: "the header: $message" },
+    }
+    let warnings: Vec<str> = []
+    let crs = if options.crs is .Some(c) {
+        c.clone()
+    } else if header_crs(hb)? is .Some(c) {
+        c
+    } else {
+        warnings.push("the file does not say what CRS it is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)")
+        gtx.crs.Crs.wgs84()
+    }
+    let l = gtx.table.Layer.new(name, crs)
+    for c in h.columns {
+        let kind: gtx.table.FieldType = match c.kind {
+            COLUMN_BOOL => .Bool,
+            COLUMN_FLOAT | COLUMN_DOUBLE => .Float,
+            COLUMN_STRING | COLUMN_DATETIME | COLUMN_BINARY => .Str,
+            COLUMN_JSON => .Json,
+            _ => .Int,
+        }
+        l.fields.push(gtx.table.Field { name: c.name.clone(), kind })
+        l.columns.push([])
+    }
+    let tally = Tally { zm_here: false, zm: 0, unsupported: 0, unsupported_first: "", own_columns: 0, bad_json: 0, binary: 0 }
+    let index_start = 12 + size
+    let index_size = if h.node_size > 0 && h.count > 0 { gtx.index.byte_size(h.count, h.node_size) } else { 0 }
+    if index_size > src.len() - index_start {
+        fail invalid("the index of ${h.count} features is $index_size bytes, and the file has ${src.len() - index_start} after the header")
+    }
+    let start = index_start + index_size
+    if options.bbox is .Some(q) && index_size > 0 {
+        let tree = try { gtx.index.Tree.from_bytes(src[index_start..start], h.count, h.node_size)? } catch {
+            gtx.index.Error { code: _, message } => fail invalid("the index: $message"),
+        }
+        for off in tree.search(q) {
+            if off >= src.len() - start { fail invalid("the index points to byte ${start + off}, past the end") }
+            read_feature(src, start + off, h, options.bbox, mut l, mut tally)?
+        }
+    } else {
+        let pos = start
+        let n: u64 = 0
+        while pos < src.len() && (h.count == 0 || n < h.count) {
+            pos = read_feature(src, pos, h, options.bbox, mut l, mut tally)?
+            n += 1
+        }
+        if n < h.count { fail invalid("the header says there are ${h.count} features, and the file ends after $n") }
+    }
+    if tally.zm > 0 { warnings.push("${plural(tally.zm, "feature has", "features have")} Z or M values; GroundTruth keeps x and y only") }
+    if tally.unsupported == 1 {
+        warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
+    } else if tally.unsupported > 1 {
+        warnings.push("${tally.unsupported} features have geometry GroundTruth cannot hold (the first is a ${tally.unsupported_first}), so they have none")
+    }
+    if tally.binary > 0 { warnings.push("${plural(tally.binary, "binary value was", "binary values were")} dropped; GroundTruth has no binary type") }
+    if tally.bad_json == 1 {
+        warnings.push("a value in a JSON column is not valid JSON; it was read as a string")
+    } else if tally.bad_json > 1 {
+        warnings.push("${tally.bad_json} values in JSON columns are not valid JSON; they were read as strings")
+    }
+    if tally.own_columns == 1 {
+        warnings.push("1 feature lists its own columns, which GroundTruth does not read; its properties are null")
+    } else if tally.own_columns > 1 {
+        warnings.push("${tally.own_columns} features list their own columns, which GroundTruth does not read; their properties are null")
+    }
+    Read { layer: l, warnings }
+}
+
+priv fn header(hb: [u8]) -> Header fails { Error } {
+    let root = fb_deref(hb, 0)?
+    let columns: Vec<Column> = []
+    let (cs, nc) = fb_vector(hb, root, 7, 4)?
+    for i in 0..nc {
+        let c = fb_element(hb, cs, i)?
+        let name = fb_str(hb, c, 0)? ?? ""
+        let kind = fb_get_u8(hb, c, 1, 0)?
+        if kind > COLUMN_BINARY { fail invalid("column `$name` has type $kind, which FlatGeobuf does not define") }
+        columns.push(Column { name, kind })
+    }
+    Header {
+        geometry_type: fb_get_u8(hb, root, 2, 0)?
+        columns
+        count: fb_get_u64(hb, root, 8)?
+        node_size: fb_get_u16(hb, root, 9, 16)?
+    }
+}
+
+/// The CRS the header names: by authority and code when GroundTruth knows them, or else by its
+/// WKT. `.None` when the header has none.
+priv fn header_crs(hb: [u8]) -> Option<gtx.crs.Crs> fails { Error } {
+    let root = fb_deref(hb, 0)?
+    let t = fb_table(hb, root, 10)? ?? (return .None)
+    let org = fb_str(hb, t, 0)? ?? "EPSG"
+    let code = fb_get_i32(hb, t, 1)?
+    let code_string = fb_str(hb, t, 5)? ?? ""
+    let wkt = fb_str(hb, t, 4)? ?? ""
+    let id: str = if code != 0 { "$org:$code" } else if code_string != "" { "$org:$code_string" } else { "" }
+    if id == "" && wkt == "" { return .None }
+    let first: Option<Error> = .None
+    if id != "" {
+        match try { gtx.crs.Crs.parse(id)? } {
+            .Ok(c) => return .Some(c),
+            .Err(gtx.crs.Error { code, message }) => first = .Some(Error { code, message: "the header's CRS: $message" }),
+        }
+    }
+    if wkt != "" {
+        match try { gtx.crs.Crs.from_wkt(wkt)? } {
+            .Ok(c) => return .Some(c),
+            .Err(gtx.crs.Error { code, message }) => if first == .None { first = .Some(Error { code, message: "the header's CRS: $message" }) },
+        }
+    }
+    fail first ?? invalid("the header's CRS")
+}
+
+/// Reads the feature at `pos` into `l`, unless `bbox` is given and its geometry does not meet
+/// it, and gives where the next feature starts.
+priv fn read_feature(src: [u8], pos: u64, h: Header, bbox: Option<gtx.geom.Bbox>, mut l: gtx.table.Layer, mut tally: Tally) -> u64 fails { Error } {
+    let size = fb_u32(src, pos)?
+    if size > src.len() - pos - 4 {
+        fail invalid("the feature at byte $pos is $size bytes, and the file has ${src.len() - pos - 4} after it")
+    }
+    let fb = src[pos + 4..pos + 4 + size]
+    try {
+        let root = fb_deref(fb, 0)?
+        tally.zm_here = false
+        let g: gtx.geom.Geometry = if fb_table(fb, root, 0)? is .Some(gt) { read_geometry(fb, gt, h.geometry_type, mut tally)? } else { .Empty }
+        if bbox is .Some(q) {
+            if !g.bbox().intersects(q) { return pos + 4 + size }
+        }
+        if tally.zm_here { tally.zm += 1 }
+        let row = l.len()
+        l.geoms.push(g)
+        l.ids.push(.Null)
+        for c in 0..l.columns.len() {
+            l.columns[c].push(.Null)
+        }
+        if fb_has(fb, root, 2)? {
+            tally.own_columns += 1
+        } else {
+            let (ps, np) = fb_vector(fb, root, 1, 1)?
+            if np > 0 { read_properties(fb[ps..ps + np], h.columns, row, mut l, mut tally)? }
+        }
+    } catch {
+        Error { code, message } => fail Error { code, message: "the feature at byte $pos: $message" },
+    }
+    pos + 4 + size
+}
+
+priv fn short() -> Error { invalid("a property value runs past the end of the feature") }
+
+priv fn read_properties(b: [u8], columns: [Column], row: u64, mut l: gtx.table.Layer, mut tally: Tally) fails { Error } {
+    let r = std.bytes.Reader.new(b)
+    while r.remaining() > 0 {
+        let col = (r.u16_le() ?? fail short()).to_u64()
+        if col >= columns.len() { fail invalid("a property is for column $col, and there are ${columns.len()}") }
+        let v: gtx.table.Value = match columns[col].kind {
+            COLUMN_BYTE => {
+                let x = (r.u8() ?? fail short()).to_i64()
+                .Int(if x >= 128 { x - 256 } else { x })
+            },
+            COLUMN_UBYTE => .Int((r.u8() ?? fail short()).to_i64()),
+            COLUMN_BOOL => .Bool((r.u8() ?? fail short()) != 0),
+            COLUMN_SHORT => .Int((r.i16_le() ?? fail short()).to_i64()),
+            COLUMN_USHORT => .Int((r.u16_le() ?? fail short()).to_i64()),
+            COLUMN_INT => .Int((r.i32_le() ?? fail short()).to_i64()),
+            COLUMN_UINT => .Int((r.u32_le() ?? fail short()).to_i64()),
+            COLUMN_LONG => .Int(r.i64_le() ?? fail short()),
+            COLUMN_ULONG => {
+                let x = r.u64_le() ?? fail short()
+                if x < 0x8000000000000000 { .Int(x.to_i64()) } else { .Float(x.to_f64()) }
+            },
+            COLUMN_FLOAT => .Float(std.f32.from_bits(r.u32_le() ?? fail short()).to_f64()),
+            COLUMN_DOUBLE => .Float(std.f64.from_bits(r.u64_le() ?? fail short())),
+            _ => {
+                let n = (r.u32_le() ?? fail short()).to_u64()
+                let bytes = r.take(n) ?? fail short()
+                let kind = columns[col].kind
+                if kind == COLUMN_BINARY {
+                    tally.binary += 1
+                    .Null
+                } else if kind == COLUMN_JSON {
+                    json_value(bytes, mut tally)
+                } else {
+                    .Str(std.text.from_utf8_lossy(bytes.to_vec()))
+                }
+            },
+        }
+        l.set(row, col, v)
+    }
+}
+
+/// A value from a JSON column: arrays and objects as JSON text, the rest as the value they are.
+priv fn json_value(bytes: [u8], mut tally: Tally) -> gtx.table.Value {
+    let text = std.text.from_utf8_lossy(bytes.to_vec())
+    let parsed = (try { std.json.Value.parse(text)? }).ok()
+    if parsed is .Some(v) {
+        match v {
+            .Null => return .Null,
+            .Bool { value } => return .Bool(value),
+            .Str { value } => return .Str(value.clone()),
+            .Number { value: _ } => return gtx.table.Value.infer(text),
+            _ => return .Json(std.json.encode(v)),
+        }
+    }
+    tally.bad_json += 1
+    .Str(text)
+}
+
+/// The name of a geometry type GroundTruth cannot hold.
+priv fn unsupported_name(t: u8) -> str {
+    match t {
+        8 => "CircularString",
+        9 => "CompoundCurve",
+        10 => "CurvePolygon",
+        11 => "MultiCurve",
+        12 => "MultiSurface",
+        13 => "Curve",
+        14 => "Surface",
+        15 => "PolyhedralSurface",
+        16 => "TIN",
+        17 => "Triangle",
+        _ => "geometry of type $t",
+    }
+}
+
+/// The geometry in the table at `g`, of type `kind` unless it gives its own.
+priv fn read_geometry(b: [u8], g: u64, kind: u8, mut tally: Tally) -> gtx.geom.Geometry fails { Error } {
+    let t = fb_get_u8(b, g, 6, kind)?
+    let (zs, nz) = fb_vector(b, g, 2, 8)?
+    let (ms, nm) = fb_vector(b, g, 3, 8)?
+    if nz > 0 || nm > 0 { tally.zm_here = true }
+    if t == GEOMETRY_MULTIPOLYGON || t == GEOMETRY_COLLECTION {
+        let (ps, np) = fb_vector(b, g, 7, 4)?
+        if np > 0 {
+            let parts: Vec<gtx.geom.Geometry> = []
+            for i in 0..np {
+                let p = read_geometry(b, fb_element(b, ps, i)?, if t == GEOMETRY_MULTIPOLYGON { GEOMETRY_POLYGON } else { GEOMETRY_UNKNOWN }, mut tally)?
+                if p.is_empty() { continue }
+                parts.push(p)
+            }
+            if parts.len() == 0 { return .Empty }
+            if t == GEOMETRY_COLLECTION { return .Collection(parts) }
+            let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+            for p in parts {
+                match p {
+                    .Polygon(rings) => polys.push(rings.clone()),
+                    .MultiPolygon(ps) => for q in ps { polys.push(q.clone()) },
+                    _ => fail invalid("a part of a MultiPolygon is a ${p.kind().name()}"),
+                }
+            }
+            return .MultiPolygon(polys)
+        }
+    }
+    let pts = coords(b, g)?
+    if pts.len() == 0 { return .Empty }
+    match t {
+        GEOMETRY_POINT => .Point(pts[0]),
+        GEOMETRY_MULTIPOINT => .MultiPoint(pts),
+        GEOMETRY_LINESTRING => .LineString(pts),
+        GEOMETRY_MULTILINESTRING => .MultiLineString(split(b, g, pts, false)?),
+        GEOMETRY_POLYGON => .Polygon(split(b, g, pts, true)?),
+        // A MultiPolygon of one polygon may be stored as the polygon.
+        GEOMETRY_MULTIPOLYGON => .MultiPolygon([split(b, g, pts, true)?]),
+        GEOMETRY_UNKNOWN | GEOMETRY_COLLECTION => fail invalid("a geometry has coordinates and no type"),
+        _ => {
+            if tally.unsupported == 0 { tally.unsupported_first = unsupported_name(t) }
+            tally.unsupported += 1
+            .Empty
+        },
+    }
+}
+
+/// The XY coordinates of the geometry at `g`.
+priv fn coords(b: [u8], g: u64) -> Vec<gtx.geom.Coord> fails { Error } {
+    let (xs, n) = fb_vector(b, g, 1, 8)?
+    if n % 2 != 0 { fail invalid("a geometry has an odd number of x and y values ($n)") }
+    let pts: Vec<gtx.geom.Coord> = Vec.with_capacity(n / 2)
+    let r = fb_reader(b, xs)?
+    for _ in 0..n / 2 {
+        let x = std.f64.from_bits(r.u64_le() ?? fail fb_bad(xs))
+        let y = std.f64.from_bits(r.u64_le() ?? fail fb_bad(xs))
+        pts.push(gtx.geom.xy(x, y))
+    }
+    pts
+}
+
+/// `pts` cut into parts where the geometry's `ends` say, or one part when it has none; rings,
+/// when `rings` is set, closed if they are not.
+priv fn split(b: [u8], g: u64, pts: [gtx.geom.Coord], rings: bool) -> Vec<Vec<gtx.geom.Coord>> fails { Error } {
+    let (es, ne) = fb_vector(b, g, 0, 4)?
+    let parts: Vec<Vec<gtx.geom.Coord>> = []
+    let from: u64 = 0
+    for i in 0..ne + (if ne == 0 { 1 } else { 0 }) {
+        let to = if ne == 0 { pts.len() } else { fb_u32(b, es + 4 * i)? }
+        if to < from || to > pts.len() { fail invalid("a geometry's part ends at point $to, and it has ${pts.len()}") }
+        let part = pts[from..to].to_vec()
+        if rings && part.len() > 0 && part[0] != part[part.len() - 1] { part.push(part[0]) }
+        if part.len() > 0 { parts.push(part) }
+        from = to
+    }
+    parts
+}

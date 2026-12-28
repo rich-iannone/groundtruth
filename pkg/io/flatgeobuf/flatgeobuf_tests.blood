@@ -1,0 +1,279 @@
+namespace gtx.io.flatgeobuf
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/gdal/$name.fgb")?
+}
+
+priv fn read_fixture(name: str) -> Read needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    read(fixture(name)?, name.clone(), ReadOptions.defaults())?
+}
+
+priv fn error_of(src: [u8], options: ReadOptions) -> Error {
+    try {
+        let _ = read(src, "t", options)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn kinds_of(l: gtx.table.Layer) -> Vec<gtx.table.FieldType> {
+    let out: Vec<gtx.table.FieldType> = []
+    for f in l.fields {
+        out.push(f.kind)
+    }
+    out
+}
+
+priv fn xy(x: f64, y: f64) -> gtx.geom.Coord { gtx.geom.xy(x, y) }
+
+priv fn square(x0: f64, y0: f64, x1: f64, y1: f64, clockwise: bool) -> Vec<gtx.geom.Coord> {
+    if clockwise { [xy(x0, y0), xy(x0, y1), xy(x1, y1), xy(x1, y0), xy(x0, y0)] } else { [xy(x0, y0), xy(x1, y0), xy(x1, y1), xy(x0, y1), xy(x0, y0)] }
+}
+
+test "GDAL's files read with their columns and CRS" {
+    let countries = provide { std.sys.Host } { read_fixture("countries")? }
+    assert countries.warnings == []
+    let l = countries.layer
+    assert l.name == "countries" && l.len() == 177
+    assert l.crs.code == "EPSG:4326"
+    assert l.fields.len() == 17
+    assert l.fields[0] == gtx.table.Field { name: "NAME", kind: .Str }
+    assert l.fields[8] == gtx.table.Field { name: "POP_EST", kind: .Float }
+    assert l.fields[9] == gtx.table.Field { name: "GDP_MD", kind: .Int }
+    for g in l.geoms {
+        assert g.kind() == .Polygon || g.kind() == .MultiPolygon
+    }
+    let counts: Vec<u64> = []
+    for name in ["lakes", "rivers", "places"] {
+        let r = provide { std.sys.Host } { read_fixture(name)? }
+        assert r.warnings == []
+        counts.push(r.layer.len())
+    }
+    assert counts == [24, 13, 243]
+    // Each place's point is near where its `longitude` and `latitude` columns say, which Natural
+    // Earth rounds.
+    let places = provide { std.sys.Host } { read_fixture("places")? }.layer
+    let lon = places.require_field("longitude")?
+    let lat = places.require_field("latitude")?
+    let tokyo = false
+    for i in 0..places.len() {
+        let x = places.get(i, lon).as_f64() ?? 0.0
+        let y = places.get(i, lat).as_f64() ?? 0.0
+        let .Point(p) = places.geoms[i] else { fail Error { code: "test", message: "not a point" } }
+        assert std.f64.abs(p.x - x) < 0.25 && std.f64.abs(p.y - y) < 0.25
+        if places.value(i, "name") == .Str("Tokyo") { tokyo = true }
+    }
+    assert tokyo
+}
+
+test "a box read through the index finds what reading every feature finds" {
+    let boxes = [gtx.geom.Bbox.of(-10.0, 35.0, 30.0, 60.0), gtx.geom.Bbox.of(100.0, -50.0, 180.0, 0.0), gtx.geom.Bbox.of(0.0, 0.0, 0.0, 0.0), gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0), gtx.geom.Bbox.of(200.0, 0.0, 300.0, 10.0)]
+    for name in ["countries", "places", "rivers", "lakes"] {
+        let bytes = provide { std.sys.Host } { fixture(name)? }
+        let all = read(bytes, name.clone(), ReadOptions.defaults())?.layer
+        for q in boxes {
+            let want: Vec<u64> = []
+            for i in 0..all.len() {
+                if all.geoms[i].bbox().intersects(q) { want.push(i) }
+            }
+            let got = read(bytes, name.clone(), ReadOptions { crs: .None, bbox: .Some(q) })?.layer
+            assert got == all.take(want)
+        }
+    }
+    // Without an index, each geometry is tested.
+    let kinds = provide { std.sys.Host } { read_fixture("kinds")? }.layer
+    let bytes = provide { std.sys.Host } { fixture("kinds")? }
+    let near = read(bytes, "kinds", ReadOptions { crs: .None, bbox: .Some(gtx.geom.Bbox.of(6.5, 6.5, 7.5, 7.5)) })?.layer
+    let names: Vec<gtx.table.Value> = []
+    for i in 0..near.len() {
+        names.push(near.value(i, "name"))
+    }
+    assert names == [.Str("polygon with a hole"), .Str("multipolygon"), .Str("collection")]
+    assert kinds.len() == 8
+}
+
+test "every geometry type and column type GDAL writes reads" {
+    let r = provide { std.sys.Host } { read_fixture("kinds")? }
+    assert r.warnings == []
+    let l = r.layer
+    assert l.len() == 8
+    assert kinds_of(l) == [.Str, .Int, .Int, .Float, .Bool, .Str, .Str]
+    assert l.geoms[0] == .Point(xy(1.5, 2.5))
+    assert l.geoms[1] == .LineString([xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 0.0)])
+    assert l.geoms[2] == .Polygon([square(0.0, 0.0, 10.0, 10.0, false), square(2.0, 2.0, 4.0, 4.0, true)])
+    assert l.geoms[3] == .MultiPoint([xy(1.0, 2.0), xy(3.0, 4.0)])
+    assert l.geoms[4] == .MultiLineString([[xy(0.0, 0.0), xy(1.0, 0.0)], [xy(0.0, 1.0), xy(1.0, 1.0), xy(1.0, 2.0)]])
+    assert l.geoms[5] == .MultiPolygon([[square(0.0, 0.0, 1.0, 1.0, false)], [square(5.0, 5.0, 9.0, 9.0, false), square(6.0, 6.0, 7.0, 7.0, true)]])
+    assert l.geoms[6] == .Collection([.Point(xy(7.0, 7.0)), .LineString([xy(7.0, 7.0), xy(8.0, 8.0)])])
+    assert l.geoms[7] == .Empty
+    assert l.value(0, "big") == .Int(5000000000) && l.value(1, "big") == .Null
+    assert l.value(1, "n") == .Int(-2) && l.value(2, "n") == .Null
+    assert l.value(1, "x") == .Float(-1e300)
+    assert l.value(0, "ok") == .Bool(true) && l.value(1, "ok") == .Bool(false) && l.value(2, "ok") == .Null
+    assert l.value(7, "name") == .Str("no geometry")
+    assert l.value(0, "when") != .Null && l.value(1, "when") == .Null
+}
+
+test "Z values are dropped, with a warning" {
+    let r = provide { std.sys.Host } { read_fixture("z")? }
+    assert r.warnings == ["2 features have Z or M values; GroundTruth keeps x and y only"]
+    assert r.layer.geoms[0] == .MultiLineString([[xy(0.0, 5.0), xy(1.0, 5.0)], [xy(2.0, 5.0), xy(3.0, 5.0)]])
+    assert r.layer.geoms[1] == .MultiLineString([[xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 0.0)]])
+}
+
+test "layers GDAL wrote round-trip unchanged" {
+    for name in ["countries", "places", "rivers", "lakes"] {
+        let l = provide { std.sys.Host } { read_fixture(name)? }.layer
+        let w = write(l)?
+        assert w.warnings == []
+        // GDAL's files are in Hilbert order already, so writing keeps their order.
+        let back = read(w.bytes, name.clone(), ReadOptions.defaults())?
+        assert back.warnings == []
+        assert back.layer == l
+    }
+}
+
+priv fn mixed_layer() -> gtx.table.Layer fails { gtx.table.Error } {
+    let l = gtx.table.Layer.new("mixed", gtx.crs.Crs.wgs84())
+    l.geoms = [.Point(xy(5.0, 5.0)), .Empty, .LineString([xy(0.0, 0.0), xy(1.0, 1.0)]), .Polygon([[xy(0.0, 0.0), xy(4.0, 0.0), xy(4.0, 4.0), xy(0.0, 0.0)]])]
+    l.ids = [.Int(1), .Null, .Str("c"), .Null]
+    l.add_column("big", [.Int(-5000000000), .Int(1), .Null, .Int(-1)])?
+    l.add_column("small", [.Int(-2147483648), .Int(2147483647), .Int(0), .Null])?
+    l.add_column("x", [.Float(0.1), .Int(3), .Float(-0.0), .Null])?
+    l.add_column("ok", [.Bool(true), .Bool(false), .Null, .Bool(true)])?
+    l.add_column("tags", [.Json(r#"["a","b"]"#), .Json(r#"{"k":1}"#), .Null, .Null])?
+    l.add_column("s", [.Str("é \"q\""), .Str(""), .Int(4), .Null])?
+    l.add_column("none", [.Null, .Null, .Null, .Null])?
+    l
+}
+
+test "a layer with a feature without geometry keeps its order and has no index" {
+    let l = mixed_layer()?
+    let w = write(l)?
+    assert w.warnings == ["2 feature ids were dropped; FlatGeobuf has no place for ids", "1 feature has no geometry, so the file has no spatial index and keeps the layer's order"]
+    let back = read(w.bytes, "mixed", ReadOptions.defaults())?
+    assert back.warnings == []
+    let r = back.layer
+    assert r.geoms == l.geoms
+    assert r.ids == [.Null, .Null, .Null, .Null]
+    assert kinds_of(r) == [.Int, .Int, .Float, .Bool, .Json, .Str, .Str]
+    assert r.columns[0] == l.columns[0] && r.columns[1] == l.columns[1] && r.columns[3] == l.columns[3] && r.columns[4] == l.columns[4]
+    assert r.columns[2] == [.Float(0.1), .Float(3.0), .Float(-0.0), .Null]
+    assert r.columns[5] == [.Str("é \"q\""), .Str(""), .Str("4"), .Null]
+    // The header leaves the geometry type unknown for mixed types, and sets the node size to 0.
+    let hb = w.bytes[12..]
+    let h = header(hb)?
+    assert h.geometry_type == GEOMETRY_UNKNOWN && h.node_size == 0 && h.count == 4
+    assert h.columns[0].kind == COLUMN_LONG && h.columns[1].kind == COLUMN_INT && h.columns[2].kind == COLUMN_DOUBLE
+}
+
+test "features are written in Hilbert order, with an index" {
+    let l = gtx.table.Layer.new("pts", gtx.crs.Crs.wgs84())
+    for i in 0..50 {
+        let x = ((i * 37) % 50).to_f64()
+        let y = ((i * 11) % 50).to_f64()
+        l.geoms.push(.Point(xy(x, y)))
+        l.ids.push(.Null)
+    }
+    l.add_column("i", { let v: Vec<gtx.table.Value> = []; for i in 0..50 { v.push(.Int(i.to_i64())) }; v })?
+    let w = write(l)?
+    assert w.warnings == []
+    let boxes: Vec<gtx.geom.Bbox> = []
+    for g in l.geoms {
+        boxes.push(g.bbox())
+    }
+    let back = read(w.bytes, "pts", ReadOptions.defaults())?.layer
+    let want = l.take(gtx.index.hilbert_order(boxes))
+    // CRS84 is written as EPSG:4326, which GroundTruth also takes longitude first.
+    assert back.crs.code == "EPSG:4326"
+    want.crs = back.crs.clone()
+    assert back == want
+    let h = header(w.bytes[12..])?
+    assert h.geometry_type == GEOMETRY_POINT && h.node_size == 16
+    let q = gtx.geom.Bbox.of(10.0, 10.0, 20.0, 30.0)
+    let some = read(w.bytes, "pts", ReadOptions { crs: .None, bbox: .Some(q) })?.layer
+    assert some.len() > 0
+    for g in some.geoms {
+        assert g.bbox().intersects(q)
+    }
+    let count: u64 = 0
+    for g in l.geoms {
+        if g.bbox().intersects(q) { count += 1 }
+    }
+    assert some.len() == count
+}
+
+test "CRSs are written by code and as WKT" {
+    let l = provide { std.sys.Host } { read_fixture("lakes")? }.layer
+    l.crs = gtx.crs.Crs.parse("EPSG:3857")?
+    let back = read(write(l)?.bytes, "lakes", ReadOptions.defaults())?.layer
+    assert back.crs.code == "EPSG:3857"
+    l.crs = gtx.crs.Crs.parse("ESRI:54009")?
+    assert read(write(l)?.bytes, "lakes", ReadOptions.defaults())?.layer.crs.code == "ESRI:54009"
+    // CRS84 is written as EPSG:4326, longitude first all the same.
+    l.crs = gtx.crs.Crs.wgs84()
+    assert read(write(l)?.bytes, "lakes", ReadOptions.defaults())?.layer.crs.code == "EPSG:4326"
+    // A CRS with no code is read back from its WKT.
+    l.crs = gtx.crs.Crs.parse("+proj=tmerc +lat_0=0 +lon_0=9 +k=0.9996 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m")?
+    let custom = read(write(l)?.bytes, "lakes", ReadOptions.defaults())?.layer.crs
+    assert custom.method == l.crs.method && custom.params == l.crs.params
+    // A CRS given to the reader is taken instead.
+    let given = ReadOptions { crs: .Some(gtx.crs.Crs.parse("EPSG:3035")?), bbox: .None }
+    assert read(write(l)?.bytes, "lakes", given)?.layer.crs.code == "EPSG:3035"
+}
+
+/// A file of one point at (1, 2) whose header has `crs` as its CRS table.
+priv fn file_with_crs(crs: Option<Blob>) -> Vec<u8> {
+    let fields: Vec<(u64, Slot)> = [(2u64, Slot.U8(GEOMETRY_POINT)), (8, .U64(1)), (9, .U16(0))]
+    if crs is .Some(c) { fields.push((10, .Ref(Blob { bytes: c.bytes.clone(), entry: c.entry }))) }
+    let w = std.bytes.Writer.new()
+    w.push_bytes(magic())
+    w.push_bytes(fb_finish(fb_build_table(fields)))
+    let g = fb_build_table([(1u64, Slot.Ref(fb_build_f64s([1.0, 2.0])))])
+    w.push_bytes(fb_finish(fb_build_table([(0u64, Slot.Ref(g))])))
+    w.into_vec()
+}
+
+test "a header without a CRS is CRS84, with a warning, and a CRS GroundTruth cannot read is an error" {
+    let r = read(file_with_crs(.None), "t", ReadOptions.defaults())?
+    assert r.layer.crs.code == "OGC:CRS84"
+    assert r.layer.geoms == [.Point(xy(1.0, 2.0))]
+    assert r.warnings == ["the file does not say what CRS it is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)"]
+    let unknown = file_with_crs(.Some(fb_build_table([(1u64, Slot.I32(999999))])))
+    let e = error_of(unknown, ReadOptions.defaults())
+    assert e.code == "crs-unknown"
+    assert std.text.starts_with(e.message, "the header's CRS: ")
+    // Naming the CRS reads the file all the same.
+    let given = read(unknown, "t", ReadOptions { crs: .Some(gtx.crs.Crs.parse("EPSG:3857")?), bbox: .None })?
+    assert given.layer.crs.code == "EPSG:3857" && given.warnings == []
+    // Another authority's code, with WKT GroundTruth reads.
+    let wkt = gtx.crs.Crs.parse("EPSG:32633")?.to_wkt()
+    let other = file_with_crs(.Some(fb_build_table([(0u64, Slot.Ref(fb_build_string("XYZ"))), (1, .I32(1)), (4, .Ref(fb_build_string(wkt)))])))
+    assert read(other, "t", ReadOptions.defaults())?.layer.crs.code == "EPSG:32633"
+}
+
+test "damaged files are errors, not reads out of bounds" {
+    let not: [u8] = "hello, world"
+    assert error_of(not, ReadOptions.defaults()) == Error { code: "flatgeobuf-invalid", message: "not FlatGeobuf: the file does not start with `fgb`" }
+    let bytes = provide { std.sys.Host } { fixture("countries")? }
+    let v2 = bytes.clone()
+    v2[3] = 2
+    assert error_of(v2, ReadOptions.defaults()).message == "FlatGeobuf version 2; GroundTruth reads version 3"
+    // Cut anywhere, a file fails cleanly.
+    for cut in [5u64, 11, 12, 100, 2000, 9000, bytes.len() / 2, bytes.len() - 1] {
+        let e = error_of(bytes[..cut], ReadOptions.defaults())
+        assert e.code == "flatgeobuf-invalid"
+    }
+    let e = error_of(bytes[..bytes.len() - 1], ReadOptions.defaults())
+    assert std.text.starts_with(e.message, "the feature at byte ")
+    // Bytes overwritten in the middle of the features may read as other values, but never
+    // past the end.
+    for at in [20000u64, 40000, 60000] {
+        let damaged = bytes.clone()
+        for i in at..at + 64 {
+            damaged[i] = 0xFF
+        }
+        let _ = try { read(damaged, "t", ReadOptions.defaults())? }
+    }
+}

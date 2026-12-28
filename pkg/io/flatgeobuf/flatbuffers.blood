@@ -1,0 +1,261 @@
+/// The part of FlatBuffers that FlatGeobuf needs: reading tables, strings and vectors out of a
+/// buffer, and building them.
+///
+/// A table starts with a signed offset back to its vtable, which gives each field's position in
+/// the table, or 0 for a field left at its default. Strings, vectors and tables a table refers
+/// to are reached by unsigned offsets from where the offset is stored.
+///
+/// Readers check every position against the buffer, so a damaged file is an error and never a
+/// read out of bounds. The builder lays each object out for a start on an 8-byte boundary, and
+/// a parent places its children after itself, so offsets always point forwards as FlatBuffers
+/// requires, and every scalar is aligned to its size.
+namespace gtx.io.flatgeobuf
+
+priv fn fb_bad(at: u64) -> Error { Error { code: "flatgeobuf-invalid", message: "an offset points past the end, at byte $at" } }
+
+priv fn fb_reader(b: [u8], at: u64) -> std.bytes.Reader fails { Error } {
+    let r = std.bytes.Reader.new(b)
+    r.seek(at) ?? fail fb_bad(at)
+    r
+}
+
+priv fn fb_u8(b: [u8], at: u64) -> u8 fails { Error } {
+    if at >= b.len() { fail fb_bad(at) }
+    b[at]
+}
+
+priv fn fb_u16(b: [u8], at: u64) -> u64 fails { Error } {
+    let r = fb_reader(b, at)?
+    (r.u16_le() ?? fail fb_bad(at)).to_u64()
+}
+
+priv fn fb_u32(b: [u8], at: u64) -> u64 fails { Error } {
+    let r = fb_reader(b, at)?
+    (r.u32_le() ?? fail fb_bad(at)).to_u64()
+}
+
+priv fn fb_u64(b: [u8], at: u64) -> u64 fails { Error } {
+    let r = fb_reader(b, at)?
+    r.u64_le() ?? fail fb_bad(at)
+}
+
+/// The table the offset at `at` points to: the root, when `at` is 0.
+priv fn fb_deref(b: [u8], at: u64) -> u64 fails { Error } {
+    let to = at + fb_u32(b, at)?
+    if to >= b.len() { fail fb_bad(at) }
+    to
+}
+
+/// Where field `id` of the table at `t` is, or 0 when the table leaves it at its default.
+priv fn fb_slot(b: [u8], t: u64, id: u64) -> u64 fails { Error } {
+    let back = fb_u32(b, t)?
+    // The offset to the vtable is signed: back from the table, or forwards when negative.
+    let vt = if back < 0x80000000 {
+        if back > t { fail fb_bad(t) }
+        t - back
+    } else {
+        t + (0x100000000 - back)
+    }
+    let size = fb_u16(b, vt)?
+    let entry = 4 + 2 * id
+    if entry + 2 > size { return 0 }
+    let off = fb_u16(b, vt + entry)?
+    if off == 0 { 0 } else { t + off }
+}
+
+priv fn fb_has(b: [u8], t: u64, id: u64) -> bool fails { Error } { fb_slot(b, t, id)? != 0 }
+
+priv fn fb_get_u8(b: [u8], t: u64, id: u64, default: u8) -> u8 fails { Error } {
+    let at = fb_slot(b, t, id)?
+    if at == 0 { default } else { fb_u8(b, at)? }
+}
+
+priv fn fb_get_u16(b: [u8], t: u64, id: u64, default: u64) -> u64 fails { Error } {
+    let at = fb_slot(b, t, id)?
+    if at == 0 { default } else { fb_u16(b, at)? }
+}
+
+priv fn fb_get_i32(b: [u8], t: u64, id: u64) -> i64 fails { Error } {
+    let at = fb_slot(b, t, id)?
+    if at == 0 { return 0 }
+    let v = fb_u32(b, at)?
+    if v < 0x80000000 { v.to_i64() } else { v.to_i64() - 0x100000000 }
+}
+
+priv fn fb_get_u64(b: [u8], t: u64, id: u64) -> u64 fails { Error } {
+    let at = fb_slot(b, t, id)?
+    if at == 0 { 0 } else { fb_u64(b, at)? }
+}
+
+/// The table field `id` refers to.
+priv fn fb_table(b: [u8], t: u64, id: u64) -> Option<u64> fails { Error } {
+    let at = fb_slot(b, t, id)?
+    if at == 0 { .None } else { .Some(fb_deref(b, at)?) }
+}
+
+/// The vector field `id` refers to: where its elements start, and how many there are, each
+/// `width` bytes; none for a field that is absent.
+priv fn fb_vector(b: [u8], t: u64, id: u64, width: u64) -> (u64, u64) fails { Error } {
+    let at = fb_slot(b, t, id)?
+    if at == 0 { return (0, 0) }
+    let v = fb_deref(b, at)?
+    let n = fb_u32(b, v)?
+    if n > (b.len() - v - 4) / width { fail fb_bad(v) }
+    (v + 4, n)
+}
+
+/// The string field `id` refers to, without checking its UTF-8.
+priv fn fb_bytes(b: [u8], t: u64, id: u64) -> Option<[u8]> fails { Error } {
+    let (start, n) = fb_vector(b, t, id, 1)?
+    if start == 0 { .None } else { .Some(b[start..start + n]) }
+}
+
+/// The string field `id` refers to.
+priv fn fb_str(b: [u8], t: u64, id: u64) -> Option<str> fails { Error } {
+    if fb_bytes(b, t, id)? is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes.to_vec())) } else { .None }
+}
+
+/// The `i`th table of a vector of tables starting at `start`.
+priv fn fb_element(b: [u8], start: u64, i: u64) -> u64 fails { Error } { fb_deref(b, start + 4 * i)? }
+
+priv fn fb_f64_at(b: [u8], at: u64) -> f64 fails { Error } { std.f64.from_bits(fb_u64(b, at)?) }
+
+// Building.
+
+/// A built object, laid out to start on an 8-byte boundary: its bytes, and where in them the
+/// object itself starts (a table's vtable comes before it).
+priv struct Blob {
+    bytes: Vec<u8>
+    entry: u64
+}
+
+/// A field of a table being built.
+priv enum Slot {
+    U8(u8)
+    U16(u16)
+    I32(i32)
+    U32(u32)
+    U64(u64)
+    Ref(Blob)
+}
+
+priv fn slot_width(s: Slot) -> u64 {
+    match s {
+        .U8(_) => 1,
+        .U16(_) => 2,
+        .I32(_) | .U32(_) | .Ref(_) => 4,
+        .U64(_) => 8,
+    }
+}
+
+priv fn pad_to(mut w: std.bytes.Writer, align: u64) {
+    while w.len() % align != 0 { w.push_u8(0) }
+}
+
+/// A table of `fields`, as `(id, value)` pairs: the vtable, the table with its fields widest
+/// first, so that each is aligned, then the objects it refers to.
+priv fn fb_build_table(move fields: Vec<(u64, Slot)>) -> Blob {
+    let slots: u64 = 0
+    for (id, _) in fields {
+        if id + 1 > slots { slots = id + 1 }
+    }
+    let vt_size = 4 + 2 * slots
+    let w = std.bytes.Writer.new()
+    w.resize(vt_size, 0)
+    pad_to(mut w, 8)
+    let t = w.len()
+    w.push_u32_le(t.to_u32())
+    // The 4-byte fields follow the offset to the vtable, then the rest, widest first.
+    let placed: Vec<(u64, u64)> = []
+    for width in [4u64, 8, 2, 1] {
+        for i in 0..fields.len() {
+            let (id, s) = fields[i]
+            if slot_width(s) != width { continue }
+            pad_to(mut w, width)
+            let at = w.len()
+            w.put_u16_le(4 + 2 * id, (at - t).to_u16())
+            match s {
+                .U8(v) => w.push_u8(v),
+                .U16(v) => w.push_u16_le(v),
+                .I32(v) => w.push_u32_le(v.to_u32()),
+                .U32(v) => w.push_u32_le(v),
+                .U64(v) => w.push_u64_le(v),
+                .Ref(_) => {
+                    w.push_u32_le(0)
+                    placed.push((i, at))
+                },
+            }
+        }
+    }
+    w.put_u16_le(0, vt_size.to_u16())
+    w.put_u16_le(2, (w.len() - t).to_u16())
+    for (i, at) in placed {
+        if fields[i].1 is .Ref(child) {
+            pad_to(mut w, 8)
+            let start = w.len()
+            w.push_bytes(child.bytes)
+            w.put_u32_le(at, (start + child.entry - at).to_u32())
+        }
+    }
+    Blob { bytes: w.into_vec(), entry: t }
+}
+
+priv fn fb_build_string(s: str) -> Blob {
+    let bytes: [u8] = s
+    let w = std.bytes.Writer.with_capacity(bytes.len() + 5)
+    w.push_u32_le(bytes.len().to_u32())
+    w.push_bytes(bytes)
+    w.push_u8(0)
+    Blob { bytes: w.into_vec(), entry: 0 }
+}
+
+priv fn fb_build_bytes(xs: [u8]) -> Blob {
+    let w = std.bytes.Writer.with_capacity(xs.len() + 4)
+    w.push_u32_le(xs.len().to_u32())
+    w.push_bytes(xs)
+    Blob { bytes: w.into_vec(), entry: 0 }
+}
+
+priv fn fb_build_u32s(xs: [u64]) -> Blob {
+    let w = std.bytes.Writer.with_capacity(4 * xs.len() + 4)
+    w.push_u32_le(xs.len().to_u32())
+    for x in xs {
+        w.push_u32_le(x.to_u32())
+    }
+    Blob { bytes: w.into_vec(), entry: 0 }
+}
+
+/// A vector of doubles: its length goes 4 bytes in, so the doubles start on an 8-byte boundary.
+priv fn fb_build_f64s(xs: [f64]) -> Blob {
+    let w = std.bytes.Writer.with_capacity(8 * xs.len() + 8)
+    w.push_u32_le(0)
+    w.push_u32_le(xs.len().to_u32())
+    for x in xs {
+        w.push_u64_le(std.f64.to_bits(x))
+    }
+    Blob { bytes: w.into_vec(), entry: 4 }
+}
+
+/// A vector of tables: the offsets, then each table.
+priv fn fb_build_tables(xs: [Blob]) -> Blob {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(xs.len().to_u32())
+    w.resize(4 + 4 * xs.len(), 0)
+    for i in 0..xs.len() {
+        pad_to(mut w, 8)
+        let start = w.len()
+        w.push_bytes(xs[i].bytes)
+        w.put_u32_le(4 + 4 * i, (start + xs[i].entry - 4 - 4 * i).to_u32())
+    }
+    Blob { bytes: w.into_vec(), entry: 0 }
+}
+
+/// A size-prefixed buffer whose root is `root`, as FlatGeobuf stores its header and features.
+priv fn fb_finish(root: Blob) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(root.bytes.len() + 8)
+    w.push_u32_le(0)
+    w.push_u32_le((8 + root.entry - 4).to_u32())
+    w.push_bytes(root.bytes)
+    w.put_u32_le(0, (w.len() - 4).to_u32())
+    w.into_vec()
+}
