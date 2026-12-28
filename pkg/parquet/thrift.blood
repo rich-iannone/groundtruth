@@ -1,0 +1,400 @@
+/// Thrift's compact protocol, which Parquet's footer and page headers are written in: a decoder
+/// into a tree of values, and an encoder from one.
+namespace gtx.parquet
+
+/// Why Parquet could not be read or written. `code` is `parquet-invalid` for a file that is not
+/// Parquet or is damaged, and `parquet-unsupported` for one that uses what GroundTruth does not
+/// read: encryption, the LZO codec, columns kept in other files.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "parquet-invalid", message } }
+
+priv fn unsupported(move message: str) -> Error { Error { code: "parquet-unsupported", message } }
+
+/// A value in the compact protocol. Integers carry the width they are written at, which a reader
+/// checks against the field it expects.
+@derive(Eq, Show)
+pub enum TValue {
+    Bool(bool)
+    I8(i64)
+    I16(i64)
+    I32(i64)
+    I64(i64)
+    Double(f64)
+    Bin(Vec<u8>)
+    /// A list or set, with the wire type of its elements. A map is read as a list of its keys
+    /// and values in turn.
+    List { elem: u8, items: Vec<TValue> }
+    Struct(Vec<TField>)
+}
+
+/// A field of a struct.
+@derive(Eq, Show)
+pub struct TField {
+    pub id: i64
+    pub value: TValue
+}
+
+priv const T_STOP: u8 = 0
+priv const T_TRUE: u8 = 1
+priv const T_FALSE: u8 = 2
+priv const T_I8: u8 = 3
+priv const T_I16: u8 = 4
+priv const T_I32: u8 = 5
+priv const T_I64: u8 = 6
+priv const T_DOUBLE: u8 = 7
+priv const T_BINARY: u8 = 8
+priv const T_LIST: u8 = 9
+priv const T_SET: u8 = 10
+priv const T_MAP: u8 = 11
+priv const T_STRUCT: u8 = 12
+priv const T_UUID: u8 = 13
+
+/// Structs and lists nest at most this deep.
+priv const T_DEPTH: u64 = 64
+
+@derive(Copy)
+priv struct Tr {
+    pos: u64
+    end: u64
+}
+
+priv fn t_short() -> Error { invalid("the Thrift metadata ends early") }
+
+priv fn t_byte(b: [u8], mut r: Tr) -> u8 fails { Error } {
+    if r.pos >= r.end { fail t_short() }
+    let v = b[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn t_varint(b: [u8], mut r: Tr) -> u64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let c = t_byte(b, mut r)?
+        if shift > 63 || (shift == 63 && c > 1) { fail invalid("a Thrift integer is more than 64 bits") }
+        v = v | ((c & 0x7F).to_u64() << shift)
+        if c < 0x80 { break }
+        shift += 7
+    }
+    v
+}
+
+priv fn t_unzigzag(n: u64) -> i64 { (n >> 1).to_i64() ^ (0 - (n & 1).to_i64()) }
+
+@overflow(wrap)
+priv fn t_zigzag(v: i64) -> u64 { ((v << 1) ^ (v >> 63)).to_u64() }
+
+priv fn t_value(b: [u8], mut r: Tr, wire: u8, depth: u64) -> TValue fails { Error } {
+    match wire {
+        T_TRUE => .Bool(true),
+        T_FALSE => .Bool(false),
+        T_I8 => {
+            let c = t_byte(b, mut r)?.to_i64()
+            .I8(if c >= 128 { c - 256 } else { c })
+        },
+        T_I16 => .I16(t_unzigzag(t_varint(b, mut r)?)),
+        T_I32 => .I32(t_unzigzag(t_varint(b, mut r)?)),
+        T_I64 => .I64(t_unzigzag(t_varint(b, mut r)?)),
+        T_DOUBLE => {
+            if r.end - r.pos < 8 { fail t_short() }
+            let v = std.f64.from_bits(std.bytes.load_u64_le(b, r.pos))
+            r.pos += 8
+            .Double(v)
+        },
+        T_BINARY | T_UUID => {
+            let n = if wire == T_UUID { 16 } else { t_varint(b, mut r)? }
+            if n > r.end - r.pos { fail t_short() }
+            let v = b[r.pos..r.pos + n].to_vec()
+            r.pos += n
+            .Bin(v)
+        },
+        T_LIST | T_SET => {
+            if depth >= T_DEPTH { fail invalid("the Thrift metadata nests more than $T_DEPTH deep") }
+            let h = t_byte(b, mut r)?
+            let n = (h >> 4).to_u64()
+            if n == 15 { n = t_varint(b, mut r)? }
+            let elem = h & 0x0F
+            // Every element takes a byte at least.
+            if n > r.end - r.pos { fail t_short() }
+            let items: Vec<TValue> = Vec.with_capacity(n)
+            for _ in 0..n {
+                if elem == T_TRUE || elem == T_FALSE {
+                    items.push(.Bool(t_byte(b, mut r)? == T_TRUE))
+                } else {
+                    items.push(t_value(b, mut r, elem, depth + 1)?)
+                }
+            }
+            .List { elem, items }
+        },
+        T_MAP => {
+            if depth >= T_DEPTH { fail invalid("the Thrift metadata nests more than $T_DEPTH deep") }
+            let n = t_varint(b, mut r)?
+            let items: Vec<TValue> = []
+            if n == 0 { return .List { elem: 0, items } }
+            let kv = t_byte(b, mut r)?
+            if n > r.end - r.pos { fail t_short() }
+            for _ in 0..n {
+                items.push(t_value(b, mut r, kv >> 4, depth + 1)?)
+                items.push(t_value(b, mut r, kv & 0x0F, depth + 1)?)
+            }
+            .List { elem: 0, items }
+        },
+        T_STRUCT => .Struct(t_struct(b, mut r, depth + 1)?),
+        _ => fail invalid("Thrift type $wire is not one the compact protocol has"),
+    }
+}
+
+priv fn t_struct(b: [u8], mut r: Tr, depth: u64) -> Vec<TField> fails { Error } {
+    if depth >= T_DEPTH { fail invalid("the Thrift metadata nests more than $T_DEPTH deep") }
+    let fields: Vec<TField> = []
+    let last: i64 = 0
+    loop {
+        let h = t_byte(b, mut r)?
+        if h == T_STOP { break }
+        let wire = h & 0x0F
+        let delta = (h >> 4).to_i64()
+        let id = if delta == 0 { t_unzigzag(t_varint(b, mut r)?) } else { last + delta }
+        last = id
+        fields.push(TField { id, value: t_value(b, mut r, wire, depth)? })
+    }
+    fields
+}
+
+/// A struct read from bytes, and where it ends.
+@derive(Eq, Show)
+pub struct TRead {
+    pub fields: Vec<TField>
+    pub end: u64
+}
+
+/// Reads the struct that starts at `start` and ends by `end`.
+pub fn thrift_read(b: [u8], start: u64, end: u64) -> TRead fails { Error } {
+    let r = Tr { pos: start, end: if end < b.len() { end } else { b.len() } }
+    if r.pos > r.end { fail t_short() }
+    let fields = t_struct(b, mut r, 0)?
+    TRead { fields, end: r.pos }
+}
+
+priv fn t_wire(v: TValue) -> u8 {
+    match v {
+        .Bool(x) => if x { T_TRUE } else { T_FALSE },
+        .I8(_) => T_I8,
+        .I16(_) => T_I16,
+        .I32(_) => T_I32,
+        .I64(_) => T_I64,
+        .Double(_) => T_DOUBLE,
+        .Bin(_) => T_BINARY,
+        .List { elem: _, items: _ } => T_LIST,
+        .Struct(_) => T_STRUCT,
+    }
+}
+
+priv fn t_put_varint(mut w: std.bytes.Writer, n: u64) {
+    let v = n
+    while v >= 0x80 {
+        w.push_u8(((v & 0x7F) | 0x80).to_u8())
+        v = v >> 7
+    }
+    w.push_u8(v.to_u8())
+}
+
+priv fn t_put_value(mut w: std.bytes.Writer, v: TValue) {
+    match v {
+        .Bool(x) => w.push_u8(if x { T_TRUE } else { T_FALSE }),
+        .I8(x) => w.push_u8((x & 0xFF).to_u8()),
+        .I16(x) | .I32(x) | .I64(x) => t_put_varint(mut w, t_zigzag(x)),
+        .Double(x) => w.push_u64_le(std.f64.to_bits(x)),
+        .Bin(bytes) => {
+            t_put_varint(mut w, bytes.len())
+            w.push_bytes(bytes)
+        },
+        .List { elem, items } => {
+            let n = items.len()
+            if n < 15 {
+                w.push_u8((n.to_u8() << 4) | elem)
+            } else {
+                w.push_u8(0xF0 | elem)
+                t_put_varint(mut w, n)
+            }
+            for it in items {
+                t_put_value(mut w, it)
+            }
+        },
+        .Struct(fields) => t_put_struct(mut w, fields),
+    }
+}
+
+/// Appends a struct, whose fields must be in order of their ids.
+pub fn t_put_struct(mut w: std.bytes.Writer, fields: [TField]) {
+    let last: i64 = 0
+    for f in fields {
+        let wire = t_wire(f.value)
+        let delta = f.id - last
+        if delta > 0 && delta <= 15 {
+            w.push_u8((delta.to_u8() << 4) | wire)
+        } else {
+            w.push_u8(wire)
+            t_put_varint(mut w, t_zigzag(f.id))
+        }
+        last = f.id
+        if wire != T_TRUE && wire != T_FALSE { t_put_value(mut w, f.value) }
+    }
+    w.push_u8(T_STOP)
+}
+
+/// The bytes of a struct.
+pub fn thrift_bytes(fields: [TField]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    t_put_struct(mut w, fields)
+    w.into_vec()
+}
+
+/// Field `id` as an integer of any width.
+priv fn t_int(fs: [TField], id: i64) -> Option<i64> {
+    for f in fs {
+        if f.id == id {
+            match f.value {
+                .I8(x) | .I16(x) | .I32(x) | .I64(x) => return .Some(x),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Field `id` as a count or offset, 0 when absent; negative is an error.
+priv fn t_uint(fs: [TField], id: i64, what: str) -> u64 fails { Error } {
+    let v = t_int(fs, id) ?? 0
+    if v < 0 { fail invalid("$what is negative ($v)") }
+    v.to_u64()
+}
+
+priv fn t_bool(fs: [TField], id: i64) -> Option<bool> {
+    for f in fs {
+        if f.id == id {
+            match f.value {
+                .Bool(x) => return .Some(x),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn t_f64(fs: [TField], id: i64) -> Option<f64> {
+    for f in fs {
+        if f.id == id {
+            match f.value {
+                .Double(x) => return .Some(x),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn t_str(fs: [TField], id: i64) -> Option<str> {
+    for f in fs {
+        if f.id == id {
+            match f.value {
+                .Bin(x) => return .Some(std.text.from_utf8_lossy(x.clone())),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn t_has(fs: [TField], id: i64) -> bool {
+    for f in fs {
+        if f.id == id { return true }
+    }
+    false
+}
+
+priv fn t_struct_at(fs: [TField], id: i64) -> Option<Vec<TField>> {
+    for f in fs {
+        if f.id == id {
+            match f.value {
+                .Struct(x) => return .Some(x.clone()),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Field `id` as a list, empty when absent.
+priv fn t_list(fs: [TField], id: i64) -> Vec<TValue> {
+    for f in fs {
+        if f.id == id {
+            match f.value {
+                .List { elem: _, items } => return items.clone(),
+                _ => return [],
+            }
+        }
+    }
+    []
+}
+
+/// The fields of a struct value; empty for any other value.
+priv fn t_fields(v: TValue) -> Vec<TField> {
+    match v {
+        .Struct(x) => x.clone(),
+        _ => [],
+    }
+}
+
+priv fn tf(id: i64, move value: TValue) -> TField { TField { id, value } }
+
+test "thrift round trips every type" {
+    let fields = [
+        tf(1, .Bool(true)),
+        tf(2, .Bool(false)),
+        tf(3, .I8(-5)),
+        tf(4, .I16(300)),
+        tf(5, .I32(-70000)),
+        tf(6, .I64(-9000000000000000000)),
+        tf(7, .Double(1.5)),
+        tf(8, .Bin([0x61u8, 0x62])),
+        tf(9, .List { elem: T_I32, items: [.I32(1), .I32(-2), .I32(3)] }),
+        tf(30, .Struct([tf(1, .I64(7)), tf(2, .Struct([]))])),
+        tf(31, .List { elem: T_STRUCT, items: [.Struct([tf(1, .Bin([]))])] }),
+    ]
+    let bytes = thrift_bytes(fields)
+    let back = thrift_read(bytes, 0, bytes.len())?
+    assert back.fields == fields
+    assert back.end == bytes.len()
+}
+
+test "thrift reads long lists and big field ids" {
+    let items: Vec<TValue> = []
+    for i in 0..40 {
+        items.push(.I64(i.to_i64()))
+    }
+    let fields = [tf(1, .List { elem: T_I64, items }), tf(100, .I32(1)), tf(-3, .I32(2))]
+    let bytes = thrift_bytes(fields)
+    assert thrift_read(bytes, 0, bytes.len())?.fields == fields
+}
+
+test "thrift is written as the compact protocol says" {
+    // A struct with i32 field 1 = 0, string field 2 = "a", and bool field 3 = true.
+    let bytes = thrift_bytes([tf(1, .I32(0)), tf(2, .Bin([0x61u8])), tf(3, .Bool(true))])
+    assert bytes == [0x15u8, 0x00, 0x18, 0x01, 0x61, 0x11, 0x00]
+}
+
+test "thrift errors on damaged bytes" {
+    let short = (try { thrift_read([0x15u8], 0, 1)? }).ok()
+    assert short == .None
+    let deep: Vec<u8> = []
+    for _ in 0..100 {
+        deep.push(0x1C)
+    }
+    assert (try { thrift_read(deep, 0, deep.len())? }).ok() == .None
+}

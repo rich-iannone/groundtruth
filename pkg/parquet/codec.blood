@@ -1,0 +1,113 @@
+/// The codecs pages are compressed with.
+namespace gtx.parquet
+
+pub const UNCOMPRESSED: i64 = 0
+pub const SNAPPY: i64 = 1
+pub const GZIP: i64 = 2
+pub const LZO: i64 = 3
+pub const BROTLI: i64 = 4
+/// LZ4 as Hadoop frames it; some writers wrote the LZ4 frame format or bare blocks instead.
+pub const LZ4: i64 = 5
+pub const ZSTD: i64 = 6
+/// Bare LZ4 blocks.
+pub const LZ4_RAW: i64 = 7
+
+/// The name Parquet gives a codec.
+pub fn codec_name(c: i64) -> str {
+    match c {
+        UNCOMPRESSED => "UNCOMPRESSED",
+        SNAPPY => "SNAPPY",
+        GZIP => "GZIP",
+        LZO => "LZO",
+        BROTLI => "BROTLI",
+        LZ4 => "LZ4",
+        ZSTD => "ZSTD",
+        LZ4_RAW => "LZ4_RAW",
+        _ => "codec $c",
+    }
+}
+
+/// The bytes of a page compressed with `codec`, which must come to `size`.
+priv fn decompress(codec: i64, src: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let out: Option<Vec<u8>> = match codec {
+        UNCOMPRESSED => .Some(src.to_vec()),
+        SNAPPY => (try { snappy.decompress(src, size)? }).ok(),
+        GZIP => (try { std.compress.gzip.decompress(src, size)? }).ok(),
+        BROTLI => (try { brotli.decompress(src, size)? }).ok(),
+        ZSTD => (try { std.compress.zstd.decompress(src, size)? }).ok(),
+        LZ4_RAW => (try { lz4.decompress_block(src, size)? }).ok(),
+        LZ4 => lz4_any(src, size),
+        LZO => fail unsupported("a page is compressed with LZO, which GroundTruth does not read"),
+        _ => fail invalid("a page is compressed with codec $codec, which Parquet does not define"),
+    }
+    let bytes = out ?? fail invalid("a page does not decompress as ${codec_name(codec)}")
+    if bytes.len() != size {
+        fail invalid("a page decompresses to ${bytes.len()} bytes, and its header says $size")
+    }
+    bytes
+}
+
+/// LZ4 in whichever of its three framings the bytes are.
+priv fn lz4_any(src: [u8], size: u64) -> Option<Vec<u8>> {
+    if lz4_hadoop(src, size) is .Some(v) { return .Some(v) }
+    if (try { lz4.decompress_frame(src, size)? }).ok() is .Some(v) { return .Some(v) }
+    (try { lz4.decompress_block(src, size)? }).ok()
+}
+
+/// Hadoop's framing: blocks, each after its size decompressed and compressed, both big-endian.
+priv fn lz4_hadoop(src: [u8], size: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < src.len() {
+        if src.len() - pos < 8 { return .None }
+        let raw = std.bytes.load_u32_be(src, pos).to_u64()
+        let comp = std.bytes.load_u32_be(src, pos + 4).to_u64()
+        pos += 8
+        if comp > src.len() - pos || raw > size - out.len() { return .None }
+        let block = (try { lz4.decompress_block(src[pos..pos + comp], raw)? }).ok() ?? return .None
+        if block.len() != raw { return .None }
+        out.push_bytes(block)
+        pos += comp
+    }
+    if out.len() == size { .Some(out) } else { .None }
+}
+
+/// The bytes of a page compressed with `codec`, for writing.
+priv fn compress(codec: i64, src: [u8]) -> Vec<u8> fails { Error } {
+    match codec {
+        UNCOMPRESSED => src.to_vec(),
+        SNAPPY => try { snappy.compress(src)? } catch { _ => fail invalid("Snappy could not compress a page") },
+        GZIP => std.compress.gzip.compress(src),
+        ZSTD => std.compress.zstd.compress(src),
+        LZ4_RAW => try { lz4.compress_block(src)? } catch { _ => fail invalid("LZ4 could not compress a page") },
+        _ => fail unsupported("GroundTruth writes Parquet uncompressed or as SNAPPY, GZIP, ZSTD or LZ4_RAW, not ${codec_name(codec)}"),
+    }
+}
+
+test "codecs round trip a page" {
+    let page: Vec<u8> = []
+    for i in 0..5000 {
+        page.push((i % 7 + i / 300).to_u8())
+    }
+    for c in [UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4_RAW] {
+        let packed = compress(c, page)?
+        assert decompress(c, packed, page.len())? == page
+    }
+    // LZ4_RAW blocks are also read under the older LZ4 codec, as are Hadoop's frames of them.
+    assert decompress(LZ4, compress(LZ4_RAW, page)?, page.len())? == page
+    let hadoop: Vec<u8> = []
+    for part in [page[0..3000], page[3000..5000]] {
+        let block = compress(LZ4_RAW, part)?
+        hadoop.push_u32_be(part.len().to_u32())
+        hadoop.push_u32_be(block.len().to_u32())
+        hadoop.push_bytes(block)
+    }
+    assert decompress(LZ4, hadoop, page.len())? == page
+}
+
+test "codecs check the size a page decompresses to" {
+    let packed = compress(ZSTD, [1u8, 2, 3])?
+    assert (try { decompress(ZSTD, packed, 4)? }).ok() == .None
+    assert (try { decompress(LZO, [0u8], 1)? }).ok() == .None
+    assert (try { decompress(SNAPPY, [0xFFu8, 0xFF, 0xFF], 1)? }).ok() == .None
+}

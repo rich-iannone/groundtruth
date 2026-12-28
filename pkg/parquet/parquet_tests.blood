@@ -1,0 +1,296 @@
+namespace gtx.parquet
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/parquet/$name.parquet")?
+}
+
+/// An item as text: byte arrays as strings in quotes, or in hex when they hold control
+/// characters or are not UTF-8; repeated nodes in brackets and groups in braces.
+priv fn show(it: Item) -> str {
+    match it {
+        .Null => "null",
+        .Bool(x) => if x { "true" } else { "false" },
+        .Int(x) => "$x",
+        .Float(x) => "$x",
+        .Bytes(b) => {
+            let text = true
+            for c in b {
+                if c < 0x20 || c == 0x7F { text = false }
+            }
+            if text {
+                if (try { std.text.from_utf8_slice(b)? }).ok() is .Some(s) { return "\"$s\"" }
+            }
+            let out = "0x"
+            for c in b {
+                out.push(hex2(c))
+            }
+            out
+        },
+        .List(xs) => "[${shows(xs)}]",
+        .Group(xs) => "{${shows(xs)}}",
+    }
+}
+
+priv fn hex2(c: u8) -> str {
+    let digits = "0123456789abcdef"
+    "${digits[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]}${digits[(c & 15).to_u64()..(c & 15).to_u64() + 1]}"
+}
+
+priv fn shows(items: [Item]) -> str {
+    let parts: Vec<str> = []
+    for it in items {
+        parts.push(show(it))
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Every row group of top-level column `name`, as text.
+priv fn column_text(src: [u8], f: File, name: str) -> str fails { Error } {
+    let field = f.field_index(name) ?? fail invalid("no column `$name`")
+    let all: Vec<Item> = []
+    for g in 0..f.row_groups.len() {
+        all.append_cloned(read_field(src, f, g, field)?)
+    }
+    shows(all)
+}
+
+priv fn read_text(name: str, column: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let src = fixture(name)?
+    column_text(src, open(src)?, column)?
+}
+
+priv fn logical_of_column(f: File, name: str) -> Logical {
+    if f.field_index(name) is .Some(i) { return f.schema.children[i].logical.clone() }
+    .Other { id: -1 }
+}
+
+priv fn error_of(src: [u8]) -> Error {
+    try {
+        let f = open(src)?
+        for g in 0..f.row_groups.len() {
+            for i in 0..f.schema.children.len() {
+                let _ = read_field(src, f, g, i)?
+            }
+        }
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "pyarrow's values of each type read as they were written" {
+    let src = provide { std.sys.Host } { fixture("types")? }
+    let f = open(src)?
+    assert f.rows == 4 && f.row_groups.len() == 1
+    assert f.created_by.starts_with("parquet-cpp-arrow")
+    let want = [
+        ("b", "true, false, null, true"),
+        ("i8", "1, -2, null, 127"),
+        ("u8", "0, 255, null, 1"),
+        ("i32", "1, -2147483648, null, 2147483647"),
+        ("u32", "0, -1, null, 7"),
+        ("i64", "1, -9223372036854775808, null, 9223372036854775807"),
+        ("u64", "0, -1, null, 1"),
+        ("f32", "1.5, -0.25, null, inf"),
+        ("f64", "1.5, NaN, null, -1e300"),
+        ("f16", "0x003c, 0x00c0, null, 0x0038"),
+        ("s", "\"a\", \"\", null, \"héllo\""),
+        ("bin", "0x0001, \"\", null, \"x\""),
+        ("fixed", "\"abc\", \"def\", null, \"ghi\""),
+        ("date", "18263, -1, null, 0"),
+        ("ts_ms", "1577934245678, null, null, 0"),
+        ("ts_us", "1577934245000006, null, null, -1000000"),
+        ("ts_ns", "1577934245000000001, null, null, -1"),
+        ("time", "11045000006, null, null, 0"),
+        ("dec", "0x000000007d, 0xffffffffff, null, 0x00499602d2"),
+        ("dict", "\"x\", \"y\", \"x\", null"),
+        ("json", "\"{\"a\":1}\", \"[]\", null, \"null\""),
+        ("uuid", "0x000102030405060708090a0b0c0d0e0f, 0xffffffffffffffffffffffffffffffff, null, 0x00000000000000000000000000000000"),
+    ]
+    for (name, text) in want {
+        assert column_text(src, f, name)? == text
+    }
+}
+
+test "pyarrow's logical types are read from the schema" {
+    let f = open(provide { std.sys.Host } { fixture("types")? })?
+    assert logical_of_column(f, "b") == .Plain
+    assert logical_of_column(f, "i8") == .Integer { bits: 8, signed: true }
+    assert logical_of_column(f, "u64") == .Integer { bits: 64, signed: false }
+    assert logical_of_column(f, "f16") == .Float16
+    assert logical_of_column(f, "s") == .String
+    assert logical_of_column(f, "bin") == .Plain
+    assert logical_of_column(f, "date") == .Date
+    assert logical_of_column(f, "ts_ms") == .Timestamp { utc: true, unit: MILLIS }
+    assert logical_of_column(f, "ts_us") == .Timestamp { utc: false, unit: MICROS }
+    assert logical_of_column(f, "ts_ns") == .Timestamp { utc: true, unit: NANOS }
+    assert logical_of_column(f, "time") == .Time { utc: false, unit: MICROS }
+    assert logical_of_column(f, "dec") == .Decimal { scale: 2, precision: 10 }
+    assert logical_of_column(f, "json") == .Json
+    assert logical_of_column(f, "uuid") == .Uuid
+    let fixed = f.schema.children[f.field_index("fixed") ?? 0]
+    assert fixed.physical == FIXED_LEN_BYTE_ARRAY && fixed.type_length == 3
+}
+
+test "every codec pyarrow writes reads the same values" {
+    let n: Vec<str> = []
+    let s: Vec<str> = []
+    let x: Vec<str> = []
+    for i in 0..200 {
+        let k = i.to_i64()
+        n.push("${k * 7 - 50}")
+        s.push(if i % 9 == 0 { "null" } else { "\"row ${i % 13}\"" })
+        x.push("${k.to_f64() / 4.0}")
+    }
+    for codec in ["none", "snappy", "gzip", "brotli", "lz4", "zstd"] {
+        let src = provide { std.sys.Host } { fixture("codec-$codec")? }
+        let f = open(src)?
+        assert column_text(src, f, "n")? == std.text.join(n, ", ")
+        assert column_text(src, f, "s")? == std.text.join(s, ", ")
+        assert column_text(src, f, "x")? == std.text.join(x, ", ")
+    }
+}
+
+test "version 2 data pages read" {
+    let src = provide { std.sys.Host } { fixture("v2")? }
+    let f = open(src)?
+    let n: Vec<str> = []
+    let s: Vec<str> = []
+    let l: Vec<str> = []
+    for i in 0..50 {
+        n.push(if i % 4 == 1 { "null" } else { "$i" })
+        s.push(if i % 5 == 2 { "null" } else { "\"v${i % 3}\"" })
+        l.push(if i % 6 == 0 { "null" } else if i % 3 == 0 { "{[]}" } else if i % 3 == 1 { "{[{$i}]}" } else { "{[{$i}, {${i + 1}}]}" })
+    }
+    assert column_text(src, f, "n")? == std.text.join(n, ", ")
+    assert column_text(src, f, "s")? == std.text.join(s, ", ")
+    assert column_text(src, f, "l")? == std.text.join(l, ", ")
+}
+
+test "the delta encodings and byte stream split read" {
+    let src = provide { std.sys.Host } { fixture("delta")? }
+    let f = open(src)?
+    let i32s: Vec<str> = []
+    let i64s: Vec<str> = []
+    let ss: Vec<str> = []
+    let ts: Vec<str> = []
+    let fs: Vec<str> = []
+    let gs: Vec<str> = []
+    let ks: Vec<str> = []
+    for i in 0..300 {
+        let k = i.to_i64()
+        i32s.push(if i % 11 == 0 { "null" } else { "${(k * 37) % 1000 - 500}" })
+        i64s.push("${k * k * 1000003 - 1099511627776}")
+        ss.push(if i % 13 == 0 { "null" } else { "\"prefix-${i / 7}-$i\"" })
+        ts.push("\"${std.text.repeat("ab", i % 5)}$i\"")
+        fs.push("${k.to_f64() * 0.5 - 7.0}")
+        gs.push("${k.to_f64() * 0.25}")
+        ks.push("${k * 3 - 100}")
+    }
+    assert column_text(src, f, "i32")? == std.text.join(i32s, ", ")
+    assert column_text(src, f, "i64")? == std.text.join(i64s, ", ")
+    assert column_text(src, f, "s")? == std.text.join(ss, ", ")
+    assert column_text(src, f, "t")? == std.text.join(ts, ", ")
+    assert column_text(src, f, "f")? == std.text.join(fs, ", ")
+    assert column_text(src, f, "g")? == std.text.join(gs, ", ")
+    assert column_text(src, f, "k")? == std.text.join(ks, ", ")
+}
+
+test "nested columns are put back together" {
+    let src = provide { std.sys.Host } { fixture("nested")? }
+    let f = open(src)?
+    assert f.leaves.len() == 9
+    assert f.leaves[2].path == "ll.list.element.list.element"
+    assert f.leaves[2].max_def == 5 && f.leaves[2].max_rep == 2
+    assert column_text(src, f, "id")? == "1, 2, 3, 4, 5"
+    assert column_text(src, f, "l")? == "{[{1}, {2}]}, {[]}, null, {[{null}, {4}]}, {[{5}]}"
+    assert column_text(src, f, "ll")? == "{[{{[{\"a\"}]}}, {{[]}}, {{[{\"b\"}, {\"c\"}]}}]}, null, {[{{[{null}]}}]}, {[]}, {[{{[{\"d\"}]}}]}"
+    assert column_text(src, f, "st")? == "{1, \"x\"}, null, {null, \"y\"}, {4, null}, {5, \"z\"}"
+    assert column_text(src, f, "m")? == "{[{\"k\", 1}]}, {[]}, null, {[{\"a\", 2}, {\"b\", null}]}, {[{\"z\", 9}]}"
+    assert column_text(src, f, "ls")? == "{[{{1.0, 2.0}}]}, null, {[]}, {[{{3.0, 4.0}}, {null}]}, {[{{null, 6.0}}]}"
+    let l = f.schema.children[1]
+    assert l.logical == .List
+    let shape = list_shape(l) ?? ListShape { element: l.clone(), unwrap: false }
+    assert shape.unwrap && shape.element.name == "element"
+    assert f.schema.children[4].logical == .Map
+}
+
+test "row groups of many pages read in order" {
+    let src = provide { std.sys.Host } { fixture("pages")? }
+    let f = open(src)?
+    assert f.row_groups.len() == 3
+    assert f.row_groups[2].rows == 500
+    let n: Vec<str> = []
+    let s: Vec<str> = []
+    let l: Vec<str> = []
+    for i in 0..2500 {
+        n.push(if i % 17 == 3 { "null" } else { "$i" })
+        s.push("\"name ${i % 40}\"")
+        l.push(if i % 3 == 0 { "{[]}" } else if i % 3 == 1 { "{[{$i}]}" } else { "{[{$i}, {$i}]}" })
+    }
+    assert column_text(src, f, "n")? == std.text.join(n, ", ")
+    assert column_text(src, f, "s")? == std.text.join(s, ", ")
+    assert column_text(src, f, "l")? == std.text.join(l, ", ")
+}
+
+test "int96 timestamps read as nanoseconds" {
+    assert provide { std.sys.Host } { read_text("int96", "t")? } == "1577934245000006000, null, -315619200000000000"
+}
+
+test "what is written reads back" {
+    let cols = [
+        ColumnOut { name: "b", physical: BOOLEAN, logical: .Plain, values: [.Bool(true), .Null, .Bool(false), .Bool(true)], boxes: [], kinds: [] },
+        ColumnOut { name: "n", physical: INT64, logical: .Plain, values: [.Int(-1), .Int(9223372036854775807), .Null, .Int(0)], boxes: [], kinds: [] },
+        ColumnOut { name: "x", physical: DOUBLE, logical: .Plain, values: [.Float(1.5), .Float(-0.0), .Null, .Null], boxes: [], kinds: [] },
+        ColumnOut { name: "s", physical: BYTE_ARRAY, logical: .String, values: [.Bytes([0x61u8]), .Null, .Bytes([]), .Bytes([0x62u8])], boxes: [], kinds: [] },
+        ColumnOut { name: "u", physical: INT32, logical: .Unknown, values: [.Null, .Null, .Null, .Null], boxes: [], kinds: [] },
+    ]
+    let codecs = [UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4_RAW]
+    for codec in codecs {
+        let options = WriteOptions.defaults()
+        options.codec = codec
+        options.rows_per_group = 3
+        options.metadata = [KeyValue { key: "k", value: "v" }]
+        let bytes = write(cols, 4, options)?
+        let f = open(bytes)?
+        assert f.rows == 4 && f.row_groups.len() == 2
+        assert f.meta("k") == .Some("v")
+        assert column_text(bytes, f, "b")? == "true, null, false, true"
+        assert column_text(bytes, f, "n")? == "-1, 9223372036854775807, null, 0"
+        assert column_text(bytes, f, "x")? == "1.5, -0.0, null, null"
+        assert column_text(bytes, f, "s")? == "\"a\", null, \"\", \"b\""
+        assert column_text(bytes, f, "u")? == "null, null, null, null"
+        assert logical_of_column(f, "s") == .String
+        assert logical_of_column(f, "u") == .Unknown
+    }
+}
+
+test "long columns write runs and literal groups that read back" {
+    let values: Vec<Item> = []
+    for i in 0..3000 {
+        // Runs of nulls and of values, of many lengths, with single values between.
+        let k = i % 97
+        values.push(if k < 20 || k == 50 || (k > 60 && k % 2 == 0) { .Null } else { .Int(i.to_i64()) })
+    }
+    let cols = [ColumnOut { name: "n", physical: INT64, logical: .Plain, values: values.clone(), boxes: [], kinds: [] }]
+    let bytes = write(cols, 3000, WriteOptions.defaults())?
+    assert column_text(bytes, open(bytes)?, "n")? == shows(values)
+}
+
+test "damaged files fail with an error, not a crash" {
+    let src = provide { std.sys.Host } { fixture("nested")? }
+    assert error_of([]).code == "parquet-invalid"
+    assert error_of(src[0..src.len() - 1]).message == "the file does not end with `PAR1`, so it may be cut short"
+    // Cut the file at every few bytes, and flip bytes throughout: each read fails or succeeds,
+    // and none traps.
+    let at: u64 = 4
+    while at < src.len() {
+        let cut: Vec<u8> = src[0..at].to_vec()
+        cut.push_bytes(src[src.len() - 8..src.len()])
+        let _ = error_of(cut)
+        let flip = src.clone()
+        flip[at] = flip[at] ^ 0x5A
+        let _ = error_of(flip)
+        at += 7
+    }
+}

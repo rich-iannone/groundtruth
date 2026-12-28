@@ -1,0 +1,335 @@
+/// Parquet's footer: the schema, as a tree, the row groups with where each column's pages are,
+/// and the file's key-value metadata.
+namespace gtx.parquet
+
+/// Physical types.
+pub const BOOLEAN: i64 = 0
+pub const INT32: i64 = 1
+pub const INT64: i64 = 2
+pub const INT96: i64 = 3
+pub const FLOAT: i64 = 4
+pub const DOUBLE: i64 = 5
+pub const BYTE_ARRAY: i64 = 6
+pub const FIXED_LEN_BYTE_ARRAY: i64 = 7
+/// `Node.physical` for a group.
+pub const GROUP: i64 = -1
+
+/// Repetitions.
+pub const REQUIRED: i64 = 0
+pub const OPTIONAL: i64 = 1
+pub const REPEATED: i64 = 2
+
+/// Time units.
+pub const MILLIS: i64 = 1
+pub const MICROS: i64 = 2
+pub const NANOS: i64 = 3
+
+/// What the values of a column mean: its logical type or, in older files, its converted type.
+@derive(Eq, Show)
+pub enum Logical {
+    /// No annotation: the physical values themselves.
+    Plain
+    String
+    Map
+    List
+    Enum
+    Decimal { scale: i64, precision: i64 }
+    Date
+    Time { utc: bool, unit: i64 }
+    Timestamp { utc: bool, unit: i64 }
+    Integer { bits: i64, signed: bool }
+    Unknown
+    Json
+    Bson
+    Uuid
+    Float16
+    Interval
+    Variant
+    /// Geometry as WKB, in `crs`, which is empty for OGC:CRS84.
+    Geometry { crs: str }
+    Geography { crs: str, algorithm: i64 }
+    Other { id: i64 }
+}
+
+/// A node of the schema: a group with children, or a leaf column.
+@derive(Eq, Show)
+pub struct Node {
+    pub name: str
+    /// The names from the top-level column down, joined with `.`.
+    pub path: str
+    /// A leaf's physical type, or `GROUP`.
+    pub physical: i64
+    /// The width of a `FIXED_LEN_BYTE_ARRAY`.
+    pub type_length: u64
+    pub repetition: i64
+    pub logical: Logical
+    pub children: Vec<Node>
+    /// The definition and repetition levels a value defined at this node has.
+    pub max_def: u64
+    pub max_rep: u64
+    /// The index among the leaves of the node's first leaf, and how many leaves it has.
+    pub leaf: u64
+    pub leaves: u64
+}
+
+pub fn Node.is_group(n: Node) -> bool { n.physical == GROUP }
+
+/// Where one leaf's pages are in one row group.
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub codec: i64
+    /// The values the pages hold, nulls included.
+    pub values: u64
+    pub start: u64
+}
+
+@derive(Eq, Show)
+pub struct RowGroup {
+    pub rows: u64
+    /// One per leaf, in the order of the leaves.
+    pub chunks: Vec<Chunk>
+}
+
+@derive(Eq, Show)
+pub struct KeyValue {
+    pub key: str
+    pub value: str
+}
+
+/// What a file's footer says.
+@derive(Eq, Show)
+pub struct File {
+    /// The root, whose children are the top-level columns.
+    pub schema: Node
+    /// The leaves, in column order, without their children.
+    pub leaves: Vec<Node>
+    pub rows: u64
+    pub row_groups: Vec<RowGroup>
+    pub metadata: Vec<KeyValue>
+    pub created_by: str
+    /// Where the footer starts: no page runs past it.
+    pub footer: u64
+}
+
+/// The value of key `key` in the file's metadata.
+pub fn File.meta(f: File, key: str) -> Option<str> {
+    for kv in f.metadata {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+/// The index of the top-level column called `name`.
+pub fn File.field_index(f: File, name: str) -> Option<u64> {
+    for i in 0..f.schema.children.len() {
+        if f.schema.children[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `src` starts as Parquet does.
+pub fn is_parquet(src: [u8]) -> bool { src.len() >= 4 && src[0] == 'P' && src[1] == 'A' && src[2] == 'R' && src[3] == '1' }
+
+priv fn ends_with_magic(src: [u8], last: u8) -> bool {
+    let n = src.len()
+    n >= 4 && src[n - 4] == 'P' && src[n - 3] == 'A' && src[n - 2] == 'R' && src[n - 1] == last
+}
+
+/// Reads the footer of the Parquet file `src`.
+pub fn open(src: [u8]) -> File fails { Error } {
+    if !is_parquet(src) { fail invalid("not Parquet: the file does not start with `PAR1`") }
+    let n = src.len()
+    if n < 12 { fail invalid("the file is $n bytes, too few for Parquet") }
+    if ends_with_magic(src, 'E') { fail unsupported("the file is encrypted; GroundTruth does not read encrypted Parquet") }
+    if !ends_with_magic(src, '1') { fail invalid("the file does not end with `PAR1`, so it may be cut short") }
+    let size = std.bytes.load_u32_le(src, n - 8).to_u64()
+    if size > n - 12 { fail invalid("the footer is $size bytes, and the file has ${n - 12} between its magic numbers") }
+    let at = n - 8 - size
+    let fm = try { thrift_read(src, at, n - 8)?.fields } catch {
+        Error { code, message } => fail Error { code, message: "the footer: $message" },
+    }
+    if t_has(fm, 8) { fail unsupported("the file is encrypted; GroundTruth does not read encrypted Parquet") }
+    let elems = t_list(fm, 2)
+    if elems.len() == 0 { fail invalid("the footer has no schema") }
+    let next: u64 = 0
+    let leaf: u64 = 0
+    let root = schema_node(elems, mut next, mut leaf, 0, 0, 0, "")?
+    if next < elems.len() { fail invalid("the schema lists ${elems.len()} elements, and its root has ${next} under it") }
+    let leaves: Vec<Node> = []
+    collect_leaves(root, mut leaves)
+    let groups: Vec<RowGroup> = []
+    for g in t_list(fm, 4) {
+        let gs = t_fields(g)
+        let chunks: Vec<Chunk> = []
+        for c in t_list(gs, 1) {
+            let cs = t_fields(c)
+            if t_str(cs, 1) is .Some(p) {
+                fail unsupported("a column is kept in another file ($p); GroundTruth reads Parquet in one file")
+            }
+            if t_has(cs, 8) || t_has(cs, 9) { fail unsupported("a column is encrypted; GroundTruth does not read encrypted Parquet") }
+            let md = t_struct_at(cs, 3) ?? fail invalid("a column chunk has no metadata")
+            let data = t_uint(md, 9, "a column's data page offset")?
+            let dict = t_uint(md, 11, "a column's dictionary page offset")?
+            // Some writers give a dictionary offset of 0, or one after the data, when there is none.
+            let start = if dict > 0 && dict < data { dict } else { data }
+            if start < 4 || start >= at { fail invalid("a column's pages start at byte $start, outside the file's data") }
+            chunks.push(Chunk { codec: t_int(md, 4) ?? 0, values: t_uint(md, 5, "a column's count of values")?, start })
+        }
+        if chunks.len() != leaves.len() {
+            fail invalid("row group ${groups.len()} has ${chunks.len()} columns, and the schema has ${leaves.len()}")
+        }
+        groups.push(RowGroup { rows: t_uint(gs, 3, "a row group's count of rows")?, chunks })
+    }
+    let metadata: Vec<KeyValue> = []
+    for kv in t_list(fm, 5) {
+        let ks = t_fields(kv)
+        metadata.push(KeyValue { key: t_str(ks, 1) ?? "", value: t_str(ks, 2) ?? "" })
+    }
+    File {
+        schema: root
+        leaves
+        rows: t_uint(fm, 3, "the count of rows")?
+        row_groups: groups
+        metadata
+        created_by: t_str(fm, 6) ?? ""
+        footer: at
+    }
+}
+
+/// The schema element at `next`, and those under it, which follow it depth first.
+priv fn schema_node(elems: [TValue], mut next: u64, mut leaf: u64, def: u64, rep: u64, depth: u64, parent: str) -> Node fails { Error } {
+    if next >= elems.len() { fail invalid("the schema says it has more elements than the ${elems.len()} it lists") }
+    if depth > 64 { fail invalid("the schema nests more than 64 deep") }
+    let e = t_fields(elems[next])
+    next += 1
+    let name = t_str(e, 4) ?? ""
+    let repetition = if depth == 0 { REQUIRED } else { t_int(e, 3) ?? REQUIRED }
+    if repetition < 0 || repetition > REPEATED { fail invalid("column `$name` has repetition $repetition, which Parquet does not define") }
+    let d = def + (if repetition != REQUIRED { 1 } else { 0 })
+    let r = rep + (if repetition == REPEATED { 1 } else { 0 })
+    let children = t_int(e, 5) ?? 0
+    let path = if depth <= 1 { name.clone() } else { "${parent}.${name}" }
+    let n = Node {
+        name
+        path
+        physical: GROUP
+        type_length: 0
+        repetition
+        logical: logical_of(e)
+        children: []
+        max_def: d
+        max_rep: r
+        leaf
+        leaves: 0
+    }
+    if depth > 0 && children == 0 && t_int(e, 1) is .Some(p) {
+        if p < BOOLEAN || p > FIXED_LEN_BYTE_ARRAY { fail invalid("column `${n.path}` has physical type $p, which Parquet does not define") }
+        n.physical = p
+        let width = t_int(e, 2) ?? 0
+        if p == FIXED_LEN_BYTE_ARRAY && width <= 0 { fail invalid("column `${n.path}` is fixed-length with a length of $width") }
+        n.type_length = if width > 0 { width.to_u64() } else { 0 }
+        n.leaves = 1
+        leaf += 1
+        return n
+    }
+    if children < 0 || children.to_u64() > elems.len() - next {
+        fail invalid("group `${n.path}` says it has $children columns, and the schema lists ${elems.len() - next} more elements")
+    }
+    for _ in 0..children.to_u64() {
+        n.children.push(schema_node(elems, mut next, mut leaf, d, r, depth + 1, n.path)?)
+    }
+    n.leaves = leaf - n.leaf
+    n
+}
+
+priv fn collect_leaves(n: Node, mut out: Vec<Node>) {
+    if !n.is_group() {
+        out.push(n.clone())
+        return
+    }
+    for c in n.children {
+        collect_leaves(c, mut out)
+    }
+}
+
+priv fn time_unit(fs: [TField]) -> i64 {
+    if t_struct_at(fs, 2) is .Some(u) {
+        if u.len() > 0 { return u[0].id }
+    }
+    MILLIS
+}
+
+/// The logical type of a schema element, or the one its converted type stands for.
+priv fn logical_of(e: [TField]) -> Logical {
+    if t_struct_at(e, 10) is .Some(lt) {
+        if lt.len() > 0 {
+            let inner = t_fields(lt[0].value)
+            return match lt[0].id {
+                1 => .String,
+                2 => .Map,
+                3 => .List,
+                4 => .Enum,
+                5 => .Decimal { scale: t_int(inner, 1) ?? 0, precision: t_int(inner, 2) ?? 0 },
+                6 => .Date,
+                7 => .Time { utc: t_bool(inner, 1) ?? false, unit: time_unit(inner) },
+                8 => .Timestamp { utc: t_bool(inner, 1) ?? false, unit: time_unit(inner) },
+                10 => .Integer { bits: t_int(inner, 1) ?? 64, signed: t_bool(inner, 2) ?? true },
+                11 => .Unknown,
+                12 => .Json,
+                13 => .Bson,
+                14 => .Uuid,
+                15 => .Float16,
+                16 => .Variant,
+                17 => .Geometry { crs: t_str(inner, 1) ?? "" },
+                18 => .Geography { crs: t_str(inner, 1) ?? "", algorithm: t_int(inner, 2) ?? 0 },
+                id => .Other { id },
+            }
+        }
+    }
+    match t_int(e, 6) ?? -1 {
+        0 => .String,
+        1 => .Map,
+        3 => .List,
+        4 => .Enum,
+        5 => .Decimal { scale: t_int(e, 7) ?? 0, precision: t_int(e, 8) ?? 0 },
+        6 => .Date,
+        7 => .Time { utc: true, unit: MILLIS },
+        8 => .Time { utc: true, unit: MICROS },
+        9 => .Timestamp { utc: true, unit: MILLIS },
+        10 => .Timestamp { utc: true, unit: MICROS },
+        11 => .Integer { bits: 8, signed: false },
+        12 => .Integer { bits: 16, signed: false },
+        13 => .Integer { bits: 32, signed: false },
+        14 => .Integer { bits: 64, signed: false },
+        15 => .Integer { bits: 8, signed: true },
+        16 => .Integer { bits: 16, signed: true },
+        17 => .Integer { bits: 32, signed: true },
+        18 => .Integer { bits: 64, signed: true },
+        19 => .Json,
+        20 => .Bson,
+        21 => .Interval,
+        _ => .Plain,
+    }
+}
+
+/// How the elements of a `LIST` group are laid out under its repeated child.
+@derive(Eq, Show)
+pub struct ListShape {
+    /// The node each element is.
+    pub element: Node
+    /// Whether an element is the only child of each repeated group (the standard three levels),
+    /// rather than the repeated node itself (the older two).
+    pub unwrap: bool
+}
+
+/// The shape of the `LIST` group `n`, by the rules for reading the lists older writers made, or
+/// `.None` when `n` is not such a group.
+pub fn list_shape(n: Node) -> Option<ListShape> {
+    if n.children.len() != 1 { return .None }
+    let rep = n.children[0]
+    if rep.repetition != REPEATED { return .None }
+    if !rep.is_group() || rep.children.len() != 1 || rep.name == "array" || rep.name == "${n.name}_tuple" {
+        return .Some(ListShape { element: rep.clone(), unwrap: false })
+    }
+    .Some(ListShape { element: rep.children[0].clone(), unwrap: true })
+}

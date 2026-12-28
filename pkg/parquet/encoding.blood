@@ -1,0 +1,516 @@
+/// Decoding the values and levels of pages: PLAIN, the RLE/bit-packed hybrid, dictionaries,
+/// the three DELTA encodings and BYTE_STREAM_SPLIT.
+namespace gtx.parquet
+
+pub const PLAIN: i64 = 0
+/// The older name of `RLE_DICTIONARY` (and of the encoding of dictionary pages).
+pub const PLAIN_DICTIONARY: i64 = 2
+pub const RLE: i64 = 3
+/// Levels packed from the most significant bit, which only old writers used.
+pub const BIT_PACKED: i64 = 4
+pub const DELTA_BINARY_PACKED: i64 = 5
+pub const DELTA_LENGTH_BYTE_ARRAY: i64 = 6
+pub const DELTA_BYTE_ARRAY: i64 = 7
+pub const RLE_DICTIONARY: i64 = 8
+pub const BYTE_STREAM_SPLIT: i64 = 9
+pub const ALP: i64 = 10
+
+/// The name Parquet gives an encoding.
+pub fn encoding_name(e: i64) -> str {
+    match e {
+        PLAIN => "PLAIN",
+        PLAIN_DICTIONARY => "PLAIN_DICTIONARY",
+        RLE => "RLE",
+        BIT_PACKED => "BIT_PACKED",
+        DELTA_BINARY_PACKED => "DELTA_BINARY_PACKED",
+        DELTA_LENGTH_BYTE_ARRAY => "DELTA_LENGTH_BYTE_ARRAY",
+        DELTA_BYTE_ARRAY => "DELTA_BYTE_ARRAY",
+        RLE_DICTIONARY => "RLE_DICTIONARY",
+        BYTE_STREAM_SPLIT => "BYTE_STREAM_SPLIT",
+        ALP => "ALP",
+        _ => "encoding $e",
+    }
+}
+
+/// The name Parquet gives a physical type.
+pub fn type_name(t: i64) -> str {
+    match t {
+        BOOLEAN => "BOOLEAN",
+        INT32 => "INT32",
+        INT64 => "INT64",
+        INT96 => "INT96",
+        FLOAT => "FLOAT",
+        DOUBLE => "DOUBLE",
+        BYTE_ARRAY => "BYTE_ARRAY",
+        FIXED_LEN_BYTE_ARRAY => "FIXED_LEN_BYTE_ARRAY",
+        _ => "group",
+    }
+}
+
+/// One leaf's levels, and its values that are not null, in the vector for its physical type:
+/// `bools`; `ints` for INT32, INT64 and INT96 (as nanoseconds since 1970); `floats` for FLOAT
+/// and DOUBLE; `bytes` for the byte arrays.
+@derive(Eq, Show)
+pub struct Column {
+    /// How many level entries there are: values, nulls and empty lists.
+    pub count: u64
+    /// Definition levels, empty when the leaf's maximum is 0, and repetition levels likewise.
+    pub defs: Vec<u64>
+    pub reps: Vec<u64>
+    pub bools: Vec<bool>
+    pub ints: Vec<i64>
+    pub floats: Vec<f64>
+    pub bytes: Vec<Vec<u8>>
+}
+
+pub fn Column.new() -> Column { Column { count: 0, defs: [], reps: [], bools: [], ints: [], floats: [], bytes: [] } }
+
+/// How many values the column holds, nulls not counted.
+pub fn Column.values(c: Column, physical: i64) -> u64 {
+    match physical {
+        BOOLEAN => c.bools.len(),
+        FLOAT | DOUBLE => c.floats.len(),
+        BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY => c.bytes.len(),
+        _ => c.ints.len(),
+    }
+}
+
+priv fn e_short() -> Error { invalid("a page's data ends early") }
+
+/// The bits needed for values up to `max`.
+pub fn bit_width(max: u64) -> u64 {
+    let w: u64 = 0
+    let m = max
+    while m > 0 {
+        w += 1
+        m = m >> 1
+    }
+    w
+}
+
+/// Fails unless `count` values of `size` bytes each fit between `at` and `end`.
+priv fn e_need(at: u64, end: u64, count: u64, size: u64) fails { Error } {
+    if at > end || count > (end - at) / size { fail e_short() }
+}
+
+priv fn e_varint(b: [u8], mut pos: u64, end: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if pos >= end { fail e_short() }
+        let c = b[pos]
+        pos += 1
+        if shift > 63 || (shift == 63 && c > 1) { fail invalid("a page has an integer of more than 64 bits") }
+        v = v | ((c & 0x7F).to_u64() << shift)
+        if c < 0x80 { break }
+        shift += 7
+    }
+    v
+}
+
+/// Appends `count` values `width` bits wide, packed from the least significant bit, from `at`.
+@overflow(wrap)
+priv fn unpack(b: [u8], at: u64, end: u64, count: u64, width: u64, mut out: Vec<u64>) fails { Error } {
+    if width == 0 {
+        for _ in 0..count {
+            out.push(0)
+        }
+        return
+    }
+    if width > 64 { fail invalid("a page's values are packed $width bits wide") }
+    if at > end || count > (end - at) * 8 / width { fail e_short() }
+    let mask: u64 = if width == 64 { 0xFFFFFFFFFFFFFFFF } else { (1 << width) - 1 }
+    let bit: u64 = 0
+    for _ in 0..count {
+        let k = at + bit / 8
+        let shift = bit % 8
+        let v = b[k].to_u64() >> shift
+        let got = 8 - shift
+        k += 1
+        while got < width {
+            v = v | (b[k].to_u64() << got)
+            got += 8
+            k += 1
+        }
+        out.push(v & mask)
+        bit += width
+    }
+}
+
+/// Appends `count` values of the RLE/bit-packed hybrid, `width` bits wide, from `b[at..end]`.
+/// A bit-packed run may end short of its last group, as some writers end one.
+priv fn rle(b: [u8], at: u64, end: u64, width: u64, count: u64, mut out: Vec<u64>) fails { Error } {
+    if width > 64 { fail invalid("a page's RLE values are $width bits wide") }
+    if end > b.len() || at > end { fail e_short() }
+    let pos = at
+    let left = count
+    let bytes = (width + 7) / 8
+    while left > 0 {
+        let h = e_varint(b, mut pos, end)?
+        if h & 1 == 1 {
+            let groups = h >> 1
+            if groups == 0 { fail invalid("a page has an empty bit-packed run") }
+            let take = if groups > left / 8 { left } else { groups * 8 }
+            unpack(b, pos, end, take, width, mut out)?
+            pos = if width > 0 && groups > (end - pos) / width { end } else { pos + groups * width }
+            left -= take
+        } else {
+            let n = h >> 1
+            if n == 0 { fail invalid("a page has an empty RLE run") }
+            if bytes > end - pos { fail e_short() }
+            let v: u64 = 0
+            for i in 0..bytes {
+                v = v | (b[pos + i].to_u64() << (8 * i))
+            }
+            pos += bytes
+            let take = if n < left { n } else { left }
+            for _ in 0..take {
+                out.push(v)
+            }
+            left -= take
+        }
+    }
+}
+
+/// Reads `count` levels up to `max` from a version 1 data page at `pos`, and moves past them.
+priv fn levels_v1(b: [u8], mut pos: u64, encoding: i64, max: u64, count: u64, mut out: Vec<u64>) fails { Error } {
+    let width = bit_width(max)
+    if encoding == RLE {
+        if pos > b.len() || b.len() - pos < 4 { fail e_short() }
+        let n = std.bytes.load_u32_le(b, pos).to_u64()
+        pos += 4
+        if n > b.len() - pos { fail invalid("a page's levels run past its end") }
+        rle(b, pos, pos + n, width, count, mut out)?
+        pos += n
+    } else if encoding == BIT_PACKED {
+        if pos > b.len() || count > (b.len() - pos) * 8 / (if width > 0 { width } else { 1 }) { fail e_short() }
+        let n = (count * width + 7) / 8
+        for i in 0..count {
+            let v: u64 = 0
+            for j in 0..width {
+                let bit = i * width + j
+                v = (v << 1) | ((b[pos + bit / 8].to_u64() >> (7 - bit % 8)) & 1)
+            }
+            out.push(v)
+        }
+        pos += n
+    } else {
+        fail invalid("a page's levels are in ${encoding_name(encoding)}, which is not an encoding for levels")
+    }
+}
+
+priv fn i32_at(b: [u8], p: u64) -> i64 {
+    let v = std.bytes.load_u32_le(b, p).to_i64()
+    if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+priv fn i64_of(v: u64) -> i64 { v.to_i64() }
+
+@overflow(wrap)
+priv fn sext32(v: i64) -> i64 { (v << 32) >> 32 }
+
+/// An INT96 timestamp, the nanoseconds of the day then the Julian day, as nanoseconds since 1970.
+@overflow(wrap)
+priv fn int96_at(b: [u8], p: u64) -> i64 {
+    let nanos = std.bytes.load_u64_le(b, p).to_i64()
+    let day = std.bytes.load_u32_le(b, p + 8).to_i64()
+    (day - 2440588) * 86400000000000 + nanos
+}
+
+/// Appends `count` PLAIN values of type `physical` from `b[at..end]`, and gives where they end.
+priv fn plain(b: [u8], at: u64, end: u64, physical: i64, width: u64, count: u64, mut c: Column) -> u64 fails { Error } {
+    let pos = at
+    match physical {
+        BOOLEAN => {
+            let bits: Vec<u64> = Vec.with_capacity(count)
+            unpack(b, pos, end, count, 1, mut bits)?
+            for x in bits {
+                c.bools.push(x == 1)
+            }
+            pos += (count + 7) / 8
+        },
+        INT32 => {
+            e_need(pos, end, count, 4)?
+            for _ in 0..count {
+                c.ints.push(i32_at(b, pos))
+                pos += 4
+            }
+        },
+        INT64 => {
+            e_need(pos, end, count, 8)?
+            for _ in 0..count {
+                c.ints.push(i64_of(std.bytes.load_u64_le(b, pos)))
+                pos += 8
+            }
+        },
+        INT96 => {
+            e_need(pos, end, count, 12)?
+            for _ in 0..count {
+                c.ints.push(int96_at(b, pos))
+                pos += 12
+            }
+        },
+        FLOAT => {
+            e_need(pos, end, count, 4)?
+            for _ in 0..count {
+                c.floats.push(std.f32.from_bits(std.bytes.load_u32_le(b, pos)).to_f64())
+                pos += 4
+            }
+        },
+        DOUBLE => {
+            e_need(pos, end, count, 8)?
+            for _ in 0..count {
+                c.floats.push(std.f64.from_bits(std.bytes.load_u64_le(b, pos)))
+                pos += 8
+            }
+        },
+        BYTE_ARRAY => {
+            for _ in 0..count {
+                if pos > end || end - pos < 4 { fail e_short() }
+                let n = std.bytes.load_u32_le(b, pos).to_u64()
+                pos += 4
+                if n > end - pos { fail e_short() }
+                c.bytes.push(b[pos..pos + n].to_vec())
+                pos += n
+            }
+        },
+        _ => {
+            if width == 0 { fail invalid("a fixed-length column has a length of 0") }
+            e_need(pos, end, count, width)?
+            for _ in 0..count {
+                c.bytes.push(b[pos..pos + width].to_vec())
+                pos += width
+            }
+        },
+    }
+    pos
+}
+
+/// Appends `count` values from dictionary indices at `b[at..end]`.
+priv fn dict_values(b: [u8], at: u64, end: u64, count: u64, physical: i64, dict: Column, mut c: Column) fails { Error } {
+    if count == 0 { return }
+    if at >= end { fail e_short() }
+    let width = b[at].to_u64()
+    if width > 32 { fail invalid("a page's dictionary indices are $width bits wide") }
+    let idx: Vec<u64> = Vec.with_capacity(count)
+    rle(b, at + 1, end, width, count, mut idx)?
+    let n = dict.values(physical)
+    for i in idx {
+        if i >= n { fail invalid("a page refers to dictionary entry $i, and the dictionary has $n") }
+        match physical {
+            BOOLEAN => c.bools.push(dict.bools[i]),
+            FLOAT | DOUBLE => c.floats.push(dict.floats[i]),
+            BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY => c.bytes.push(dict.bytes[i].clone()),
+            _ => c.ints.push(dict.ints[i]),
+        }
+    }
+}
+
+/// Appends the values of a DELTA_BINARY_PACKED run at `b[at..end]`, and gives where it ends.
+/// INT32 values wrap at 32 bits, as their writers compute them.
+@overflow(wrap)
+priv fn delta(b: [u8], at: u64, end: u64, int32: bool, mut out: Vec<i64>) -> u64 fails { Error } {
+    let pos = at
+    let block = e_varint(b, mut pos, end)?
+    let minis = e_varint(b, mut pos, end)?
+    let total = e_varint(b, mut pos, end)?
+    let value = t_unzigzag(e_varint(b, mut pos, end)?)
+    if total == 0 { return pos }
+    if block == 0 || minis == 0 || block % minis != 0 || (block / minis) % 8 != 0 {
+        fail invalid("a page's DELTA_BINARY_PACKED header is damaged")
+    }
+    let per = block / minis
+    if int32 { value = sext32(value) }
+    out.push(value)
+    let got: u64 = 1
+    let deltas: Vec<u64> = Vec.with_capacity(per)
+    while got < total {
+        let min_delta = t_unzigzag(e_varint(b, mut pos, end)?)
+        if minis > end - pos { fail e_short() }
+        let widths = pos
+        pos += minis
+        for m in 0..minis {
+            if got >= total { break }
+            let width = b[widths + m].to_u64()
+            if width > 64 { fail invalid("a page's deltas are packed $width bits wide") }
+            let n = if total - got < per { total - got } else { per }
+            deltas.clear()
+            unpack(b, pos, end, n, width, mut deltas)?
+            for d in deltas {
+                value = value + min_delta + d.to_i64()
+                if int32 { value = sext32(value) }
+                out.push(value)
+            }
+            got += n
+            let size = per * width / 8
+            pos = if size > end - pos { end } else { pos + size }
+        }
+    }
+    pos
+}
+
+/// Appends `count` byte arrays whose lengths come first, DELTA_BINARY_PACKED.
+priv fn delta_lengths(b: [u8], at: u64, end: u64, count: u64, mut c: Column) -> u64 fails { Error } {
+    let lens: Vec<i64> = []
+    let pos = delta(b, at, end, false, mut lens)?
+    if lens.len() < count { fail invalid("a page has ${lens.len()} lengths for $count values") }
+    for i in 0..count {
+        let n = lens[i]
+        if n < 0 || n.to_u64() > end - pos { fail e_short() }
+        c.bytes.push(b[pos..pos + n.to_u64()].to_vec())
+        pos += n.to_u64()
+    }
+    pos
+}
+
+/// Appends `count` byte arrays, each the end of the one before it then a suffix.
+priv fn delta_strings(b: [u8], at: u64, end: u64, count: u64, mut c: Column) -> u64 fails { Error } {
+    let prefixes: Vec<i64> = []
+    let pos = delta(b, at, end, false, mut prefixes)?
+    let suffixes: Vec<i64> = []
+    pos = delta(b, pos, end, false, mut suffixes)?
+    if prefixes.len() < count || suffixes.len() < count {
+        fail invalid("a page has ${prefixes.len()} prefixes and ${suffixes.len()} suffixes for $count values")
+    }
+    let last: Vec<u8> = []
+    for i in 0..count {
+        let p = prefixes[i]
+        let s = suffixes[i]
+        if p < 0 || p.to_u64() > last.len() { fail invalid("a page's DELTA_BYTE_ARRAY prefix is longer than the value before it") }
+        if s < 0 || s.to_u64() > end - pos { fail e_short() }
+        let v: Vec<u8> = last[0..p.to_u64()].to_vec()
+        v.push_bytes(b[pos..pos + s.to_u64()])
+        pos += s.to_u64()
+        c.bytes.push(v.clone())
+        last = v
+    }
+    pos
+}
+
+/// Appends `count` values whose bytes are split into one stream for each byte of a value.
+priv fn split_streams(b: [u8], at: u64, end: u64, count: u64, physical: i64, width: u64, mut c: Column) fails { Error } {
+    let k: u64 = match physical {
+        INT32 | FLOAT => 4,
+        INT64 | DOUBLE => 8,
+        FIXED_LEN_BYTE_ARRAY => width,
+        _ => fail invalid("BYTE_STREAM_SPLIT is not an encoding for ${type_name(physical)}"),
+    }
+    if k == 0 { fail invalid("a fixed-length column has a length of 0") }
+    e_need(at, end, count, k)?
+    for i in 0..count {
+        if physical == FIXED_LEN_BYTE_ARRAY {
+            let v: Vec<u8> = Vec.with_capacity(k)
+            for j in 0..k {
+                v.push(b[at + j * count + i])
+            }
+            c.bytes.push(v)
+            continue
+        }
+        let v: u64 = 0
+        for j in 0..k {
+            v = v | (b[at + j * count + i].to_u64() << (8 * j))
+        }
+        match physical {
+            INT32 => c.ints.push(sext32(v.to_i64())),
+            FLOAT => c.floats.push(std.f32.from_bits(v.to_u32()).to_f64()),
+            INT64 => c.ints.push(i64_of(v)),
+            _ => c.floats.push(std.f64.from_bits(v)),
+        }
+    }
+}
+
+/// Appends the `count` values of a page in `encoding` from `b[at..]`.
+priv fn page_values(b: [u8], at: u64, encoding: i64, count: u64, leaf: Node, dict: Column, has_dict: bool, mut c: Column) fails { Error } {
+    let end = b.len()
+    let p = leaf.physical
+    match encoding {
+        PLAIN => {
+            let _ = plain(b, at, end, p, leaf.type_length, count, mut c)?
+        },
+        PLAIN_DICTIONARY | RLE_DICTIONARY => {
+            if !has_dict { fail invalid("a page uses a dictionary, and the column has none") }
+            dict_values(b, at, end, count, p, dict, mut c)?
+        },
+        RLE => {
+            if p != BOOLEAN { fail invalid("RLE is not an encoding for the values of ${type_name(p)}") }
+            if at > end || end - at < 4 { fail e_short() }
+            let n = std.bytes.load_u32_le(b, at).to_u64()
+            if n > end - at - 4 { fail e_short() }
+            let bits: Vec<u64> = Vec.with_capacity(count)
+            rle(b, at + 4, at + 4 + n, 1, count, mut bits)?
+            for x in bits {
+                c.bools.push(x == 1)
+            }
+        },
+        DELTA_BINARY_PACKED => {
+            if p != INT32 && p != INT64 { fail invalid("DELTA_BINARY_PACKED is not an encoding for ${type_name(p)}") }
+            let vals: Vec<i64> = []
+            let _ = delta(b, at, end, p == INT32, mut vals)?
+            if vals.len() < count { fail invalid("a page has ${vals.len()} values, and its header says $count") }
+            for i in 0..count {
+                c.ints.push(vals[i])
+            }
+        },
+        DELTA_LENGTH_BYTE_ARRAY => {
+            if p != BYTE_ARRAY { fail invalid("DELTA_LENGTH_BYTE_ARRAY is not an encoding for ${type_name(p)}") }
+            let _ = delta_lengths(b, at, end, count, mut c)?
+        },
+        DELTA_BYTE_ARRAY => {
+            if p != BYTE_ARRAY && p != FIXED_LEN_BYTE_ARRAY { fail invalid("DELTA_BYTE_ARRAY is not an encoding for ${type_name(p)}") }
+            let _ = delta_strings(b, at, end, count, mut c)?
+        },
+        BYTE_STREAM_SPLIT => split_streams(b, at, end, count, p, leaf.type_length, mut c)?,
+        ALP => fail unsupported("a page is in the ALP encoding, which GroundTruth does not read yet"),
+        _ => fail invalid("a page is in encoding $encoding, which Parquet does not define"),
+    }
+}
+
+test "the rle hybrid reads both kinds of run" {
+    // An RLE run of five 3s, then a bit-packed group of 0..7, 3 bits wide.
+    let b = [0x0Au8, 0x03, 0x03, 0x88, 0xC6, 0xFA]
+    let out: Vec<u64> = []
+    rle(b, 0, b.len(), 3, 13, mut out)?
+    assert out == [3u64, 3, 3, 3, 3, 0, 1, 2, 3, 4, 5, 6, 7]
+    // A count that ends inside a bit-packed group takes only what it asks for.
+    let some: Vec<u64> = []
+    rle(b, 0, b.len(), 3, 7, mut some)?
+    assert some == [3u64, 3, 3, 3, 3, 0, 1]
+    let short: Vec<u64> = []
+    assert (try { rle(b, 0, 3, 3, 13, mut short)? }).ok() == .None
+}
+
+test "bit widths" {
+    assert bit_width(0) == 0
+    assert bit_width(1) == 1
+    assert bit_width(2) == 2
+    assert bit_width(7) == 3
+    assert bit_width(8) == 4
+}
+
+test "delta binary packed reads the example in the spec" {
+    // 1, 2, 3, 4, 5: block 128, 4 miniblocks, 5 values, first 1; min delta 1, widths 0.
+    let b = [0x80u8, 0x01, 0x04, 0x05, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00]
+    let out: Vec<i64> = []
+    assert delta(b, 0, b.len(), false, mut out)? == b.len()
+    assert out == [1i64, 2, 3, 4, 5]
+    // 7, 5, 3, 1, 2, 3, 4, 5: min delta -2, so deltas 0 0 0 3 3 3 3, 2 bits wide, with the
+    // padding of the miniblock left off.
+    let c = [0x80u8, 0x01, 0x04, 0x08, 0x0E, 0x03, 0x02, 0x00, 0x00, 0x00, 0xC0, 0xFF]
+    let more: Vec<i64> = []
+    let _ = delta(c, 0, c.len(), false, mut more)?
+    assert more == [7i64, 5, 3, 1, 2, 3, 4, 5]
+}
+
+test "plain values of every type" {
+    let col = Column.new()
+    let ints = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x02, 0x00, 0x00, 0x00]
+    assert plain(ints, 0, ints.len(), INT32, 0, 2, mut col)? == 8
+    assert col.ints == [-1i64, 2]
+    let strs = [0x02u8, 0x00, 0x00, 0x00, 0x68, 0x69, 0x00, 0x00, 0x00, 0x00]
+    assert plain(strs, 0, strs.len(), BYTE_ARRAY, 0, 2, mut col)? == 10
+    assert col.bytes == [[0x68u8, 0x69], []]
+    let bools = [0x05u8]
+    let _ = plain(bools, 0, 1, BOOLEAN, 0, 3, mut col)?
+    assert col.bools == [true, false, true]
+    assert (try { plain(strs, 0, 5, BYTE_ARRAY, 0, 2, mut col)? }).ok() == .None
+}

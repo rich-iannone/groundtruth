@@ -1,0 +1,401 @@
+/// Writing Parquet: top-level columns, each optional, in row groups of PLAIN version 1 pages,
+/// with statistics and, for geometry, geospatial statistics.
+namespace gtx.parquet
+
+/// A column to write.
+@derive(Eq, Show)
+pub struct ColumnOut {
+    pub name: str
+    /// `BOOLEAN`, `INT32`, `INT64`, `DOUBLE` or `BYTE_ARRAY`.
+    pub physical: i64
+    /// `Plain`, `String`, `Json`, `Unknown`, `Geometry` or `Geography`.
+    pub logical: Logical
+    /// One for each row: `Null`, or the `Bool`, `Int`, `Float` or `Bytes` that `physical` holds.
+    pub values: Vec<Item>
+    /// For a `Geometry` column, each row's bounding box and ISO WKB type code (0 for none), from
+    /// which each row group's geospatial statistics are made; empty for other columns.
+    pub boxes: Vec<gtx.geom.Bbox>
+    pub kinds: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub struct WriteOptions {
+    pub codec: i64
+    pub rows_per_group: u64
+    pub metadata: Vec<KeyValue>
+    pub created_by: str
+}
+
+pub fn WriteOptions.defaults() -> WriteOptions {
+    WriteOptions { codec: ZSTD, rows_per_group: 65536, metadata: [], created_by: "gtx version 0.1.0" }
+}
+
+/// A page holds about this many bytes of values.
+priv const PAGE_BYTES: u64 = 1048576
+
+/// Byte arrays longer than this get no minimum or maximum in the statistics.
+priv const STAT_BYTES: u64 = 1024
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+priv fn u64_of(v: i64) -> u64 { v.to_u64() }
+
+/// Writes `rows` rows of `columns` as a Parquet file.
+pub fn write(columns: [ColumnOut], rows: u64, options: WriteOptions) -> Vec<u8> fails { Error } {
+    for c in columns {
+        if c.values.len() != rows { fail invalid("column `${c.name}` has ${c.values.len()} values for $rows rows") }
+    }
+    let w = std.bytes.Writer.new()
+    let magic: [u8] = "PAR1"
+    w.push_bytes(magic)
+    let groups: Vec<TValue> = []
+    let per = if options.rows_per_group > 0 { options.rows_per_group } else { 1 }
+    let start: u64 = 0
+    while start < rows {
+        let stop = if rows - start > per { start + per } else { rows }
+        let chunks: Vec<TValue> = []
+        let first = w.len()
+        let raw: u64 = 0
+        for c in columns {
+            let out = write_chunk(mut w, c, start, stop, options.codec)?
+            raw += out.raw
+            chunks.push(out.chunk)
+        }
+        let fields: Vec<TField> = [
+            tf(1, .List { elem: T_STRUCT, items: chunks }),
+            tf(2, .I64(raw.to_i64())),
+            tf(3, .I64((stop - start).to_i64())),
+            tf(5, .I64(first.to_i64())),
+            tf(6, .I64((w.len() - first).to_i64())),
+        ]
+        if groups.len() < 32768 { fields.push(tf(7, .I16(groups.len().to_i64()))) }
+        groups.push(.Struct(fields))
+        start = stop
+    }
+    let schema: Vec<TValue> = [.Struct([tf(4, .Bin(bytes_of("schema"))), tf(5, .I32(columns.len().to_i64()))])]
+    let orders: Vec<TValue> = []
+    for c in columns {
+        schema.push(.Struct(schema_element(c)))
+        orders.push(.Struct([tf(1, .Struct([]))]))
+    }
+    let footer: Vec<TField> = [
+        tf(1, .I32(2)),
+        tf(2, .List { elem: T_STRUCT, items: schema }),
+        tf(3, .I64(rows.to_i64())),
+        tf(4, .List { elem: T_STRUCT, items: groups }),
+    ]
+    if options.metadata.len() > 0 {
+        let kvs: Vec<TValue> = []
+        for kv in options.metadata {
+            kvs.push(.Struct([tf(1, .Bin(bytes_of(kv.key))), tf(2, .Bin(bytes_of(kv.value)))]))
+        }
+        footer.push(tf(5, .List { elem: T_STRUCT, items: kvs }))
+    }
+    footer.push(tf(6, .Bin(bytes_of(options.created_by))))
+    footer.push(tf(7, .List { elem: T_STRUCT, items: orders }))
+    let fb = thrift_bytes(footer)
+    w.push_bytes(fb)
+    w.push_u32_le(fb.len().to_u32())
+    w.push_bytes(magic)
+    w.into_vec()
+}
+
+/// The schema element of a column.
+priv fn schema_element(c: ColumnOut) -> Vec<TField> {
+    let e: Vec<TField> = [tf(1, .I32(c.physical)), tf(3, .I32(OPTIONAL)), tf(4, .Bin(bytes_of(c.name)))]
+    match c.logical {
+        .String => {
+            e.push(tf(6, .I32(0)))
+            e.push(tf(10, .Struct([tf(1, .Struct([]))])))
+        },
+        .Json => {
+            e.push(tf(6, .I32(19)))
+            e.push(tf(10, .Struct([tf(12, .Struct([]))])))
+        },
+        .Unknown => e.push(tf(10, .Struct([tf(11, .Struct([]))]))),
+        .Geometry { crs } => {
+            let inner: Vec<TField> = []
+            if crs != "" { inner.push(tf(1, .Bin(bytes_of(crs)))) }
+            e.push(tf(10, .Struct([tf(17, .Struct(inner))])))
+        },
+        .Geography { crs, algorithm } => {
+            let inner: Vec<TField> = []
+            if crs != "" { inner.push(tf(1, .Bin(bytes_of(crs)))) }
+            if algorithm != 0 { inner.push(tf(2, .I32(algorithm))) }
+            e.push(tf(10, .Struct([tf(18, .Struct(inner))])))
+        },
+        _ => {},
+    }
+    e
+}
+
+priv struct ChunkOut {
+    chunk: TValue
+    raw: u64
+}
+
+/// How many bytes a value takes in a page.
+priv fn value_size(v: Item) -> u64 {
+    match v {
+        .Null => 0,
+        .Bool(_) => 1,
+        .Int(_) | .Float(_) => 8,
+        .Bytes(b) => 4 + b.len(),
+        _ => 0,
+    }
+}
+
+/// Writes rows `start..stop` of a column as one chunk, in pages.
+priv fn write_chunk(mut w: std.bytes.Writer, c: ColumnOut, start: u64, stop: u64, codec: i64) -> ChunkOut fails { Error } {
+    let first = w.len()
+    let raw: u64 = 0
+    let i = start
+    while i < stop {
+        let j = i
+        let size: u64 = 0
+        while j < stop && size < PAGE_BYTES {
+            size += value_size(c.values[j])
+            j += 1
+        }
+        let page = page_body(c, i, j)
+        let packed = compress(codec, page)?
+        if page.len() > 2147483647 || packed.len() > 2147483647 { fail invalid("a page of column `${c.name}` is more than 2 GiB") }
+        let header = thrift_bytes([
+            tf(1, .I32(DATA_PAGE)),
+            tf(2, .I32(page.len().to_i64())),
+            tf(3, .I32(packed.len().to_i64())),
+            tf(5, .Struct([
+                tf(1, .I32((j - i).to_i64())),
+                tf(2, .I32(PLAIN)),
+                tf(3, .I32(RLE)),
+                tf(4, .I32(RLE)),
+            ])),
+        ])
+        w.push_bytes(header)
+        w.push_bytes(packed)
+        raw += header.len() + page.len()
+        i = j
+    }
+    let path: Vec<TValue> = [.Bin(bytes_of(c.name))]
+    let md: Vec<TField> = [
+        tf(1, .I32(c.physical)),
+        tf(2, .List { elem: T_I32, items: [.I32(PLAIN), .I32(RLE)] }),
+        tf(3, .List { elem: T_BINARY, items: path }),
+        tf(4, .I32(codec)),
+        tf(5, .I64((stop - start).to_i64())),
+        tf(6, .I64(raw.to_i64())),
+        tf(7, .I64((w.len() - first).to_i64())),
+        tf(9, .I64(first.to_i64())),
+        tf(12, .Struct(statistics(c, start, stop))),
+    ]
+    if geo_statistics(c, start, stop) is .Some(g) { md.push(tf(17, .Struct(g))) }
+    ChunkOut { chunk: .Struct([tf(2, .I64(0)), tf(3, .Struct(md))]), raw }
+}
+
+/// The body of a page of rows `from..to`: definition levels, then the values that are not null.
+priv fn page_body(c: ColumnOut, from: u64, to: u64) -> Vec<u8> {
+    let defs: Vec<u64> = Vec.with_capacity(to - from)
+    for i in from..to {
+        defs.push(if c.values[i] == .Null { 0 } else { 1 })
+    }
+    let levels = rle_encode(defs, 1)
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(levels.len().to_u32())
+    w.push_bytes(levels)
+    if c.physical == BOOLEAN {
+        let acc: u64 = 0
+        let n: u64 = 0
+        for i in from..to {
+            if c.values[i] is .Bool(x) {
+                if x { acc = acc | (1 << n) }
+                n += 1
+                if n == 8 {
+                    w.push_u8(acc.to_u8())
+                    acc = 0
+                    n = 0
+                }
+            }
+        }
+        if n > 0 { w.push_u8(acc.to_u8()) }
+        return w.into_vec()
+    }
+    for i in from..to {
+        match c.values[i] {
+            .Int(x) => {
+                if c.physical == INT32 { w.push_u32_le((u64_of(x) & 0xFFFFFFFF).to_u32()) } else { w.push_u64_le(u64_of(x)) }
+            },
+            .Float(x) => w.push_u64_le(std.f64.to_bits(x)),
+            .Bytes(b) => {
+                w.push_u32_le(b.len().to_u32())
+                w.push_bytes(b)
+            },
+            _ => {},
+        }
+    }
+    w.into_vec()
+}
+
+/// The RLE/bit-packed hybrid encoding of `vals`, `width` bits wide: runs of 8 or more as RLE,
+/// the rest bit-packed.
+priv fn rle_encode(vals: [u64], width: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    let lit: Vec<u64> = []
+    let n = vals.len()
+    let bytes = (width + 7) / 8
+    let i: u64 = 0
+    while i < n {
+        let j = i
+        while j < n && vals[j] == vals[i] {
+            j += 1
+        }
+        if j - i >= 8 && lit.len() % 8 == 0 {
+            flush_literals(mut w, mut lit, width)
+            t_put_varint(mut w, (j - i) << 1)
+            for k in 0..bytes {
+                w.push_u8(((vals[i] >> (8 * k)) & 0xFF).to_u8())
+            }
+            i = j
+        } else {
+            lit.push(vals[i])
+            i += 1
+            if lit.len() == 504 { flush_literals(mut w, mut lit, width) }
+        }
+    }
+    flush_literals(mut w, mut lit, width)
+    w.into_vec()
+}
+
+/// Writes `lit` as one bit-packed run, padded with zeros to a whole group of 8.
+priv fn flush_literals(mut w: std.bytes.Writer, mut lit: Vec<u64>, width: u64) {
+    if lit.len() == 0 { return }
+    let groups = (lit.len() + 7) / 8
+    t_put_varint(mut w, (groups << 1) | 1)
+    let acc: u64 = 0
+    let have: u64 = 0
+    for k in 0..groups * 8 {
+        let v = if k < lit.len() { lit[k] } else { 0 }
+        acc = acc | (v << have)
+        have += width
+        while have >= 8 {
+            w.push_u8((acc & 0xFF).to_u8())
+            acc = acc >> 8
+            have -= 8
+        }
+    }
+    lit.clear()
+}
+
+/// Whether the values of a column have an order the statistics can give a minimum and maximum
+/// in.
+priv fn ordered(c: ColumnOut) -> bool {
+    match c.logical {
+        .Plain => c.physical != BYTE_ARRAY,
+        .String => true,
+        _ => false,
+    }
+}
+
+priv fn item_less(a: Item, b: Item) -> bool {
+    match a {
+        .Bool(x) => if b is .Bool(y) { !x && y } else { false },
+        .Int(x) => if b is .Int(y) { x < y } else { false },
+        .Float(x) => if b is .Float(y) { x < y } else { false },
+        .Bytes(x) => {
+            if b is .Bytes(y) {
+                let n = if x.len() < y.len() { x.len() } else { y.len() }
+                for i in 0..n {
+                    if x[i] != y[i] { return x[i] < y[i] }
+                }
+                x.len() < y.len()
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+/// A value as the statistics hold it. A minimum of zero is -0.0 and a maximum +0.0, as the
+/// format asks.
+priv fn stat_bytes(c: ColumnOut, v: Item, is_min: bool) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    match v {
+        .Bool(x) => w.push_u8(if x { 1 } else { 0 }),
+        .Int(x) => {
+            if c.physical == INT32 { w.push_u32_le((u64_of(x) & 0xFFFFFFFF).to_u32()) } else { w.push_u64_le(u64_of(x)) }
+        },
+        .Float(x) => {
+            let y = if x == 0.0 { if is_min { -0.0 } else { 0.0 } } else { x }
+            w.push_u64_le(std.f64.to_bits(y))
+        },
+        .Bytes(b) => w.push_bytes(b),
+        _ => {},
+    }
+    w.into_vec()
+}
+
+priv fn statistics(c: ColumnOut, from: u64, to: u64) -> Vec<TField> {
+    let nulls: u64 = 0
+    let lo: Option<Item> = .None
+    let hi: Option<Item> = .None
+    let sorts = ordered(c)
+    for i in from..to {
+        let v = c.values[i]
+        if v == .Null {
+            nulls += 1
+            continue
+        }
+        if !sorts { continue }
+        if v is .Float(x) {
+            if x.is_nan() { continue }
+        }
+        if v is .Bytes(b) {
+            if b.len() > STAT_BYTES { continue }
+        }
+        let below = if lo is .Some(m) { item_less(v, m) } else { true }
+        if below { lo = .Some(v.clone()) }
+        let above = if hi is .Some(m) { item_less(m, v) } else { true }
+        if above { hi = .Some(v.clone()) }
+    }
+    let out: Vec<TField> = [tf(3, .I64(nulls.to_i64()))]
+    if lo is .Some(m) {
+        if hi is .Some(x) {
+            out.push(tf(5, .Bin(stat_bytes(c, x, false))))
+            out.push(tf(6, .Bin(stat_bytes(c, m, true))))
+        }
+    }
+    out
+}
+
+/// The bounding box and geometry types of the rows `from..to` of a geometry column.
+priv fn geo_statistics(c: ColumnOut, from: u64, to: u64) -> Option<Vec<TField>> {
+    if c.kinds.len() == 0 { return .None }
+    let bb = gtx.geom.Bbox.empty()
+    let kinds: Vec<u64> = []
+    for i in from..to {
+        let k = c.kinds[i]
+        if k == 0 { continue }
+        bb = bb.union(c.boxes[i])
+        if !kinds.contains(k) { kinds.push(k) }
+    }
+    if kinds.len() == 0 { return .None }
+    kinds.sort()
+    let types: Vec<TValue> = []
+    for k in kinds {
+        types.push(.I32(k.to_i64()))
+    }
+    let out: Vec<TField> = []
+    if !bb.is_empty() {
+        out.push(tf(1, .Struct([
+            tf(1, .Double(bb.minx)),
+            tf(2, .Double(bb.maxx)),
+            tf(3, .Double(bb.miny)),
+            tf(4, .Double(bb.maxy)),
+        ])))
+    }
+    out.push(tf(2, .List { elem: T_I32, items: types }))
+    .Some(out)
+}

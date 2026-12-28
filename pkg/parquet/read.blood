@@ -1,0 +1,245 @@
+/// Reading a column's pages, and putting the values of nested columns back together into rows.
+namespace gtx.parquet
+
+/// Page types.
+priv const DATA_PAGE: i64 = 0
+priv const INDEX_PAGE: i64 = 1
+priv const DICTIONARY_PAGE: i64 = 2
+priv const DATA_PAGE_V2: i64 = 3
+
+/// The most bytes a page may decompress to.
+priv const MAX_PAGE: u64 = 1073741824
+
+/// Reads leaf `leaf` of row group `group`: its levels and values, from every page.
+pub fn read_column(src: [u8], f: File, group: u64, leaf: u64) -> Column fails { Error } {
+    try { read_pages(src, f, group, leaf)? } catch {
+        Error { code, message } => fail Error { code, message: "column `${f.leaves[leaf].path}`, row group $group: $message" },
+    }
+}
+
+/// How many of the levels from `from` on are those of values, not of nulls.
+priv fn present(defs: [u64], from: u64, max: u64, count: u64) -> u64 {
+    if max == 0 { return count }
+    let k: u64 = 0
+    for i in from..defs.len() {
+        if defs[i] == max { k += 1 }
+    }
+    k
+}
+
+priv fn read_pages(src: [u8], f: File, group: u64, leaf: u64) -> Column fails { Error } {
+    let n = f.leaves[leaf]
+    let ch = f.row_groups[group].chunks[leaf]
+    let c = Column.new()
+    let dict = Column.new()
+    let has_dict = false
+    let pos = ch.start
+    let end = f.footer
+    while c.count < ch.values {
+        if pos >= end { fail invalid("the pages end after ${c.count} of the ${ch.values} values") }
+        let h = thrift_read(src, pos, end)?
+        let hs = h.fields
+        let kind = t_int(hs, 1) ?? -1
+        let raw_size = t_uint(hs, 2, "a page's size")?
+        let size = t_uint(hs, 3, "a page's compressed size")?
+        if size > end - h.end { fail invalid("a page of $size bytes runs past the end of the data") }
+        if raw_size > MAX_PAGE { fail invalid("a page says it decompresses to $raw_size bytes") }
+        let body = src[h.end..h.end + size]
+        pos = h.end + size
+        if kind == DICTIONARY_PAGE {
+            let dh = t_struct_at(hs, 7) ?? fail invalid("a dictionary page has no header")
+            let count = t_uint(dh, 1, "a dictionary's count of values")?
+            let encoding = t_int(dh, 2) ?? PLAIN
+            if encoding != PLAIN && encoding != PLAIN_DICTIONARY {
+                fail invalid("a dictionary is in ${encoding_name(encoding)}, and dictionaries are PLAIN")
+            }
+            let data = decompress(ch.codec, body, raw_size)?
+            dict = Column.new()
+            let _ = plain(data, 0, data.len(), n.physical, n.type_length, count, mut dict)?
+            has_dict = true
+        } else if kind == DATA_PAGE {
+            let dh = t_struct_at(hs, 5) ?? fail invalid("a data page has no header")
+            let count = t_uint(dh, 1, "a page's count of values")?
+            let data = decompress(ch.codec, body, raw_size)?
+            let at: u64 = 0
+            if n.max_rep > 0 { levels_v1(data, mut at, t_int(dh, 4) ?? RLE, n.max_rep, count, mut c.reps)? }
+            let first = c.defs.len()
+            if n.max_def > 0 { levels_v1(data, mut at, t_int(dh, 3) ?? RLE, n.max_def, count, mut c.defs)? }
+            let values = present(c.defs, first, n.max_def, count)
+            page_values(data, at, t_int(dh, 2) ?? PLAIN, values, n, dict, has_dict, mut c)?
+            c.count += count
+        } else if kind == DATA_PAGE_V2 {
+            let dh = t_struct_at(hs, 8) ?? fail invalid("a data page has no header")
+            let count = t_uint(dh, 1, "a page's count of values")?
+            let def_len = t_uint(dh, 5, "a page's length of definition levels")?
+            let rep_len = t_uint(dh, 6, "a page's length of repetition levels")?
+            if rep_len > size || def_len > size - rep_len || rep_len + def_len > raw_size {
+                fail invalid("a page's levels are longer than the page")
+            }
+            if n.max_rep > 0 { rle(body, 0, rep_len, bit_width(n.max_rep), count, mut c.reps)? }
+            let first = c.defs.len()
+            if n.max_def > 0 { rle(body, rep_len, rep_len + def_len, bit_width(n.max_def), count, mut c.defs)? }
+            let values = present(c.defs, first, n.max_def, count)
+            let rest = body[rep_len + def_len..]
+            let compressed = t_bool(dh, 7) ?? true
+            let data = if compressed && ch.codec != UNCOMPRESSED {
+                decompress(ch.codec, rest, raw_size - rep_len - def_len)?
+            } else {
+                rest.to_vec()
+            }
+            page_values(data, 0, t_int(dh, 4) ?? PLAIN, values, n, dict, has_dict, mut c)?
+            c.count += count
+        } else if kind != INDEX_PAGE {
+            fail invalid("a page has type $kind, which Parquet does not define")
+        }
+    }
+    for d in c.defs {
+        if d > n.max_def { fail invalid("a definition level is $d, and the most the column has is ${n.max_def}") }
+    }
+    for r in c.reps {
+        if r > n.max_rep { fail invalid("a repetition level is $r, and the most the column has is ${n.max_rep}") }
+    }
+    if c.reps.len() > 0 && c.reps[0] != 0 { fail invalid("the first repetition level is not 0") }
+    c
+}
+
+/// A value read from a column: a leaf's value as its physical type holds it, or the parts of a
+/// repeated node or a group. `Int` holds INT32, INT64 and INT96 (as nanoseconds since 1970);
+/// `Float` holds FLOAT and DOUBLE; `Bytes` the byte arrays.
+@derive(Eq, Show)
+pub enum Item {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Bytes(Vec<u8>)
+    /// The instances of a repeated node.
+    List(Vec<Item>)
+    /// The children of a group, in the schema's order.
+    Group(Vec<Item>)
+}
+
+/// Where each leaf of a column is in its levels and in its values.
+priv struct Cur {
+    base: u64
+    at: Vec<u64>
+    val: Vec<u64>
+}
+
+priv fn leaf_item(c: Column, physical: i64, i: u64) -> Item {
+    match physical {
+        BOOLEAN => .Bool(c.bools[i]),
+        FLOAT | DOUBLE => .Float(c.floats[i]),
+        BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY => .Bytes(c.bytes[i].clone()),
+        _ => .Int(c.ints[i]),
+    }
+}
+
+priv fn a_broken() -> Error { invalid("the levels do not fit the schema") }
+
+/// The definition level of leaf `k` where it is.
+priv fn a_def(cols: [Column], cur: Cur, k: u64) -> u64 fails { Error } {
+    let c = cols[k]
+    if cur.at[k] >= c.count { fail a_broken() }
+    if c.defs.len() == 0 { 0 } else { c.defs[cur.at[k]] }
+}
+
+/// Moves every leaf under `n` past one level, where `n` is null or empty.
+priv fn a_skip(n: Node, cols: [Column], mut cur: Cur) fails { Error } {
+    for i in n.leaf..n.leaf + n.leaves {
+        let k = i - cur.base
+        if cur.at[k] >= cols[k].count { fail a_broken() }
+        cur.at[k] = cur.at[k] + 1
+    }
+}
+
+/// The value of node `n` where its leaves are.
+priv fn a_node(n: Node, cols: [Column], mut cur: Cur) -> Item fails { Error } {
+    if n.leaves == 0 { return .Null }
+    let k = n.leaf - cur.base
+    let d = a_def(cols, cur, k)?
+    if n.repetition == REPEATED {
+        if d < n.max_def {
+            a_skip(n, cols, mut cur)?
+            return .List([])
+        }
+        let items: Vec<Item> = []
+        loop {
+            items.push(a_instance(n, cols, mut cur)?)
+            let c = cols[k]
+            if cur.at[k] >= c.count || c.reps[cur.at[k]] != n.max_rep { break }
+            if a_def(cols, cur, k)? < n.max_def { fail a_broken() }
+        }
+        return .List(items)
+    }
+    if n.repetition == OPTIONAL && d < n.max_def {
+        a_skip(n, cols, mut cur)?
+        return .Null
+    }
+    a_instance(n, cols, mut cur)?
+}
+
+/// One instance of node `n`, which is defined where its leaves are.
+priv fn a_instance(n: Node, cols: [Column], mut cur: Cur) -> Item fails { Error } {
+    if !n.is_group() {
+        let k = n.leaf - cur.base
+        let c = cols[k]
+        let v = cur.val[k]
+        if v >= c.values(n.physical) { fail a_broken() }
+        cur.at[k] = cur.at[k] + 1
+        cur.val[k] = v + 1
+        return leaf_item(c, n.physical, v)
+    }
+    let parts: Vec<Item> = Vec.with_capacity(n.children.len())
+    for child in n.children {
+        parts.push(a_node(child, cols, mut cur)?)
+    }
+    .Group(parts)
+}
+
+/// Reads top-level column `field` of row group `group`: one item for each row.
+pub fn read_field(src: [u8], f: File, group: u64, field: u64) -> Vec<Item> fails { Error } {
+    let n = f.schema.children[field]
+    let rows = f.row_groups[group].rows
+    let out: Vec<Item> = Vec.with_capacity(rows)
+    if n.leaves == 0 {
+        for _ in 0..rows {
+            out.push(.Null)
+        }
+        return out
+    }
+    let cols: Vec<Column> = []
+    for i in n.leaf..n.leaf + n.leaves {
+        cols.push(read_column(src, f, group, i)?)
+    }
+    if !n.is_group() && n.repetition != REPEATED {
+        let c = cols[0]
+        if c.count != rows { fail invalid("column `${n.path}`, row group $group: it has ${c.count} values for $rows rows") }
+        let v: u64 = 0
+        for i in 0..rows {
+            if c.defs.len() > 0 && c.defs[i] < n.max_def {
+                out.push(.Null)
+            } else {
+                out.push(leaf_item(c, n.physical, v))
+                v += 1
+            }
+        }
+        return out
+    }
+    let cur = Cur { base: n.leaf, at: [], val: [] }
+    for _ in 0..n.leaves {
+        cur.at.push(0)
+        cur.val.push(0)
+    }
+    try {
+        for _ in 0..rows {
+            out.push(a_node(n, cols, mut cur)?)
+        }
+        for k in 0..n.leaves {
+            if cur.at[k] != cols[k].count { fail a_broken() }
+        }
+    } catch {
+        Error { code, message } => fail Error { code, message: "column `${n.path}`, row group $group: $message" },
+    }
+    out
+}
