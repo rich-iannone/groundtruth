@@ -1,0 +1,161 @@
+/// Writing GeoParquet 2.0: the geometry as WKB in a column of Parquet's `GEOMETRY` type, with
+/// the `geo` metadata that readers of GeoParquet 1.x look for, and the CRS as PROJJSON in both.
+///
+/// Integers are written as 64-bit ones, strings as UTF-8 and JSON values as their text. Feature
+/// ids are dropped, with a warning: GeoParquet has nowhere to keep them.
+namespace gtx.io.geoparquet
+
+/// A layer as GeoParquet, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+/// Field `c` of `l` as a Parquet column.
+priv fn column_out(l: gtx.table.Layer, c: u64) -> gtx.parquet.ColumnOut {
+    let kind = l.fields[c].kind
+    let col = l.columns[c]
+    let values: Vec<gtx.parquet.Item> = Vec.with_capacity(col.len())
+    let physical = gtx.parquet.INT64
+    let logical: gtx.parquet.Logical = .Plain
+    match kind {
+        .Bool => {
+            physical = gtx.parquet.BOOLEAN
+            for v in col {
+                values.push(if v is .Bool(b) { .Bool(b) } else { .Null })
+            }
+        },
+        .Int | .Float => {
+            let floats = kind == .Float
+            for v in col {
+                if v is .Float(_) { floats = true }
+            }
+            physical = if floats { gtx.parquet.DOUBLE } else { gtx.parquet.INT64 }
+            for v in col {
+                if floats {
+                    values.push(if v.as_f64() is .Some(x) { .Float(x) } else { .Null })
+                } else {
+                    values.push(if v is .Int(i) { .Int(i) } else { .Null })
+                }
+            }
+        },
+        .Str | .Json => {
+            physical = gtx.parquet.BYTE_ARRAY
+            logical = if kind == .Json { .Json } else { .String }
+            for v in col {
+                if v == .Null {
+                    values.push(.Null)
+                } else if kind == .Json {
+                    let text: str = ""
+                    v.push_json(mut text)
+                    values.push(.Bytes(bytes_of(text)))
+                } else {
+                    values.push(.Bytes(bytes_of(v.to_text())))
+                }
+            }
+        },
+        .Null => {
+            physical = gtx.parquet.INT32
+            logical = .Unknown
+            for _ in col {
+                values.push(.Null)
+            }
+        },
+    }
+    gtx.parquet.ColumnOut { name: l.fields[c].name.clone(), physical, logical, values, boxes: [], kinds: [] }
+}
+
+/// A name for the geometry column that no field has.
+pub fn geometry_name(l: gtx.table.Layer) -> str {
+    if l.field_index("geometry") == .None { return "geometry" }
+    let n: u64 = 2
+    while l.field_index("geometry_$n") != .None {
+        n += 1
+    }
+    "geometry_$n"
+}
+
+/// The `geo` metadata of GeoParquet `version` for `l`, its geometry as WKB in column `name`.
+pub fn geo_json(l: gtx.table.Layer, name: str, version: str) -> str {
+    let out = "{\"version\":"
+    gtx.table.push_json_str(mut out, version)
+    out.push(",\"primary_column\":")
+    gtx.table.push_json_str(mut out, name)
+    out.push(",\"columns\":{")
+    gtx.table.push_json_str(mut out, name)
+    out.push(":{\"encoding\":\"WKB\",\"geometry_types\":[")
+    let kinds: [gtx.geom.Kind] = [.Point, .LineString, .Polygon, .MultiPoint, .MultiLineString, .MultiPolygon, .GeometryCollection]
+    let first = true
+    for k in kinds {
+        let found = false
+        for g in l.geoms {
+            if !g.is_empty() && g.kind() == k { found = true }
+        }
+        if !found { continue }
+        if !first { out.push(",") }
+        first = false
+        gtx.table.push_json_str(mut out, k.name())
+    }
+    out.push("]")
+    if l.crs.code != "OGC:CRS84" {
+        out.push(",\"crs\":")
+        out.push(gtx.crs.Crs.to_projjson(l.crs))
+    }
+    let b = l.bbox()
+    if !b.is_empty() {
+        out.push(",\"bbox\":[")
+        gtx.table.push_float(mut out, b.minx)
+        out.push(",")
+        gtx.table.push_float(mut out, b.miny)
+        out.push(",")
+        gtx.table.push_float(mut out, b.maxx)
+        out.push(",")
+        gtx.table.push_float(mut out, b.maxy)
+        out.push("]")
+    }
+    out.push("}},\"creator\":{\"library\":\"gtx\",\"version\":\"0.1.0\"}}")
+    out
+}
+
+/// Writes `l` as GeoParquet.
+pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
+    let warnings: Vec<str> = []
+    let n = l.len()
+    let columns: Vec<gtx.parquet.ColumnOut> = []
+    for c in 0..l.fields.len() {
+        columns.push(column_out(l, c))
+    }
+    let name = geometry_name(l)
+    let values: Vec<gtx.parquet.Item> = Vec.with_capacity(n)
+    let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(n)
+    let kinds: Vec<u64> = Vec.with_capacity(n)
+    let ids: u64 = 0
+    for i in 0..n {
+        let g = l.geoms[i]
+        if g.is_empty() {
+            values.push(.Null)
+            boxes.push(gtx.geom.Bbox.empty())
+            kinds.push(0)
+        } else {
+            values.push(.Bytes(g.to_wkb()))
+            boxes.push(g.bbox())
+            kinds.push(g.kind().wkb_code())
+        }
+        if l.ids[i] != .Null { ids += 1 }
+    }
+    let crs = if l.crs.code == "OGC:CRS84" { "" } else { gtx.crs.Crs.to_projjson(l.crs) }
+    columns.push(gtx.parquet.ColumnOut { name: name.clone(), physical: gtx.parquet.BYTE_ARRAY, logical: .Geometry { crs }, values, boxes, kinds })
+    if ids > 0 { warnings.push("${plural(ids, "feature id was", "feature ids were")} dropped; GeoParquet has no place for ids") }
+    let options = gtx.parquet.WriteOptions.defaults()
+    options.metadata = [gtx.parquet.KeyValue { key: "geo", value: geo_json(l, name, "2.0.0") }]
+    let bytes = try { gtx.parquet.write(columns, n, options)? } catch {
+        gtx.parquet.Error { code, message } => fail Error { code, message },
+    }
+    Written { bytes, warnings }
+}

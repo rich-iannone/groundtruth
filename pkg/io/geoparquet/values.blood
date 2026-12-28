@@ -1,0 +1,198 @@
+/// Parquet's values as layer values: each column's field type, and each value as that type holds
+/// it. Dates and times become ISO 8601 text, decimals and half floats become floats, UUIDs text,
+/// and nested columns (lists, maps and structs) JSON.
+namespace gtx.io.geoparquet
+
+/// How a column is read.
+priv enum Use {
+    /// As values of this type.
+    Field(gtx.table.FieldType)
+    /// Not at all: its values have no type in a layer. The text names what they are.
+    Drop(str)
+}
+
+/// How the top-level column `n` is read.
+priv fn use_of(n: gtx.parquet.Node) -> Use {
+    if n.is_group() || n.repetition == gtx.parquet.REPEATED { return .Field(.Json) }
+    match n.logical {
+        .Date | .Time { utc: _, unit: _ } | .Timestamp { utc: _, unit: _ } | .String | .Enum | .Uuid => return .Field(.Str),
+        .Decimal { scale: _, precision: _ } | .Float16 => return .Field(.Float),
+        .Json => return .Field(.Json),
+        .Unknown => return .Field(.Null),
+        .Bson => return .Drop("BSON"),
+        .Interval => return .Drop("intervals"),
+        .Variant => return .Drop("variants"),
+        .Other { id } => return .Drop("values of logical type $id"),
+        _ => {},
+    }
+    match n.physical {
+        gtx.parquet.BOOLEAN => .Field(.Bool),
+        gtx.parquet.INT96 => .Field(.Str),
+        gtx.parquet.FLOAT | gtx.parquet.DOUBLE => .Field(.Float),
+        gtx.parquet.BYTE_ARRAY | gtx.parquet.FIXED_LEN_BYTE_ARRAY => .Drop("binary values"),
+        _ => .Field(.Int),
+    }
+}
+
+/// Ticks of a Parquet time unit in a second.
+priv fn per_second(unit: i64) -> i64 {
+    match unit {
+        gtx.parquet.MILLIS => 1000,
+        gtx.parquet.MICROS => 1000000,
+        _ => 1000000000,
+    }
+}
+
+priv fn unsigned_f64(i: i64) -> f64 { i.to_u64().to_f64() }
+
+/// An integer as its logical type says to read it.
+priv fn int_value(n: gtx.parquet.Node, i: i64) -> gtx.table.Value {
+    match n.logical {
+        .Date => .Str(gtx.table.date_text(i)),
+        .Time { utc: _, unit } => .Str(gtx.table.time_text(i, per_second(unit))),
+        .Timestamp { utc, unit } => .Str(gtx.table.timestamp_text(i, per_second(unit), utc)),
+        .Decimal { scale, precision: _ } => .Float(decimal_of_int(i, scale)),
+        // Unsigned integers are stored as signed ones of the same width.
+        .Integer { bits, signed } => if signed || i >= 0 {
+            .Int(i)
+        } else if bits <= 32 {
+            .Int(i + 4294967296)
+        } else {
+            .Float(unsigned_f64(i))
+        },
+        .Unknown => .Null,
+        // INT96 is read as nanoseconds, in no time zone.
+        _ => if n.physical == gtx.parquet.INT96 { .Str(gtx.table.timestamp_text(i, 1000000000, false)) } else { .Int(i) },
+    }
+}
+
+/// `i / 10^scale`.
+priv fn decimal_of_int(i: i64, scale: i64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..(if scale > 0 { scale } else { 0 }) {
+        p *= 10.0
+    }
+    i.to_f64() / p
+}
+
+/// A byte array as its logical type says to read it; null when there is no type for it.
+priv fn bytes_value(n: gtx.parquet.Node, b: [u8], mut tally: Tally) -> gtx.table.Value {
+    match n.logical {
+        .String | .Enum => .Str(std.text.from_utf8_lossy(b)),
+        .Json => {
+            let text = std.text.from_utf8_lossy(b)
+            if gtx.table.json_value(text) is .Some(v) { return v }
+            tally.bad_json += 1
+            .Str(text)
+        },
+        .Uuid => .Str(gtx.table.uuid_text(b)),
+        .Decimal { scale, precision: _ } => .Float(gtx.table.decimal_value(b, true, scale)),
+        .Float16 => if b.len() == 2 {
+            .Float(std.f16.to_f64(std.f16.from_bits(b[0].to_u16() | (b[1].to_u16() << 8))))
+        } else {
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+/// The value of leaf `n` that `it` holds.
+priv fn scalar(n: gtx.parquet.Node, it: gtx.parquet.Item, mut tally: Tally) -> gtx.table.Value {
+    match it {
+        .Bool(b) => .Bool(b),
+        .Int(i) => int_value(n, i),
+        .Float(x) => .Float(x),
+        .Bytes(b) => bytes_value(n, b, mut tally),
+        _ => .Null,
+    }
+}
+
+/// The value of top-level column `n` that `it` holds, read as `kind`.
+priv fn value_of(n: gtx.parquet.Node, kind: gtx.table.FieldType, it: gtx.parquet.Item, mut tally: Tally) -> gtx.table.Value {
+    if it == .Null { return .Null }
+    if kind == .Json && (n.is_group() || n.repetition == gtx.parquet.REPEATED) {
+        let out: str = ""
+        node_json(n, it, mut out, mut tally)
+        return .Json(out)
+    }
+    scalar(n, it, mut tally)
+}
+
+/// Appends node `n`, as `it` holds it, as JSON: a repeated node as an array of its instances.
+priv fn node_json(n: gtx.parquet.Node, it: gtx.parquet.Item, mut out: str, mut tally: Tally) {
+    if n.repetition != gtx.parquet.REPEATED {
+        instance_json(n, it, mut out, mut tally)
+        return
+    }
+    out.push("[")
+    if it is .List(xs) {
+        for i in 0..xs.len() {
+            if i > 0 { out.push(",") }
+            instance_json(n, xs[i], mut out, mut tally)
+        }
+    }
+    out.push("]")
+}
+
+/// Appends one instance of node `n` as JSON: a `LIST` as an array, a `MAP` as an object of its
+/// keys as text, any other group as an object of its children, and a leaf as its value.
+priv fn instance_json(n: gtx.parquet.Node, it: gtx.parquet.Item, mut out: str, mut tally: Tally) {
+    if !n.is_group() {
+        scalar(n, it, mut tally).push_json(mut out)
+        return
+    }
+    let parts = if it is .Group(ps) { ps } else {
+        out.push("null")
+        return
+    }
+    if n.logical == .List {
+        if gtx.parquet.list_shape(n) is .Some(shape) {
+            out.push("[")
+            if parts.len() == 1 {
+                if parts[0] is .List(xs) {
+                    for i in 0..xs.len() {
+                        if i > 0 { out.push(",") }
+                        if !shape.unwrap {
+                            instance_json(shape.element, xs[i], mut out, mut tally)
+                        } else if xs[i] is .Group(e) {
+                            if e.len() == 1 { node_json(shape.element, e[0], mut out, mut tally) } else { out.push("null") }
+                        } else {
+                            out.push("null")
+                        }
+                    }
+                }
+            }
+            out.push("]")
+            return
+        }
+    }
+    if n.logical == .Map && n.children.len() == 1 && n.children[0].children.len() == 2 {
+        let kv = n.children[0]
+        out.push("{")
+        if parts.len() == 1 {
+            if parts[0] is .List(xs) {
+                let first = true
+                for x in xs {
+                    if x is .Group(e) {
+                        if e.len() != 2 { continue }
+                        if !first { out.push(",") }
+                        first = false
+                        gtx.table.push_json_str(mut out, scalar(kv.children[0], e[0], mut tally).to_text())
+                        out.push(":")
+                        node_json(kv.children[1], e[1], mut out, mut tally)
+                    }
+                }
+            }
+        }
+        out.push("}")
+        return
+    }
+    out.push("{")
+    for i in 0..n.children.len() {
+        if i > 0 { out.push(",") }
+        gtx.table.push_json_str(mut out, n.children[i].name)
+        out.push(":")
+        if i < parts.len() { node_json(n.children[i], parts[i], mut out, mut tally) } else { out.push("null") }
+    }
+    out.push("}")
+}

@@ -1,0 +1,541 @@
+/// Reading GeoParquet, of every version from 0.1 to 2.0, and Parquet's own geometry columns.
+///
+/// The geometry column is the one the `geo` metadata calls primary; without that metadata, the
+/// first column of Parquet's `GEOMETRY` or `GEOGRAPHY` type; failing that, a binary column called
+/// `geometry` or `wkb_geometry` that holds WKB. Geometry may be WKB or any of GeoArrow's native
+/// encodings. Other geometry columns are read as WKT text, and covering columns, which only
+/// repeat each geometry's bounding box, are not read.
+///
+/// The CRS is the one the metadata gives, as PROJJSON or (in GeoParquet 0.1) WKT, or else the
+/// one the column's type gives. Z and M values are dropped, with a warning, as are binary
+/// columns. Spherical edges are read as planar, with a warning.
+namespace gtx.io.geoparquet
+
+/// Why GeoParquet could not be read or written. `code` is `parquet-invalid` for a file that is
+/// not Parquet, is damaged or has metadata that is not GeoParquet's, `parquet-unsupported` for
+/// one that uses what GroundTruth does not read, or a `gtx.crs` code for a CRS it cannot read.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// How to read a file.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The CRS of the coordinates, taken instead of the one the file gives.
+    pub crs: Option<gtx.crs.Crs>
+    /// Read only the rows whose geometry meets this box, given in the file's CRS.
+    pub bbox: Option<gtx.geom.Bbox>
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .None } }
+
+/// A layer read from GeoParquet, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// Whether `src` starts as a Parquet file does.
+pub fn is_parquet(src: [u8]) -> bool { gtx.parquet.is_parquet(src) }
+
+priv fn invalid(move message: str) -> Error { Error { code: "parquet-invalid", message } }
+
+priv fn unsupported(move message: str) -> Error { Error { code: "parquet-unsupported", message } }
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// What reading the rows met that the layer cannot keep.
+priv struct Tally {
+    /// Whether the geometry being read has Z or M values.
+    zm_here: bool
+    zm: u64
+    unsupported: u64
+    unsupported_first: str
+    bad_json: u64
+}
+
+priv fn new_tally() -> Tally { Tally { zm_here: false, zm: 0, unsupported: 0, unsupported_first: "", bad_json: 0 } }
+
+/// A geometry column as the `geo` metadata describes it.
+@derive(Eq, Show)
+pub struct GeoColumn {
+    pub name: str
+    pub encoding: str
+    /// The `crs` member as JSON text: empty when there is none, `null` when the CRS is unknown.
+    pub crs: str
+    pub edges: str
+    /// The column holding each geometry's bounding box, or empty.
+    pub covering: str
+}
+
+/// The `geo` metadata, which Feather files written by geopandas carry too.
+@derive(Eq, Show)
+pub struct Geo {
+    pub version: str
+    pub primary: str
+    pub columns: Vec<GeoColumn>
+}
+
+/// The string member `key` of object `v`, or empty.
+priv fn member_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(m) {
+        if m.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+/// The `geo` metadata of `f`, or `.None` when it has none.
+priv fn geo_of(f: gtx.parquet.File) -> Option<Geo> fails { Error } {
+    let text = f.meta("geo") ?? (return .None)
+    .Some(geo_metadata(text)?)
+}
+
+/// The `geo` metadata that the JSON text `text` gives. A file that is not GeoParquet's fails with
+/// code `parquet-invalid`.
+pub fn geo_metadata(text: str) -> Geo fails { Error } {
+    let v = try { std.json.Value.parse(text)? } catch {
+        _ => fail invalid("the GeoParquet metadata (key `geo`) is not valid JSON"),
+    }
+    if !v.is_object() { fail invalid("the GeoParquet metadata (key `geo`) is not a JSON object") }
+    let cols = v.get_view("columns") ?? fail invalid("the GeoParquet metadata has no `columns`")
+    if !cols.is_object() { fail invalid("the GeoParquet metadata's `columns` is not an object") }
+    let geo = Geo { version: member_str(v, "version"), primary: member_str(v, "primary_column"), columns: [] }
+    if cols is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let c = values[i]
+            if !c.is_object() { fail invalid("the GeoParquet metadata for column `${keys[i]}` is not an object") }
+            let crs = if c.get_view("crs") is .Some(x) { std.json.encode(x.to_owned()) } else { "" }
+            let covering: str = ""
+            if c.get_view("covering") is .Some(cov) {
+                if cov.get_view("bbox") is .Some(b) {
+                    if b.get_view("xmin") is .Some(path) {
+                        if path.at_view(0) is .Some(top) {
+                            if top.as_str() is .Some(s) { covering = s.clone() }
+                        }
+                    }
+                }
+            }
+            geo.columns.push(GeoColumn {
+                name: keys[i].clone()
+                encoding: member_str(c, "encoding")
+                crs
+                edges: member_str(c, "edges")
+                covering
+            })
+        }
+    }
+    if geo.primary == "" && geo.columns.len() == 1 { geo.primary = geo.columns[0].name.clone() }
+    geo
+}
+
+/// The metadata's description of column `name`.
+priv fn geo_column(geo: Option<Geo>, name: str) -> Option<GeoColumn> {
+    if geo is .Some(g) {
+        for c in g.columns {
+            if c.name == name { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn is_geo_type(l: gtx.parquet.Logical) -> bool {
+    match l {
+        .Geometry { crs: _ } | .Geography { crs: _, algorithm: _ } => true,
+        _ => false,
+    }
+}
+
+/// Whether the first value in column `field` is WKB.
+priv fn holds_wkb(src: [u8], f: gtx.parquet.File, field: u64) -> bool {
+    let n = f.schema.children[field]
+    if n.is_group() || n.physical != gtx.parquet.BYTE_ARRAY || n.logical != .Plain { return false }
+    for g in 0..f.row_groups.len() {
+        let items = (try { gtx.parquet.read_field(src, f, g, field)? }).ok() ?? return false
+        for it in items {
+            if it is .Bytes(b) { return (try { gtx.geom.read_wkb(b)? }).ok() != .None }
+        }
+    }
+    false
+}
+
+/// The geometry column, and whether the file says nothing to mark it as one.
+priv fn geometry_field(src: [u8], f: gtx.parquet.File, geo: Option<Geo>) -> Option<(u64, bool)> fails { Error } {
+    if geo is .Some(g) {
+        if g.primary == "" { fail invalid("the GeoParquet metadata names no primary column") }
+        let i = f.field_index(g.primary) ?? fail invalid("the GeoParquet metadata's primary column is `${g.primary}`, and the file has no column of that name")
+        return .Some((i, false))
+    }
+    for i in 0..f.schema.children.len() {
+        if is_geo_type(f.schema.children[i].logical) { return .Some((i, false)) }
+    }
+    for name in ["geometry", "wkb_geometry"] {
+        if f.field_index(name) is .Some(i) {
+            if holds_wkb(src, f, i) { return .Some((i, true)) }
+        }
+    }
+    .None
+}
+
+/// The CRS that the JSON text `crs` of the metadata gives: PROJJSON, or text `Crs.parse` takes.
+pub fn crs_of_json(text: str) -> gtx.crs.Crs fails { gtx.crs.Error } {
+    if text.starts_with("\"") {
+        let v = try { std.json.Value.parse(text)? } catch {
+            _ => fail gtx.crs.Error { code: "crs-syntax", message: "the CRS is not valid JSON" },
+        }
+        return gtx.crs.Crs.parse(v.as_str() ?? "")?
+    }
+    gtx.crs.Crs.from_projjson(text)?
+}
+
+/// The CRS that the `crs` of Parquet's `GEOMETRY` type gives, which is not empty.
+priv fn crs_of_type(f: gtx.parquet.File, text: str) -> gtx.crs.Crs fails { gtx.crs.Error } {
+    if text.starts_with("projjson:") {
+        let key = text[9..].clone()
+        let json = f.meta(key) ?? fail gtx.crs.Error { code: "crs-unknown", message: "the CRS is in the file's metadata under `$key`, and the file has no such key" }
+        return gtx.crs.Crs.from_projjson(json)?
+    }
+    if text.starts_with("srid:") { return gtx.crs.Crs.parse("EPSG:${text[5..]}")? }
+    gtx.crs.Crs.parse(text)?
+}
+
+priv fn crs_error(e: gtx.crs.Error) -> Error { Error { code: e.code.clone(), message: "the geometry column's CRS: ${e.message}" } }
+
+/// The CRS of the geometry column `n`, described by `col` in the metadata: the metadata's, or
+/// else its type's. A CRS that cannot be read is an error, unless another source gives one.
+priv fn file_crs(f: gtx.parquet.File, n: gtx.parquet.Node, col: Option<GeoColumn>, sniffed: bool, mut warnings: Vec<str>) -> gtx.crs.Crs fails { Error } {
+    let first: Option<Error> = .None
+    if col is .Some(c) {
+        if c.crs == "null" {
+            warnings.push("the file says its CRS is unknown; it was read as longitude/latitude on WGS 84 (OGC:CRS84)")
+            return gtx.crs.Crs.wgs84()
+        }
+        if c.crs != "" {
+            match try { crs_of_json(c.crs)? } {
+                .Ok(x) => return x,
+                .Err(e) => first = .Some(crs_error(e)),
+            }
+        }
+    }
+    let typed: str = match n.logical {
+        .Geometry { crs } => crs.clone(),
+        .Geography { crs, algorithm: _ } => crs.clone(),
+        _ => "",
+    }
+    if typed != "" {
+        match try { crs_of_type(f, typed)? } {
+            .Ok(x) => return x,
+            .Err(e) => if first == .None { first = .Some(crs_error(e)) },
+        }
+    }
+    if first is .Some(e) { fail e }
+    if sniffed { warnings.push("the file does not say what CRS it is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)") }
+    gtx.crs.Crs.wgs84()
+}
+
+/// How a native encoding lays out its coordinates: lists `depth` deep, each of the standard
+/// three levels or the older two, around structs of `x`, `y` and perhaps `z` and `m`.
+priv struct Native {
+    encoding: str
+    depth: u64
+    unwrap: Vec<bool>
+    xi: u64
+    yi: u64
+    extra: bool
+}
+
+/// How a geometry column is encoded.
+priv enum Encoding {
+    Wkb
+    Native(Native)
+}
+
+priv fn native_depth(encoding: str) -> Option<u64> {
+    match encoding {
+        "point" => .Some(0),
+        "linestring" | "multipoint" => .Some(1),
+        "polygon" | "multilinestring" => .Some(2),
+        "multipolygon" => .Some(3),
+        _ => .None,
+    }
+}
+
+/// The encoding of geometry column `n`, which the metadata says is `encoding`.
+priv fn encoding_of(n: gtx.parquet.Node, encoding: str) -> Encoding fails { Error } {
+    let e = std.text.ascii_lower_str(encoding)
+    if e == "wkb" || e == "" {
+        if n.is_group() || (n.physical != gtx.parquet.BYTE_ARRAY && n.physical != gtx.parquet.FIXED_LEN_BYTE_ARRAY) {
+            fail invalid("geometry column `${n.name}` is said to be WKB, and it does not hold byte arrays")
+        }
+        return .Wkb
+    }
+    if e == "wkt" { fail unsupported("geometry column `${n.name}` is WKT, which GeoParquet does not allow; GroundTruth reads WKB and GeoArrow's encodings") }
+    let depth = native_depth(e) ?? fail unsupported("geometry column `${n.name}` has the encoding `$encoding`, which GroundTruth does not read")
+    let bad = invalid("geometry column `${n.name}` is said to be encoded as `$e`, and it does not have that layout")
+    let node = n.clone()
+    let unwrap: Vec<bool> = []
+    for _ in 0..depth {
+        let shape = gtx.parquet.list_shape(node) ?? fail bad
+        unwrap.push(shape.unwrap)
+        node = shape.element
+    }
+    if !node.is_group() { fail bad }
+    let xi: Option<u64> = .None
+    let yi: Option<u64> = .None
+    for i in 0..node.children.len() {
+        let name = node.children[i].name
+        if name == "x" { xi = .Some(i) }
+        if name == "y" { yi = .Some(i) }
+    }
+    .Native(Native { encoding: e, depth, unwrap, xi: xi ?? fail bad, yi: yi ?? fail bad, extra: node.children.len() > 2 })
+}
+
+priv fn item_f64(it: gtx.parquet.Item) -> f64 {
+    match it {
+        .Float(x) => x,
+        .Int(i) => i.to_f64(),
+        _ => std.f64.NAN,
+    }
+}
+
+/// The point that the struct `it` holds, or `.None` for a null or NaN one.
+priv fn native_coord(nat: Native, it: gtx.parquet.Item, mut tally: Tally) -> Option<gtx.geom.Coord> {
+    if it is .Group(ps) {
+        if nat.xi >= ps.len() || nat.yi >= ps.len() { return .None }
+        let x = item_f64(ps[nat.xi])
+        let y = item_f64(ps[nat.yi])
+        if x.is_nan() || y.is_nan() { return .None }
+        if nat.extra {
+            for i in 0..ps.len() {
+                if i != nat.xi && i != nat.yi && ps[i] != .Null { tally.zm_here = true }
+            }
+        }
+        return .Some(gtx.geom.xy(x, y))
+    }
+    .None
+}
+
+/// The elements of the list `it` at list level `level`.
+priv fn native_elements(nat: Native, level: u64, it: gtx.parquet.Item) -> Vec<gtx.parquet.Item> {
+    let out: Vec<gtx.parquet.Item> = []
+    if it is .Group(ps) {
+        if ps.len() == 1 {
+            if ps[0] is .List(xs) {
+                for x in xs {
+                    if !nat.unwrap[level] {
+                        out.push(x.clone())
+                    } else if x is .Group(e) {
+                        out.push(if e.len() == 1 { e[0].clone() } else { .Null })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The points of the list `it` at list level `level`.
+priv fn native_points(nat: Native, level: u64, it: gtx.parquet.Item, mut tally: Tally) -> Vec<gtx.geom.Coord> {
+    let pts: Vec<gtx.geom.Coord> = []
+    for e in native_elements(nat, level, it) {
+        if native_coord(nat, e, mut tally) is .Some(c) { pts.push(c) }
+    }
+    pts
+}
+
+/// The lines (or rings) of the list `it` at list level `level`, without empty ones.
+priv fn native_lines(nat: Native, level: u64, it: gtx.parquet.Item, mut tally: Tally) -> Vec<Vec<gtx.geom.Coord>> {
+    let lines: Vec<Vec<gtx.geom.Coord>> = []
+    for e in native_elements(nat, level, it) {
+        let pts = native_points(nat, level + 1, e, mut tally)
+        if pts.len() > 0 { lines.push(pts) }
+    }
+    lines
+}
+
+/// The geometry a native encoding holds in `it`.
+priv fn native_geometry(nat: Native, it: gtx.parquet.Item, mut tally: Tally) -> gtx.geom.Geometry {
+    if it == .Null { return .Empty }
+    match nat.encoding {
+        "point" => if native_coord(nat, it, mut tally) is .Some(c) { .Point(c) } else { .Empty },
+        "linestring" | "multipoint" => {
+            let pts = native_points(nat, 0, it, mut tally)
+            if pts.len() == 0 { .Empty } else if nat.encoding == "linestring" { .LineString(pts) } else { .MultiPoint(pts) }
+        },
+        "polygon" | "multilinestring" => {
+            let lines = native_lines(nat, 0, it, mut tally)
+            if lines.len() == 0 { .Empty } else if nat.encoding == "polygon" { .Polygon(lines) } else { .MultiLineString(lines) }
+        },
+        _ => {
+            let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+            for e in native_elements(nat, 0, it) {
+                let rings = native_lines(nat, 1, e, mut tally)
+                if rings.len() > 0 { polys.push(rings) }
+            }
+            if polys.len() == 0 { .Empty } else { .MultiPolygon(polys) }
+        },
+    }
+}
+
+/// The geometry in row `row`, as `enc` holds it.
+priv fn geometry_of(enc: Encoding, it: gtx.parquet.Item, row: u64, mut tally: Tally) -> gtx.geom.Geometry fails { Error } {
+    tally.zm_here = false
+    match enc {
+        .Wkb => {
+            if it is .Bytes(b) {
+                match try { gtx.geom.read_wkb(b)? } {
+                    .Ok(r) => {
+                        if r.dropped_dims { tally.zm_here = true }
+                        if r.unsupported != "" {
+                            if tally.unsupported == 0 { tally.unsupported_first = r.unsupported.clone() }
+                            tally.unsupported += 1
+                        }
+                        return r.geom
+                    },
+                    .Err(gtx.geom.WkbError { at, message }) => fail invalid("row ${row + 1}: the geometry is not valid WKB: $message (at byte $at)"),
+                }
+            }
+            .Empty
+        },
+        .Native(nat) => native_geometry(nat, it, mut tally),
+    }
+}
+
+/// How one top-level column is read.
+priv struct Reader {
+    field: u64
+    kind: gtx.table.FieldType
+    /// For a second geometry column, read as WKT: its encoding.
+    geometry: Option<Encoding>
+}
+
+/// Reads GeoParquet into a layer called `name`.
+pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
+    let f = try { gtx.parquet.open(src)? } catch {
+        gtx.parquet.Error { code, message } => fail Error { code, message },
+    }
+    let warnings: Vec<str> = []
+    let geo = geo_of(f)?
+    let found = geometry_field(src, f, geo)?
+    let gfield: Option<u64> = if found is .Some((i, _)) { .Some(i) } else { .None }
+    let enc: Encoding = .Wkb
+    let crs = gtx.crs.Crs.wgs84()
+    if found is .Some((i, sniffed)) {
+        let n = f.schema.children[i]
+        let col = geo_column(geo, n.name)
+        enc = encoding_of(n, if col is .Some(c) { c.encoding.clone() } else { "WKB" })?
+        crs = if options.crs is .Some(c) { c.clone() } else { file_crs(f, n, col, sniffed, mut warnings)? }
+        if sniffed { warnings.push("the file has no GeoParquet metadata; column `${n.name}` was read as WKB geometry") }
+        let spherical = if col is .Some(c) { c.edges == "spherical" } else { false }
+        if spherical || n.logical is .Geography { crs: _, algorithm: _ } {
+            warnings.push("the file's edges are spherical; GroundTruth reads them as straight lines in longitude and latitude")
+        }
+    } else {
+        warnings.push("the file has no geometry column; its rows have no geometry")
+        if options.crs is .Some(c) { crs = c.clone() }
+    }
+    // The columns to read, and those to leave.
+    let covering: Vec<str> = []
+    if geo is .Some(g) {
+        for c in g.columns {
+            if c.covering != "" { covering.push(c.covering.clone()) }
+        }
+    }
+    let l = gtx.table.Layer.new(name, crs)
+    let readers: Vec<Reader> = []
+    for i in 0..f.schema.children.len() {
+        if gfield == .Some(i) { continue }
+        let n = f.schema.children[i]
+        if covering.contains(n.name) { continue }
+        let col = geo_column(geo, n.name)
+        if col != .None || is_geo_type(n.logical) {
+            let e = encoding_of(n, if col is .Some(c) { c.encoding.clone() } else { "WKB" })?
+            warnings.push("column `${n.name}` is a second geometry column; GroundTruth keeps one, so it was read as WKT text")
+            readers.push(Reader { field: i, kind: .Str, geometry: .Some(e) })
+        } else {
+            match use_of(n) {
+                .Field(kind) => readers.push(Reader { field: i, kind, geometry: .None }),
+                .Drop(what) => {
+                    warnings.push("column `${n.name}` was dropped; GroundTruth has no type for $what")
+                    continue
+                },
+            }
+        }
+        l.fields.push(gtx.table.Field { name: n.name.clone(), kind: readers[readers.len() - 1].kind })
+        l.columns.push([])
+    }
+    let tally = new_tally()
+    let scratch = new_tally()
+    let base: u64 = 0
+    for g in 0..f.row_groups.len() {
+        let rows = f.row_groups[g].rows
+        let geoms: Vec<gtx.parquet.Item> = []
+        if gfield is .Some(i) { geoms = read_items(src, f, g, i)? }
+        let keep: Vec<bool> = []
+        for r in 0..rows {
+            let geom: gtx.geom.Geometry = if gfield != .None { geometry_of(enc, geoms[r], base + r, mut tally)? } else { .Empty }
+            let meets = if options.bbox is .Some(q) { geom.bbox().intersects(q) } else { true }
+            keep.push(meets)
+            if meets {
+                if tally.zm_here { tally.zm += 1 }
+                l.geoms.push(geom)
+                l.ids.push(.Null)
+            }
+        }
+        for c in 0..readers.len() {
+            let rd = readers[c]
+            let n = f.schema.children[rd.field]
+            let items = read_items(src, f, g, rd.field)?
+            for r in 0..rows {
+                if !keep[r] { continue }
+                let it = items[r]
+                let v: gtx.table.Value = if rd.geometry is .Some(e) {
+                    if it == .Null { .Null } else { .Str(geometry_of(e, it, base + r, mut scratch)?.to_wkt()) }
+                } else {
+                    value_of(n, rd.kind, it, mut tally)
+                }
+                l.columns[c].push(v)
+            }
+        }
+        base += rows
+    }
+    // A column of unsigned 64-bit integers holds floats where they do not fit a signed one.
+    for c in 0..l.fields.len() {
+        if l.fields[c].kind != .Int { continue }
+        let floats = false
+        for v in l.columns[c] {
+            if v is .Float(_) { floats = true }
+        }
+        if floats {
+            l.fields[c].kind = .Float
+            for r in 0..l.columns[c].len() {
+                if l.columns[c][r] is .Int(i) { l.columns[c][r] = .Float(i.to_f64()) }
+            }
+        }
+    }
+    if tally.zm > 0 { warnings.push("${plural(tally.zm, "feature has", "features have")} Z or M values; GroundTruth keeps x and y only") }
+    if tally.unsupported == 1 {
+        warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
+    } else if tally.unsupported > 1 {
+        warnings.push("${tally.unsupported} features have geometry GroundTruth cannot hold (the first is a ${tally.unsupported_first}), so they have none")
+    }
+    if tally.bad_json == 1 {
+        warnings.push("a value in a JSON column is not valid JSON; it was read as a string")
+    } else if tally.bad_json > 1 {
+        warnings.push("${tally.bad_json} values in JSON columns are not valid JSON; they were read as strings")
+    }
+    Read { layer: l, warnings }
+}
+
+/// The items of top-level column `field` in row group `group`, one for each row.
+priv fn read_items(src: [u8], f: gtx.parquet.File, group: u64, field: u64) -> Vec<gtx.parquet.Item> fails { Error } {
+    let name = f.schema.children[field].name
+    let items = try { gtx.parquet.read_field(src, f, group, field)? } catch {
+        gtx.parquet.Error { code, message } => fail Error { code, message: "column `$name`: $message" },
+    }
+    let rows = f.row_groups[group].rows
+    if items.len() != rows { fail invalid("column `$name` has ${items.len()} values in a row group of $rows rows") }
+    items
+}
