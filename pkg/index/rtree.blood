@@ -1,0 +1,266 @@
+/// A packed Hilbert R-tree: boxes sorted along a Hilbert curve, then grouped bottom-up into nodes
+/// of a fixed size, so that every node but the last of each level is full and the tree needs no
+/// rebalancing because it never changes. It is laid out as FlatGeobuf stores its index, so a tree
+/// built here can be written into a file, and one read from a file can be searched.
+///
+/// The nodes are in one array, the root first and the leaves last. A leaf's `offset` is whatever
+/// the builder gave it (an item's position, or in FlatGeobuf the byte offset of its feature); an
+/// inner node's is the position of its first child.
+namespace gtx.index
+
+/// Why bytes do not hold a tree. `code` is `index-invalid`.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// A box, and the offset it stands for.
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub bbox: gtx.geom.Bbox
+    pub offset: u64
+}
+
+@derive(Eq, Show)
+pub struct Tree {
+    /// The most children a node has.
+    pub node_size: u64
+    /// The number of leaves.
+    pub num_items: u64
+    pub nodes: Vec<Node>
+}
+
+/// The bytes a node takes in a file: four little-endian `f64`s (min x, min y, max x, max y) and
+/// a `u64` offset.
+pub const NODE_BYTES: u64 = 40
+
+/// The default node size, FlatGeobuf's.
+pub const NODE_SIZE: u64 = 16
+
+/// Where each level of a tree over `num_items` leaves lies in its node array, leaves first and
+/// the root last, as start and end positions. A tree with one leaf still has a root above it.
+priv fn level_bounds(num_items: u64, node_size: u64) -> Vec<(u64, u64)> {
+    if num_items == 0 { return [] }
+    let counts: Vec<u64> = [num_items]
+    let n = num_items
+    let total = num_items
+    loop {
+        n = (n + node_size - 1) / node_size
+        total += n
+        counts.push(n)
+        if n == 1 { break }
+    }
+    let bounds: Vec<(u64, u64)> = []
+    let end = total
+    for c in counts {
+        bounds.push((end - c, end))
+        end -= c
+    }
+    bounds
+}
+
+/// The number of nodes in a tree over `num_items` leaves; 0 when there are none.
+pub fn node_count(num_items: u64, node_size: u64) -> u64 {
+    let bounds = level_bounds(num_items, std.num.max(node_size, 2))
+    if bounds.len() == 0 { 0 } else { bounds[0].1 }
+}
+
+/// The bytes a tree over `num_items` leaves takes in a file.
+pub fn byte_size(num_items: u64, node_size: u64) -> u64 { node_count(num_items, node_size) * NODE_BYTES }
+
+/// The tree over `leaves`, kept in the order given; `hilbert_order` gives the order that makes
+/// searching fast. A node size below 2 is taken as 2.
+pub fn Tree.build(leaves: [Node], node_size: u64) -> Tree {
+    let size = std.num.max(node_size, 2)
+    let bounds = level_bounds(leaves.len(), size)
+    if bounds.len() == 0 { return Tree { node_size: size, num_items: 0, nodes: [] } }
+    let nodes: Vec<Node> = Vec.filled(bounds[0].1, Node { bbox: gtx.geom.Bbox.empty(), offset: 0 })
+    for i in 0..leaves.len() {
+        nodes[bounds[0].0 + i] = leaves[i]
+    }
+    for level in 0..bounds.len() - 1 {
+        let (start, end) = bounds[level]
+        let parent = bounds[level + 1].0
+        let pos = start
+        while pos < end {
+            let node = Node { bbox: gtx.geom.Bbox.empty(), offset: pos }
+            let stop = std.num.min(pos + size, end)
+            while pos < stop {
+                node.bbox = grown(node.bbox, nodes[pos].bbox)
+                pos += 1
+            }
+            nodes[parent] = node
+            parent += 1
+        }
+    }
+    Tree { node_size: size, num_items: leaves.len(), nodes }
+}
+
+/// The box holding both, by plain minimum and maximum, so that an empty box (infinite the wrong
+/// way round) leaves the other as it is.
+priv fn grown(a: gtx.geom.Bbox, b: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    gtx.geom.Bbox.of(std.f64.min(a.minx, b.minx), std.f64.min(a.miny, b.miny), std.f64.max(a.maxx, b.maxx), std.f64.max(a.maxy, b.maxy))
+}
+
+/// A tree over `boxes`, sorted along the Hilbert curve, whose leaves' offsets are positions in
+/// `boxes`: `search` gives the boxes that meet a box.
+pub fn Tree.of(boxes: [gtx.geom.Bbox], node_size: u64) -> Tree {
+    let leaves: Vec<Node> = Vec.with_capacity(boxes.len())
+    for i in hilbert_order(boxes) {
+        leaves.push(Node { bbox: boxes[i], offset: i })
+    }
+    Tree.build(leaves, node_size)
+}
+
+/// The box holding every leaf, empty for a tree with none.
+pub fn Tree.extent(t: Tree) -> gtx.geom.Bbox {
+    if t.nodes.len() == 0 { gtx.geom.Bbox.empty() } else { t.nodes[0].bbox }
+}
+
+/// The leaves, in tree order.
+pub fn Tree.leaves(t: Tree) -> Vec<Node> {
+    t.nodes[t.nodes.len() - t.num_items..].to_vec()
+}
+
+/// The offsets of the leaves whose boxes meet `b`, edges included, in ascending order.
+pub fn Tree.search(t: Tree, b: gtx.geom.Bbox) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let bounds = level_bounds(t.num_items, t.node_size)
+    if bounds.len() == 0 || b.is_empty() || t.nodes.len() < bounds[0].1 { return found }
+    // Each entry is the first of a node's children, and their level.
+    let todo: Vec<(u64, u64)> = [(0, bounds.len() - 1)]
+    while todo.try_pop() is .Some((first, level)) {
+        let end = std.num.min(first + t.node_size, bounds[level].1)
+        for pos in first..end {
+            let n = t.nodes[pos]
+            if !n.bbox.intersects(b) { continue }
+            if level == 0 {
+                found.push(n.offset)
+            } else if n.offset >= bounds[level - 1].0 && n.offset < bounds[level - 1].1 {
+                todo.push((n.offset, level - 1))
+            }
+        }
+    }
+    found.sort_by_key { o => o }
+    found
+}
+
+/// The tree as FlatGeobuf stores it: each node in `NODE_BYTES`, the root first.
+pub fn Tree.to_bytes(t: Tree) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(t.nodes.len() * NODE_BYTES)
+    for n in t.nodes {
+        w.push_u64_le(std.f64.to_bits(n.bbox.minx))
+        w.push_u64_le(std.f64.to_bits(n.bbox.miny))
+        w.push_u64_le(std.f64.to_bits(n.bbox.maxx))
+        w.push_u64_le(std.f64.to_bits(n.bbox.maxy))
+        w.push_u64_le(n.offset)
+    }
+    w.into_vec()
+}
+
+/// The tree over `num_items` leaves at the start of `bytes`, as FlatGeobuf stores it.
+pub fn Tree.from_bytes(bytes: [u8], num_items: u64, node_size: u64) -> Tree fails { Error } {
+    if node_size < 2 { fail Error { code: "index-invalid", message: "the node size is $node_size; it must be at least 2" } }
+    let count = node_count(num_items, node_size)
+    if bytes.len() / NODE_BYTES < count {
+        fail Error { code: "index-invalid", message: "the index of $num_items items needs ${count * NODE_BYTES} bytes, and there are ${bytes.len()}" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let nodes: Vec<Node> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let minx = std.f64.from_bits(r.u64_le() ?? 0)
+        let miny = std.f64.from_bits(r.u64_le() ?? 0)
+        let maxx = std.f64.from_bits(r.u64_le() ?? 0)
+        let maxy = std.f64.from_bits(r.u64_le() ?? 0)
+        nodes.push(Node { bbox: gtx.geom.Bbox.of(minx, miny, maxx, maxy), offset: r.u64_le() ?? 0 })
+    }
+    Tree { node_size, num_items, nodes }
+}
+
+/// The position of `(x, y)` along the Hilbert curve that fills a 65536 × 65536 grid.
+pub fn hilbert(x: u32, y: u32) -> u32 {
+    // After "Fast Hilbert curve generation, sorting, and range queries" (rawrunprotected.com), as
+    // FlatGeobuf and flatbush compute it.
+    let a: u32 = x ^ y
+    let b: u32 = 0xFFFF ^ a
+    let c: u32 = 0xFFFF ^ (x | y)
+    let d: u32 = x & (y ^ 0xFFFF)
+
+    let aa = a | (b >> 1)
+    let bb = (a >> 1) ^ a
+    let cc = ((c >> 1) ^ (b & (d >> 1))) ^ c
+    let dd = ((a & (c >> 1)) ^ (d >> 1)) ^ d
+
+    a = aa
+    b = bb
+    c = cc
+    d = dd
+    aa = (a & (a >> 2)) ^ (b & (b >> 2))
+    bb = (a & (b >> 2)) ^ (b & ((a ^ b) >> 2))
+    cc = cc ^ ((a & (c >> 2)) ^ (b & (d >> 2)))
+    dd = dd ^ ((b & (c >> 2)) ^ ((a ^ b) & (d >> 2)))
+
+    a = aa
+    b = bb
+    c = cc
+    d = dd
+    aa = (a & (a >> 4)) ^ (b & (b >> 4))
+    bb = (a & (b >> 4)) ^ (b & ((a ^ b) >> 4))
+    cc = cc ^ ((a & (c >> 4)) ^ (b & (d >> 4)))
+    dd = dd ^ ((b & (c >> 4)) ^ ((a ^ b) & (d >> 4)))
+
+    a = aa
+    b = bb
+    c = cc
+    d = dd
+    cc = cc ^ ((a & (c >> 8)) ^ (b & (d >> 8)))
+    dd = dd ^ ((b & (c >> 8)) ^ ((a ^ b) & (d >> 8)))
+
+    a = cc ^ (cc >> 1)
+    b = dd ^ (dd >> 1)
+
+    let i0 = x ^ y
+    let i1 = b | (0xFFFF ^ (i0 | a))
+    (interleave(i1) << 1) | interleave(i0)
+}
+
+/// The low 16 bits of `v`, spread to the even bits.
+priv fn interleave(v: u32) -> u32 {
+    let x = (v | (v << 8)) & 0x00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F
+    x = (x | (x << 2)) & 0x33333333
+    (x | (x << 1)) & 0x55555555
+}
+
+/// The Hilbert value of the centre of `b` on the grid laid over `extent`.
+pub fn hilbert_value(b: gtx.geom.Bbox, extent: gtx.geom.Bbox) -> u32 {
+    if b.is_empty() || extent.is_empty() { return 0 }
+    let w = extent.maxx - extent.minx
+    let h = extent.maxy - extent.miny
+    let x: u32 = if w == 0.0 { 0 } else { (65535.0 * ((b.minx + b.maxx) / 2.0 - extent.minx) / w).floor().to_u32() }
+    let y: u32 = if h == 0.0 { 0 } else { (65535.0 * ((b.miny + b.maxy) / 2.0 - extent.miny) / h).floor().to_u32() }
+    hilbert(x, y)
+}
+
+/// The positions of `boxes` in the order a tree over them keeps: by the Hilbert value of each
+/// centre on a grid over all of them, highest first as FlatGeobuf sorts, ties in their order.
+/// Empty boxes come last.
+pub fn hilbert_order(boxes: [gtx.geom.Bbox]) -> Vec<u64> {
+    let extent = gtx.geom.Bbox.empty()
+    for b in boxes {
+        extent = extent.union(b)
+    }
+    let keyed: Vec<(u64, u64)> = Vec.with_capacity(boxes.len())
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let key: u64 = if b.is_empty() { 1u64 << 32 } else { 0xFFFFFFFF - hilbert_value(b, extent).to_u64() }
+        keyed.push((key, i))
+    }
+    keyed.sort_by_key { k => k.0 }
+    let order: Vec<u64> = Vec.with_capacity(keyed.len())
+    for (_, i) in keyed {
+        order.push(i)
+    }
+    order
+}
