@@ -1,0 +1,226 @@
+---
+title: "Reading and Writing Layers"
+guide-section: "Working with Layers"
+---
+
+# Reading and Writing Layers
+
+A layer is a set of features in one coordinate reference system. Each feature has a geometry and
+a value for each of the layer's fields. Every layer command reads one layer, its INPUT, and most
+of them write one, their OUTPUT. A layer is named after its file, so `lakes.geojson` is `lakes`
+and standard input is `stdin`.
+
+## Formats
+
+The file's extension gives the format. `--input-format` and `--format` give it when the name does
+not.
+
+| Format | Extensions | Read | Written |
+|--------|------------|------|---------|
+| GeoJSON ([RFC 7946](https://www.rfc-editor.org/rfc/rfc7946)) | `.geojson`, `.json` | yes | yes, one feature per line |
+| GeoJSON sequence ([RFC 8142](https://www.rfc-editor.org/rfc/rfc8142)) | `.geojsonl`, `.jsonl`, `.ndjson` | yes | yes, one feature per line |
+| CSV | `.csv`, `.txt` | yes | yes |
+| TSV | `.tsv` | yes | yes |
+
+Asking for a format GroundTruth does not have yet is an error that says so:
+
+```{.bash filename="Terminal"}
+gtx info countries.shp
+```
+
+```text
+error[format-unsupported]: GroundTruth cannot read .shp files yet; it reads and writes GeoJSON (.geojson, .geojsonl) and CSV (.csv, .tsv) so far
+```
+
+## GeoJSON
+
+A GeoJSON file can hold a FeatureCollection, a single Feature or a bare geometry. A GeoJSON
+sequence holds one feature per line, with or without the record separator RFC 8142 puts before
+each feature. Both are read as a stream, so a large file is not parsed into one tree first.
+
+Some parts of a file have no place in a layer:
+
+- **Foreign members:** members GeoJSON does not define, such as `"style"` on a feature, are
+  skipped, and so is `bbox`.
+- **Z and M:** positions keep only x and y. A warning says how many had a third or fourth
+  ordinate.
+- **Nested values:** a property that holds an array or an object is kept as its JSON text.
+
+A GeoJSON file's coordinates are longitude and latitude on WGS 84, `OGC:CRS84`. The exception is a
+file with the `crs` member of the 2008 GeoJSON specification, which sets the CRS.
+[Coordinate Reference Systems](coordinate-reference-systems.qmd) covers what that means for
+writing.
+
+## CSV and TSV
+
+The first row of a CSV file names its columns. Each row becomes a feature, with its geometry taken
+from one of these, in this order:
+
+- **A WKT column:** a column named `wkt`, `geometry`, `geom`, `the_geom`, `wkt_geom` or `shape`,
+  holding geometry such as `POINT (24.94 60.17)` or `LINESTRING (...)`.
+- **A coordinate pair:** columns named `longitude` and `latitude`, `lon` and `lat`, `long` and
+  `lat`, or `lng` and `lat`, then `x` and `y`, `easting` and `northing`, or `point_x` and
+  `point_y`. When `--input-crs` gives a projected CRS, the projected names are looked for first.
+
+Case does not matter in these names. `--wkt FIELD`, or `--x FIELD --y FIELD`, names the columns
+when they are called something else. Here is a file of wells in the Finnish national grid:
+
+```{.text filename="wells.csv"}
+site,E,N,depth
+A,385000,6672000,12.5
+B,386250,6673100,8
+```
+
+```{.bash filename="Terminal"}
+gtx info wells.csv --x E --y N --input-crs EPSG:3067
+```
+
+```text
+wells
+  features  2
+  geometry  Point 2
+  crs       EPSG:3067 (ETRS89 / TM35FIN(E,N)), in metres
+  extent    385000, 6672000, 386250, 6673100
+  fields    site   string
+            E      int
+            N      int
+            depth  float
+```
+
+::: {.callout-warning}
+When no column holds geometry, every feature has an empty geometry, and nothing warns about it.
+Without `--x E --y N`, the same command reports `geometry  Empty 2`. Check what `gtx info` says
+about the geometry of a new CSV file.
+:::
+
+Each column's type is worked out from its cells. A column is `int`, `float` or `bool` when every
+non-empty cell is one, and `string` otherwise. Empty cells are null. `true` and `false` are
+`bool` in any case.
+
+A `.csv` file is read with commas between its cells, and a `.tsv` file with tabs. A `.txt` file
+is read with whichever of comma, semicolon, tab and pipe its header uses most. For any other
+separator in a `.csv` file, such as the semicolons common in Europe, give `--delimiter`:
+
+```{.text filename="sites.csv"}
+id;name;open;visits;geometry
+1;North gate;true;12;POINT (24.94 60.17)
+2;Pier;false;;POINT (24.95 60.16)
+3;Path;TRUE;7.5;LINESTRING (24.94 60.17, 24.95 60.16)
+```
+
+```{.bash filename="Terminal"}
+gtx info sites.csv --delimiter ";"
+```
+
+```text
+sites
+  features  3
+  geometry  Point 2, LineString 1
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    24.94, 60.16, 24.95, 60.17
+  fields    id      int
+            name    string
+            open    bool
+            visits  float   1 null
+```
+
+`--delimiter tab` gives a tab. A row with too few cells gets nulls, and a row with too many loses
+the extra cells; a warning says where the first such row is. A file that is not UTF-8 is read as
+Windows-1252, with a warning.
+
+A WKT column becomes the geometry and nothing else, but coordinate columns are also kept as
+fields, as `E` and `N` are above. When a layer of points is written as CSV or TSV, coordinate
+fields with the usual names for its CRS are rewritten from the geometry. A layer without them
+gets new ones at the end: `longitude` and `latitude` in a geographic CRS, and `x` and `y` in a
+projected one. Any other geometry, or a mix of kinds, goes into a `wkt` column, which comes
+first.
+
+## Standard Input and Output
+
+An INPUT of `-` reads GeoJSON from standard input. Without an OUTPUT, or with `-` as the OUTPUT,
+the layer goes to standard output as GeoJSON. The summary and any warnings go to standard error,
+so they never mix with the layer. That makes commands easy to pipe together:
+
+```{.bash filename="Terminal"}
+gtx length rivers.geojson --unit km | gtx info -
+```
+
+```text
+added `length` (km, geodesic); the total is 42873.34 km
+stdin
+  features  13
+  geometry  LineString 13
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -135.313414, -33.993584, 129.956027, 72.906506
+  fields    name        string
+            scalerank   int
+            featurecla  string
+            length      float
+```
+
+The first command of a pipe can read CSV. Between commands the layer is GeoJSON, and the last
+command writes whatever its OUTPUT's name asks for. `--format` gives the format when the output
+is standard output:
+
+```{.bash filename="Terminal"}
+gtx filter places.csv --where "pop_max > 1.5e7" --format csv
+```
+
+```text
+kept 5 of 243 features
+name,adm0name,featurecla,pop_max,longitude,latitude
+New York,United States of America,Populated place,19040000,-73.981963,40.751925
+Mexico City,Mexico,Admin-0 capital,19028000,-99.132934,19.444388
+Tokyo,Japan,Admin-0 capital,35676000,139.749462,35.686963
+Mumbai,India,Admin-1 capital,18978000,72.855043,19.018936
+São Paulo,Brazil,Admin-1 capital,18845000,-46.626966,-23.556734
+```
+
+`--quiet` leaves out the summary and the warnings. Errors are always printed.
+
+## Writing Options
+
+These options are the same for every command that writes a layer:
+
+`OUTPUT`, `-o PATH`
+:   Where to write. Directories in the path that are not there yet are made. A file that is
+    replaced keeps its permissions. The file is written beside its target first and then moved
+    into place, so a failed write leaves the old file as it was.
+
+`--format FORMAT`
+:   `geojson`, `geojsonl`, `csv` or `tsv`, when OUTPUT's name does not say.
+
+`--digits N`
+:   Decimal places for coordinates. Without it, each coordinate is written in the shortest form
+    that reads back exactly. Field values are written as they are.
+
+`--rewind`
+:   Winds polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise.
+
+`--json`
+:   Prints the operation's report as JSON on standard output. This needs an OUTPUT file, so the
+    report and the layer do not share standard output. See [Scripting](scripting.qmd).
+
+`gtx convert` reads a layer and writes it unchanged, so it is the way to change format, or to
+rewind a layer's polygons:
+
+```{.bash filename="Terminal"}
+gtx convert places.csv places.geojson
+gtx convert countries.geojson countries.geojsonl
+gtx convert countries.geojson rewound.geojson --rewind
+```
+
+After `--rewind`, `validate` no longer warns about the orientation of Natural Earth's rings:
+
+```{.bash filename="Terminal"}
+gtx validate rewound.geojson
+```
+
+```text
+rewound: 177 features, 2 with errors, 4 with warnings
+errors
+  feature 4 "United States of America": self-intersection: a ring crosses or touches itself at -140.986, 69.712
+  feature 14 "Sudan": self-intersection: a ring crosses or touches itself at 33.963393, 9.464285
+warnings
+  duplicate-points: consecutive positions repeat: 4 features, the first feature 4 "United States of America"
+```

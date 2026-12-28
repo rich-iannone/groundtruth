@@ -1,0 +1,131 @@
+---
+title: "Checking Geometry"
+guide-section: "Working with Layers"
+---
+
+# Checking Geometry
+
+`gtx validate` checks every geometry in a layer against the rules of the OGC Simple Features
+specification, with the conventions of GeoJSON on top. It writes no layer. Its report goes to
+standard output, and it exits with status 1 when any geometry has an error.
+
+## Errors and Warnings
+
+An error means the geometry is invalid. Other software may refuse it, or compute wrong areas,
+overlays or centroids from it:
+
+| Code | What is wrong |
+|------|---------------|
+| `non-finite` | a coordinate is NaN or infinite |
+| `too-few-points` | a line has fewer than two distinct positions, or a ring fewer than three distinct corners |
+| `ring-not-closed` | a ring does not end at the position it starts from |
+| `self-intersection` | a ring crosses or touches itself |
+| `ring-crossing` | two rings of a polygon cross |
+| `hole-outside-shell` | a hole lies outside its polygon's shell |
+| `parts-overlap` | two polygons of a multipolygon overlap or share an edge |
+
+A warning means the geometry is valid, but probably not what was meant:
+
+| Code | What it flags |
+|------|---------------|
+| `duplicate-points` | the same position twice in a row |
+| `wrong-orientation` | a shell that runs clockwise, or a hole that runs counter-clockwise, against RFC 7946 |
+| `out-of-range` | in longitude and latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 |
+| `empty` | a feature with no geometry |
+
+Rings that touch at a single point are allowed, and so are the parts of a multipolygon that meet
+at a corner. Two things are not checked yet: holes inside other holes, and rings that touch in a
+way that cuts a polygon's inside in two. Both need machinery that GroundTruth does not have
+yet.
+
+## A Layer of Mistakes
+
+This layer has an example of most kinds of mistake, and one valid square:
+
+```{.json filename="broken.geojson"}
+{"type": "FeatureCollection", "features": [
+{"type": "Feature", "properties": {"name": "square"}, "geometry": {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}},
+{"type": "Feature", "properties": {"name": "bow tie"}, "geometry": {"type": "Polygon", "coordinates": [[[2, 0], [3, 1], [3, 0], [2, 1], [2, 0]]]}},
+{"type": "Feature", "properties": {"name": "open ring"}, "geometry": {"type": "Polygon", "coordinates": [[[4, 0], [5, 0], [5, 1], [4, 1]]]}},
+{"type": "Feature", "properties": {"name": "stray hole"}, "geometry": {"type": "Polygon", "coordinates": [[[6, 0], [7, 0], [7, 1], [6, 1], [6, 0]], [[8, 0], [8, 1], [9, 1], [9, 0], [8, 0]]]}},
+{"type": "Feature", "properties": {"name": "crossing rings"}, "geometry": {"type": "Polygon", "coordinates": [[[10, 0], [12, 0], [12, 2], [10, 2], [10, 0]], [[11, 1], [11, 3], [13, 3], [13, 1], [11, 1]]]}},
+{"type": "Feature", "properties": {"name": "overlapping parts"}, "geometry": {"type": "MultiPolygon", "coordinates": [[[[14, 0], [16, 0], [16, 2], [14, 2], [14, 0]]], [[[15, 1], [17, 1], [17, 3], [15, 3], [15, 1]]]]}},
+{"type": "Feature", "properties": {"name": "sliver"}, "geometry": {"type": "Polygon", "coordinates": [[[18, 0], [19, 0], [19, 0], [18, 0]]]}},
+{"type": "Feature", "properties": {"name": "stub"}, "geometry": {"type": "LineString", "coordinates": [[20, 0], [20, 0]]}},
+{"type": "Feature", "properties": {"name": "clockwise"}, "geometry": {"type": "Polygon", "coordinates": [[[22, 0], [22, 1], [23, 1], [23, 0], [22, 0]]]}},
+{"type": "Feature", "properties": {"name": "too far north"}, "geometry": {"type": "Point", "coordinates": [24, 95]}}
+]}
+```
+
+```{.bash filename="Terminal"}
+gtx validate broken.geojson
+```
+
+```text
+broken: 10 features, 7 with errors, 4 with warnings
+errors
+  feature 1 "bow tie": self-intersection: a ring crosses or touches itself at 2.5, 0.5
+  feature 2 "open ring": ring-not-closed: the shell does not end where it starts at 4, 0
+  feature 3 "stray hole": hole-outside-shell: a hole lies outside its shell at 8, 0
+  feature 4 "crossing rings": ring-crossing: two rings of a polygon cross at 11, 2
+  feature 5 "overlapping parts": parts-overlap: two polygons of a multipolygon overlap or share an edge at 15, 2
+  feature 6 "sliver": too-few-points: the shell needs at least three distinct corners at 18, 0
+  feature 7 "stub": too-few-points: a line needs at least two distinct positions at 20, 0
+warnings
+  duplicate-points: consecutive positions repeat: 2 features, the first feature 6 "sliver"
+  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: feature 8 "clockwise"
+  out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 9 "too far north"
+```
+
+Each error is listed with its feature, counted from 0, and the first position where the problem
+shows. A feature is named by its `id` and by its `name` field, when it has them. Only the first
+20 errors are listed, and a last line says how many more there are. Warnings are summed up by
+kind, since a layer often has the same one in every feature: in Natural Earth, all 177 countries
+have clockwise shells.
+
+## Reports for Scripts
+
+`--json` prints every error and warning, with no limit, as JSON. Shortened, it looks like this:
+
+```{.bash filename="Terminal"}
+gtx validate broken.geojson --json
+```
+
+```text
+{"op":"vector.validate@1","features":10,"issues":[{"feature":1,"id":null,"code":"self-intersection","severity":"error","message":"a ring crosses or touches itself","at":[2.5,0.5]}, ...],"with_errors":7,"with_warnings":4,"valid":false}
+```
+
+Each issue has the feature's index and `id`, the issue's `code` and `severity`, the message, and
+the position as `[x, y]`, or `null` when there is none. The codes are the ones in the tables
+above, and will not change. [Scripting](scripting.qmd) describes the reports of the other
+commands.
+
+The exit status alone is often enough:
+
+```{.bash filename="Terminal"}
+gtx validate countries.geojson > /dev/null || echo "countries.geojson has invalid geometry"
+```
+
+## Dealing with Problems
+
+GroundTruth cannot repair invalid geometry yet. What it can do:
+
+- **Set aside the invalid features.** `is_valid()` in `--where` is true for a geometry with no
+  errors, so `gtx filter broken.geojson valid.geojson --where "is_valid()"` keeps the square, the
+  clockwise square and the point. `not is_valid()` gives the features to fix in other software.
+- **Rewind polygons.** `--rewind`, on any command that writes a layer, turns shells
+  counter-clockwise and holes clockwise, which clears `wrong-orientation`:
+
+```{.bash filename="Terminal"}
+gtx filter broken.geojson valid.geojson --where "is_valid()" --rewind --quiet
+gtx validate valid.geojson
+```
+
+```text
+valid: 3 features, none with errors, 1 with warnings
+warnings
+  out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 2 "too far north"
+```
+
+A point at latitude 95° is still a valid geometry, which is why it gets past `is_valid()`. A
+filter on `y()` finds such points: `--where "abs(y()) > 90"`.

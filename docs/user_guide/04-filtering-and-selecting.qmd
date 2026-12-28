@@ -1,0 +1,227 @@
+---
+title: "Filtering and Selecting"
+guide-section: "Working with Layers"
+---
+
+# Filtering and Selecting
+
+`gtx filter` keeps the features for which a condition holds, and `gtx select` keeps the fields you
+name. Between them they cut a layer down to the rows and columns a task needs.
+
+## Filtering
+
+The condition comes after `--where`, written in the expression part of SQL:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson africa.geojson --where "continent = 'Africa' and pop_est between 5e7 and 2e8"
+```
+
+```text
+kept 6 of 177 features
+wrote africa.geojson (6 features)
+```
+
+Put the whole condition in double quotes, so the shell passes it as one argument, and use single
+quotes for text inside it.
+
+### Values and Fields
+
+Numbers
+:   `12`, `1.5` and `2e6`. Ints and floats compare with each other.
+
+Text
+:   In single quotes, with a quote inside doubled: `'Côte d''Ivoire'`.
+
+Booleans and null
+:   `true`, `false` and `null`.
+
+Fields
+:   By name, without regard to case: `pop_est` finds `POP_EST`. When two fields differ only in
+    case, or a name is not a plain word, put the name in double quotes, such as `"Pop 2020"`. In
+    the shell, those quotes need a backslash: `--where "\"Pop 2020\" > 0"`.
+
+### Comparisons and Logic
+
+| Operator | Meaning |
+|----------|---------|
+| `=`, `!=` (or `<>`), `<`, `<=`, `>`, `>=` | compare numbers, text or booleans |
+| `x between a and b` | `a <= x and x <= b` |
+| `x in (a, b, ...)` | `x` is one of the values |
+| `x like 'pattern'` | `x` matches the pattern: `%` is any run of characters, `_` any one |
+| `x ilike 'pattern'` | the same, without regard to case |
+| `x is null`, `x is not null` | whether `x` has a value |
+| `and`, `or`, `not` | combine conditions |
+
+Keywords can be written in any case. `like` pays attention to case and `ilike` does not:
+
+```{.bash filename="Terminal"}
+gtx filter places.csv san.csv --where "name like 'san%'"
+gtx filter places.csv san.csv --where "name ilike 'san%'"
+```
+
+```text
+kept 0 of 243 features
+wrote san.csv (0 features)
+kept 7 of 243 features
+wrote san.csv (7 features)
+```
+
+### Arithmetic and Functions
+
+`+`, `-`, `*` and `%` work on numbers, and `/` always gives a float. `||` joins text:
+
+```{.bash filename="Terminal"}
+gtx filter places.csv paris.csv --where "name || ', ' || adm0name = 'Paris, France'"
+```
+
+These functions are available, with names matched without regard to case:
+
+| Function | Result |
+|----------|--------|
+| `lower(text)`, `upper(text)`, `trim(text)` | the text in lower or upper case, or without spaces at its ends |
+| `length(text)` | the number of characters |
+| `abs(x)`, `floor(x)`, `ceil(x)`, `sqrt(x)` | the usual |
+| `round(x)`, `round(x, digits)` | `x` rounded to a whole number, or to `digits` decimal places |
+| `coalesce(a, b, ...)` | the first value that is not null |
+| `concat(a, b, ...)` | the values as text, joined, skipping nulls |
+
+Other functions read the feature's geometry:
+
+| Function | Result |
+|----------|--------|
+| `area()` | the area: square metres on the sphere for longitude and latitude, square CRS units otherwise |
+| `length()` | the length of lines, or the perimeter of polygons, in metres or CRS units |
+| `num_points()` | the number of coordinates |
+| `geometry_type()` | `'Point'`, `'MultiPolygon'` and so on, or null for no geometry |
+| `x()`, `y()` | a point's coordinates, or null for any other geometry |
+| `is_empty()` | whether the feature has no geometry |
+| `is_valid()` | whether the geometry passes [validation](checking-geometry.qmd) with no errors |
+
+For instance, the countries of more than five million square kilometres:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson large.geojson --where "area() > 5e12"
+```
+
+```text
+kept 7 of 177 features
+wrote large.geojson (7 features)
+```
+
+Or the features that would fail validation:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson invalid.geojson --where "not is_valid()"
+```
+
+```text
+kept 2 of 177 features
+wrote invalid.geojson (2 features)
+```
+
+### Nulls
+
+Nulls follow SQL. A comparison or calculation with a null gives null, and a feature is kept only
+when its condition is true, not when it is null. The exceptions are `false and null`, which is
+false, `true or null`, which is true, and `is null` and `is not null`, which are always true or
+false. In `sites.csv` from [Reading and Writing Layers](reading-and-writing-layers.qmd), the
+`Pier` row has no `visits`, so it is in neither of these:
+
+```{.bash filename="Terminal"}
+gtx filter sites.csv busy.csv --delimiter ";" --where "visits > 5"
+gtx filter sites.csv quiet.csv --delimiter ";" --where "not visits > 5"
+```
+
+```text
+kept 2 of 3 features
+wrote busy.csv (2 features)
+kept 0 of 3 features
+wrote quiet.csv (0 features)
+```
+
+`coalesce(visits, 0) > 5` gives a missing value a default. Operations that have no answer, such
+as dividing by zero or the square root of a negative number, are null too. They do not stop the
+command.
+
+### Mistakes
+
+The expression is checked against the layer's fields before it is applied to any feature. A field
+or function that does not exist, a syntax error, or a comparison of text with a number stops the
+command with status 2, and the error points at the problem:
+
+```{.bash filename="Terminal"}
+gtx filter places.csv --where "pop > 1e7"
+```
+
+```text
+error[filter-where]: there is no field `pop`; did you mean `pop_max`?
+  pop > 1e7
+  ^^^
+run `gtx help filter` for usage
+```
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson --where "POP_EST > '1e7'"
+```
+
+```text
+error[filter-where]: cannot compare `POP_EST` (a number) with '1e7' (text); write numbers without quotes
+  POP_EST > '1e7'
+  ^^^^^^^^^^^^^^^
+run `gtx help filter` for usage
+```
+
+```{.bash filename="Terminal"}
+gtx filter places.csv --where "name = Paris"
+```
+
+```text
+error[filter-where]: there is no field `Paris`; for text, use single quotes: 'Paris'
+  name = Paris
+         ^^^^^
+run `gtx help filter` for usage
+```
+
+## Selecting
+
+`gtx select` keeps the fields named in `--fields`, in the order given. The geometry is always
+kept:
+
+```{.bash filename="Terminal"}
+gtx select countries.geojson names.geojson --fields NAME,ISO_A3,CONTINENT
+```
+
+Unlike `--where`, `--fields` matches names exactly, case included:
+
+```{.bash filename="Terminal"}
+gtx select countries.geojson --fields name
+```
+
+```text
+error[select-field]: `countries` has no field `name`; did you mean `NAME`?
+```
+
+Select is most useful at the end of a pipe, before writing a CSV that should hold only some
+columns:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson --where "continent = 'Africa' and pop_est between 5e7 and 2e8" \
+  | gtx centroid - \
+  | gtx select - --fields NAME,POP_EST --format csv --digits 2
+```
+
+```text
+kept 6 of 177 features
+warning: centroids are found in longitude/latitude as if it were flat, which shifts them for features hundreds of kilometres across
+NAME,POP_EST,longitude,latitude
+Tanzania,58005463,34.75,-6.26
+Dem. Rep. Congo,86790567,23.58,-2.85
+Kenya,52573973,37.79,0.6
+South Africa,58558270,25.05,-28.95
+Egypt,100388073,29.84,26.51
+Ethiopia,112078730,39.55,8.65
+```
+
+[`centroid`](measuring.qmd#centroids) turns each country into a point, so the CSV has a pair of
+coordinates per row rather than a column of polygons in WKT. The first two lines are the
+summaries and warnings of `filter` and `centroid`, on standard error.

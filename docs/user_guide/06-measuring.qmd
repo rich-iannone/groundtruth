@@ -1,0 +1,184 @@
+---
+title: "Measuring"
+guide-section: "Working with Layers"
+---
+
+# Measuring
+
+`gtx area` and `gtx length` add a field with a measure of each feature, and `gtx centroid`
+replaces each feature's geometry with a point at its middle.
+
+## Areas
+
+`gtx area` adds a field called `area`, in square metres unless `--unit` says otherwise. The summary
+gives the total:
+
+```{.bash filename="Terminal"}
+gtx area countries.geojson areas.geojson --unit km2
+```
+
+```text
+added `area` (km2, geodesic); the total is 147255485.08 km2
+wrote areas.geojson (177 features)
+```
+
+The options are:
+
+`--unit m2|km2|ha`
+:   Square metres, square kilometres or hectares.
+
+`--field NAME`
+:   The field to add, when `area` is not the name you want. Naming a field the layer already has
+    is an error with status 1:
+
+    ```text
+    error[field-exists]: `countries` already has a field `NAME`; name another with `field`
+    ```
+
+`--method geodesic|planar`
+:   How to measure, as below.
+
+### Geodesic and Planar
+
+The default, `geodesic`, measures on the globe. A layer in a projected CRS is taken back to
+longitude and latitude first, so the result does not depend on the projection. For now the globe
+is a sphere with the Earth's mean radius, 6,371,008.8 m, and polygon edges are great circles. That
+comes close to the area on the WGS 84 ellipsoid, which GroundTruth does not compute yet, but is
+not the same.
+
+`planar` measures in the plane of a projected CRS, in its units converted to metres. It is the
+measure to use when the projection was chosen for the job, as an equal-area projection is for
+areas. It cannot measure longitude and latitude:
+
+```{.bash filename="Terminal"}
+gtx area countries.geojson --method planar
+```
+
+```text
+error[measure-planar]: planar areas need projected coordinates, and OGC:CRS84 (WGS 84 (CRS84)) is in degrees; reproject first, or measure with `method` geodesic
+```
+
+[Equal Earth](https://epsg.io/8857) keeps areas on the ellipsoid, so a planar measure in it comes
+close to the ellipsoid's area. Comparing it with the geodesic measure shows how far the sphere is
+off:
+
+```{.bash filename="Terminal"}
+gtx reproject countries.geojson ee.geojson --to EPSG:8857 --quiet
+gtx area ee.geojson ee-areas.geojson --unit km2 --method planar
+```
+
+```text
+added `area` (km2, planar); the total is 147357972.54 km2
+warning: `ee-areas.geojson` is in EPSG:8857 (WGS 84 / Equal Earth Greenwich), but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees
+wrote ee-areas.geojson (177 features)
+```
+
+The warning is about writing projected coordinates to GeoJSON, which
+[Coordinate Reference Systems](coordinate-reference-systems.qmd#writing-a-crs) explains. The
+totals are:
+
+| Method | Total area |
+|--------|-----------:|
+| `geodesic`, on the sphere | 147,255,485.08 km² |
+| `planar`, in EPSG:8857 | 147,357,972.54 km² |
+
+They differ by 0.07%. Country by country, they agree best around latitude 40°, where China's two
+areas differ by 0.02%. They differ most near the equator and the poles: by 0.5% for Indonesia,
+and by 0.8% for Iceland and Antarctica.
+
+## Lengths
+
+`gtx length` adds a field called `length`, the length of each feature's lines or the perimeter of
+its polygons, holes included. It has the same options as `area`, with `--unit m|km`:
+
+```{.bash filename="Terminal"}
+gtx length rivers.geojson rivers-km.geojson --unit km
+```
+
+```text
+added `length` (km, geodesic); the total is 42873.34 km
+wrote rivers-km.geojson (13 features)
+```
+
+```{.bash filename="Terminal"}
+gtx length countries.geojson perimeters.geojson --unit km --field perimeter
+```
+
+```text
+added `perimeter` (km, geodesic); the total is 755729.02 km
+wrote perimeters.geojson (177 features)
+```
+
+Points have no length or area, so they measure 0. Between positions, a geodesic length follows the
+great circle, the shortest way on the globe.
+
+## Centroids
+
+`gtx centroid` replaces each geometry with its centroid: the centre of area of polygons, the
+middle of lines weighted by length, or the mean of points. The fields stay as they were:
+
+```{.bash filename="Terminal"}
+gtx centroid countries.geojson centroids.geojson
+```
+
+```text
+warning: centroids are found in longitude/latitude as if it were flat, which shifts them for features hundreds of kilometres across
+wrote centroids.geojson (177 features)
+```
+
+The warning is there because a centroid is found on the coordinates as given. In longitude and
+latitude, the space between meridians is treated as if it were the same at every latitude, so the
+centroid of a large feature moves toward the pole. Reprojecting to an equal-area CRS first gives a
+better centroid.
+
+A centroid need not be inside its feature, either. Croatia's curves around Bosnia and Herzegovina,
+and its centroid falls there. Vietnam's falls in Laos, and Norway's and Indonesia's fall in the
+sea. A feature that crosses the antimeridian is the worst case, since its parts are averaged from
+both ends of the map. Fiji's centroid is at 163.85°E, 1,500 km west of the islands.
+
+### Points Inside
+
+`--inside` finds a point inside each polygon instead. It is the pole of inaccessibility: the point
+farthest from the polygon's edge, found to within a thousandth of the feature's size. For a
+multipolygon it is the point in the largest part, so Indonesia's is on Borneo:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson --where "name in ('Croatia', 'Norway', 'Vietnam', 'Indonesia')" \
+  | gtx centroid - --inside \
+  | gtx select - --fields NAME --format csv --digits 2
+```
+
+```text
+kept 4 of 177 features
+NAME,longitude,latitude
+Indonesia,114.29,-1.03
+Norway,7.64,60.65
+Vietnam,105.33,21.75
+Croatia,16.55,45.84
+```
+
+`gtx render` puts polygon labels at the same kind of point, found on the map as drawn. They also
+make a better pair of coordinates for a CSV than a centroid at sea. Lines and points have no inside, so for them `--inside` gives the
+centroid.
+
+## A Table of Measures
+
+Measuring, then turning each feature into a point, gives a layer that writes to CSV as one row per
+feature with its coordinates:
+
+```{.bash filename="Terminal"}
+gtx area countries.geojson --unit km2 --quiet \
+  | gtx centroid - --inside --quiet \
+  | gtx select - areas.csv --fields NAME,area --digits 2
+head -4 areas.csv
+```
+
+```text
+wrote areas.csv (177 features)
+NAME,area,longitude,latitude
+Fiji,19353.586517328822,177.76,-17.81
+Tanzania,936759.5821882873,34.05,-5.51
+W. Sahara,96485.95767352043,-13.67,21.97
+```
+
+`--digits` rounds the coordinates and nothing else, so the areas keep every digit.

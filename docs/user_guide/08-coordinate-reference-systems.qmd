@@ -1,0 +1,292 @@
+---
+title: "Coordinate Reference Systems"
+guide-section: "Working with Layers"
+---
+
+# Coordinate Reference Systems
+
+A coordinate reference system (CRS) says what a layer's coordinates mean: degrees of longitude and
+latitude, or metres on some map projection, and the datum they are measured from. Every layer in
+GroundTruth has one. `gtx reproject` converts a layer from its CRS to another, and `gtx render`
+draws maps in any CRS GroundTruth knows.
+
+## Naming a CRS
+
+Wherever a command asks for a CRS, it takes any of these, in any case:
+
+- **A code:** `EPSG:3035`, `ESRI:54009` or `OGC:CRS84`. A bare number is an EPSG code, so `3035`
+  is `EPSG:3035`.
+- **A URN or URI for a code:** `urn:ogc:def:crs:EPSG::3035`, or
+  `http://www.opengis.net/def/crs/EPSG/0/3035`. These are what GeoJSON's `crs` member uses.
+- **`WGS84`:** short for `EPSG:4326`.
+- **A PROJ string:** such as `"+proj=laea +lat_0=52 +lon_0=10"`, covered below.
+
+Longitude always comes first. EPSG defines `EPSG:4326` with latitude first, but GroundTruth reads
+and writes x as longitude and y as latitude, as GeoJSON, shapefiles and most tools do. That makes
+`EPSG:4326` and `OGC:CRS84` the same in practice.
+
+## The CRSs GroundTruth Knows
+
+`gtx crs` lists the codes, grouped by projection method. The list begins:
+
+```{.bash filename="Terminal"}
+gtx crs
+```
+
+```text
+Coordinate reference systems GroundTruth knows, by method:
+
+Longitude/latitude
+  OGC:CRS84    WGS 84 (CRS84)
+  EPSG:4326    WGS 84
+  EPSG:4258    ETRS89
+  EPSG:4269    NAD83
+  EPSG:4171    RGF93 v1
+  EPSG:4283    GDA94
+  EPSG:4167    NZGD2000
+  EPSG:4619    SWEREF99
+
+Mercator
+  EPSG:3857    WGS 84 / Pseudo-Mercator
+  EPSG:3395    WGS 84 / World Mercator
+  ESRI:102100  WGS_1984_Web_Mercator_Auxiliary_Sphere
+```
+
+The 37 codes include national grids for Finland, Sweden, France, New Zealand, Canada and
+Australia; equal-area CRSs for Europe, the United States, Alaska and Australia; the polar
+stereographic CRSs; and world projections such as Equal Earth, Mollweide and Natural Earth. The
+list ends with the UTM zones, which are made when asked for:
+
+```text
+UTM zones are made when asked for: EPSG:32601 to 32660 (WGS 84, north), EPSG:32701 to 32760
+(WGS 84, south), EPSG:25828 to 25838 (ETRS89) and EPSG:26901 to 26923 (NAD83).
+```
+
+A code that is not in the registry is an error:
+
+```{.bash filename="Terminal"}
+gtx crs EPSG:27700
+```
+
+```text
+error[crs-unknown]: EPSG:27700 is not in GroundTruth's registry; run `gtx crs --list` for the codes it knows, or pass a PROJ string
+```
+
+### Describing a CRS
+
+Given a CRS, `gtx crs` describes it:
+
+```{.bash filename="Terminal"}
+gtx crs EPSG:3035
+```
+
+```text
+EPSG:3035  ETRS89-extended / LAEA Europe
+  method     Lambert Azimuthal Equal Area
+  datum      ETRS89
+  ellipsoid  GRS80: a = 6378137 m, 1/f = 298.257222101
+  unit       metre
+  area       -35.58, 24.6, 44.83, 84.73 (west, south, east, north, in degrees)
+  proj       +proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m
+```
+
+The `area` is the area of use: the region the CRS was designed for. The `proj` line is the CRS
+as a PROJ string, with every parameter spelled out. `--json` gives the same as JSON.
+
+## PROJ Strings
+
+A PROJ string defines a CRS by its projection method and parameters, so it reaches CRSs that have
+no code in the registry. GroundTruth has thirteen methods:
+
+| `+proj=` | Method |
+|----------|--------|
+| `longlat` | longitude and latitude |
+| `merc` | Mercator |
+| `tmerc`, `utm` | Transverse Mercator, and UTM by `+zone` and `+south` |
+| `laea` | Lambert Azimuthal Equal Area |
+| `aea` | Albers Equal Area |
+| `lcc` | Lambert Conformal Conic |
+| `stere` | polar stereographic |
+| `eqearth` | Equal Earth |
+| `moll` | Mollweide |
+| `natearth` | Natural Earth |
+| `eqc` | Equidistant Cylindrical |
+| `cea` | Cylindrical Equal Area |
+| `ortho` | Orthographic |
+
+The parameters are PROJ's: `+lat_0`, `+lon_0`, `+lat_1`, `+lat_2`, `+lat_ts`, `+k_0`, `+x_0` and
+`+y_0`, the ellipsoid by `+ellps`, `+datum`, `+a`, `+b`, `+rf`, `+f` or `+R`, and the unit by
+`+units` (`m`, `km`, `ft` or `us-ft`) or `+to_meter`. The projections are tested against PROJ.
+Quote the string, since it has spaces:
+
+```{.bash filename="Terminal"}
+gtx crs "+proj=ortho +lat_0=40 +lon_0=-100"
+```
+
+```text
+A CRS from a PROJ string
+  method     Orthographic
+  ellipsoid  GRS80: a = 6378137 m, 1/f = 298.257222101
+  unit       metre
+  area       -180, -90, 180, 90 (west, south, east, north, in degrees)
+  proj       +proj=ortho +lat_0=40 +lon_0=-100 +x_0=0 +y_0=0 +ellps=GRS80 +units=m
+```
+
+Parameters that are not given take PROJ's defaults, so the ellipsoid here is GRS80. A PROJ string
+with no `+datum` names no datum, which matters when converting, as below.
+
+## Reprojecting
+
+`gtx reproject` converts every coordinate to the CRS given by `--to`:
+
+```{.bash filename="Terminal"}
+gtx reproject countries.geojson laea.geojson --to EPSG:3035
+```
+
+```text
+warning: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m
+warning: the data reaches beyond the area EPSG:3035 (ETRS89-extended / LAEA Europe) is meant for (longitude -35.58 to 44.83, latitude 24.6 to 84.73), where it distorts more
+warning: `laea.geojson` is in EPSG:3035 (ETRS89-extended / LAEA Europe), but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees
+wrote laea.geojson (177 features)
+```
+
+Each warning is about something different, and none of them stops the command.
+
+### Datums
+
+A datum fixes where coordinates are measured from. Converting between datums takes a datum
+shift, and GroundTruth does not do datum shifts yet. What it does instead depends on the datums:
+
+- **The same datum:** nothing to do.
+- **Two datums aligned with WGS 84:** WGS84, ETRS89, NAD83, RGF93, GDA94, NZGD2000 and SWEREF99 are
+  all within a couple of metres of each other. GroundTruth treats them as the same and warns,
+  like the first warning above.
+- **A CRS with no datum:** a PROJ string without `+datum` is taken to be on the other CRS's
+  datum. That is silent for the GRS80 and WGS 84 ellipsoids and for spheres, and a warning for
+  any other ellipsoid.
+- **Any other datum:** an error, rather than coordinates that are quietly wrong. Its code is
+  `reproject-crs` from `reproject`, and `render-crs` from `render`:
+
+```{.bash filename="Terminal"}
+gtx reproject countries.geojson nad27.geojson --to "+proj=longlat +datum=NAD27"
+```
+
+```text
+error[reproject-crs]: cannot transform OGC:CRS84 (WGS 84 (CRS84)) to +proj=longlat +ellps=clrk66: converting from WGS84 to NAD27 needs a datum shift, which GroundTruth does not do yet
+```
+
+Leaving `+datum` out of a PROJ string gets past the error, at the cost of the shift. Here is the
+British National Grid, which is not in the registry, as a PROJ string with only its ellipsoid,
+Airy 1830:
+
+```{.text filename="bng.csv"}
+name,easting,northing
+Big Ben,530268,179640
+```
+
+```{.bash filename="Terminal"}
+gtx reproject bng.csv --to OGC:CRS84 --format csv --digits 5 \
+  --input-crs "+proj=tmerc +lat_0=49 +lon_0=-2 +k_0=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m"
+```
+
+```text
+warning: +proj=tmerc +lat_0=49 +lon_0=-2 +k_0=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m names no datum; its coordinates are taken as WGS84
+name,easting,northing,longitude,latitude
+Big Ben,530268,179640,-0.12302,51.50018
+```
+
+With the shift from the grid's OSGB36 datum to WGS 84, the point is at -0.12463, 51.50069, so
+the result is about 125 m out. That is fine for a small-scale map, and wrong for anything else.
+
+### The Area of Use
+
+Most CRSs in the registry are designed for a region, shown as `area` by `gtx crs`. Reprojecting
+data that reaches beyond it gives the second warning above. The coordinates are still right, but
+the projection distorts shapes or areas more the farther they are from the region.
+
+### Positions a CRS Cannot Show
+
+Some projections cannot show the whole globe. An orthographic projection shows one hemisphere,
+for instance. A feature with any position the CRS cannot show is left empty, with a warning:
+
+```{.bash filename="Terminal"}
+gtx reproject countries.geojson ortho.geojson --to "+proj=ortho +lat_0=40 +lon_0=-100"
+```
+
+```text
+warning: 102 features have positions that +proj=ortho +lat_0=40 +lon_0=-100 +x_0=0 +y_0=0 +ellps=GRS80 +units=m cannot show (such as the far side of a globe), so they are left empty
+warning: `ortho.geojson` is in +proj=ortho +lat_0=40 +lon_0=-100 +x_0=0 +y_0=0 +ellps=GRS80 +units=m, but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees
+wrote ortho.geojson (177 features)
+```
+
+The whole feature is emptied, even when most of it is in view, as Russia is here. To draw a
+globe, use `gtx render --crs` instead, which cuts features at the horizon. See
+[Drawing Maps](drawing-maps.qmd#projections).
+
+## Writing a CRS
+
+RFC 7946 says GeoJSON is always longitude and latitude on WGS 84. When a layer in any other CRS is
+written as GeoJSON, GroundTruth adds the `crs` member of the older 2008 GeoJSON specification:
+
+```json
+{"type":"FeatureCollection","name":"countries","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::3035"}},"features":[
+```
+
+GroundTruth, GDAL and QGIS read the member and get the CRS right. Other software may ignore it,
+which is what the third warning above is about. When a file must work everywhere, reproject it
+back to `OGC:CRS84` before handing it on.
+
+CSV has no place for a CRS at all. A layer of points written to CSV in a projected CRS gets `x`
+and `y` columns, and a warning says how to read it back:
+
+```{.bash filename="Terminal"}
+gtx filter places.csv --where "name = 'Helsinki'" --quiet | gtx reproject - helsinki.csv --to EPSG:3067
+cat helsinki.csv
+```
+
+```text
+warning: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m
+warning: CSV cannot say its CRS, so read `helsinki.csv` back with `--input-crs EPSG:3067`
+wrote helsinki.csv (1 feature)
+name,adm0name,featurecla,pop_max,longitude,latitude,x,y
+Helsinki,Finland,Admin-0 capital,1115000,24.932181,60.177509,385292.86379453755,6672976.310336178
+```
+
+The `longitude` and `latitude` columns came from `places.csv`, and are kept as ordinary fields.
+Given a projected CRS by `--input-crs`, the CSV reader looks for `x` and `y` before `longitude`
+and `latitude`, so the file reads back as points in EPSG:3067.
+
+## When a File Says the Wrong Thing
+
+`--input-crs` gives the CRS of INPUT's coordinates. It is needed for a CSV file in anything but
+longitude and latitude, and it overrides the `crs` member of a GeoJSON file. On `reproject`,
+`--from` does the same. Neither changes a coordinate: they say what the coordinates already mean.
+
+Some software writes GeoJSON in Web Mercator with no `crs` member. Read as RFC 7946 says, such a
+file seems to be in longitude and latitude, but its extent gives it away:
+
+```{.bash filename="Terminal"}
+gtx info web.geojson
+```
+
+```text
+web
+  features  243
+  geometry  Point 243
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -19505463.96099, -5055517.546331, 19950305.885718, 9386287.864039
+```
+
+`gtx validate` warns that every point is out of range, too. `--from` says what the coordinates
+really are, so the layer can be converted to longitude and latitude:
+
+```{.bash filename="Terminal"}
+gtx reproject web.geojson places-again.geojson --from EPSG:3857 --to OGC:CRS84
+```
+
+```text
+wrote places-again.geojson (243 features)
+```
+
+To keep the coordinates as they are and only record their CRS, use `gtx convert web.geojson
+web-labelled.geojson --input-crs EPSG:3857`, which writes a `crs` member.

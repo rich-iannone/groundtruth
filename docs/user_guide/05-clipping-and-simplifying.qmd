@@ -1,0 +1,130 @@
+---
+title: "Clipping and Simplifying"
+guide-section: "Working with Layers"
+lightbox: auto
+---
+
+# Clipping and Simplifying
+
+`gtx clip` cuts a layer down to a region, and `gtx simplify` drops the detail a map or an analysis
+does not need. Both change the geometry and keep every field as it was.
+
+## Clipping to a Box
+
+`--bbox` gives the box as `west,south,east,north`, or `minx,miny,maxx,maxy` in a projected CRS.
+Features entirely inside the box are kept as they are, and features that cross its edge are cut
+along it. Features with nothing inside are dropped:
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+```
+
+```text
+kept 53 of 177 features; cut 14 features at the box's edge
+wrote europe.geojson (53 features)
+```
+
+Lines are cut the same way as polygons, and points are kept when they are inside:
+
+```{.bash filename="Terminal"}
+gtx clip places.csv europe-places.csv --bbox -25,34,45,72
+```
+
+```text
+kept 55 of 243 features; cut 0 features at the box's edge
+wrote europe-places.csv (55 features)
+```
+
+The box is in the layer's CRS. Box corners in the wrong order are a mistake that `clip` catches:
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson --bbox 45,34,-25,72
+```
+
+```text
+error[param-invalid]: `clip` `bbox` runs from its minimums to its maximums, so `45,34,-25,72` is the wrong way round
+run `gtx help clip` for usage
+```
+
+### A Box in Another CRS
+
+`--crs` says that the box is in some other CRS. That is handy when a layer is projected but the
+region is easier to give in longitude and latitude:
+
+```{.bash filename="Terminal"}
+gtx reproject countries.geojson laea.geojson --to EPSG:3035 --quiet
+gtx clip laea.geojson central.geojson --bbox -10,35,30,60 --crs OGC:CRS84
+```
+
+```text
+kept 42 of 177 features; cut 10 features at the box's edge
+warning: `central.geojson` is in EPSG:3035 (ETRS89-extended / LAEA Europe), but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees
+wrote central.geojson (42 features)
+```
+
+The clip itself still happens in the layer's CRS. The box used is the smallest box in that CRS that
+holds the one you gave, so its edges are straight lines in EPSG:3035, not the meridians and
+parallels at -10°, 30°, 35° and 60°. The warning is about writing projected coordinates to
+GeoJSON, which [Coordinate Reference Systems](coordinate-reference-systems.qmd#writing-a-crs)
+explains.
+
+To frame a map on a region without cutting the data, use `gtx render --bbox` instead. See
+[Drawing Maps](drawing-maps.qmd#framing).
+
+## Simplifying
+
+`gtx simplify` uses the Douglas-Peucker algorithm. `--tolerance` is how far a simplified line may
+stray from the original, in the layer's units: degrees for longitude and latitude, and usually
+metres for a projected CRS.
+
+```{.bash filename="Terminal"}
+gtx simplify countries.geojson coarse.geojson --tolerance 1.5
+```
+
+```text
+positions: 10654 before, 1856 after
+warning: the tolerance is in degrees, and 1.5 degrees is more than 100 km at the equator
+wrote coarse.geojson (177 features)
+```
+
+```{.bash filename="Terminal"}
+gtx render coarse.geojson -o coarse.svg --crs EPSG:8857
+```
+
+![The world's countries simplified with a tolerance of 1.5°](images/coarse.svg){fig-alt="A world map in the Equal Earth projection whose country outlines are reduced to a few straight segments each. Small islands are drawn as rough diamonds."}
+
+Every ring keeps at least four positions, so no polygon disappears, however large the tolerance.
+But each line and ring is simplified on its own, so a ring can come to cross itself, or a part of
+the same country. `validate` finds where:
+
+```{.bash filename="Terminal"}
+gtx validate coarse.geojson
+```
+
+```text
+coarse: 177 features, 5 with errors, 177 with warnings
+errors
+  feature 2 "W. Sahara": self-intersection: a ring crosses or touches itself at -12.19296, 24.860401
+  feature 3 "Canada": self-intersection: a ring crosses or touches itself at -63.483252, 46.538288
+  feature 3 "Canada": parts-overlap: two polygons of a multipolygon overlap or share an edge at -126.375742, 50.408423
+  feature 10 "Chile": parts-overlap: two polygons of a multipolygon overlap or share an edge at -73.745922, -52.806911
+  feature 94 "Vietnam": self-intersection: a ring crosses or touches itself at 107.405025, 15.416923
+  feature 155 "Japan": parts-overlap: two polygons of a multipolygon overlap or share an edge at 133.716746, 34.254772
+warnings
+  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 "Fiji"
+  wrong-orientation: a hole runs counter-clockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
+```
+
+Neighbouring countries are also simplified independently, so their shared borders no longer
+match exactly. This is fine for a small map, but a smaller tolerance is the better choice for
+anything else. A tenth of a degree keeps most of the shape and still removes about a fifth of the
+positions:
+
+```{.bash filename="Terminal"}
+gtx simplify countries.geojson lighter.geojson --tolerance 0.1
+```
+
+```text
+positions: 10654 before, 8417 after
+wrote lighter.geojson (177 features)
+```
