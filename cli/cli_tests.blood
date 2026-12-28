@@ -76,7 +76,7 @@ test "the command line is checked before anything is read" {
         assert gpkg.code == 1 && gpkg.err.starts_with("error[format-unsupported]: GroundTruth cannot read .gpkg files yet;")
         assert ran(["info", "a.dbf"])?.err.starts_with("error[usage]: `a.dbf` is one of the files of a shapefile; give its .shp\n")
         assert ran(["info", "a.xyz"])?.err.starts_with("error[usage]: cannot tell the format of `a.xyz` from its name; give `--input-format`")
-        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp or fgb, not `kml`")
+        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp, fgb, parquet, arrow or arrows, not `kml`")
         // A shapefile is several files, so it cannot come through a pipe; OUTPUT is checked first.
         assert ran(["info", "-", "--input-format", "shp"])?.err.starts_with("error[usage]: a shapefile is several files, so it cannot be read from standard input")
         let piped = ran(["select", "nope.shp", "--fields", "NAME", "--format", "shp"])?
@@ -235,6 +235,73 @@ test "shapefiles and FlatGeobuf are read and written" {
         assert std.text.contains(ran(["info", "laea.shp"])?.out, "\n  crs       EPSG:3035 (ETRS89-extended / LAEA Europe), in metres\n")
         assert ran(["reproject", "countries.fgb", "laea.fgb", "--to", "EPSG:3035", "--quiet"])?.code == 0
         assert std.text.contains(ran(["info", "laea.fgb"])?.out, "\n  crs       EPSG:3035 ")
+    }
+}
+
+test "GeoParquet and Arrow IPC are read and written" {
+    let countries = provide { std.sys.Host } { gdal_files("countries", ["shp", "shx", "dbf", "prj", "cpg"])? }
+    let made: Vec<(str, Vec<u8>)> = provide { std.sys.Host } {
+        [
+            ("lakes.parquet", std.sys.Fs.read("tests/fixtures/geoparquet/lakes-1.1.0.parquet")?),
+            ("lakes.feather", std.sys.Fs.read("tests/fixtures/arrow/lakes.feather")?),
+            ("lakes.arrows", std.sys.Fs.read("tests/fixtures/arrow/lakes-wkb.arrows")?),
+            ("views.arrow", std.sys.Fs.read("tests/fixtures/arrow/string-view.arrow")?),
+        ]
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_files(countries)?
+        put_files(made)?
+        // geopandas' GeoParquet and Feather, and a GeoArrow stream, read the same.
+        let parquet = ran(["info", "lakes.parquet"])?
+        assert parquet.code == 0 && parquet.err == ""
+        assert parquet.out.starts_with("lakes\n  features  24\n  geometry  Polygon 24\n  crs       EPSG:4326 (WGS 84), in degrees\n")
+        assert ran(["info", "lakes.feather"])?.out == parquet.out && ran(["info", "lakes.arrows"])?.out == parquet.out
+        // Each converts to the others.
+        let clip = ran(["clip", "countries.shp", "out/europe.parquet", "--bbox", "-25,34,45,72"])?
+        assert clip.err == "kept 53 of 177 features; cut 14 features at the box's edge\nwrote out/europe.parquet (53 features)\n"
+        let europe = gtx.io.geoparquet.read(std.sys.Fs.read("out/europe.parquet")?, "europe", gtx.io.geoparquet.ReadOptions.defaults())?
+        assert europe.warnings == [] && europe.layer.len() == 53 && europe.layer.crs.code == "EPSG:4326"
+        let big = ran(["filter", "out/europe.parquet", "out/big.arrow", "--where", "POP_EST > 5e7"])?
+        assert big.code == 0 && big.err == "kept 7 of 53 features\nwrote out/big.arrow (7 features)\n"
+        assert gtx.io.arrow.is_arrow_file(std.sys.Fs.read("out/big.arrow")?)
+        assert ran(["info", "out/big.arrow"])?.out.starts_with("big\n  features  7\n  geometry  Polygon 2, MultiPolygon 5\n  crs       EPSG:4326 ")
+        // A .arrows is a stream, and a .feather a file.
+        assert ran(["select", "out/big.arrow", "out/names.arrows", "--fields", "NAME", "--quiet"])?.code == 0
+        assert gtx.io.arrow.is_arrow_stream(std.sys.Fs.read("out/names.arrows")?)
+        assert ran(["select", "out/names.arrows", "out/names.feather", "--fields", "NAME", "--quiet"])?.code == 0
+        assert gtx.io.arrow.is_arrow_file(std.sys.Fs.read("out/names.feather")?)
+        assert ran(["info", "out/names.feather"])?.out.ends_with("\n  fields    NAME  string\n")
+        // They go through pipes, known by their first bytes, but not to a terminal.
+        for format in ["parquet", "arrow", "arrows"] {
+            assert run(["select", "countries.shp", "--fields", "NAME", "--format", format.clone()]) == 0
+            let bytes = std.sys.Stdio.Capture.stdout_bytes()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.feed(bytes)
+            assert ran(["info", "-"])?.out.starts_with("stdin\n  features  177\n")
+        }
+        std.sys.Stdio.Capture.set_tty(true)
+        let tty = ran(["select", "countries.shp", "--fields", "NAME", "--format", "parquet"])?
+        std.sys.Stdio.Capture.set_tty(false)
+        assert tty.code == 2 && tty.out == "" && tty.err.starts_with("error[usage]: GeoParquet is binary, so it is not written to a terminal; give an OUTPUT file")
+        // What the formats cannot keep is warned about.
+        let id: [u8] = r#"{"type":"Feature","id":7,"geometry":{"type":"Point","coordinates":[1,2]},"properties":{"a":1}}"#
+        std.sys.Fs.write("id.geojson", id.to_vec())?
+        let digits = ran(["select", "id.geojson", "id.parquet", "--fields", "a", "--digits", "3"])?
+        assert digits.err == "warning: 1 feature id was dropped; GeoParquet has no place for ids\nwarning: `--digits` is for GeoJSON and CSV; GeoParquet keeps every coordinate as it is\nwrote id.parquet (1 feature)\n"
+        let rewind = ran(["select", "id.geojson", "id.arrow", "--fields", "a", "--rewind"])?
+        assert rewind.err == "warning: 1 feature id was dropped; Arrow has no place for ids\nwarning: `--rewind` is for GeoJSON; it does nothing for Arrow IPC\nwrote id.arrow (1 feature)\n"
+        // A projected layer keeps its CRS, which the metadata says.
+        let laea = ran(["reproject", "countries.shp", "laea.parquet", "--to", "EPSG:3035"])?
+        assert laea.err.ends_with("\nwrote laea.parquet (177 features)\n") && !std.text.contains(laea.err, "--input-crs")
+        assert std.text.contains(ran(["info", "laea.parquet"])?.out, "\n  crs       EPSG:3035 (ETRS89-extended / LAEA Europe), in metres\n")
+        assert ran(["reproject", "countries.shp", "ortho.arrow", "--to", "+proj=ortho +lat_0=40", "--quiet"])?.code == 0
+        assert std.text.contains(ran(["info", "ortho.arrow"])?.out, "\n  crs       +proj=ortho +lat_0=40 ")
+        // What cannot be read says why.
+        let bad = ran(["info", "countries.shp", "--input-format", "parquet"])?
+        assert bad.code == 1 && bad.err == "error[parquet-invalid]: countries.shp: not Parquet: the file does not start with `PAR1`\n"
+        let views = ran(["info", "views.arrow"])?
+        assert views.code == 1 && views.err.starts_with("error[arrow-unsupported]: views.arrow: column `name` holds string views, an Arrow type GroundTruth does not read;")
     }
 }
 
