@@ -1,0 +1,152 @@
+/// Writing Arrow IPC: a Feather v2 file, or a stream. The geometry is WKB in a `geoarrow.wkb`
+/// column with the CRS as PROJJSON in its extension metadata, and the GeoParquet `geo` metadata
+/// that geopandas reads Feather by gives it too.
+///
+/// Integers are written as 64-bit ones, strings as UTF-8, and JSON values as their text in an
+/// `arrow.json` column. Feature ids are dropped, with a warning: Arrow has nowhere to keep them.
+namespace gtx.io.arrow
+
+/// A layer as Arrow IPC, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+}
+
+/// How to write a layer.
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    /// Write an IPC stream rather than a file.
+    pub stream: bool
+}
+
+pub fn WriteOptions.defaults() -> WriteOptions { WriteOptions { stream: false } }
+
+/// The rows in each record batch.
+priv const BATCH_ROWS: u64 = 65536
+
+priv fn meta(key: str, value: str) -> arrow.MetadataEntry { arrow.MetadataEntry { key: key.clone(), value: value.clone() } }
+
+/// The Arrow field for field `c` of `l`.
+priv fn field_out(l: gtx.table.Layer, c: u64) -> arrow.Field {
+    let f = l.fields[c]
+    let dt: arrow.DataType = match f.kind {
+        .Null => .Null,
+        .Bool => .Boolean,
+        .Int | .Float => {
+            let floats = f.kind == .Float
+            for v in l.columns[c] {
+                if v is .Float(_) { floats = true }
+            }
+            if floats { .Float64 } else { .Int64 }
+        },
+        .Str | .Json => .Utf8,
+    }
+    let out = arrow.Field.new(f.name, dt, true)
+    if f.kind == .Json { out.metadata = [meta(EXT_NAME, "arrow.json"), meta(EXT_META, "")] }
+    out
+}
+
+/// Rows `start` to `end` of field `c` of `l`, as an array of type `dt`.
+priv fn column_out(l: gtx.table.Layer, c: u64, dt: arrow.DataType, start: u64, end: u64) -> arrow.Array fails { arrow.Error } {
+    let col = l.columns[c]
+    let n = end - start
+    match dt {
+        .Boolean => {
+            let b = arrow.BooleanBuilder.with_capacity(n)
+            for r in start..end {
+                if col[r] is .Bool(x) { b.append(x) } else { b.append_null() }
+            }
+            b.finish()
+        },
+        .Int64 => {
+            let b = arrow.Int64Builder.with_capacity(n)
+            for r in start..end {
+                if col[r] is .Int(x) { b.append(x) } else { b.append_null() }
+            }
+            b.finish()
+        },
+        .Float64 => {
+            let b = arrow.Float64Builder.with_capacity(n)
+            for r in start..end {
+                if col[r].as_f64() is .Some(x) { b.append(x) } else { b.append_null() }
+            }
+            b.finish()
+        },
+        .Utf8 => {
+            let json = l.fields[c].kind == .Json
+            let b = arrow.StringBuilder.with_capacity(n, 0)
+            for r in start..end {
+                let v = col[r]
+                if v == .Null {
+                    b.append_null()
+                } else if json {
+                    let text: str = ""
+                    v.push_json(mut text)
+                    b.append(text)?
+                } else {
+                    b.append(v.to_text())?
+                }
+            }
+            b.finish()
+        },
+        _ => .Null(arrow.NullArray.new(n)),
+    }
+}
+
+/// Rows `start` to `end` of the geometry of `l`, as WKB; empty geometry is null.
+priv fn geometry_out(l: gtx.table.Layer, start: u64, end: u64) -> arrow.Array fails { arrow.Error } {
+    let b = arrow.BinaryBuilder.with_capacity(end - start, 0)
+    for r in start..end {
+        let g = l.geoms[r]
+        if g.is_empty() { b.append_null() } else { b.append(g.to_wkb())? }
+    }
+    b.finish()
+}
+
+/// The schema and record batches of `l`, its geometry in column `name`.
+priv fn batches_out(l: gtx.table.Layer, name: str) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = []
+    for c in 0..l.fields.len() {
+        fields.push(field_out(l, c))
+    }
+    let ext = "{\"crs\":${gtx.crs.Crs.to_projjson(l.crs)},\"crs_type\":\"projjson\"}"
+    let g = arrow.Field.new(name, .Binary, true)
+    g.metadata = [meta(EXT_NAME, "geoarrow.wkb"), meta(EXT_META, ext)]
+    fields.push(g)
+    let schema = arrow.Schema.with_metadata(fields, [meta("geo", gtx.io.geoparquet.geo_json(l, name, "1.1.0"))])
+    let batches: Vec<arrow.RecordBatch> = []
+    let n = l.len()
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min<u64>(start + BATCH_ROWS, n)
+        let columns: Vec<arrow.Array> = []
+        for c in 0..l.fields.len() {
+            columns.push(column_out(l, c, schema.fields[c].data_type, start, end)?)
+        }
+        columns.push(geometry_out(l, start, end)?)
+        batches.push(arrow.RecordBatch.with_row_count(schema.clone(), columns, end - start)?)
+        start = end
+    }
+    (schema, batches)
+}
+
+/// Writes `l` as Arrow IPC.
+pub fn write(l: gtx.table.Layer, options: WriteOptions) -> Written fails { Error } {
+    let warnings: Vec<str> = []
+    let ids: u64 = 0
+    for id in l.ids {
+        if id != .Null { ids += 1 }
+    }
+    if ids > 0 { warnings.push("${plural(ids, "feature id was", "feature ids were")} dropped; Arrow has no place for ids") }
+    let name = gtx.io.geoparquet.geometry_name(l)
+    let ipc = arrow.IpcWriteOptions { alignment: 8, compression: .None }
+    let out = try {
+        let (schema, batches) = batches_out(l, name)?
+        if options.stream { arrow.write_stream_with(schema, batches, ipc)? } else { arrow.write_file_with(schema, batches, ipc)? }
+    } catch {
+        arrow.Error.SizeLimit | arrow.Error.IntegerOverflow => fail unsupported("the layer is too large for Arrow: a column of a record batch would pass 2 GiB"),
+        _ => fail invalid("GroundTruth could not write the layer as Arrow IPC"),
+    }
+    Written { bytes: out.into_vec(), warnings }
+}

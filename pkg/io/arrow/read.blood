@@ -1,0 +1,648 @@
+/// Reading Arrow IPC: Feather v2 files and IPC streams, with geometry in a GeoArrow column.
+///
+/// The geometry column is the one the GeoParquet `geo` metadata calls primary (geopandas writes
+/// it to Feather); without that metadata, the first column with a `geoarrow.*` extension type;
+/// failing that, a binary column called `geometry` or `wkb_geometry` that holds WKB. Geometry may
+/// be WKB, WKT, any of GeoArrow's native encodings (separated or interleaved) or a box. Other
+/// geometry columns are read as WKT text.
+///
+/// The CRS is the one the `geo` metadata gives, or else the one in the geometry column's
+/// extension metadata, as PROJJSON, an authority code, an SRID or WKT. GeoArrow's lack of a CRS
+/// means an unknown one: it is read as longitude/latitude, with a warning. Z and M values are
+/// dropped, with a warning, as are binary columns. Edges that are not straight are read as if
+/// they were, with a warning.
+namespace gtx.io.arrow
+
+/// Why Arrow IPC could not be read or written. `code` is `arrow-invalid` for a file that is not
+/// Arrow IPC, is damaged or has metadata that is not GeoArrow's or GeoParquet's,
+/// `arrow-unsupported` for one that uses what GroundTruth does not read, or a `gtx.crs` code for
+/// a CRS it cannot read.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// How to read a file.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The CRS of the coordinates, taken instead of the one the file gives.
+    pub crs: Option<gtx.crs.Crs>
+    /// Read only the rows whose geometry meets this box, given in the file's CRS.
+    pub bbox: Option<gtx.geom.Bbox>
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .None } }
+
+/// A layer read from Arrow IPC, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+priv const EXT_NAME: str = "ARROW:extension:name"
+
+priv const EXT_META: str = "ARROW:extension:metadata"
+
+/// Whether `src` starts as an Arrow IPC file (`ARROW1`) does.
+pub fn is_arrow_file(src: [u8]) -> bool {
+    src.len() >= 6 && src[0] == 'A' && src[1] == 'R' && src[2] == 'R' && src[3] == 'O' && src[4] == 'W' && src[5] == '1'
+}
+
+/// Whether `src` starts as an Arrow IPC stream does: with a message's continuation marker.
+pub fn is_arrow_stream(src: [u8]) -> bool {
+    src.len() >= 8 && src[0] == 0xFF && src[1] == 0xFF && src[2] == 0xFF && src[3] == 0xFF
+}
+
+/// Whether `src` starts as Arrow IPC does, as a file or a stream.
+pub fn is_arrow(src: [u8]) -> bool { is_arrow_file(src) || is_arrow_stream(src) }
+
+priv fn invalid(move message: str) -> Error { Error { code: "arrow-invalid", message } }
+
+priv fn unsupported(move message: str) -> Error { Error { code: "arrow-unsupported", message } }
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// What reading the rows met that the layer cannot keep.
+priv struct Tally {
+    /// Whether the geometry being read has Z or M values.
+    zm_here: bool
+    zm: u64
+    unsupported: u64
+    unsupported_first: str
+    bad_json: u64
+}
+
+priv fn new_tally() -> Tally { Tally { zm_here: false, zm: 0, unsupported: 0, unsupported_first: "", bad_json: 0 } }
+
+/// The value of `key` in `entries`, or empty.
+priv fn entry(entries: [arrow.MetadataEntry], key: str) -> str {
+    for e in entries {
+        if e.key == key { return e.value.clone() }
+    }
+    ""
+}
+
+/// The extension type of `f`, or empty.
+priv fn extension(f: arrow.Field) -> str { entry(f.metadata, EXT_NAME) }
+
+/// The record batches of `src`, whose decoded size may be up to 16 times its own.
+priv fn batches_of(src: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { arrow.Error } {
+    let limit = std.num.max<u64>(256 * 1024 * 1024, src.len() * 16)
+    let options = arrow.IpcReadOptions { max_decompressed_bytes: limit }
+    let out: Vec<arrow.RecordBatch> = []
+    if is_arrow_file(src) {
+        let r = arrow.FileReader.with_options(src, options)?
+        let schema: arrow.Schema = r.schema().to_owned()
+        for i in 0..r.num_batches() {
+            out.push(r.read_batch(src, i)?)
+        }
+        return (schema, out)
+    }
+    let r = arrow.StreamReader.with_options(src, options)?
+    let schema: arrow.Schema = r.schema().to_owned()
+    while true {
+        let b = r.next_batch(src)? ?? break
+        out.push(b)
+    }
+    (schema, out)
+}
+
+/// The error for `e`, met reading `src`.
+priv fn arrow_error(src: [u8], e: arrow.Error) -> Error {
+    // A stream from before Arrow 0.15 starts with no marker, so what does not start as Arrow
+    // does is read as one, and is not Arrow when that fails.
+    if !is_arrow(src) { return invalid("not Arrow IPC: the file starts neither as an Arrow file nor as an Arrow stream does") }
+    match e {
+        .UnsupportedType => {
+            let what = unsupported_in(src)
+            unsupported(if what == "" { "the file uses an Arrow type or feature that GroundTruth does not read" } else { what })
+        },
+        .UnsupportedCompression => unsupported("the file is compressed with a codec GroundTruth does not read; it reads LZ4 and ZSTD"),
+        .SizeLimit => unsupported("the file holds a message or a record batch too large for GroundTruth to read"),
+        .DepthLimit => unsupported("the file's types are nested more than 64 deep"),
+        .InvalidMagic => invalid("the file does not end as an Arrow file does; it may have been cut short"),
+        .UnexpectedEof => invalid("the file ends early; it may have been cut short"),
+        .CompressionFailed => invalid("the file is damaged: a compressed buffer does not decompress"),
+        .InvalidUtf8 => invalid("the file is damaged: a string column holds text that is not UTF-8"),
+        .DictionaryNotFound => invalid("the file is damaged: a column refers to a dictionary the file does not hold"),
+        .NullabilityViolation => invalid("the file is damaged: a column that may not hold nulls holds them"),
+        .InvalidSchema => invalid("the file is damaged: its schema is not valid"),
+        .InvalidOffset => invalid("the file is damaged: a column's offsets are not in order or point past its values"),
+        .InvalidBuffer => invalid("the file is damaged: a buffer is out of place or the wrong size"),
+        .ColumnCountMismatch | .LengthMismatch | .TypeMismatch => invalid("the file is damaged: a record batch does not match the schema"),
+        _ => invalid("the file is damaged: its metadata is not valid"),
+    }
+}
+
+/// How a geometry column holds its geometry.
+@derive(Eq, Show)
+priv enum Encoding {
+    Wkb
+    Wkt
+    /// One of GeoArrow's native encodings, `kind` (`point` to `multipolygon`): lists `depth`
+    /// deep around points that are structs, `x` at field `xi` and `y` at `yi`, or (interleaved)
+    /// fixed-size lists of `x`, `y` and perhaps `z` and `m`.
+    Native { kind: str, depth: u64, xi: u64, yi: u64 }
+    /// GeoArrow's boxes: structs with `xmin`, `ymin`, `xmax` and `ymax` at these fields.
+    Box { x0: u64, y0: u64, x1: u64, y1: u64 }
+}
+
+priv fn native_depth(kind: str) -> Option<u64> {
+    match kind {
+        "point" => .Some(0),
+        "linestring" | "multipoint" => .Some(1),
+        "polygon" | "multilinestring" => .Some(2),
+        "multipolygon" => .Some(3),
+        _ => .None,
+    }
+}
+
+/// The index of the float field `name` of `fields`.
+priv fn float_field(fields: [arrow.Field], name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name && fields[i].data_type is .Float64 { return .Some(i) }
+    }
+    .None
+}
+
+/// The encoding of geometry column `f`: its extension type's, or else `encoding`, the one the
+/// `geo` metadata gives.
+priv fn encoding_of(f: arrow.Field, encoding: str) -> Encoding fails { Error } {
+    let ext = extension(f)
+    let e = if ext.starts_with("geoarrow.") { ext[9..].clone() } else { std.text.ascii_lower_str(encoding) }
+    let said = if ext.starts_with("geoarrow.") { "`$ext`" } else { "encoded as `$e`" }
+    let bad = invalid("geometry column `${f.name}` is said to be $said, and it does not have that layout")
+    if e == "wkb" || e == "" {
+        if f.data_type is .Binary | .LargeBinary | .FixedSizeBinary { byte_width: _ } { return .Wkb }
+        fail bad
+    }
+    if e == "wkt" {
+        if f.data_type is .Utf8 | .LargeUtf8 { return .Wkt }
+        fail bad
+    }
+    if e == "box" {
+        if f.data_type is .Struct { fields } {
+            let x0 = float_field(fields, "xmin") ?? fail bad
+            let y0 = float_field(fields, "ymin") ?? fail bad
+            let x1 = float_field(fields, "xmax") ?? fail bad
+            let y1 = float_field(fields, "ymax") ?? fail bad
+            return .Box { x0, y0, x1, y1 }
+        }
+        fail bad
+    }
+    let depth = native_depth(e) ?? fail unsupported("geometry column `${f.name}` has the encoding `${if ext != "" { ext } else { encoding }}`, which GroundTruth does not read")
+    let dt = f.data_type.clone()
+    for _ in 0..depth {
+        dt = match dt {
+            .List { item } | .LargeList { item } => item.view().data_type.clone(),
+            _ => fail bad,
+        }
+    }
+    match dt {
+        .Struct { fields } => {
+            for c in fields {
+                if !(c.data_type is .Float64) { fail bad }
+            }
+            .Native { kind: e, depth, xi: float_field(fields, "x") ?? fail bad, yi: float_field(fields, "y") ?? fail bad }
+        },
+        .FixedSizeList { item, list_size } => {
+            if !(item.view().data_type is .Float64) || list_size < 2 || list_size > 4 { fail bad }
+            .Native { kind: e, depth, xi: 0, yi: 1 }
+        },
+        _ => fail bad,
+    }
+}
+
+/// The float at `i` of `a`, or NaN for a null or one that is not there.
+priv fn f64_at(a: arrow.Array, i: u64) -> f64 {
+    if a is .Primitive(p) {
+        if i < p.len() && p.data_type() is .Float64 {
+            if p.is_valid(i) { return p.f64_at(i) }
+        }
+    }
+    std.f64.NAN
+}
+
+/// The point at `j` of the points `a`, or `.None` for a null or NaN one.
+priv fn coord_at(xi: u64, yi: u64, a: arrow.Array, j: u64, mut tally: Tally) -> Option<gtx.geom.Coord> {
+    if j >= a.len() || !a.is_valid(j) { return .None }
+    let x = std.f64.NAN
+    let y = std.f64.NAN
+    match a {
+        .Struct(s) => {
+            let n = s.num_fields()
+            if xi >= n || yi >= n { return .None }
+            x = f64_at(s.column(xi), j)
+            y = f64_at(s.column(yi), j)
+            for k in 0..n {
+                if k != xi && k != yi && !f64_at(s.column(k), j).is_nan() { tally.zm_here = true }
+            }
+        },
+        .FixedSizeList(f) => {
+            let n = f.list_size()
+            let at = (f.offset() + j) * n
+            x = f64_at(f.values(), at)
+            y = f64_at(f.values(), at + 1)
+            for k in 2..n {
+                if !f64_at(f.values(), at + k).is_nan() { tally.zm_here = true }
+            }
+        },
+        _ => {},
+    }
+    if x.is_nan() || y.is_nan() { return .None }
+    .Some(gtx.geom.xy(x, y))
+}
+
+/// The points of the list at `i` of `a`, without null and NaN ones.
+priv fn points_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> Vec<gtx.geom.Coord> {
+    let pts: Vec<gtx.geom.Coord> = []
+    if a is .List(l) {
+        if i < l.len() && l.is_valid(i) {
+            let r = l.value_range(i)
+            for j in r.0..std.num.min<u64>(r.1, l.values().len()) {
+                if coord_at(xi, yi, l.values(), j, mut tally) is .Some(c) { pts.push(c) }
+            }
+        }
+    }
+    pts
+}
+
+/// The lines (or rings) of the list at `i` of `a`, without empty ones.
+priv fn lines_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> Vec<Vec<gtx.geom.Coord>> {
+    let lines: Vec<Vec<gtx.geom.Coord>> = []
+    if a is .List(l) {
+        if i < l.len() && l.is_valid(i) {
+            let r = l.value_range(i)
+            for j in r.0..std.num.min<u64>(r.1, l.values().len()) {
+                let pts = points_at(xi, yi, l.values(), j, mut tally)
+                if pts.len() > 0 { lines.push(pts) }
+            }
+        }
+    }
+    lines
+}
+
+/// The polygons of the list at `i` of `a`, without empty ones.
+priv fn polygons_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> Vec<Vec<Vec<gtx.geom.Coord>>> {
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    if a is .List(l) {
+        if i < l.len() && l.is_valid(i) {
+            let r = l.value_range(i)
+            for j in r.0..std.num.min<u64>(r.1, l.values().len()) {
+                let rings = lines_at(xi, yi, l.values(), j, mut tally)
+                if rings.len() > 0 { polys.push(rings) }
+            }
+        }
+    }
+    polys
+}
+
+/// The box at `i` of `a`, as a polygon.
+priv fn box_at(x0: u64, y0: u64, x1: u64, y1: u64, a: arrow.Array, i: u64) -> gtx.geom.Geometry {
+    if a is .Struct(s) {
+        if i >= s.len() || !s.is_valid(i) { return .Empty }
+        let n = s.num_fields()
+        if x0 >= n || y0 >= n || x1 >= n || y1 >= n { return .Empty }
+        let minx = f64_at(s.column(x0), i)
+        let miny = f64_at(s.column(y0), i)
+        let maxx = f64_at(s.column(x1), i)
+        let maxy = f64_at(s.column(y1), i)
+        if minx.is_nan() || miny.is_nan() || maxx.is_nan() || maxy.is_nan() { return .Empty }
+        let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(minx, miny), gtx.geom.xy(maxx, miny), gtx.geom.xy(maxx, maxy), gtx.geom.xy(minx, maxy), gtx.geom.xy(minx, miny)]
+        return .Polygon([ring])
+    }
+    .Empty
+}
+
+/// The bytes at `i` of a binary or string column `a`, or `.None` for a null.
+priv fn bytes_at(a: arrow.Array, i: u64) -> Option<Vec<u8>> {
+    if i >= a.len() || !a.is_valid(i) { return .None }
+    match a {
+        .Binary(b) => .Some(b.bytes_at(i).to_vec()),
+        .FixedSizeBinary(b) => .Some(b.bytes_at(i).to_vec()),
+        _ => .None,
+    }
+}
+
+/// The geometry at `i` of `a`, as `enc` holds it; `row` is its row in the file.
+priv fn geometry_at(enc: Encoding, a: arrow.Array, i: u64, row: u64, mut tally: Tally) -> gtx.geom.Geometry fails { Error } {
+    tally.zm_here = false
+    match enc {
+        .Wkb => {
+            let b = bytes_at(a, i) ?? (return .Empty)
+            match try { gtx.geom.read_wkb(b)? } {
+                .Ok(r) => {
+                    if r.dropped_dims { tally.zm_here = true }
+                    if r.unsupported != "" {
+                        if tally.unsupported == 0 { tally.unsupported_first = r.unsupported.clone() }
+                        tally.unsupported += 1
+                    }
+                    r.geom
+                },
+                .Err(gtx.geom.WkbError { at, message }) => fail invalid("row ${row + 1}: the geometry is not valid WKB: $message (at byte $at)"),
+            }
+        },
+        .Wkt => {
+            let b = bytes_at(a, i) ?? (return .Empty)
+            match try { gtx.geom.read_wkt(b)? } {
+                .Ok(r) => {
+                    if r.dropped_dims { tally.zm_here = true }
+                    r.geom
+                },
+                .Err(gtx.geom.WktError { at, message }) => fail invalid("row ${row + 1}: the geometry is not valid WKT: $message (at byte $at)"),
+            }
+        },
+        .Native { kind, depth: _, xi, yi } => match kind {
+            "point" => if coord_at(xi, yi, a, i, mut tally) is .Some(c) { .Point(c) } else { .Empty },
+            "linestring" | "multipoint" => {
+                let pts = points_at(xi, yi, a, i, mut tally)
+                if pts.len() == 0 { .Empty } else if kind == "linestring" { .LineString(pts) } else { .MultiPoint(pts) }
+            },
+            "polygon" | "multilinestring" => {
+                let lines = lines_at(xi, yi, a, i, mut tally)
+                if lines.len() == 0 { .Empty } else if kind == "polygon" { .Polygon(lines) } else { .MultiLineString(lines) }
+            },
+            _ => {
+                let polys = polygons_at(xi, yi, a, i, mut tally)
+                if polys.len() == 0 { .Empty } else { .MultiPolygon(polys) }
+            },
+        },
+        .Box { x0, y0, x1, y1 } => box_at(x0, y0, x1, y1, a, i),
+    }
+}
+
+/// What the `ARROW:extension:metadata` of a geometry column says.
+@derive(Eq, Show)
+priv struct ExtMeta {
+    /// The `crs` member as JSON text, or empty when there is none.
+    crs: str
+    crs_type: str
+    edges: str
+}
+
+/// The string member `key` of object `v`, or empty.
+priv fn member_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(m) {
+        if m.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn ext_meta(f: arrow.Field) -> ExtMeta fails { Error } {
+    let m = ExtMeta { crs: "", crs_type: "", edges: "" }
+    let text = entry(f.metadata, EXT_META)
+    if text == "" { return m }
+    let v = try { std.json.Value.parse(text)? } catch {
+        _ => fail invalid("the extension metadata of geometry column `${f.name}` is not valid JSON"),
+    }
+    if !v.is_object() { fail invalid("the extension metadata of geometry column `${f.name}` is not a JSON object") }
+    if v.get_view("crs") is .Some(c) {
+        if !c.is_null() { m.crs = std.json.encode(c.to_owned()) }
+    }
+    m.crs_type = member_str(v, "crs_type")
+    m.edges = member_str(v, "edges")
+    m
+}
+
+/// The CRS that extension metadata `m` gives, which has one: PROJJSON, or text naming one.
+priv fn crs_of_ext(m: ExtMeta) -> gtx.crs.Crs fails { gtx.crs.Error } {
+    let v = try { std.json.Value.parse(m.crs)? } catch {
+        _ => fail gtx.crs.Error { code: "crs-syntax", message: "the CRS is not valid JSON" },
+    }
+    if v.is_object() { return gtx.crs.Crs.from_projjson_value(v)? }
+    let text: str = ""
+    if v.as_str() is .Some(s) {
+        text = s.clone()
+    } else if v.as_i64() is .Some(n) {
+        text = "$n"
+    } else {
+        fail gtx.crs.Error { code: "crs-syntax", message: "the CRS is neither PROJJSON nor text" }
+    }
+    if m.crs_type == "srid" && !text.contains(":") { return gtx.crs.Crs.parse("EPSG:$text")? }
+    gtx.crs.Crs.parse(text)?
+}
+
+priv fn crs_error(e: gtx.crs.Error) -> Error { Error { code: e.code.clone(), message: "the geometry column's CRS: ${e.message}" } }
+
+/// The CRS of the geometry column, which the `geo` metadata describes as `col` (if it does) and
+/// whose extension metadata is `m`. A CRS that cannot be read is an error, unless another source
+/// gives one.
+priv fn file_crs(col: Option<gtx.io.geoparquet.GeoColumn>, m: ExtMeta, mut warnings: Vec<str>) -> gtx.crs.Crs fails { Error } {
+    let first: Option<Error> = .None
+    if col is .Some(c) {
+        if c.crs == "null" {
+            warnings.push("the file says its CRS is unknown; it was read as longitude/latitude on WGS 84 (OGC:CRS84)")
+            return gtx.crs.Crs.wgs84()
+        }
+        if c.crs != "" {
+            match try { gtx.io.geoparquet.crs_of_json(c.crs)? } {
+                .Ok(x) => return x,
+                .Err(e) => first = .Some(crs_error(e)),
+            }
+        }
+    }
+    if m.crs != "" {
+        match try { crs_of_ext(m)? } {
+            .Ok(x) => return x,
+            .Err(e) => if first == .None { first = .Some(crs_error(e)) },
+        }
+    }
+    if first is .Some(e) { fail e }
+    // GeoParquet's metadata without a CRS means longitude/latitude; GeoArrow's, an unknown CRS.
+    if col == .None { warnings.push("the file does not say what CRS it is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)") }
+    gtx.crs.Crs.wgs84()
+}
+
+/// The metadata's description of column `name`.
+priv fn geo_column(geo: Option<gtx.io.geoparquet.Geo>, name: str) -> Option<gtx.io.geoparquet.GeoColumn> {
+    if geo is .Some(g) {
+        for c in g.columns {
+            if c.name == name { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether the first value in column `field` of the batches is WKB.
+priv fn holds_wkb(schema: arrow.Schema, batches: [arrow.RecordBatch], field: u64) -> bool {
+    if !(schema.fields[field].data_type is .Binary | .LargeBinary) { return false }
+    for b in batches {
+        if field >= b.num_columns() { return false }
+        let a = b.column(field)
+        for i in 0..a.len() {
+            if bytes_at(a, i) is .Some(w) { return (try { gtx.geom.read_wkb(w)? }).ok() != .None }
+        }
+    }
+    false
+}
+
+/// The geometry column, and whether the file says nothing to mark it as one.
+priv fn geometry_field(schema: arrow.Schema, batches: [arrow.RecordBatch], geo: Option<gtx.io.geoparquet.Geo>) -> Option<(u64, bool)> fails { Error } {
+    if geo is .Some(g) {
+        if g.primary == "" { fail invalid("the GeoParquet metadata names no primary column") }
+        let i = schema.index_of(g.primary) ?? fail invalid("the GeoParquet metadata's primary column is `${g.primary}`, and the file has no column of that name")
+        return .Some((i, false))
+    }
+    // Of several GeoArrow columns, the one called `geometry`, as geopandas calls its own.
+    let first: Option<u64> = .None
+    for i in 0..schema.fields.len() {
+        if !extension(schema.fields[i]).starts_with("geoarrow.") { continue }
+        if schema.fields[i].name == "geometry" { return .Some((i, false)) }
+        if first == .None { first = .Some(i) }
+    }
+    if first is .Some(i) { return .Some((i, false)) }
+    for name in ["geometry", "wkb_geometry"] {
+        if schema.index_of(name) is .Some(i) {
+            if holds_wkb(schema, batches, i) { return .Some((i, true)) }
+        }
+    }
+    .None
+}
+
+/// How one column is read.
+priv struct Reader {
+    field: u64
+    kind: gtx.table.FieldType
+    /// The column's extension type, or empty.
+    ext: str
+    /// For a second geometry column, read as WKT: its encoding.
+    geometry: Option<Encoding>
+}
+
+/// The warning for edges that are not straight, or empty.
+priv fn edges_warning(edges: str) -> str {
+    if edges == "spherical" { return "the file's edges are spherical; GroundTruth reads them as straight lines in longitude and latitude" }
+    if edges == "" || edges == "planar" { return "" }
+    "the file's edges are geodesics (`$edges`); GroundTruth reads them as straight lines in longitude and latitude"
+}
+
+/// Reads Arrow IPC, a file or a stream, into a layer called `name`.
+pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
+    if src.len() >= 4 && src[0] == 'F' && src[1] == 'E' && src[2] == 'A' && src[3] == '1' {
+        fail unsupported("the file is Feather version 1, which GroundTruth does not read; it reads version 2, which pyarrow writes unless given `version=1`")
+    }
+    let (schema, batches) = match try { batches_of(src)? } {
+        .Ok(x) => x,
+        .Err(e) => fail arrow_error(src, e),
+    }
+    for b in batches {
+        if b.num_columns() != schema.fields.len() { fail invalid("the file is damaged: a record batch does not match the schema") }
+    }
+    let warnings: Vec<str> = []
+    let geo: Option<gtx.io.geoparquet.Geo> = .None
+    let geo_text = entry(schema.metadata, "geo")
+    if geo_text != "" {
+        let g = try { gtx.io.geoparquet.geo_metadata(geo_text)? } catch {
+            gtx.io.geoparquet.Error { code: _, message } => fail invalid(message.clone()),
+        }
+        geo = .Some(g)
+    }
+    let found = geometry_field(schema, batches, geo)?
+    let gfield: Option<u64> = if found is .Some((i, _)) { .Some(i) } else { .None }
+    let enc: Encoding = .Wkb
+    let crs = gtx.crs.Crs.wgs84()
+    if found is .Some((i, sniffed)) {
+        let f = schema.fields[i]
+        let col = geo_column(geo, f.name)
+        enc = encoding_of(f, if col is .Some(c) { c.encoding.clone() } else { "WKB" })?
+        let m = ext_meta(f)?
+        crs = if options.crs is .Some(c) { c.clone() } else { file_crs(col, m, mut warnings)? }
+        if sniffed { warnings.push("the file has no GeoArrow or GeoParquet metadata; column `${f.name}` was read as WKB geometry") }
+        let edges = edges_warning(if col is .Some(c) { if c.edges != "" { c.edges.clone() } else { m.edges.clone() } } else { m.edges.clone() })
+        if edges != "" { warnings.push(edges) }
+    } else {
+        warnings.push("the file has no geometry column; its rows have no geometry")
+        if options.crs is .Some(c) { crs = c.clone() }
+    }
+    // The columns to read, and those to leave.
+    let covering: Vec<str> = []
+    if geo is .Some(g) {
+        for c in g.columns {
+            if c.covering != "" { covering.push(c.covering.clone()) }
+        }
+    }
+    let l = gtx.table.Layer.new(name, crs)
+    let readers: Vec<Reader> = []
+    for i in 0..schema.fields.len() {
+        if gfield == .Some(i) { continue }
+        let f = schema.fields[i]
+        if covering.contains(f.name) { continue }
+        let col = geo_column(geo, f.name)
+        let ext = extension(f)
+        if col != .None || ext.starts_with("geoarrow.") {
+            let e = encoding_of(f, if col is .Some(c) { c.encoding.clone() } else { "WKB" })?
+            warnings.push("column `${f.name}` is a second geometry column; GroundTruth keeps one, so it was read as WKT text")
+            readers.push(Reader { field: i, kind: .Str, ext, geometry: .Some(e) })
+        } else {
+            match use_of(f) {
+                .Field(kind) => readers.push(Reader { field: i, kind, ext, geometry: .None }),
+                .Drop(what) => {
+                    warnings.push("column `${f.name}` was dropped; GroundTruth has no type for $what")
+                    continue
+                },
+            }
+        }
+        l.fields.push(gtx.table.Field { name: f.name.clone(), kind: readers[readers.len() - 1].kind })
+        l.columns.push([])
+    }
+    let tally = new_tally()
+    let scratch = new_tally()
+    let base: u64 = 0
+    for b in batches {
+        let rows = b.num_rows()
+        let keep: Vec<bool> = []
+        for r in 0..rows {
+            let geom: gtx.geom.Geometry = if gfield is .Some(i) { geometry_at(enc, b.column(i), r, base + r, mut tally)? } else { .Empty }
+            let meets = if options.bbox is .Some(q) { geom.bbox().intersects(q) } else { true }
+            keep.push(meets)
+            if meets {
+                if tally.zm_here { tally.zm += 1 }
+                l.geoms.push(geom)
+                l.ids.push(.Null)
+            }
+        }
+        for c in 0..readers.len() {
+            let rd = readers[c]
+            let a = b.column(rd.field)
+            for r in 0..rows {
+                if !keep[r] { continue }
+                let v: gtx.table.Value = if rd.geometry is .Some(e) {
+                    let g = geometry_at(e, a, r, base + r, mut scratch)?
+                    if g == .Empty && (r >= a.len() || !a.is_valid(r)) { .Null } else { .Str(g.to_wkt()) }
+                } else {
+                    column_value(a, r, rd.ext, mut tally)
+                }
+                l.columns[c].push(v)
+            }
+        }
+        base += rows
+    }
+    // A column of unsigned 64-bit integers holds floats where they do not fit a signed one.
+    for c in 0..l.fields.len() {
+        if l.fields[c].kind != .Int { continue }
+        let floats = false
+        for v in l.columns[c] {
+            if v is .Float(_) { floats = true }
+        }
+        if floats {
+            l.fields[c].kind = .Float
+            for r in 0..l.columns[c].len() {
+                if l.columns[c][r] is .Int(i) { l.columns[c][r] = .Float(i.to_f64()) }
+            }
+        }
+    }
+    if tally.zm > 0 { warnings.push("${plural(tally.zm, "feature has", "features have")} Z or M values; GroundTruth keeps x and y only") }
+    if tally.unsupported == 1 {
+        warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
+    } else if tally.unsupported > 1 {
+        warnings.push("${tally.unsupported} features have geometry GroundTruth cannot hold (the first is a ${tally.unsupported_first}), so they have none")
+    }
+    if tally.bad_json == 1 {
+        warnings.push("a value in a JSON column is not valid JSON; it was read as a string")
+    } else if tally.bad_json > 1 {
+        warnings.push("${tally.bad_json} values in JSON columns are not valid JSON; they were read as strings")
+    }
+    Read { layer: l, warnings }
+}

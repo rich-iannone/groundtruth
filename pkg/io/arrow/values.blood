@@ -1,0 +1,190 @@
+/// Arrow's values as layer values: each column's field type, and each value as that type holds
+/// it. Dates, times, timestamps and durations become ISO 8601 text, decimals floats, UUIDs text,
+/// and nested columns (lists and structs) JSON. A dictionary-encoded column is read as its
+/// values are.
+namespace gtx.io.arrow
+
+/// How a column is read.
+priv enum Use {
+    /// As values of this type.
+    Field(gtx.table.FieldType)
+    /// Not at all: its values have no type in a layer. The text names what they are.
+    Drop(str)
+}
+
+/// How column `f` is read: as its extension type says, or else as its type does.
+priv fn use_of(f: arrow.Field) -> Use {
+    match extension(f) {
+        "arrow.json" => return .Field(.Json),
+        "arrow.uuid" => return .Field(.Str),
+        "arrow.bool8" => return .Field(.Bool),
+        _ => {},
+    }
+    type_use(f.data_type)
+}
+
+priv fn type_use(dt: arrow.DataType) -> Use {
+    match dt {
+        .Null => .Field(.Null),
+        .Boolean => .Field(.Bool),
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => .Field(.Int),
+        .Float32 | .Float64 | .Decimal128 { precision: _, scale: _ } => .Field(.Float),
+        .Utf8 | .LargeUtf8 | .Date32 | .Date64 | .Time32 { unit: _ } | .Time64 { unit: _ } => .Field(.Str),
+        .Timestamp { unit: _, timezone: _ } | .Duration { unit: _ } => .Field(.Str),
+        .Binary | .LargeBinary | .FixedSizeBinary { byte_width: _ } => .Drop("binary values"),
+        .Dictionary { key_type: _, value_type, ordered: _ } => type_use(value_type.view()),
+        _ => .Field(.Json),
+    }
+}
+
+/// Ticks of `unit` in a second.
+priv fn per_second(unit: arrow.TimeUnit) -> i64 {
+    match unit {
+        .Second => 1,
+        .Millisecond => 1000,
+        .Microsecond => 1000000,
+        .Nanosecond => 1000000000,
+    }
+}
+
+/// `a / b` rounded down, for `b > 0`.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// The value at `i` of column `a`, whose extension type is `ext`.
+priv fn column_value(a: arrow.Array, i: u64, ext: str, mut tally: Tally) -> gtx.table.Value {
+    if i >= a.len() || !a.is_valid(i) { return .Null }
+    if ext == "arrow.json" {
+        if a is .Binary(b) {
+            let text = std.text.from_utf8_lossy(b.bytes_at(i))
+            if gtx.table.json_value(text) is .Some(v) { return v }
+            tally.bad_json += 1
+            return .Str(text)
+        }
+    }
+    if ext == "arrow.uuid" {
+        if a is .FixedSizeBinary(b) { return .Str(gtx.table.uuid_text(b.bytes_at(i))) }
+    }
+    if ext == "arrow.bool8" {
+        if value_at(a, i) is .Int(n) { return .Bool(n != 0) }
+    }
+    value_at(a, i)
+}
+
+/// The value at `i` of `a`: a scalar as itself, a list or a struct as JSON.
+priv fn value_at(a: arrow.Array, i: u64) -> gtx.table.Value {
+    if i >= a.len() || !a.is_valid(i) { return .Null }
+    match a {
+        .Null(_) => .Null,
+        .Boolean(b) => .Bool(b.value(i)),
+        .Primitive(p) => primitive_value(p, i),
+        .Binary(b) => if b.is_utf8() { .Str(std.text.from_utf8_lossy(b.bytes_at(i))) } else { .Null },
+        .FixedSizeBinary(_) => .Null,
+        .Dictionary(d) => value_at(d.values(), d.key_index(i)),
+        _ => {
+            let out: str = ""
+            push_json_at(a, i, mut out)
+            .Json(out)
+        },
+    }
+}
+
+/// The value at `i` of `p`, which holds it.
+priv fn primitive_value(p: arrow.PrimitiveArray, i: u64) -> gtx.table.Value {
+    match p.data_type() {
+        .Int8 => .Int(p.i8_at(i).to_i64()),
+        .Int16 => .Int(p.i16_at(i).to_i64()),
+        .Int32 => .Int(p.i32_at(i).to_i64()),
+        .Int64 => .Int(p.i64_at(i)),
+        .UInt8 => .Int(p.u8_at(i).to_i64()),
+        .UInt16 => .Int(p.u16_at(i).to_i64()),
+        .UInt32 => .Int(p.u32_at(i).to_i64()),
+        // Read as a float past the signed range; the column is then read as floats.
+        .UInt64 => {
+            let u = p.u64_at(i)
+            if u > 9223372036854775807 { .Float(u.to_f64()) } else { .Int(u.to_i64()) }
+        },
+        .Float32 => .Float(p.f32_at(i).to_f64()),
+        .Float64 => .Float(p.f64_at(i)),
+        .Date32 => .Str(gtx.table.date_text(p.i32_at(i).to_i64())),
+        .Date64 => .Str(gtx.table.date_text(floor_div(p.i64_at(i), 86400000))),
+        .Time32 { unit } => .Str(gtx.table.time_text(p.i32_at(i).to_i64(), per_second(unit))),
+        .Time64 { unit } => .Str(gtx.table.time_text(p.i64_at(i), per_second(unit))),
+        // An instant with a time zone is held in UTC.
+        .Timestamp { unit, timezone } => .Str(gtx.table.timestamp_text(p.i64_at(i), per_second(unit), timezone != .None)),
+        .Duration { unit } => .Str(gtx.table.duration_text(p.i64_at(i), per_second(unit))),
+        .Decimal128 { precision: _, scale } => {
+            let (lo, hi) = p.decimal128_at(i)
+            let b: Vec<u8> = Vec.with_capacity(16)
+            for k in 0..8 {
+                b.push(((lo >> (k * 8)) & 0xFF).to_u8())
+            }
+            let h = hi.to_u64()
+            for k in 0..8 {
+                b.push(((h >> (k * 8)) & 0xFF).to_u8())
+            }
+            .Float(gtx.table.decimal_value(b, false, scale.to_i64()))
+        },
+        _ => .Null,
+    }
+}
+
+/// Appends bytes as a JSON string of their hex digits.
+priv fn push_hex_json(mut out: str, b: [u8]) {
+    out.push("\"")
+    for x in b {
+        std.text.push_hex_u64(mut out, x.to_u64(), 2)
+    }
+    out.push("\"")
+}
+
+/// Appends the value at `i` of `a` as JSON: a list as an array, a struct as an object, binary
+/// values as hex strings and any other value as itself.
+priv fn push_json_at(a: arrow.Array, i: u64, mut out: str) {
+    if i >= a.len() || !a.is_valid(i) {
+        out.push("null")
+        return
+    }
+    match a {
+        .List(l) => {
+            out.push("[")
+            let (start, end) = l.value_range(i)
+            for j in start..std.num.min<u64>(end, l.values().len()) {
+                if j > start { out.push(",") }
+                push_json_at(l.values(), j, mut out)
+            }
+            out.push("]")
+        },
+        .FixedSizeList(l) => {
+            out.push("[")
+            let n = l.list_size()
+            let at = (l.offset() + i) * n
+            for k in 0..n {
+                if k > 0 { out.push(",") }
+                push_json_at(l.values(), at + k, mut out)
+            }
+            out.push("]")
+        },
+        .Struct(s) => {
+            out.push("{")
+            let fields = s.fields()
+            for k in 0..s.num_fields() {
+                if k > 0 { out.push(",") }
+                gtx.table.push_json_str(mut out, fields[k].name)
+                out.push(":")
+                push_json_at(s.column(k), i, mut out)
+            }
+            out.push("}")
+        },
+        .Dictionary(d) => push_json_at(d.values(), d.key_index(i), mut out),
+        .Binary(b) => if b.is_utf8() {
+            gtx.table.push_json_str(mut out, std.text.from_utf8_lossy(b.bytes_at(i)))
+        } else {
+            push_hex_json(mut out, b.bytes_at(i))
+        },
+        .FixedSizeBinary(b) => push_hex_json(mut out, b.bytes_at(i)),
+        _ => value_at(a, i).push_json(mut out),
+    }
+}

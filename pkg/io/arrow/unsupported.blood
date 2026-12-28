@@ -1,0 +1,89 @@
+/// What in a schema GroundTruth does not read, found by reading the schema's FlatBuffer itself,
+/// so that the error names the column and its type.
+namespace gtx.io.arrow
+
+/// Why the schema of Arrow IPC `src` cannot be read, when Blood's `arrow` says it uses a type or
+/// a feature it does not read: the column and its type, or the feature. Empty when no reason is
+/// found.
+priv fn unsupported_in(src: [u8]) -> str { (try { schema_reason(src)? }).ok() ?? "" }
+
+priv fn schema_reason(src: [u8]) -> str fails { arrow.Error } {
+    // A file's first message, its schema, is after its magic; a stream's is at its start.
+    let p: u64 = if is_arrow_file(src) { 8 } else { 0 }
+    if src.len() < p + 8 { return "" }
+    if std.bytes.load_u32_le(src, p) == 0xFFFFFFFF { p += 4 }
+    let n = std.bytes.load_i32_le(src, p)
+    p += 4
+    if n <= 0 || n.to_u64() > src.len() - p { return "" }
+    let msg = arrow.FbTable.root(src[p..p + n.to_u64()])?
+    let version = msg.get_i16(4, 0)?
+    if version < 0 || version > 4 { return "the file's metadata is of a version of Arrow IPC newer than GroundTruth reads" }
+    if msg.get_u8(6, 0)? != 1 { return "" }
+    let schema = msg.get_table(8)? ?? (return "")
+    if schema.get_i16(4, 0)? != 0 { return "the file is big-endian; GroundTruth reads only little-endian Arrow" }
+    if schema.get_struct_vec(10, 8)? is .Some((bytes, count)) {
+        for i in 0..count {
+            if (i + 1) * 8 > bytes.len() { break }
+            let feature = std.bytes.load_i64_le(bytes, i * 8)
+            if feature != 1 && feature != 2 { return "the file uses a feature of Arrow IPC that GroundTruth does not read" }
+        }
+    }
+    if schema.get_vec_header(6, 4)? is .Some((start, count)) {
+        for i in 0..count {
+            let why = field_reason(schema.vec_table_at(start, count, i)?, "", 0)?
+            if why != "" { return why }
+        }
+    }
+    ""
+}
+
+/// What GroundTruth does not read in field `f`, a child of the field at `parent`, or in its
+/// children; empty when it reads it all.
+priv fn field_reason(f: arrow.FbTable, parent: str, depth: u64) -> str fails { arrow.Error } {
+    if depth > 64 { return "" }
+    let name = f.get_str(4)? ?? ""
+    let path = if parent == "" { name } else { "$parent.$name" }
+    let tag = f.get_u8(8, 0)?
+    let what: str = ""
+    if tag == 3 {
+        if f.get_table(10)? is .Some(t) {
+            if t.get_i16(4, 0)? == 0 { what = "half floats" }
+        }
+    } else if tag == 7 {
+        if f.get_table(10)? is .Some(t) {
+            let bits = t.get_i32(8, 128)?
+            if bits != 128 { what = "$bits-bit decimals" }
+        }
+    } else if tag == 11 {
+        what = "intervals"
+    } else if tag == 14 {
+        what = "unions"
+    } else if tag == 17 {
+        what = "maps"
+    } else if tag == 22 {
+        what = "run-end encoded values"
+    } else if tag == 23 {
+        what = "binary views"
+    } else if tag == 24 {
+        what = "string views"
+    } else if tag == 25 || tag == 26 {
+        what = "list views"
+    } else if tag > 26 {
+        what = "values of a type newer than GroundTruth knows"
+    }
+    if what != "" {
+        // Polars writes its strings and binary values as views by default.
+        let hint = if tag == 23 || tag == 24 { "; Polars writes them unless given `compat_level=pl.CompatLevel.oldest()`" } else { "" }
+        return "column `$path` holds $what, an Arrow type GroundTruth does not read$hint"
+    }
+    if f.get_table(12)? is .Some(d) {
+        if d.get_i16(10, 0)? != 0 { return "column `$path` is dictionary-encoded in a way GroundTruth does not read" }
+    }
+    if f.get_vec_header(14, 4)? is .Some((start, count)) {
+        for i in 0..count {
+            let why = field_reason(f.vec_table_at(start, count, i)?, path, depth + 1)?
+            if why != "" { return why }
+        }
+    }
+    ""
+}
