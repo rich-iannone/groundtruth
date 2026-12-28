@@ -1,0 +1,448 @@
+/// Well-Known Binary: reading and writing OGC WKB, plus the extensions of PostGIS's EWKB.
+///
+/// The reader takes either byte order, in each geometry of a collection, and both ways of
+/// marking Z and M: ISO's, which adds 1000, 2000 or 3000 to the type, and EWKB's flag bits. It
+/// keeps only X and Y (it reports that it dropped ordinates), reads an EWKB SRID, and reads a
+/// point whose coordinates are NaN as empty, as GEOS writes `POINT EMPTY`. Curves, surfaces and
+/// the other types GroundTruth cannot hold are read as empty, and reported. The writer produces
+/// ISO WKB, little-endian.
+namespace gtx.geom
+
+/// A WKB error at byte offset `at`.
+@derive(Eq, Show)
+pub struct WkbError {
+    pub at: u64
+    pub message: str
+}
+
+/// What the reader found.
+@derive(Eq, Show)
+pub struct WkbRead {
+    pub geom: Geometry
+    /// The SRID of an EWKB geometry that gives one.
+    pub srid: Option<i64>
+    /// Z or M ordinates were present and dropped.
+    pub dropped_dims: bool
+    /// The name of the first geometry type GroundTruth cannot hold (`"CircularString"`), which
+    /// was read as empty; empty when there was none.
+    pub unsupported: str
+}
+
+/// The ISO WKB type codes of the types GroundTruth holds, without Z or M.
+pub const WKB_POINT: u64 = 1
+pub const WKB_LINESTRING: u64 = 2
+pub const WKB_POLYGON: u64 = 3
+pub const WKB_MULTIPOINT: u64 = 4
+pub const WKB_MULTILINESTRING: u64 = 5
+pub const WKB_MULTIPOLYGON: u64 = 6
+pub const WKB_COLLECTION: u64 = 7
+
+/// The ISO WKB code of a geometry type (`3` for `Polygon`), or 0 for `Empty`.
+pub fn Kind.wkb_code(k: Kind) -> u64 {
+    match k {
+        .Empty => 0,
+        .Point => WKB_POINT,
+        .LineString => WKB_LINESTRING,
+        .Polygon => WKB_POLYGON,
+        .MultiPoint => WKB_MULTIPOINT,
+        .MultiLineString => WKB_MULTILINESTRING,
+        .MultiPolygon => WKB_MULTIPOLYGON,
+        .GeometryCollection => WKB_COLLECTION,
+    }
+}
+
+/// Collections nest at most this deep.
+priv const WKB_DEPTH: u64 = 64
+
+/// The reader's position, and what it has met so far.
+priv struct Wb {
+    pos: u64
+    dropped: bool
+    srid: Option<i64>
+    unsupported: str
+}
+
+/// The header of one geometry: its byte order, base type and coordinate width.
+@derive(Copy)
+priv struct WkbHead {
+    little: bool
+    base: u64
+    width: u64
+    at: u64
+}
+
+priv fn wkb_fail(at: u64, message: str) -> WkbError { WkbError { at, message: message.clone() } }
+
+priv fn wkb_short(r: Wb) -> WkbError { wkb_fail(r.pos, "the WKB ends early") }
+
+priv fn wkb_u32(b: [u8], mut r: Wb, little: bool) -> u64 fails { WkbError } {
+    if b.len() - r.pos < 4 { fail wkb_short(r) }
+    let v = if little { std.bytes.load_u32_le(b, r.pos) } else { std.bytes.load_u32_be(b, r.pos) }
+    r.pos += 4
+    v.to_u64()
+}
+
+priv fn wkb_f64(b: [u8], mut r: Wb, little: bool) -> f64 fails { WkbError } {
+    if b.len() - r.pos < 8 { fail wkb_short(r) }
+    let v = if little { std.bytes.load_u64_le(b, r.pos) } else { std.bytes.load_u64_be(b, r.pos) }
+    r.pos += 8
+    std.f64.from_bits(v)
+}
+
+/// The name of a WKB type GroundTruth cannot hold.
+priv fn wkb_unsupported_name(base: u64) -> str {
+    match base {
+        8 => "CircularString",
+        9 => "CompoundCurve",
+        10 => "CurvePolygon",
+        11 => "MultiCurve",
+        12 => "MultiSurface",
+        15 => "PolyhedralSurface",
+        16 => "TIN",
+        17 => "Triangle",
+        _ => "geometry of type $base",
+    }
+}
+
+/// Reads a geometry's byte order and type, and an EWKB SRID.
+priv fn wkb_head(b: [u8], mut r: Wb) -> WkbHead fails { WkbError } {
+    let at = r.pos
+    if r.pos >= b.len() { fail wkb_short(r) }
+    let order = b[r.pos]
+    if order > 1 { fail wkb_fail(at, "expected a byte order of 0 or 1, not $order") }
+    r.pos += 1
+    let little = order == 1
+    let code = wkb_u32(b, mut r, little)?
+    let z = code & 0x80000000 != 0
+    let m = code & 0x40000000 != 0
+    if code & 0x20000000 != 0 {
+        let s = wkb_u32(b, mut r, little)?
+        r.srid = .Some(if s < 0x80000000 { s.to_i64() } else { s.to_i64() - 0x100000000 })
+    }
+    let iso = code & 0x0FFFFFFF
+    let base = iso % 1000
+    let dims = iso / 1000
+    if dims > 3 { fail wkb_fail(at, "$iso is not a WKB geometry type") }
+    let has_z = z || dims == 1 || dims == 3
+    let has_m = m || dims == 2 || dims == 3
+    if has_z || has_m { r.dropped = true }
+    let width = 2 + (if has_z { 1 } else { 0 }) + (if has_m { 1 } else { 0 })
+    WkbHead { little, base, width, at }
+}
+
+/// A count of things at least `size` bytes each, checked against what is left.
+priv fn wkb_count(b: [u8], mut r: Wb, little: bool, size: u64, what: str) -> u64 fails { WkbError } {
+    let at = r.pos
+    let n = wkb_u32(b, mut r, little)?
+    if n > (b.len() - r.pos) / size { fail wkb_fail(at, "the WKB says it has $n $what, and it ends first") }
+    n
+}
+
+priv fn wkb_coord(b: [u8], mut r: Wb, h: WkbHead) -> Coord fails { WkbError } {
+    let x = wkb_f64(b, mut r, h.little)?
+    let y = wkb_f64(b, mut r, h.little)?
+    let skip = 8 * (h.width - 2)
+    if b.len() - r.pos < skip { fail wkb_short(r) }
+    r.pos += skip
+    xy(x, y)
+}
+
+priv fn wkb_points(b: [u8], mut r: Wb, h: WkbHead) -> Vec<Coord> fails { WkbError } {
+    let n = wkb_count(b, mut r, h.little, 8 * h.width, "points")?
+    let pts: Vec<Coord> = Vec.with_capacity(n)
+    for _ in 0..n {
+        pts.push(wkb_coord(b, mut r, h)?)
+    }
+    pts
+}
+
+/// A polygon's rings, each closed, with empty rings left out.
+priv fn wkb_rings(b: [u8], mut r: Wb, h: WkbHead) -> Vec<Vec<Coord>> fails { WkbError } {
+    let n = wkb_count(b, mut r, h.little, 4, "rings")?
+    let rings: Vec<Vec<Coord>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let ring = wkb_points(b, mut r, h)?
+        if ring.len() == 0 { continue }
+        if ring[0] != ring[ring.len() - 1] { ring.push(ring[0]) }
+        rings.push(ring)
+    }
+    rings
+}
+
+/// The parts of a collection or multi-geometry.
+priv fn wkb_parts(b: [u8], mut r: Wb, h: WkbHead, depth: u64) -> Vec<Geometry> fails { WkbError } {
+    if depth >= WKB_DEPTH { fail wkb_fail(h.at, "collections nest more than $WKB_DEPTH deep") }
+    let n = wkb_count(b, mut r, h.little, 9, "parts")?
+    let parts: Vec<Geometry> = Vec.with_capacity(n)
+    for _ in 0..n {
+        parts.push(wkb_geometry(b, mut r, depth + 1)?)
+    }
+    parts
+}
+
+/// A part of a multi-geometry that is not of the type it must be.
+priv fn wkb_wrong_part(h: WkbHead, multi: str, p: Geometry) -> WkbError {
+    wkb_fail(h.at, "a part of a $multi is a ${p.kind().name()}")
+}
+
+priv fn wkb_geometry(b: [u8], mut r: Wb, depth: u64) -> Geometry fails { WkbError } {
+    let h = wkb_head(b, mut r)?
+    match h.base {
+        WKB_POINT => {
+            let c = wkb_coord(b, mut r, h)?
+            if c.x.is_nan() && c.y.is_nan() { .Empty } else { .Point(c) }
+        },
+        WKB_LINESTRING => .LineString(wkb_points(b, mut r, h)?),
+        WKB_POLYGON => .Polygon(wkb_rings(b, mut r, h)?),
+        WKB_MULTIPOINT => {
+            let pts: Vec<Coord> = []
+            for p in wkb_parts(b, mut r, h, depth)? {
+                match p {
+                    .Point(c) => pts.push(c),
+                    .Empty => {},
+                    _ => fail wkb_wrong_part(h, "MultiPoint", p),
+                }
+            }
+            .MultiPoint(pts)
+        },
+        WKB_MULTILINESTRING => {
+            let lines: Vec<Vec<Coord>> = []
+            for p in wkb_parts(b, mut r, h, depth)? {
+                match p {
+                    .LineString(pts) => lines.push(pts.clone()),
+                    _ => fail wkb_wrong_part(h, "MultiLineString", p),
+                }
+            }
+            .MultiLineString(lines)
+        },
+        WKB_MULTIPOLYGON => {
+            let polys: Vec<Vec<Vec<Coord>>> = []
+            for p in wkb_parts(b, mut r, h, depth)? {
+                match p {
+                    .Polygon(rings) => polys.push(rings.clone()),
+                    _ => fail wkb_wrong_part(h, "MultiPolygon", p),
+                }
+            }
+            .MultiPolygon(polys)
+        },
+        WKB_COLLECTION => .Collection(wkb_parts(b, mut r, h, depth)?),
+        _ => {
+            // Read through the types GroundTruth cannot hold, so a collection can go on.
+            if h.base == 8 {
+                let _ = wkb_points(b, mut r, h)?
+            } else if h.base == 17 {
+                let _ = wkb_rings(b, mut r, h)?
+            } else if h.base == 9 || h.base == 10 || h.base == 11 || h.base == 12 || h.base == 15 || h.base == 16 {
+                let _ = wkb_parts(b, mut r, h, depth)?
+            } else {
+                fail wkb_fail(h.at, "${h.base} is not a WKB geometry type")
+            }
+            if r.unsupported == "" { r.unsupported = wkb_unsupported_name(h.base) }
+            .Empty
+        },
+    }
+}
+
+/// Reads one WKB or EWKB geometry, which must take up all of `bytes`.
+pub fn read_wkb(bytes: [u8]) -> WkbRead fails { WkbError } {
+    let r = Wb { pos: 0, dropped: false, srid: .None, unsupported: "" }
+    let g = wkb_geometry(bytes, mut r, 0)?
+    let extra = bytes.len() - r.pos
+    if extra == 1 { fail wkb_fail(r.pos, "1 byte follows the geometry") }
+    if extra > 1 { fail wkb_fail(r.pos, "$extra bytes follow the geometry") }
+    WkbRead { geom: g, srid: r.srid, dropped_dims: r.dropped, unsupported: r.unsupported }
+}
+
+/// The geometry of a WKB value, dropping any SRID and extra ordinates.
+pub fn Geometry.from_wkb(bytes: [u8]) -> Geometry fails { WkbError } { read_wkb(bytes)?.geom }
+
+/// NaN as GEOS writes it for the coordinates of an empty point.
+priv const WKB_NAN: u64 = 0x7FF8000000000000
+
+priv fn wkb_put_head(mut w: std.bytes.Writer, code: u64) {
+    w.push_u8(1)
+    w.push_u32_le(code.to_u32())
+}
+
+priv fn wkb_put_coord(mut w: std.bytes.Writer, c: Coord) {
+    w.push_u64_le(std.f64.to_bits(c.x))
+    w.push_u64_le(std.f64.to_bits(c.y))
+}
+
+priv fn wkb_put_points(mut w: std.bytes.Writer, pts: [Coord]) {
+    w.push_u32_le(pts.len().to_u32())
+    for c in pts {
+        wkb_put_coord(mut w, c)
+    }
+}
+
+priv fn wkb_put_rings(mut w: std.bytes.Writer, rings: [Vec<Coord>]) {
+    w.push_u32_le(rings.len().to_u32())
+    for ring in rings {
+        wkb_put_points(mut w, ring)
+    }
+}
+
+/// Appends the ISO WKB of `g`, little-endian. `Empty` is written as `POINT EMPTY`.
+pub fn push_wkb(mut w: std.bytes.Writer, g: Geometry) {
+    match g {
+        .Empty => {
+            wkb_put_head(mut w, WKB_POINT)
+            w.push_u64_le(WKB_NAN)
+            w.push_u64_le(WKB_NAN)
+        },
+        .Point(c) => {
+            wkb_put_head(mut w, WKB_POINT)
+            wkb_put_coord(mut w, c)
+        },
+        .LineString(pts) => {
+            wkb_put_head(mut w, WKB_LINESTRING)
+            wkb_put_points(mut w, pts)
+        },
+        .Polygon(rings) => {
+            wkb_put_head(mut w, WKB_POLYGON)
+            wkb_put_rings(mut w, rings)
+        },
+        .MultiPoint(pts) => {
+            wkb_put_head(mut w, WKB_MULTIPOINT)
+            w.push_u32_le(pts.len().to_u32())
+            for c in pts {
+                wkb_put_head(mut w, WKB_POINT)
+                wkb_put_coord(mut w, c)
+            }
+        },
+        .MultiLineString(lines) => {
+            wkb_put_head(mut w, WKB_MULTILINESTRING)
+            w.push_u32_le(lines.len().to_u32())
+            for line in lines {
+                wkb_put_head(mut w, WKB_LINESTRING)
+                wkb_put_points(mut w, line)
+            }
+        },
+        .MultiPolygon(polys) => {
+            wkb_put_head(mut w, WKB_MULTIPOLYGON)
+            w.push_u32_le(polys.len().to_u32())
+            for p in polys {
+                wkb_put_head(mut w, WKB_POLYGON)
+                wkb_put_rings(mut w, p)
+            }
+        },
+        .Collection(parts) => {
+            wkb_put_head(mut w, WKB_COLLECTION)
+            w.push_u32_le(parts.len().to_u32())
+            for p in parts {
+                push_wkb(mut w, p)
+            }
+        },
+    }
+}
+
+/// The ISO WKB of `g`, little-endian.
+pub fn Geometry.to_wkb(g: Geometry) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_wkb(mut w, g)
+    w.into_vec()
+}
+
+priv fn wkb_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let hi = hex_digit(b[i])
+        let lo = hex_digit(b[i + 1])
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { (c - 'a').to_u64() + 10 }
+}
+
+priv fn wkb_roundtrip(wkt: str) -> str {
+    let g = Geometry.from_wkt(wkt) ?? Geometry.Point(xy(-999.0, -999.0))
+    let back = Geometry.from_wkb(g.to_wkb()) ?? Geometry.Point(xy(-998.0, -998.0))
+    back.to_wkt()
+}
+
+priv fn wkb_read_hex(hex: str) -> WkbRead {
+    read_wkb(wkb_hex(hex)) ?? WkbRead { geom: .Point(xy(-999.0, -999.0)), srid: .None, dropped_dims: false, unsupported: "error" }
+}
+
+priv fn wkb_error_of(hex: str) -> WkbError {
+    try {
+        let _ = read_wkb(wkb_hex(hex))?
+        WkbError { at: 0, message: "no error" }
+    } catch {
+        e => e,
+    }
+}
+
+test "wkb round trips every geometry type" {
+    for wkt in [
+        "POINT (1 2)",
+        "LINESTRING (0 0, 1 1, 2 0.1)",
+        "POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 1 2, 1 1))",
+        "MULTIPOINT ((1 2), (3 4))",
+        "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
+        "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))",
+        "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))",
+        "LINESTRING EMPTY",
+        "POLYGON EMPTY",
+        "MULTIPOLYGON EMPTY",
+        "GEOMETRYCOLLECTION EMPTY",
+    ] {
+        assert wkb_roundtrip(wkt) == wkt
+    }
+    assert Geometry.from_wkb(Geometry.Empty.to_wkb())? == Geometry.Empty
+}
+
+test "wkb is written as GEOS writes it" {
+    // shapely.to_wkb(Point(1, 2), hex=True) and to_wkb(Point(), hex=True)
+    assert Geometry.Point(xy(1.0, 2.0)).to_wkb() == wkb_hex("0101000000000000000000F03F0000000000000040")
+    assert Geometry.Empty.to_wkb() == wkb_hex("0101000000000000000000F87F000000000000F87F")
+}
+
+test "wkb reads both byte orders and both ways of marking z and m" {
+    // POINT (1 2), big-endian.
+    let be = wkb_read_hex("00000000013FF00000000000004000000000000000")
+    assert be.geom == Geometry.Point(xy(1.0, 2.0))
+    assert !be.dropped_dims
+    // ISO POINT Z (1 2 3).
+    let iso = wkb_read_hex("01E9030000000000000000F03F00000000000000400000000000000840")
+    assert iso.geom == Geometry.Point(xy(1.0, 2.0))
+    assert iso.dropped_dims
+    // ISO LINESTRING ZM (0 0 0 0, 1 1 1 1).
+    let zm = wkb_read_hex("01BA0B0000020000000000000000000000000000000000000000000000000000000000000000000000000000000000F03F000000000000F03F000000000000F03F000000000000F03F")
+    assert zm.geom == Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0)])
+    assert zm.dropped_dims
+    // EWKB SRID=4326;POINT Z (1 2 3), as PostGIS writes it.
+    let ewkb = wkb_read_hex("01010000A0E6100000000000000000F03F00000000000000400000000000000840")
+    assert ewkb.geom == Geometry.Point(xy(1.0, 2.0))
+    assert ewkb.srid == .Some(4326)
+    assert ewkb.dropped_dims
+}
+
+test "wkb reads what it cannot hold as empty" {
+    // CIRCULARSTRING (0 0, 1 1, 2 0)
+    let arc = wkb_read_hex("01080000000300000000000000000000000000000000000000000000000000F03F000000000000F03F00000000000000400000000000000000")
+    assert arc.geom == Geometry.Empty
+    assert arc.unsupported == "CircularString"
+    // GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0), POINT (1 2)): the point is kept.
+    let gc = wkb_read_hex("01070000000200000001080000000300000000000000000000000000000000000000000000000000F03F000000000000F03F000000000000004000000000000000000101000000000000000000F03F0000000000000040")
+    assert gc.geom == Geometry.Collection([Geometry.Empty, Geometry.Point(xy(1.0, 2.0))])
+    assert gc.unsupported == "CircularString"
+}
+
+test "wkb errors point at the problem" {
+    assert wkb_error_of("") == WkbError { at: 0, message: "the WKB ends early" }
+    assert wkb_error_of("0201000000") == WkbError { at: 0, message: "expected a byte order of 0 or 1, not 2" }
+    assert wkb_error_of("0101000000000000000000F03F") == WkbError { at: 13, message: "the WKB ends early" }
+    assert wkb_error_of("0102000000FFFFFF00") == WkbError { at: 5, message: "the WKB says it has 16777215 points, and it ends first" }
+    assert wkb_error_of("0163000000") == WkbError { at: 0, message: "99 is not a WKB geometry type" }
+    assert wkb_error_of("0101000000000000000000F03F000000000000004000") == WkbError { at: 21, message: "1 byte follows the geometry" }
+    // MULTIPOINT (LINESTRING EMPTY)
+    assert wkb_error_of("01040000000100000001020000000000000000") == WkbError { at: 0, message: "a part of a MultiPoint is a LineString" }
+}
