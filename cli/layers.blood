@@ -8,7 +8,13 @@ priv enum Format {
     GeoJsonSeq
     /// Delimited text; the delimiter, or 0 to sniff it.
     Csv(u8)
+    /// A shapefile: the `.shp`, with the `.shx`, `.dbf`, `.prj` and `.cpg` beside it.
+    Shapefile
+    FlatGeobuf
 }
+
+/// The formats `--input-format` and `--format` take.
+priv fn format_names() -> str { "geojson, geojsonl, csv, tsv, shp or fgb" }
 
 /// The options for reading layers.
 priv fn input_options() -> Vec<str> { ["input-format", "input-crs", "x", "y", "wkt", "delimiter"] }
@@ -23,6 +29,8 @@ priv fn format_named(name: str) -> Option<Format> {
     if n == "csv" { return .Some(.Csv(',')) }
     if n == "tsv" || n == "tab" { return .Some(.Csv('\t')) }
     if n == "txt" { return .Some(.Csv(0)) }
+    if n == "shp" || n == "shapefile" { return .Some(.Shapefile) }
+    if n == "fgb" || n == "flatgeobuf" { return .Some(.FlatGeobuf) }
     .None
 }
 
@@ -42,18 +50,52 @@ priv fn stem_of(path: str) -> str {
 priv fn format_of(path: str, p: Parsed, writing: bool) -> Format fails { Failure } {
     let name = if writing { "format" } else { "input-format" }
     if option(p, name) is .Some(f) {
-        return format_named(f) ?? fail usage("`--$name` is geojson, geojsonl, csv or tsv, not `$f`")
+        return format_named(f) ?? fail usage("`--$name` is ${format_names()}, not `$f`")
     }
     if path == "-" || path == "" { return .GeoJson }
     let ext = extension_of(path)
     if format_named(ext) is .Some(f) { return f }
     let lower = std.text.lower(ext)
-    let known: Vec<str> = ["shp", "gpkg", "parquet", "geoparquet", "fgb", "kml", "gml", "gpx", "tif", "tiff"]
+    let parts: Vec<str> = ["shx", "dbf", "prj", "cpg", "qix", "sbn", "sbx"]
+    if parts.contains(lower) { fail usage("`$path` is one of the files of a shapefile; give its .shp") }
+    let known: Vec<str> = ["gpkg", "parquet", "geoparquet", "kml", "gml", "gpx", "tif", "tiff"]
     let what = if writing { "write" } else { "read" }
     if known.contains(lower) {
-        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl) and CSV (.csv, .tsv) so far")
+        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp) and FlatGeobuf (.fgb) so far")
     }
-    fail usage("cannot tell the format of `$path` from its name; give `--$name` geojson, geojsonl, csv or tsv")
+    fail usage("cannot tell the format of `$path` from its name; give `--$name` ${format_names()}")
+}
+
+/// `path` without its extension.
+priv fn without_extension(path: str) -> str {
+    let ext = extension_of(path)
+    if ext == "" { path.clone() } else { path[..path.len() - ext.len() - 1].clone() }
+}
+
+/// Whether the extension of `path` is in upper case, as in `ROADS.SHP`.
+priv fn upper_extension(path: str) -> bool {
+    let ext = extension_of(path)
+    ext == std.text.ascii_upper_str(ext) && ext != std.text.lower(ext)
+}
+
+/// The file beside the shapefile `path` with the extension `ext`, in upper case or not.
+priv fn beside(path: str, ext: str, upper: bool) -> str {
+    let e = if upper { std.text.ascii_upper_str(ext) } else { ext.clone() }
+    "${without_extension(path)}.$e"
+}
+
+/// The file beside the shapefile `path` with the extension `ext`, if there is one: in the case
+/// of the `.shp`'s extension, or else in the other.
+priv fn read_part(path: str, ext: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let upper = upper_extension(path)
+    for u in [upper, !upper] {
+        let part = beside(path, ext, u)
+        let there = try { std.sys.Fs.exists(part)? } catch {
+            std.sys.IoError { kind, path: p } => fail failure("io", "cannot read `$p`: ${kind.message()}"),
+        }
+        if there { return .Some(read_bytes(part)?) }
+    }
+    .None
 }
 
 priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
@@ -102,19 +144,28 @@ priv fn crs_option(p: Parsed, name: str) -> Option<gtx.crs.Crs> fails { Failure 
     }
 }
 
+/// Why `path` could not be read. When it is its CRS, `--input-crs` can say what it is instead.
+priv fn read_failure(path: str, move code: str, message: str) -> Failure {
+    let hint = if code.starts_with("crs-") { "; give `--input-crs` to say what CRS it is in" } else { "" }
+    failure(code, "$path: $message$hint")
+}
+
 /// A layer read from `path` (`-` for standard input), and what was lost reading it.
 priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
     let format = format_of(path, p, false)?
-    let bytes = read_bytes(path)?
+    if format == .Shapefile && path == "-" {
+        fail usage("a shapefile is several files, so it cannot be read from standard input; give its .shp")
+    }
     let given_crs = crs_option(p, "input-crs")?
+    let bytes = read_bytes(path)?
+    // FlatGeobuf on standard input is known by its first bytes.
+    if path == "-" && option(p, "input-format") == .None && gtx.io.flatgeobuf.is_flatgeobuf(bytes) { format = .FlatGeobuf }
     match format {
         .GeoJson | .GeoJsonSeq => {
-            let r = try { gtx.io.geojson.read(bytes, name.clone())? } catch {
-                gtx.io.geojson.Error { code, message } => fail failure(code, "$path: $message"),
+            let r = try { gtx.io.geojson.read(bytes, name.clone(), given_crs)? } catch {
+                gtx.io.geojson.Error { code, message } => fail read_failure(path, code, message),
             }
-            let l = r.layer
-            if given_crs is .Some(c) { l.crs = c }
-            (l, r.warnings)
+            (r.layer, r.warnings)
         },
         .Csv(d) => {
             let o = gtx.io.csv.ReadOptions.defaults()
@@ -134,7 +185,26 @@ priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str
             o.wkt = option(p, "wkt")
             o.crs = given_crs
             let r = try { gtx.io.csv.read(bytes, name.clone(), o)? } catch {
-                gtx.io.csv.Error { code, message } => fail failure(code, "$path: $message"),
+                gtx.io.csv.Error { code, message } => fail read_failure(path, code, message),
+            }
+            (r.layer, r.warnings)
+        },
+        .Shapefile => {
+            let files = gtx.io.shapefile.Files {
+                shp: bytes
+                shx: read_part(path, "shx")?
+                dbf: read_part(path, "dbf")?
+                prj: read_part(path, "prj")?
+                cpg: read_part(path, "cpg")?
+            }
+            let r = try { gtx.io.shapefile.read(files, name.clone(), gtx.io.shapefile.ReadOptions { crs: given_crs })? } catch {
+                gtx.io.shapefile.Error { code, message } => fail read_failure(path, code, message),
+            }
+            (r.layer, r.warnings)
+        },
+        .FlatGeobuf => {
+            let r = try { gtx.io.flatgeobuf.read(bytes, name.clone(), gtx.io.flatgeobuf.ReadOptions { crs: given_crs, bbox: .None })? } catch {
+                gtx.io.flatgeobuf.Error { code, message } => fail read_failure(path, code, message),
             }
             (r.layer, r.warnings)
         },
@@ -148,37 +218,104 @@ priv fn digits_option(p: Parsed) -> gtx.geom.Digits fails { Failure } {
     .Fixed(n.to_u8())
 }
 
-/// The text of `l` in the format for `path`.
-priv fn layer_text(l: gtx.table.Layer, path: str, p: Parsed) -> str fails { Failure } {
+/// The format a layer is written to `path` in, which can be checked before anything is read.
+priv fn output_format(path: str, p: Parsed) -> Format needs { std.sys.Stdio } fails { Failure } {
+    let format = format_of(path, p, true)?
+    let to_stdout = path == "" || path == "-"
+    if format == .Shapefile && to_stdout {
+        fail usage("a shapefile is several files, so it cannot go to standard output; give an OUTPUT .shp")
+    }
+    if format == .FlatGeobuf && to_stdout && std.sys.Stdio.is_tty(1i32) {
+        fail usage("FlatGeobuf is binary, so it is not written to a terminal; give an OUTPUT file, or pipe it to another command")
+    }
+    format
+}
+
+/// `warnings`, and the options for GeoJSON and CSV that do nothing for `kind`.
+priv fn binary_notes(p: Parsed, kind: str, move warnings: Vec<str>) -> Vec<str> {
+    if option(p, "digits") != .None { warnings.push("`--digits` is for GeoJSON and CSV; $kind keeps every coordinate as it is") }
+    if has_flag(p, "rewind") { warnings.push("`--rewind` is for GeoJSON; it does nothing for $kind") }
+    warnings
+}
+
+/// The files `l` is written as for `path`, each with its bytes, and what was lost writing it.
+priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed) -> (Vec<(str, Vec<u8>)>, Vec<str>) fails { Failure } {
     let digits = digits_option(p)?
     let rewind = has_flag(p, "rewind")
-    match format_of(path, p, true)? {
+    let what = if path == "" || path == "-" { "the output" } else { path.clone() }
+    let text = match format {
         .GeoJson => gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions { digits, seq: false, rewind }),
         .GeoJsonSeq => gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions { digits, seq: true, rewind }),
         .Csv(d) => gtx.io.csv.write(l, gtx.io.csv.WriteOptions { delimiter: if d == 0 { ',' } else { d }, geometry: .Auto, digits }),
+        .Shapefile => {
+            let w = try { gtx.io.shapefile.write(l)? } catch {
+                gtx.io.shapefile.Error { code, message } => fail failure(code, "$what: $message"),
+            }
+            let upper = upper_extension(path)
+            let prj: [u8] = w.prj
+            let cpg: [u8] = w.cpg
+            let files: Vec<(str, Vec<u8>)> = [
+                (path.clone(), w.shp.clone()),
+                (beside(path, "shx", upper), w.shx.clone()),
+                (beside(path, "dbf", upper), w.dbf.clone()),
+                (beside(path, "prj", upper), prj.to_vec()),
+                (beside(path, "cpg", upper), cpg.to_vec()),
+            ]
+            return (files, binary_notes(p, "a shapefile", w.warnings.clone()))
+        },
+        .FlatGeobuf => {
+            let w = try { gtx.io.flatgeobuf.write(l)? } catch {
+                gtx.io.flatgeobuf.Error { code, message } => fail failure(code, "$what: $message"),
+            }
+            return ([(path.clone(), w.bytes.clone())], binary_notes(p, "FlatGeobuf", w.warnings.clone()))
+        },
     }
+    let bytes: [u8] = text
+    ([(path.clone(), bytes.to_vec())], [])
 }
 
 /// What a reader of `l` written to `path` might not know about its CRS.
-priv fn crs_notes(l: gtx.table.Layer, path: str, p: Parsed) -> Vec<str> fails { Failure } {
+priv fn crs_notes(l: gtx.table.Layer, path: str, format: Format) -> Vec<str> {
     let c = l.crs
     if c.code == "OGC:CRS84" || c.code == "EPSG:4326" { return [] }
     let what = if path == "" || path == "-" { "the output" } else { "`$path`" }
     let given = if c.code == "" { "\"${c.proj_string()}\"" } else { c.code.clone() }
     let notes: Vec<str> = []
-    match format_of(path, p, true)? {
+    match format {
         .GeoJson => notes.push("$what is in ${c.label()}, but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees"),
         .GeoJsonSeq => notes.push("a GeoJSON sequence cannot say its CRS, so read $what back with `--input-crs $given`"),
         .Csv(_) => notes.push("CSV cannot say its CRS, so read $what back with `--input-crs $given`"),
+        // The .prj and the FlatGeobuf header say what it is.
+        .Shapefile | .FlatGeobuf => {},
     }
     notes
 }
 
-/// Writes `l` to `path`, or to standard output for `-` or none, and gives what a reader might not
-/// know about it.
+/// Removes the spatial indexes other software keeps beside a shapefile (`.qix`, `.sbn` and
+/// `.sbx`), which do not match the `.shp` written over the one they index.
+priv fn remove_indexes(path: str, mut warnings: Vec<str>) needs { std.sys.Fs } fails { Failure } {
+    try {
+        for ext in ["qix", "sbn", "sbx"] {
+            for upper in [false, true] {
+                let f = beside(path, ext, upper)
+                if std.sys.Fs.exists(f)? {
+                    std.sys.Fs.remove(f)?
+                    warnings.push("removed `$f`, a spatial index of the shapefile that `$path` replaced")
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail failure("io", "cannot remove `$at`: ${kind.message()}"),
+    }
+}
+
+/// Writes `l` to `path`, or to standard output for `-` or none, and gives what was lost and what
+/// a reader might not know about it.
 priv fn write_layer(l: gtx.table.Layer, path: str, p: Parsed) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
-    let text = layer_text(l, path, p)?
-    let bytes: [u8] = text
-    write_bytes(path, bytes.to_vec())?
-    crs_notes(l, path, p)?
+    let format = output_format(path, p)?
+    let (files, warnings) = layer_files(l, path, format, p)?
+    for (file, bytes) in files { write_bytes(file, bytes.clone())? }
+    if format == .Shapefile { remove_indexes(path, mut warnings)? }
+    for n in crs_notes(l, path, format) { warnings.push(n.clone()) }
+    warnings
 }

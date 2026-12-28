@@ -72,10 +72,15 @@ test "the command line is checked before anything is read" {
         assert ran(["info", "a.geojson", "b.geojson"])?.err.starts_with("error[usage]: `gtx info` takes one INPUT, not a.geojson b.geojson\n")
         assert ran(["clip", "a.geojson", "b.geojson", "-o", "c.geojson", "--bbox", "0,0,1,1"])?.err.starts_with("error[usage]: give OUTPUT or `-o`, not both\n")
         assert ran(["clip", "a.geojson", "--bbox", "0,0,1,1", "--json"])?.err.starts_with("error[usage]: `--json` prints the report on standard output")
-        let shp = ran(["info", "a.shp"])?
-        assert shp.code == 1 && shp.err.starts_with("error[format-unsupported]: GroundTruth cannot read .shp files yet;")
+        let gpkg = ran(["info", "a.gpkg"])?
+        assert gpkg.code == 1 && gpkg.err.starts_with("error[format-unsupported]: GroundTruth cannot read .gpkg files yet;")
+        assert ran(["info", "a.dbf"])?.err.starts_with("error[usage]: `a.dbf` is one of the files of a shapefile; give its .shp\n")
         assert ran(["info", "a.xyz"])?.err.starts_with("error[usage]: cannot tell the format of `a.xyz` from its name; give `--input-format`")
-        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv or tsv, not `kml`")
+        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp or fgb, not `kml`")
+        // A shapefile is several files, so it cannot come through a pipe; OUTPUT is checked first.
+        assert ran(["info", "-", "--input-format", "shp"])?.err.starts_with("error[usage]: a shapefile is several files, so it cannot be read from standard input")
+        let piped = ran(["select", "nope.shp", "--fields", "NAME", "--format", "shp"])?
+        assert piped.code == 2 && piped.err.starts_with("error[usage]: a shapefile is several files, so it cannot go to standard output")
         let io = ran(["info", "nope.geojson"])?
         assert io.code == 1 && io.err.starts_with("error[io]: cannot read `nope.geojson`: ") && !std.text.contains(io.err, "gtx help")
     }
@@ -170,6 +175,89 @@ test "projected layers say how their CRS can be read back" {
         assert text_of(std.sys.Fs.read("p.csv")?).starts_with("name,adm0name,featurecla,pop_max,longitude,latitude,x,y\nVatican City,Vatican,Admin-0 capital,832,12.453387,41.903282,1386304.")
         assert ran(["reproject", "p.csv", "back.csv", "--input-crs", "EPSG:3857", "--to", "EPSG:4326", "--digits", "6", "--quiet"])?.code == 0
         assert text_of(std.sys.Fs.read("back.csv")?).starts_with("name,adm0name,featurecla,pop_max,longitude,latitude,x,y\nVatican City,Vatican,Admin-0 capital,832,12.453387,41.903282,1386304.")
+    }
+}
+
+/// The files of the GDAL fixture `name` with the extensions `exts`, by file name.
+priv fn gdal_files(name: str, exts: [str]) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for ext in exts { out.push(("$name.$ext", std.sys.Fs.read("tests/fixtures/gdal/$name.$ext")?)) }
+    out
+}
+
+priv fn put_files(files: [(str, Vec<u8>)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, bytes) in files { std.sys.Fs.write(name, bytes)? }
+}
+
+test "shapefiles and FlatGeobuf are read and written" {
+    let countries = provide { std.sys.Host } { gdal_files("countries", ["shp", "shx", "dbf", "prj", "cpg", "fgb"])? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_files(countries)?
+        let shp = ran(["info", "countries.shp"])?
+        assert shp.code == 0 && shp.err == ""
+        assert shp.out.starts_with("countries\n  features  177\n  geometry  Polygon 148, MultiPolygon 29\n  crs       EPSG:4326 (WGS 84), in degrees\n")
+        assert ran(["info", "countries.fgb"])?.out == shp.out
+        // Each converts to the other.
+        let clip = ran(["clip", "countries.shp", "out/europe.fgb", "--bbox", "-25,34,45,72"])?
+        assert clip.err == "kept 53 of 177 features; cut 14 features at the box's edge\nwrote out/europe.fgb (53 features)\n"
+        let europe = gtx.io.flatgeobuf.read(std.sys.Fs.read("out/europe.fgb")?, "europe", gtx.io.flatgeobuf.ReadOptions.defaults())?
+        assert europe.warnings == [] && europe.layer.len() == 53 && europe.layer.crs.code == "EPSG:4326"
+        let big = ran(["filter", "out/europe.fgb", "out/big.shp", "--where", "POP_EST > 5e7"])?
+        assert big.code == 0 && big.err == "kept 7 of 53 features\nwrote out/big.shp (7 features)\n"
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] { assert std.sys.Fs.exists("out/big.$ext")? }
+        assert ran(["info", "out/big.shp"])?.out.starts_with("big\n  features  7\n")
+        // Files named in upper case are found, and written, in upper case.
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+            std.sys.Fs.write("WORLD.${std.text.ascii_upper_str(ext)}", std.sys.Fs.read("countries.$ext")?)?
+        }
+        assert ran(["info", "WORLD.SHP"])?.err == ""
+        assert ran(["select", "WORLD.SHP", "NAMES.SHP", "--fields", "NAME", "--quiet"])?.code == 0
+        assert std.sys.Fs.exists("NAMES.DBF")? && !std.sys.Fs.exists("NAMES.dbf")?
+        // FlatGeobuf goes through pipes, known by its first bytes.
+        assert run(["select", "countries.shp", "--fields", "NAME", "--format", "fgb"]) == 0
+        let fgb = std.sys.Stdio.Capture.stdout_bytes()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert gtx.io.flatgeobuf.is_flatgeobuf(fgb)
+        std.sys.Stdio.Capture.feed(fgb)
+        assert ran(["info", "-"])?.out.starts_with("stdin\n  features  177\n")
+        // What the formats cannot keep is warned about, and stale spatial indexes are removed.
+        std.sys.Fs.write("out/big.qix", [0u8])?
+        let again = ran(["select", "countries.fgb", "out/big.shp", "--fields", "NAME", "--digits", "3"])?
+        assert std.text.contains(again.err, "warning: `--digits` is for GeoJSON and CSV; a shapefile keeps every coordinate as it is\n")
+        assert std.text.contains(again.err, "warning: removed `out/big.qix`, a spatial index of the shapefile that `out/big.shp` replaced\n")
+        assert !std.sys.Fs.exists("out/big.qix")?
+        let mixed = ran(["centroid", "countries.shp", "c.shp", "--quiet"])?
+        assert mixed.code == 0
+        // A projected layer keeps its CRS, which the .prj and the header say.
+        let laea = ran(["reproject", "countries.shp", "laea.shp", "--to", "EPSG:3035"])?
+        assert laea.err.ends_with("\nwrote laea.shp (177 features)\n") && !std.text.contains(laea.err, "--input-crs") && !std.text.contains(laea.err, "RFC 7946")
+        assert std.text.contains(ran(["info", "laea.shp"])?.out, "\n  crs       EPSG:3035 (ETRS89-extended / LAEA Europe), in metres\n")
+        assert ran(["reproject", "countries.fgb", "laea.fgb", "--to", "EPSG:3035", "--quiet"])?.code == 0
+        assert std.text.contains(ran(["info", "laea.fgb"])?.out, "\n  crs       EPSG:3035 ")
+    }
+}
+
+test "a CRS that cannot be read can be given instead" {
+    let lakes = provide { std.sys.Host } { gdal_files("lakes", ["shp", "shx", "dbf", "cpg"])? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put_files(lakes)?
+        let bare = ran(["info", "lakes.shp"])?
+        assert bare.code == 0 && bare.err == "warning: lakes.shp: there is no .prj to say what CRS the shapefile is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)\n"
+        let prj: [u8] = "nonsense"
+        std.sys.Fs.write("lakes.prj", prj.to_vec())?
+        let bad = ran(["info", "lakes.shp"])?
+        assert bad.code == 1 && bad.err.starts_with("error[crs-syntax]: lakes.shp: the .prj: ") && bad.err.ends_with("; give `--input-crs` to say what CRS it is in\n")
+        let given = ran(["info", "lakes.shp", "--input-crs", "EPSG:4326"])?
+        assert given.err == "" && std.text.contains(given.out, "\n  crs       EPSG:4326 (WGS 84), in degrees\n")
+        let member: [u8] = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"EPSG:999999"}},"features":[]}"#
+        std.sys.Fs.write("m.geojson", member.to_vec())?
+        assert ran(["info", "m.geojson"])?.err.starts_with("error[crs-unknown]: m.geojson: the `crs` member: EPSG:999999 is not in GroundTruth's registry")
+        assert std.text.contains(ran(["info", "m.geojson", "--input-crs", "EPSG:3857"])?.out, "\n  crs       EPSG:3857 ")
+        // A CSV file with no column of geometry says so.
+        let table: [u8] = "a,b\n1,2\n"
+        std.sys.Fs.write("t.csv", table.to_vec())?
+        assert ran(["info", "t.csv"])?.err == "warning: t.csv: no column is named as one holding geometry (wkt or geometry, or a pair like lon and lat or x and y), so the features have none\n"
     }
 }
 
