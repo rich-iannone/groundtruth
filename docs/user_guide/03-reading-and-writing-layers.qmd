@@ -21,15 +21,17 @@ not.
 | GeoJSON sequence ([RFC 8142](https://www.rfc-editor.org/rfc/rfc8142)) | `.geojsonl`, `.jsonl`, `.ndjson` | yes | yes, one feature per line |
 | CSV | `.csv`, `.txt` | yes | yes |
 | TSV | `.tsv` | yes | yes |
+| Shapefile | `.shp`, with the files beside it | yes | yes |
+| [FlatGeobuf](https://flatgeobuf.org) | `.fgb` | yes | yes, with a spatial index |
 
 Asking for a format GroundTruth does not have yet is an error that says so:
 
 ```{.bash filename="Terminal"}
-gtx info countries.shp
+gtx info world.gpkg
 ```
 
 ```text
-error[format-unsupported]: GroundTruth cannot read .shp files yet; it reads and writes GeoJSON (.geojson, .geojsonl) and CSV (.csv, .tsv) so far
+error[format-unsupported]: GroundTruth cannot read .gpkg files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp) and FlatGeobuf (.fgb) so far
 ```
 
 ## GeoJSON
@@ -87,11 +89,14 @@ wells
             depth  float
 ```
 
-::: {.callout-warning}
-When no column holds geometry, every feature has an empty geometry, and nothing warns about it.
-Without `--x E --y N`, the same command reports `geometry  Empty 2`. Check what `gtx info` says
-about the geometry of a new CSV file.
-:::
+When no column holds geometry, every feature has an empty geometry, with a warning. Without
+`--x E --y N`, the same command says:
+
+```text
+warning: wells.csv: no column is named as one holding geometry (wkt or geometry, or a pair like lon and lat or x and y), so the features have none
+```
+
+The report then has `geometry  Empty 2`, and no extent.
 
 Each column's type is worked out from its cells. A column is `int`, `float` or `bool` when every
 non-empty cell is one, and `string` otherwise. Empty cells are null. `true` and `false` are
@@ -135,9 +140,139 @@ gets new ones at the end: `longitude` and `latitude` in a geographic CRS, and `x
 projected one. Any other geometry, or a mix of kinds, goes into a `wkt` column, which comes
 first.
 
+## Shapefiles
+
+A shapefile is several files with the same name. The `.shp` holds the geometry, the `.dbf` the
+fields, the `.prj` the CRS, and the `.cpg` the encoding of the `.dbf`'s text. The `.shx` is an
+index into the `.shp`. A command is given the `.shp`, and it finds the other files beside it,
+with their extensions in either case:
+
+```{.bash filename="Terminal"}
+gtx convert lakes.geojson lakes.shp
+gtx info lakes.shp
+```
+
+```text
+wrote lakes.shp (24 features)
+lakes
+  features  24
+  geometry  Polygon 24
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    -124.953634, -16.536406, 109.929807, 66.969298
+  fields    name        string
+            scalerank   int
+            featurecla  string
+```
+
+The `.prj` gives the CRS as WKT. A `.prj` for WGS 84 reads as `EPSG:4326`, which is the same as
+`OGC:CRS84` in practice. Without a `.prj`, the CRS is taken to be `OGC:CRS84`, with a warning:
+
+```text
+warning: lakes.shp: there is no .prj to say what CRS the shapefile is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)
+```
+
+`--input-crs` gives the CRS when there is no `.prj`, or when the `.prj` is one GroundTruth cannot
+read. [Coordinate Reference Systems](coordinate-reference-systems.qmd#when-a-file-says-the-wrong-thing)
+has more on that.
+
+Reading a shapefile works out some things the files do not say:
+
+- **Text:** the `.dbf`'s text is decoded as the `.cpg` says. Without a `.cpg`, the language
+  driver in the `.dbf`'s header can say it is Windows-1252. Otherwise the text is read as UTF-8
+  when it is valid UTF-8, and as Windows-1252, with a warning, when it is not.
+- **Field types:** character fields are strings, with the spaces that pad them taken off, and a
+  blank one is null. Numeric fields are `int` without decimal places and `float` with them.
+  Logical fields are `bool`, and dates are strings such as `2020-01-02`.
+- **Polygons:** a shapefile keeps a polygon's rings in one list, without saying which hole is in
+  which shell. As in GDAL, clockwise rings are shells, and each counter-clockwise ring is a hole
+  in the smallest shell around it. A record of one part is a Polygon or a LineString, and a
+  record of more than one is a MultiPolygon or a MultiLineString.
+- **Z and M:** positions keep only x and y, with a warning.
+- **Deleted records:** records the `.dbf` marks deleted are left out, with a warning.
+
+Without a `.dbf`, the features have no fields, with a warning. The `.shx` is not needed for
+reading.
+
+### Writing a Shapefile
+
+Writing gives all five files, with the `.dbf` in UTF-8 and the `.prj` in the ESRI dialect of
+WKT. When a shapefile is replaced, any `.qix`, `.sbn` or `.sbx` beside it is removed, since that
+spatial index is for the old features. Each removal gets a warning.
+
+The format cannot hold everything a layer can. These limits apply:
+
+- **One kind of geometry:** a shapefile holds points, lines or polygons. A Polygon and a
+  MultiPolygon can share a shapefile, and so can a LineString and a MultiLineString. Points
+  among multipoints are written as multipoints of one point.
+- **Field names:** a name is at most 10 bytes. Longer names are cut, with `_1`, `_2` and so on
+  added to tell apart names that come out the same, and a warning lists them.
+- **Values:** text is at most 254 bytes, and longer text is cut, with a warning. The `.dbf` pads
+  text with spaces, so an empty string reads back as null, and spaces at the start and end of a
+  value are lost, as with any shapefile. A `.dbf` has no JSON type, so nested values are written
+  as their JSON text. A field with no values is written as text.
+- **Feature ids:** they are dropped, with a warning.
+- **Rings:** shells are written clockwise and holes counter-clockwise, as the format requires.
+- **Size:** a `.shp` of 2 GB at most, and a `.dbf` of at most 2046 fields and 65535 bytes in a
+  record.
+
+A long field name is cut:
+
+```{.bash filename="Terminal"}
+gtx area lakes.geojson lakes.shp --unit km2 --field surface_km2
+```
+
+```text
+added `surface_km2` (km2, geodesic); the total is 595453.64 km2
+warning: a .dbf field name is at most 10 bytes, so 1 field was renamed: `surface_km2` as `surface_km`
+wrote lakes.shp (24 features)
+```
+
+A layer with more than one kind of geometry is an error, and nothing is written. This file holds
+two points and a line:
+
+```{.json filename="walk.geojson"}
+{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{"name":"Start"},"geometry":{"type":"Point","coordinates":[24.94,60.17]}},
+{"type":"Feature","properties":{"name":"Route"},"geometry":{"type":"LineString","coordinates":[[24.94,60.17],[24.95,60.16]]}},
+{"type":"Feature","properties":{"name":"End"},"geometry":{"type":"Point","coordinates":[24.95,60.16]}}
+]}
+```
+
+```{.bash filename="Terminal"}
+gtx convert walk.geojson walk.shp
+```
+
+```text
+error[shapefile-geometry]: walk.shp: feature 1 is a Point and feature 2 a LineString; a shapefile holds points, lines or polygons, not a mix
+```
+
+`gtx filter` can split it into one shapefile for each kind:
+
+```{.bash filename="Terminal"}
+gtx filter walk.geojson walk-points.shp --where "geometry_type() = 'Point'"
+gtx filter walk.geojson walk-lines.shp --where "geometry_type() = 'LineString'"
+```
+
+## FlatGeobuf
+
+A FlatGeobuf file is one binary file, with the features' fields and geometry together. GroundTruth
+writes it as GDAL does, with a spatial index, a packed Hilbert R-tree, so that GDAL, QGIS and
+other readers can find the features in an area without reading the rest. The index puts the
+features in the order of a Hilbert curve through their boxes, so they are not in the layer's
+order. A feature with no geometry cannot be indexed. A layer with one is written in its own
+order, with no index and a warning.
+
+The header names the CRS by its code and as WKT. `OGC:CRS84` is written as `EPSG:4326`, as GDAL
+writes it. A file whose header has no CRS is read as `OGC:CRS84`, with a warning.
+
+Feature ids are dropped when writing, with a warning. When reading, Z and M values are dropped,
+and so are binary values, since GroundTruth has no binary type. Curved geometries, and the other
+types GroundTruth cannot hold, are read as empty. Each of these gets a warning.
+
 ## Standard Input and Output
 
-An INPUT of `-` reads GeoJSON from standard input. Without an OUTPUT, or with `-` as the OUTPUT,
+An INPUT of `-` reads GeoJSON or FlatGeobuf from standard input. The first bytes say which it is.
+Without an OUTPUT, or with `-` as the OUTPUT,
 the layer goes to standard output as GeoJSON. The summary and any warnings go to standard error,
 so they never mix with the layer. That makes commands easy to pipe together:
 
@@ -158,9 +293,9 @@ stdin
             length      float
 ```
 
-The first command of a pipe can read CSV. Between commands the layer is GeoJSON, and the last
-command writes whatever its OUTPUT's name asks for. `--format` gives the format when the output
-is standard output:
+The first command of a pipe can read any format. Between commands the layer is GeoJSON, and the
+last command writes whatever its OUTPUT's name asks for. `--format` gives the format when the
+output is standard output:
 
 ```{.bash filename="Terminal"}
 gtx filter places.csv --where "pop_max > 1.5e7" --format csv
@@ -176,6 +311,30 @@ Mumbai,India,Admin-1 capital,18978000,72.855043,19.018936
 São Paulo,Brazil,Admin-1 capital,18845000,-46.626966,-23.556734
 ```
 
+`--format fgb` sends FlatGeobuf through the pipe instead. FlatGeobuf can be in any CRS, so a
+projected layer goes through it without the warning that RFC 7946 GeoJSON gets. It is binary,
+so it is never written to a terminal; that is an error, and a reminder to give an OUTPUT or a
+pipe:
+
+```{.bash filename="Terminal"}
+gtx clip lakes.geojson --bbox -170,15,-50,75 --format fgb | gtx info -
+```
+
+```text
+kept 13 of 24 features; cut 0 features at the box's edge
+stdin
+  features  13
+  geometry  Polygon 13
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    -124.953634, 26.788959, -76.179996, 66.969298
+  fields    name        string
+            scalerank   int
+            featurecla  string
+```
+
+A shapefile is several files, so it can be neither read from standard input nor written to
+standard output.
+
 `--quiet` leaves out the summary and the warnings. Errors are always printed.
 
 ## Writing Options
@@ -185,17 +344,20 @@ These options are the same for every command that writes a layer:
 `OUTPUT`, `-o PATH`
 :   Where to write. Directories in the path that are not there yet are made. A file that is
     replaced keeps its permissions. The file is written beside its target first and then moved
-    into place, so a failed write leaves the old file as it was.
+    into place, so a failed write leaves the old file as it was. For a shapefile, OUTPUT is the
+    `.shp`, and the other files are written beside it, in the same case as its extension.
 
 `--format FORMAT`
-:   `geojson`, `geojsonl`, `csv` or `tsv`, when OUTPUT's name does not say.
+:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp` or `fgb`, when OUTPUT's name does not say.
 
 `--digits N`
-:   Decimal places for coordinates. Without it, each coordinate is written in the shortest form
-    that reads back exactly. Field values are written as they are.
+:   Decimal places for coordinates in GeoJSON and CSV. Without it, each coordinate is written in
+    the shortest form that reads back exactly. Field values are written as they are. Shapefiles
+    and FlatGeobuf keep every coordinate as it is, and `--digits` gets a warning there.
 
 `--rewind`
-:   Winds polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise.
+:   Winds polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise. It is for
+    GeoJSON. A shapefile's rings are always wound as the format requires.
 
 `--json`
 :   Prints the operation's report as JSON on standard output. This needs an OUTPUT file, so the
@@ -205,8 +367,10 @@ These options are the same for every command that writes a layer:
 rewind a layer's polygons:
 
 ```{.bash filename="Terminal"}
-gtx convert places.csv places.geojson
+gtx convert places.csv cities.geojson
 gtx convert countries.geojson countries.geojsonl
+gtx convert countries.geojson countries.shp
+gtx convert countries.shp countries.fgb
 gtx convert countries.geojson rewound.geojson --rewind
 ```
 
