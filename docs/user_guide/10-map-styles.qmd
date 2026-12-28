@@ -1,0 +1,419 @@
+---
+title: "Map Styles"
+guide-section: "Maps"
+lightbox: auto
+---
+
+# Map Styles
+
+A style says what a map draws, and how. GroundTruth reads styles written in the
+[MapLibre style specification](https://maplibre.org/maplibre-style-spec/), the JSON format of
+MapLibre and Mapbox web maps, and draws the parts of it that make sense for a map that does not
+move. It adds a few things of its own, whose names begin with `gtx:`. `gtx render --style` draws
+with a style instead of the [default](drawing-maps.qmd#the-default-style).
+
+## A Style
+
+This is `income.json`, one of the styles from [Installation](installation.qmd). It colours each
+country by its income group, and labels the countries of more than a hundred million people:
+
+```{.json filename="income.json"}
+{
+  "version": 8,
+  "name": "Income groups",
+  "gtx:crs": "EPSG:8857",
+  "sources": {
+    "globe": {"type": "gtx:sphere"},
+    "countries": {"type": "geojson", "data": "countries.geojson"}
+  },
+  "layers": [
+    {"id": "ocean", "type": "fill", "source": "globe", "paint": {"fill-color": "#eef3f6"}},
+    {"id": "countries", "type": "fill", "source": "countries",
+      "paint": {
+        "fill-color": ["match", ["get", "INCOME_GRP"],
+          "1. High income: OECD", "#1f5f8b",
+          "2. High income: nonOECD", "#5b93bd",
+          "3. Upper middle income", "#a9cbe0",
+          "4. Lower middle income", "#f3c48e",
+          "5. Low income", "#d9734e",
+          "#cccccc"],
+        "fill-outline-color": "#ffffff"
+      }},
+    {"id": "labels", "type": "symbol", "source": "countries",
+      "gtx:where": "pop_est > 1e8",
+      "layout": {"text-field": ["get", "NAME"], "text-size": 10},
+      "paint": {"text-color": "#222222", "text-halo-color": "#ffffff", "text-halo-width": 1}}
+  ]
+}
+```
+
+```{.bash filename="Terminal"}
+gtx render countries.geojson --style income.json -o income.svg
+```
+
+```text
+wrote income.svg: 1024 × 515 px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+```
+
+![The world's countries by income group](images/income.svg){fig-alt="A world map in the Equal Earth projection with each country filled by its income group, from dark blue for high-income OECD countries, through light blue and pale orange, to dark orange for low-income countries. The countries of more than a hundred million people are labelled."}
+
+A style is a JSON object with these members:
+
+`version`
+:   Always 8, the version of the specification. Any other version gets a warning.
+
+`name`
+:   A name for the style, for people. GroundTruth does not use it.
+
+`gtx:crs`
+:   The CRS to draw in, by code or PROJ string. `--crs` overrides it. In a style without one, the
+    map is drawn in the CRS of its first `geojson` source.
+
+`sources`
+:   The data, by name.
+
+`layers`
+:   What to draw from the sources, the first at the bottom.
+
+## Sources
+
+Each source has a name, and a `type` that says what it is:
+
+`geojson`
+:   A layer. Its `data` is a file, relative to the style, or GeoJSON written into the style. The
+    file may be in any format GroundTruth reads, so a CSV file of points will do.
+
+`gtx:sphere`
+:   The outline of the whole globe in the map's CRS, as one polygon. Fill it to draw the ocean, or
+    draw it as a line for the rim of the map. It is the rounded outline of an Equal Earth map, or
+    the circle of an orthographic globe.
+
+`gtx:graticule`
+:   Meridians and parallels every `step` degrees, 10 unless you say otherwise.
+
+An INPUT on the command line takes the place of the `geojson` source with its name. The income
+style finds `countries.geojson` beside it, so `gtx render --style income.json -o income.svg`
+draws the same map without the INPUT. Given an INPUT, the style draws whatever that file holds,
+such as countries simplified for a lighter file:
+
+```{.bash filename="Terminal"}
+gtx simplify countries.geojson simple/countries.geojson --tolerance 0.5 --quiet
+gtx render simple/countries.geojson --style income.json -o income-simple.svg
+```
+
+```text
+wrote income-simple.svg: 1024 × 515 px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+```
+
+An INPUT that no source is named after is not drawn, with a warning:
+
+```text
+warning: the style has no source `rivers`, so it is not drawn
+```
+
+Only the sources that some layer draws are read. Options such as `--input-crs` apply to every
+file that is read, the INPUTs and the files a style names alike.
+
+Web map styles often take their data from a URL. GroundTruth does not fetch data over the
+network, so that is an error, with code `render-source`:
+
+```text
+error[render-source]: style.json: source `countries` is at `https://example.com/countries.geojson`, and GroundTruth does not fetch data over the network; download it, and give it as an INPUT called `countries`
+```
+
+Vector tile, raster, image and video sources cannot be drawn yet. They are left out with a
+warning, and so are the layers that draw them.
+
+## Layers
+
+Each layer has an `id`, which no other layer in the style may have, and a `type`. All but a
+`background` layer name a `source`. Their properties go in `paint` and `layout`, as the
+specification puts them:
+
+| `type` | Draws | `paint` | `layout` |
+|--------|-------|---------|----------|
+| `background` | the whole map | `background-color`, `background-opacity` | |
+| `fill` | polygons | `fill-color`, `fill-opacity`, `fill-outline-color` | |
+| `line` | lines, and the edges of polygons | `line-color`, `line-width`, `line-opacity`, `line-dasharray` | `line-cap`, `line-join`, `line-miter-limit` |
+| `circle` | points | `circle-radius`, `circle-color`, `circle-opacity`, `circle-stroke-width`, `circle-stroke-color`, `circle-stroke-opacity` | |
+| `symbol` | labels | `text-color`, `text-opacity`, `text-halo-color`, `text-halo-width` | `text-field`, `text-size`, and more, as below |
+
+Every type also takes `visibility`, `visible` or `none`, in `layout`. Sizes are in pixels,
+except that `text-offset`, `text-radial-offset`, `text-max-width` and `text-line-height` are in
+ems, multiples of the text size. A property that is not set has the specification's default:
+black for colours, for instance, and 1 pixel for `line-width`. `fill-outline-color` draws a
+1-pixel edge around each polygon. A map with no `background` layer is transparent where nothing
+else is drawn.
+
+A layer can also have:
+
+`filter`
+:   A condition, as an expression, that a feature must meet to be drawn.
+
+`gtx:where`
+:   A condition in GroundTruth's own syntax, as `gtx filter --where` takes it; see
+    [Filtering and Selecting](filtering-and-selecting.qmd). It is often shorter than the
+    expression: the income style's `"pop_est > 1e8"` is `[">", ["get", "POP_EST"], 1e8]` as a
+    `filter`. Field names in `gtx:where` are found without regard to case, as in `--where`, but
+    `get` needs the name exactly. A layer may have both conditions, and a feature is drawn when
+    it meets both.
+
+`minzoom`, `maxzoom`
+:   The zooms at which the layer is drawn, as below.
+
+### Labels
+
+A `symbol` layer labels features with its `text-field`. That is an expression, such as
+`["get", "NAME"]`, or a string in which a field's name in braces stands for its value, as
+`"{NAME}"` does. Where the label goes depends on the geometry:
+
+- **Points** are labelled at each point, moved by `text-anchor`, `text-offset` and
+  `text-radial-offset`. `text-variable-anchor` gives anchors to try in turn, until one fits.
+- **Lines** are labelled at the middle of their longest part. Labels along lines are not drawn
+  yet, so `symbol-placement` `line` gets a warning and a label at the middle.
+- **Polygons** are labelled at the point inside the biggest part that is farthest from its
+  edges, found on the map as drawn. It is the kind of point `gtx centroid --inside` finds; see
+  [Points Inside](measuring.qmd#points-inside).
+
+Labels are placed top layer first. Within a layer, they are placed by `symbol-sort-key`, smallest
+first, or else, for polygons, the biggest polygon first. A label that would overlap one already
+placed, or run off the edge of the map, is left out. `text-allow-overlap` lets a layer's labels
+overlap others, and `text-ignore-placement` lets others overlap them. `text-padding` is the room
+kept clear around each label, 2 pixels unless you say otherwise.
+
+A label wider than `text-max-width` ems, 10 unless you say otherwise, is broken into lines of
+even length, `text-line-height` ems apart. `text-justify` aligns the lines, and
+`text-transform` can put them in capitals or lower case. Labels are always set in GroundTruth's
+built-in copy of DejaVu Sans, so `text-font` is read and has no effect.
+
+## Expressions
+
+Any paint or layout property can be an expression instead of a constant, so that it differs from
+feature to feature. The income style's `fill-color` is a `match`: the colour for the feature's
+`INCOME_GRP`, or grey for any other value. Other common forms are:
+
+- **`interpolate`** scales a number or colour between stops:
+  `["interpolate", ["linear"], ["get", "pop_max"], 0, 1.6, 20000000, 4]`, as a
+  `circle-radius`, gives a radius of 1.6 pixels for no people and 4 for twenty million.
+- **`step`** picks a value by the stop below the input:
+  `["step", ["get", "LABELRANK"], 11, 3, 9.5]` is 11 below rank 3 and 9.5 from rank 3 up.
+- **`case`** picks the value of the first condition that holds, as in
+  `["case", [">", ["get", "pop_max"], 1e7], "#a93a2c", "#555555"]`.
+
+GroundTruth evaluates these operators:
+
+| Kind | Operators |
+|------|-----------|
+| Feature data | `get`, `has`, `id`, `geometry-type`, `zoom`, `literal` |
+| Decisions | `==`, `!=`, `<`, `<=`, `>`, `>=`, `!`, `all`, `any`, `none`, `in`, `match`, `case`, `coalesce` |
+| Ramps | `step`, and `interpolate` with `linear` or `exponential` |
+| Types | `number`, `string`, `boolean`, `to-number`, `to-string`, `to-boolean`, `to-color`, `to-rgba`, `typeof` |
+| Text | `concat`, `upcase`, `downcase`, `format`, `length`, `at`, `slice`, `index-of` |
+| Arithmetic | `+`, `-`, `*`, `/`, `%`, `^`, `min`, `max`, `round`, `floor`, `ceil`, `abs`, `sqrt`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `pi`, `e`, `ln2` |
+| Colours | `rgb`, `rgba` |
+
+`cubic-bezier` interpolation is drawn as linear, with a warning. The other operators of the
+specification, such as `let` and `within`, are errors with code `style-unsupported`. The older
+forms that many styles still use work too: filters such as `["==", "CONTINENT", "Europe"]`, and
+functions with `stops`, by zoom or by property.
+
+An expression with no answer for a feature, such as one that reads a field the feature does not
+have, gives null, and the property takes its default, as in MapLibre. A field that the source
+has no column for is most likely a typo, so it gets a warning:
+
+```text
+warning: layer `countries`: source `countries` has no property `INCOME_GROUP`, so it reads as null; did you mean `INCOME_GRP`?
+```
+
+Colours are written as in CSS: `#a93a2c`, `rgb(169, 58, 44)`, `rgba(...)`, `hsl(...)`,
+`hsla(...)`, a CSS colour name such as `steelblue`, or `transparent`.
+
+### Zoom
+
+A web map has a zoom level, and styles written for one often depend on it. GroundTruth gives each
+map the zoom of a web map with the same scale at the equator, or 0 when that would be less. A
+map of the whole world 1024 pixels wide is at about zoom 1, and each doubling of the width adds
+one to the zoom. `["zoom"]` in an expression gives the zoom, and `minzoom` and `maxzoom` limit a
+layer to a range of zooms, from `minzoom` up to but not including `maxzoom`. A style can thus
+draw more detail on a bigger map.
+
+## The World Style
+
+`world.json`, the other style from [Installation](installation.qmd), draws all four layers:
+
+```{.json filename="world.json"}
+{
+  "version": 8,
+  "name": "GroundTruth world",
+  "metadata": {
+    "about": "The world style of demo/world/style.json, with data paths for a directory that holds the Natural Earth layers beside it. The CRS is a default that `gtx render --crs` overrides."
+  },
+  "gtx:crs": "EPSG:8857",
+  "sources": {
+    "globe": {"type": "gtx:sphere"},
+    "graticule": {"type": "gtx:graticule", "step": 15},
+    "countries": {"type": "geojson", "data": "countries.geojson"},
+    "lakes": {"type": "geojson", "data": "lakes.geojson"},
+    "rivers": {"type": "geojson", "data": "rivers.geojson"},
+    "places": {"type": "geojson", "data": "places.geojson"}
+  },
+  "layers": [
+    {"id": "paper", "type": "background", "paint": {"background-color": "#fbfaf7"}},
+    {"id": "ocean", "type": "fill", "source": "globe", "paint": {"fill-color": "#d9e7ef"}},
+    {"id": "graticule", "type": "line", "source": "graticule",
+      "paint": {"line-color": "#bfd2de", "line-width": 0.5}},
+    {"id": "countries", "type": "fill", "source": "countries",
+      "paint": {
+        "fill-color": ["match", ["get", "MAPCOLOR7"],
+          1, "#ede3c9", 2, "#e3e7cc", 3, "#f0dcd0", 4, "#dbe3d3",
+          5, "#ece4c1", 6, "#e6dbe0", 7, "#d9e3dc",
+          "#e6e2d3"]
+      }},
+    {"id": "borders", "type": "line", "source": "countries",
+      "paint": {"line-color": "#9a907d", "line-width": 0.5}},
+    {"id": "lakes", "type": "fill", "source": "lakes", "paint": {"fill-color": "#d9e7ef"}},
+    {"id": "lake-shores", "type": "line", "source": "lakes",
+      "paint": {"line-color": "#7fa6c9", "line-width": 0.4}},
+    {"id": "rivers", "type": "line", "source": "rivers",
+      "paint": {"line-color": "#6f9cc6", "line-width": 0.7}},
+    {"id": "rim", "type": "line", "source": "globe",
+      "paint": {"line-color": "#8aa0b1", "line-width": 1}},
+    {"id": "capitals", "type": "circle", "source": "places",
+      "gtx:where": "adm0cap = 1 or megacity = 1",
+      "paint": {
+        "circle-radius": ["interpolate", ["linear"], ["get", "pop_max"], 0, 1.6, 20000000, 4],
+        "circle-color": "#a93a2c",
+        "circle-stroke-color": "#ffffff",
+        "circle-stroke-width": 0.6
+      }},
+    {"id": "country-labels", "type": "symbol", "source": "countries",
+      "filter": ["<=", ["get", "LABELRANK"], 4],
+      "layout": {
+        "text-field": ["get", "NAME"],
+        "text-size": ["step", ["get", "LABELRANK"], 11, 3, 9.5],
+        "text-transform": "uppercase",
+        "symbol-sort-key": ["get", "LABELRANK"]
+      },
+      "paint": {"text-color": "#6b6252", "text-halo-color": "#fbfaf7", "text-halo-width": 1}},
+    {"id": "city-labels", "type": "symbol", "source": "places",
+      "gtx:where": "megacity = 1 and pop_max > 8000000",
+      "layout": {
+        "text-field": ["get", "name"],
+        "text-size": 9,
+        "text-anchor": "left",
+        "text-offset": [0.5, 0],
+        "symbol-sort-key": ["-", ["get", "pop_max"]]
+      },
+      "paint": {"text-color": "#3a3530", "text-halo-color": "#ffffff", "text-halo-width": 1.2}}
+  ]
+}
+```
+
+```{.bash filename="Terminal"}
+gtx render --style world.json -o world.svg
+```
+
+```text
+wrote world.svg: 1024 × 515 px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+```
+
+![The world style](images/world.svg){fig-alt="A world map in the Equal Earth projection on off-white paper. The countries are in seven soft colours, so that no two neighbours match, with thin brown borders, blue lakes and rivers, and a graticule every 15 degrees. Capitals and the largest cities are red dots, bigger for bigger cities, and the major countries and cities are labelled."}
+
+From the bottom up, it draws:
+
+- **The paper and the ocean:** a background, and the globe from `gtx:sphere` over it.
+- **A graticule** every 15°.
+- **The countries**, coloured by `MAPCOLOR7`. Natural Earth numbers the countries from 1 to 7 so
+  that no two neighbours have the same number, which makes the colours of neighbours differ.
+- **Borders**, a `line` layer over the same source, which draws the edges of the polygons.
+- **Lakes, their shores and rivers.**
+- **The rim of the globe**, the sphere again as a line, over everything that runs to its edge.
+- **Capitals and megacities**, chosen by `gtx:where`, with circles sized by population.
+- **Labels for countries**, in two sizes by `LABELRANK`, and for the cities of more than 8
+  million people. The city labels are listed last, so they are placed first, the biggest city
+  first.
+
+`metadata` holds notes like the one here. It does not change how the style is drawn, in
+GroundTruth or anywhere else.
+
+## Styles from Elsewhere
+
+A style written for a web map can be drawn as it is. What a static map cannot use is left out
+with a warning, and the rest is drawn. This style has some of everything:
+
+```{.json filename="web.json"}
+{
+  "version": 8,
+  "name": "From a web map",
+  "center": [10, 50],
+  "zoom": 3,
+  "glyphs": "https://example.com/fonts/{fontstack}/{range}.pbf",
+  "sprite": "https://example.com/sprite",
+  "sources": {
+    "tiles": {"type": "vector", "url": "https://example.com/tiles.json"},
+    "countries": {"type": "geojson", "data": "countries.geojson"},
+    "rivers": {"type": "geojson", "data": "rivers.geojson"}
+  },
+  "layers": [
+    {"id": "background", "type": "background", "paint": {"background-color": "#eef3f6"}},
+    {"id": "roads", "type": "line", "source": "tiles", "source-layer": "roads"},
+    {"id": "land", "type": "fill", "source": "countries", "paint": {"fill-color": "#e6e2d3", "fill-pattern": "dots"}},
+    {"id": "rivers", "type": "line", "source": "rivers", "paint": {"line-colour": "#4a7fb5"}},
+    {"id": "river-names", "type": "symbol", "source": "rivers",
+      "layout": {"text-field": "{name}", "symbol-placement": "line", "icon-image": "river"}},
+    {"id": "hills", "type": "hillshade", "source": "countries"}
+  ]
+}
+```
+
+```{.bash filename="Terminal"}
+gtx render --style web.json -o web.svg
+```
+
+```text
+warning: source `tiles`: `vector` sources are not supported yet, so it and its layers are left out
+warning: `center` and `zoom` are ignored: static maps are framed on their data (use a bounding box to frame them otherwise)
+warning: layer `land`: `fill-pattern` is not supported yet, so it is ignored
+warning: layer `rivers`: `line-colour` is not supported, so it is ignored; did you mean `line-color`?
+warning: layer `river-names`: labels along lines are not supported yet, so they go at the middle of each line
+warning: layer `river-names`: `icon-image` is not supported yet, so it is ignored
+warning: layer `hills`: `hillshade` layers are not supported yet, so it is left out
+wrote web.svg: 1024 × 511 px, in OGC:CRS84 (WGS 84 (CRS84))
+```
+
+`glyphs` and `sprite` are left out without a warning, since labels use the built-in font and
+icons are not drawn. The camera, `center`, `zoom`, `bearing` and `pitch`, is replaced by framing
+on the data, or on `--bbox`. To draw a layer of vector tiles, give its source the type `geojson`
+and the layer's data as a file.
+
+## Errors
+
+A style that cannot be drawn is an error, with one of these codes:
+
+| Code | What is wrong |
+|------|---------------|
+| `style-syntax` | the style is not JSON |
+| `style-invalid` | the style breaks the specification's rules, as a colour that is not a colour does |
+| `style-unsupported` | the style is valid, but uses something GroundTruth cannot draw yet, such as a `let` expression |
+| `style-where` | a `gtx:where` is not a condition |
+| `render-source` | a source has no data, or its data is at a URL |
+| `render-crs` | the CRS cannot be used, or `--bbox` is outside what it can show |
+| `render-size` | the width or height is out of range |
+| `render-raster` | the PNG could not be drawn |
+
+For example:
+
+```text
+error[style-invalid]: style.json: layer `land`: `fill-color` is not a colour: beige-ish
+```
+
+A `gtx:where` error shows where in the condition the problem is:
+
+```text
+error[style-where]: layer `land`: `gtx:where`: expected a value, found `>`
+  POP_EST >> 1e8
+           ^
+```
+
+The exit status is 1 for these errors, except `render-size`, which is a mistake in the command
+and has status 2. See [Scripting](scripting.qmd).

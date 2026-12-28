@@ -1,0 +1,190 @@
+---
+title: "Drawing Maps"
+guide-section: "Maps"
+lightbox: auto
+---
+
+# Drawing Maps
+
+`gtx render` draws layers as a map, in SVG or PNG. The layers are all it needs. Without a style
+it picks the colours and labels itself, and it frames the map on the data. This page covers the
+default style, projections, framing and the files `render` writes.
+[Map Styles](map-styles.qmd) covers writing styles of your own.
+
+## A First Map
+
+```{.bash filename="Terminal"}
+gtx render countries.geojson -o countries.svg
+```
+
+```text
+wrote countries.svg: 1024 × 529 px, in OGC:CRS84 (WGS 84 (CRS84))
+```
+
+![The world's countries in the default style](images/countries.svg){fig-alt="A world map with longitude and latitude drawn as a square grid, so that the map is twice as wide as it is tall. Countries are beige with brown borders on a pale blue ocean, under a faint graticule, and the larger ones are labelled with their names."}
+
+The map is in the layer's CRS. Longitude and latitude drawn as they are make a square grid, the
+projection called plate carrée, which stretches everything near the poles. The map is 1024
+pixels wide, and as tall as the data needs.
+
+### The Default Style
+
+Without `--style`, each INPUT is drawn in plain colours:
+
+- **Polygons** are drawn as land, beige with darker edges. A layer whose name says it is water,
+  with `lake`, `water`, `ocean`, `sea`, `river`, `reservoir`, `bay` or `hydro` in it, is drawn
+  in blue instead.
+- **Lines** are drawn in blue, like rivers.
+- **Points** are red dots.
+- **Labels** come from the first field called `name`, `name_en`, `label` or `title`, in any
+  case.
+
+Labels that would overlap, or run off the edge of the map, are left out. Polygons are labelled
+first, then lines, then points. Within a layer, the label ranked first wins: by a field called
+`labelrank`, `scalerank` or `rank`, smallest first, or else by `pop_max`, `pop_est`,
+`population` or `pop`, biggest first. Without any of them, the biggest polygon wins. When the
+data spans more than 90° of longitude, the map
+also gets the outline of the globe, filled as the ocean, and a graticule every 30°.
+
+The layers are drawn in the order they are given, so the first is at the bottom:
+
+```{.bash filename="Terminal"}
+gtx render countries.geojson lakes.geojson rivers.geojson places.geojson -o layers.svg --crs EPSG:8857
+```
+
+```text
+wrote layers.svg: 1024 × 515 px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+```
+
+![Four layers in the default style, in Equal Earth](images/layers.svg){fig-alt="A world map in the Equal Earth projection, an oval with curved meridians. Over the beige countries are blue lakes and rivers with their names in blue, and red dots for cities with their names in black."}
+
+Each INPUT is named after its file, as `lakes.geojson` is `lakes`, and two INPUTs with the same
+name are an error. The default style draws the lakes as water because of that name.
+
+## Projections
+
+`--crs` draws the map in another CRS, given in any of the ways
+[Coordinate Reference Systems](coordinate-reference-systems.qmd) describes. The layers are
+reprojected as they are drawn, and their files are left as they are. Without `--crs`, the map is
+in the style's CRS, or else in the CRS of the first layer.
+
+Equal Earth, the CRS of the map above, is a good choice for the whole world. It keeps areas true,
+so that Greenland is not drawn the size of Africa, and it does not distort shapes much. A
+projection with a centre suits a smaller region, or a globe:
+
+```{.bash filename="Terminal"}
+gtx render --style world.json -o globe.png --crs "+proj=ortho +lat_0=30 +lon_0=10" --width 700
+```
+
+```text
+wrote globe.png: 700 × 699 px, in +proj=ortho +lat_0=30 +lon_0=10 +x_0=0 +y_0=0 +ellps=GRS80 +units=m
+```
+
+![The world style on an orthographic globe](images/globe.png){fig-alt="The Earth as seen from space above North Africa, with Europe, Africa and western Asia in view. The countries are in soft colours, with blue rivers and lakes and red dots for capitals. Countries at the edge of the disc are cut off at the horizon."}
+
+`world.json` is the style from [Installation](installation.qmd), so this map needs no INPUT: the
+style names the files it draws. [Map Styles](map-styles.qmd) explains it.
+
+An orthographic projection shows one hemisphere. `render` cuts features at the horizon, so a
+country half in view is drawn up to the edge of the globe. `gtx reproject` cannot do that, and
+empties such features instead; see
+[Positions a CRS Cannot Show](coordinate-reference-systems.qmd#positions-a-crs-cannot-show).
+
+A polar stereographic CRS draws the Arctic or the Antarctic with the pole at the centre. Here it
+is framed on everything north of 50°N, as the next section explains:
+
+```{.bash filename="Terminal"}
+gtx render --style world.json -o arctic.svg --crs EPSG:3995 --bbox -180,50,180,90 --width 600
+```
+
+```text
+wrote arctic.svg: 600 × 600 px, in EPSG:3995 (WGS 84 / Arctic Polar Stereographic)
+```
+
+![The Arctic in polar stereographic](images/arctic.svg){fig-alt="A square map centred on the North Pole, with Canada and Greenland on the left, Russia on the right and Europe at the bottom. The meridians are straight lines that meet at the pole, and the parallels are circles around it."}
+
+## Framing
+
+Without `--bbox`, the map is framed on the data: the extent of all of its layers except the
+graticule. A CRS made for one region narrows that to the region's area of use, so the whole world
+drawn in the European CRS EPSG:3035 is framed on Europe:
+
+```{.bash filename="Terminal"}
+gtx render --style world.json -o europe-laea.svg --crs EPSG:3035 --width 600
+```
+
+```text
+warning: sources `countries`, `lakes`, `rivers` and `places`: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m
+wrote europe-laea.svg: 600 × 515 px, in EPSG:3035 (ETRS89-extended / LAEA Europe)
+```
+
+`--bbox W,S,E,N` frames the map on a region instead. It is in longitude and latitude, whatever
+the map's CRS. Here Africa is drawn in a Lambert azimuthal equal-area projection centred on it:
+
+```{.bash filename="Terminal"}
+gtx render --style world.json -o africa.svg --crs "+proj=laea +lat_0=0 +lon_0=17" --bbox -20,-36,55,38 --width 600
+```
+
+```text
+wrote africa.svg: 600 × 618 px, in +proj=laea +lat_0=0 +lon_0=17 +x_0=0 +y_0=0 +ellps=GRS80 +units=m
+```
+
+![Africa in an equal-area projection centred on it](images/africa.svg){fig-alt="A map of Africa with the southern edge of Europe and the Arabian Peninsula at the top. The countries are in soft colours and labelled in capitals, with capital cities as red dots."}
+
+The frame is the smallest box in the map's CRS that holds the box you give. Its edges are
+straight lines on the map, not the meridians and parallels of the box, so the map shows a little
+more than the box at its corners. The layers are not cut down: features that cross the frame run
+off the edge of the map. To cut the data itself, use `gtx clip`; see
+[Clipping and Simplifying](clipping-and-simplifying.qmd).
+
+The west edge must be less than the east edge. To frame a region across the antimeridian, such
+as the Bering Strait, centre the CRS on the region and write the east edge past 180°:
+
+```{.bash filename="Terminal"}
+gtx render --style world.json -o bering.svg --crs "+proj=laea +lat_0=64 +lon_0=-170" --bbox 160,55,200,72 --width 600
+```
+
+```text
+wrote bering.svg: 600 × 519 px, in +proj=laea +lat_0=64 +lon_0=-170 +x_0=0 +y_0=0 +ellps=GRS80 +units=m
+```
+
+![The Bering Strait, across the antimeridian](images/bering.svg){fig-alt="A map of the Bering Strait, with the eastern tip of Russia on the left and Alaska on the right, and the islands between them."}
+
+### Size
+
+`--width` gives the width in pixels, 1024 unless you say otherwise. The height fits the frame,
+unless `--height` gives it too. Then the frame is centred on the canvas, with empty space on two
+sides. 16 pixels are kept clear around the frame, and neither side may be more than 16384 pixels.
+
+## SVG and PNG
+
+The extension of `-o` gives the format, `.svg` or `.png`. Without `-o`, or with `-o -`, the map
+goes to standard output as SVG, and the summary is left out:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson --where "CONTINENT = 'Africa'" --quiet | gtx render - > africa-countries.svg
+```
+
+A layer read from standard input is named `stdin`, like any other.
+
+An SVG map is meant to be edited as well as viewed. Each layer of the style is drawn under its
+own id, such as `<g id="countries-fill">` in the default style, so the parts of the map are easy
+to find in Inkscape or Illustrator. Labels are `<text>` elements in DejaVu Sans, so they can be
+selected, searched and restyled. A viewer without DejaVu Sans uses Verdana or another sans-serif
+font, though, and a wider font can make labels longer than the room they were placed in. These
+options change the SVG:
+
+`--text text|paths`
+:   `paths` draws labels as outlines from GroundTruth's built-in copy of DejaVu Sans, so the map
+    looks the same everywhere. The file is a little larger, and its labels are shapes rather than
+    text.
+
+`--title TEXT`
+:   Gives the SVG document a `<title>`, for viewers and screen readers.
+
+PNG maps are drawn by GroundTruth itself, with labels always as outlines, so they look the same
+as SVG maps drawn with `--text paths`. Where no layer draws anything, a PNG is transparent. The
+default style always draws a white background.
+
+Features are cut to a little more than the canvas and simplified to a quarter of a pixel as they
+are drawn, so detail too fine to see stays out of the file.
