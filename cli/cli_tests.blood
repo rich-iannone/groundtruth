@@ -600,3 +600,32 @@ test "files are read over https, and only in part for a box" {
         assert whole.code == 0 && std.text.contains(whole.err, "\nread https://example.com/data/countries.fgb: the 53 of 177 features that meet the box, fetching 232.5 kB in 1 request\n")
     }
 }
+
+/// Why `open_layer` could not read `path`.
+priv fn open_error(path: str) -> OpenError needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    try {
+        let _ = open_layer(path)?
+        OpenError { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "open_layer reads a file as gtx does, and nothing but local files" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        std.sys.Fs.write("places.csv", places)?
+        let o = open_layer("countries.geojson")?
+        assert o.layer.name == "countries" && o.layer.len() == 177 && o.warnings.len() == 0
+        // CSV finds its coordinate columns as `gtx` does.
+        let p = open_layer("places.csv")?
+        assert p.layer.name == "places" && p.layer.len() > 100 && p.layer.crs.code == "OGC:CRS84"
+        assert open_error("missing.geojson").code == "io"
+        assert open_error("https://example.com/a.geojson").code == "open-local"
+        assert open_error("-").code == "open-local"
+        // Nothing was printed.
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

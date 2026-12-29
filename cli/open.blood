@@ -1,0 +1,32 @@
+/// Reading a layer as `gtx` reads one, for other programs: GroundTruth's desktop app opens files
+/// with it.
+namespace gtx.cli
+
+/// A layer read from a file, and what was lost reading it.
+pub struct Opened {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// Why a file could not be read: `code` is the one `gtx` reports.
+@derive(Eq, Show)
+pub struct OpenError {
+    pub code: str
+    pub message: str
+}
+
+/// Reads the layer in the file at `path`, in any format `gtx` reads, named for the file as `gtx`
+/// names it. Only files on this computer are read: not URLs, nor standard input.
+pub fn open_layer(path: str) -> Opened needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { OpenError } {
+    if path == "-" || gtx.vfs.is_url(path) { fail OpenError { code: "open-local", message: "only files on this computer can be opened, not `$path`" } }
+    try {
+        let p = match read_line(["info", path.clone()])? {
+            .Command(p) => p,
+            .Answer(_) => fail usage("`$path` cannot be opened"),
+        }
+        let r = read_layer(path, stem_of(path), p, .All, false)?
+        Opened { layer: r.layer, warnings: r.warnings }
+    } catch {
+        Failure { code, message, usage: _ } => fail OpenError { code, message },
+    }
+}
