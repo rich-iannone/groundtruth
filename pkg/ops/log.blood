@@ -1,0 +1,361 @@
+/// The op log: a line of JSON for each operation run, saying what it was given, what it read and
+/// wrote (with each file's BLAKE3 hash), what it reported, who ran it and when. A log can be shown
+/// as a history, written out as a script, and replayed, to check that the same inputs still give
+/// the same outputs.
+namespace gtx.ops
+
+/// A file an operation read or wrote, with a hash of its bytes. The hash is for integrity, not
+/// security: it says whether a file holds the bytes it held, not who made them.
+@derive(Eq, Show)
+pub struct FileDigest {
+    /// As it was given: a path, `-` for standard input or output, or a URL.
+    pub path: str
+    /// How many bytes the file has.
+    pub size: u64
+    /// How many of them were read, and hashed: fewer than `size` when an index or row-group
+    /// statistics said which were needed.
+    pub read: u64
+    /// The BLAKE3 hash of the bytes read, in order, as hex: the file's own hash when `read` is
+    /// `size`.
+    pub blake3: str
+}
+
+/// The digest of all of `bytes`, the file at `path`.
+pub fn FileDigest.of(path: str, bytes: [u8]) -> FileDigest {
+    FileDigest { path: path.clone(), size: bytes.len(), read: bytes.len(), blake3: std.enc.hex_32(std.hash.blake3(bytes)) }
+}
+
+/// An operation run, as the log records it.
+@derive(Eq, Show)
+pub struct Entry {
+    /// The version of `gtx` that ran it.
+    pub gtx: str
+    /// The operation's key: `vector.clip@1`.
+    pub op: str
+    /// The parameters given, in the operation's order, as JSON: numbers, `true` for a flag,
+    /// arrays for boxes and field names, and strings for the rest. Defaults are left out.
+    pub params: Vec<(str, std.json.Value)>
+    /// The directory it ran in, as an absolute path, which its relative paths are relative to;
+    /// empty when the file system it ran on has none, as in the playground.
+    pub cwd: str
+    /// INPUT, as given.
+    pub input: str
+    /// OUTPUT, as given: `-` for standard output, and empty for a report.
+    pub output: str
+    /// The options for reading and writing layers that were given, such as `input-crs`.
+    pub options: Vec<(str, std.json.Value)>
+    pub read: Vec<FileDigest>
+    pub wrote: Vec<FileDigest>
+    /// The operation's report.
+    pub report: std.json.Value
+    /// Who ran it: `user`, `script:NAME` or `agent:NAME`.
+    pub actor: str
+    /// When it started, in RFC 3339 UTC to the millisecond, and how long it took.
+    pub at: str
+    pub ms: u64
+}
+
+// ---- Parameters
+
+priv fn str_json(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn number_json(x: f64) -> std.json.Value {
+    let text: str = ""
+    text.push_f64_shortest_compact(x)
+    .Number { value: std.json.Number { text } }
+}
+
+priv fn list_json(items: [std.json.Value]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for v in items { b.push(v.clone()) }
+    .List { items: move b }
+}
+
+priv fn object_json(members: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in members { o.push(k, v) }
+    o.finish()
+}
+
+/// The parameter `p`, written as `text`, as JSON.
+priv fn param_json(o: Op, p: Param, text: str) -> std.json.Value fails { Error } {
+    match read_arg(o, p, text)? {
+        .Unset => .Null,
+        .Text(t) => str_json(t),
+        .Number(x) => number_json(x),
+        .Flag(b) => .Bool { value: b },
+        .Crs(_) => str_json(std.text.trim(text)),
+        .Bbox(b) => list_json([number_json(b.minx), number_json(b.miny), number_json(b.maxx), number_json(b.maxy)]),
+        .Fields(names) => {
+            let items: Vec<std.json.Value> = []
+            for n in names { items.push(str_json(n)) }
+            list_json(items)
+        },
+    }
+}
+
+/// The parameters of the operation called `name` that `args` gives, written as on the command
+/// line, as JSON, in the operation's order. Fails as `run` would on a parameter that is missing,
+/// repeated or not one the operation takes.
+pub fn given_params(name: str, args: [(str, str)]) -> Vec<(str, std.json.Value)> fails { Error } {
+    let o = find(name)?
+    let _ = bind(o, args)?
+    let out: Vec<(str, std.json.Value)> = []
+    for p in o.params {
+        for (n, text) in args {
+            if n == p.name { out.push((p.name.clone(), param_json(o, p, text)?)) }
+        }
+    }
+    out
+}
+
+/// A value from the log as it is written on the command line: a number as its text, an array
+/// with commas between its items. `.None` for what is not written, such as `false`.
+priv fn word_of(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => .Some(value.text.clone()),
+        .Str { value } => .Some(value.clone()),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(word_of(items.get(i).clone()) ?? "") }
+            .Some(std.text.join(parts, ","))
+        },
+        .Null | .Bool { .. } | .Object { .. } => .None,
+    }
+}
+
+/// Whether `w` begins as a negative number does: `-25`, `-.5`.
+priv fn negative_number(w: str) -> bool {
+    let b: [u8] = w
+    b.len() > 1 && b[0] == 0x2du8 && ((b[1] >= 0x30u8 && b[1] <= 0x39u8) || b[1] == 0x2eu8)
+}
+
+/// `--name VALUE`, `--name` for `true`, or nothing. A value that begins with a dash, but not as a
+/// number, is joined to its option with `=`, so that it is not read as an option itself.
+priv fn push_option(mut out: Vec<str>, name: str, v: std.json.Value) {
+    if v is .Bool { value } {
+        if value { out.push("--$name") }
+        return
+    }
+    if word_of(v) is .Some(w) {
+        if w.starts_with("-") && !negative_number(w) {
+            out.push("--$name=$w")
+        } else {
+            out.push("--$name")
+            out.push(w)
+        }
+    }
+}
+
+/// The arguments that run `e` again, after `gtx`: `name`, which is the operation's command or
+/// key, INPUT and OUTPUT, then the parameters and options. OUTPUT is left out for standard
+/// output. Operands that begin with a dash go last, after `--`.
+pub fn Entry.args(e: Entry, name: str) -> Vec<str> {
+    let operands: Vec<str> = [e.input.clone()]
+    if e.output != "" && e.output != "-" { operands.push(e.output.clone()) }
+    let flags: Vec<str> = []
+    for (k, v) in e.params { push_option(mut flags, k, v) }
+    for (k, v) in e.options { push_option(mut flags, k, v) }
+    let dashed = false
+    for w in operands {
+        if w.starts_with("-") && w != "-" { dashed = true }
+    }
+    let out: Vec<str> = [name.clone()]
+    if dashed {
+        for f in flags { out.push(f.clone()) }
+        out.push("--")
+        for w in operands { out.push(w.clone()) }
+    } else {
+        for w in operands { out.push(w.clone()) }
+        for f in flags { out.push(f.clone()) }
+    }
+    out
+}
+
+/// Whether `c` needs no quoting in a POSIX shell.
+priv fn shell_safe(c: u8) -> bool {
+    (c >= 0x61u8 && c <= 0x7au8) || (c >= 0x41u8 && c <= 0x5au8) || (c >= 0x30u8 && c <= 0x39u8)
+        || c == 0x5fu8 || c == 0x40u8 || c == 0x25u8 || c == 0x2bu8 || c == 0x3du8 || c == 0x3au8
+        || c == 0x2cu8 || c == 0x2eu8 || c == 0x2fu8 || c == 0x2du8
+}
+
+/// `w` as a POSIX shell reads it back as one word: as it is when it can be, or else in single
+/// quotes.
+pub fn shell_word(w: str) -> str {
+    let b: [u8] = w
+    let plain = b.len() > 0
+    for c in b {
+        if !shell_safe(c) { plain = false }
+    }
+    if plain { return w.clone() }
+    "'${std.text.replace(w, "'", "'\\''")}'"
+}
+
+/// `words` as a shell command line.
+pub fn shell_line(words: [str]) -> str {
+    let out: Vec<str> = []
+    for w in words { out.push(shell_word(w)) }
+    std.text.join(out, " ")
+}
+
+// ---- Who ran it
+
+/// Fails unless `actor` is one the log takes: `user`, `script:NAME` or `agent:NAME`.
+pub fn check_actor(actor: str) fails { Error } {
+    if actor == "user" { return }
+    for kind in ["script:", "agent:"] {
+        if actor.starts_with(kind) && actor.len() > kind.len() && std.text.trim(actor) == actor { return }
+    }
+    fail Error { code: "log-actor", message: "`$actor` is not an actor the log takes; it is `user`, `script:NAME` or `agent:NAME`" }
+}
+
+// ---- JSON
+
+priv fn digests_json(files: [FileDigest], with_read: bool) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for f in files {
+        let o = std.json.object()
+        o.push("path", str_json(f.path))
+        o.push("size", std.json.Value.from_u64(f.size))
+        if with_read { o.push("read", std.json.Value.from_u64(f.read)) }
+        o.push("blake3", str_json(f.blake3))
+        items.push(o.finish())
+    }
+    list_json(items)
+}
+
+/// The entry as one line of JSON, without a newline.
+pub fn Entry.to_json(e: Entry) -> str {
+    let o = std.json.object()
+    o.push("gtx", str_json(e.gtx))
+    o.push("op", str_json(e.op))
+    o.push("params", object_json(e.params))
+    if e.cwd != "" { o.push("cwd", str_json(e.cwd)) }
+    o.push("input", str_json(e.input))
+    if e.output != "" { o.push("output", str_json(e.output)) }
+    if e.options.len() > 0 { o.push("options", object_json(e.options)) }
+    o.push("read", digests_json(e.read, true))
+    o.push("wrote", digests_json(e.wrote, false))
+    o.push("report", e.report)
+    o.push("actor", str_json(e.actor))
+    o.push("at", str_json(e.at))
+    o.push("ms", std.json.Value.from_u64(e.ms))
+    o.finish().encode()
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "log-invalid", message } }
+
+priv fn member(j: std.json.Value, key: str) -> Option<std.json.Value> {
+    if j.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn members(j: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if j is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k: str = ""
+            k.push(keys.get(i))
+            out.push((k, values.get(i).clone()))
+        }
+    }
+    out
+}
+
+/// The string member `key` of `j`; `fallback` when it is not there, or a failure when there is
+/// no fallback.
+priv fn text_member(j: std.json.Value, key: str, fallback: Option<str>) -> str fails { Error } {
+    if member(j, key) is .Some(v) {
+        return v.as_str() ?? fail invalid("`$key` must be a string")
+    }
+    (fallback ?? fail invalid("`$key` is missing")).clone()
+}
+
+priv fn count_member(j: std.json.Value, key: str, fallback: Option<u64>) -> u64 fails { Error } {
+    if member(j, key) is .Some(v) {
+        return v.as_u64() ?? fail invalid("`$key` must be a whole number")
+    }
+    fallback ?? fail invalid("`$key` is missing")
+}
+
+priv fn object_member(j: std.json.Value, key: str) -> Vec<(str, std.json.Value)> fails { Error } {
+    let v = member(j, key) ?? (return [])
+    if !(v is .Object { .. }) { fail invalid("`$key` must be an object") }
+    members(v)
+}
+
+priv fn is_hex_digest(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64 { return false }
+    for c in b {
+        if !((c >= 0x30u8 && c <= 0x39u8) || (c >= 0x61u8 && c <= 0x66u8)) { return false }
+    }
+    true
+}
+
+priv fn digests_member(j: std.json.Value, key: str) -> Vec<FileDigest> fails { Error } {
+    let v = member(j, key) ?? (return [])
+    if !(v is .List { .. }) { fail invalid("`$key` must be an array of files") }
+    let out: Vec<FileDigest> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let f = items.get(i).clone()
+            if !(f is .Object { .. }) { fail invalid("each file of `$key` must be an object") }
+            let what = "`$key` ${i + 1}"
+            let path = try { text_member(f, "path", .None)? } catch { Error { message, .. } => fail invalid("$what: $message") }
+            let size = try { count_member(f, "size", .None)? } catch { Error { message, .. } => fail invalid("$what: $message") }
+            let read = try { count_member(f, "read", .Some(size))? } catch { Error { message, .. } => fail invalid("$what: $message") }
+            let blake3 = try { text_member(f, "blake3", .None)? } catch { Error { message, .. } => fail invalid("$what: $message") }
+            if !is_hex_digest(blake3) { fail invalid("$what: `blake3` must be 64 hex digits") }
+            if read > size { fail invalid("$what: it cannot have read more than its size") }
+            out.push(FileDigest { path, size, read, blake3 })
+        }
+    }
+    out
+}
+
+/// Whether `p` is an absolute path, on POSIX or on Windows, wherever the log is read.
+pub fn is_absolute(p: str) -> bool {
+    std.path.is_abs_in(.Posix, p) || std.path.is_abs_in(.Windows, p)
+}
+
+/// An entry from its line of JSON.
+pub fn Entry.parse(line: str) -> Entry fails { Error } {
+    let j = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let e = std.json.Bad { at, field, expected, found }
+            fail invalid("it is not JSON: ${e.format_in(line)}")
+        },
+    }
+    if !(j is .Object { .. }) { fail invalid("it is not a JSON object") }
+    let cwd = text_member(j, "cwd", .Some(""))?
+    if cwd != "" && !is_absolute(cwd) { fail invalid("`cwd` must be an absolute path") }
+    Entry {
+        gtx: text_member(j, "gtx", .None)?
+        op: text_member(j, "op", .None)?
+        params: object_member(j, "params")?
+        cwd
+        input: text_member(j, "input", .None)?
+        output: text_member(j, "output", .Some(""))?
+        options: object_member(j, "options")?
+        read: digests_member(j, "read")?
+        wrote: digests_member(j, "wrote")?
+        report: member(j, "report") ?? .Null
+        actor: text_member(j, "actor", .Some("user"))?
+        at: text_member(j, "at", .Some(""))?
+        ms: count_member(j, "ms", .Some(0))?
+    }
+}
+
+/// The entries of a log, one to a line; blank lines are skipped. A line that is not an entry
+/// fails with `log-invalid`, saying which line it is.
+pub fn read_log(text: str) -> Vec<Entry> fails { Error } {
+    let out: Vec<Entry> = []
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        if line == "" { continue }
+        let e = try { Entry.parse(line)? } catch { Error { code, message } => fail Error { code, message: "line ${i + 1}: $message" } }
+        out.push(e)
+    }
+    out
+}
