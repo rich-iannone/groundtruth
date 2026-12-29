@@ -123,11 +123,11 @@ test "the command line is checked before anything is read" {
         assert ran(["info", "a.geojson", "b.geojson"])?.err.starts_with("error[usage]: `gtx info` takes one INPUT, not a.geojson b.geojson\n")
         assert ran(["clip", "a.geojson", "b.geojson", "-o", "c.geojson", "--bbox", "0,0,1,1"])?.err.starts_with("error[usage]: give OUTPUT or `-o`, not both\n")
         assert ran(["clip", "a.geojson", "--bbox", "0,0,1,1", "--json"])?.err.starts_with("error[usage]: `--json` prints the report on standard output")
-        let gpkg = ran(["info", "a.gpkg"])?
-        assert gpkg.code == 1 && gpkg.err.starts_with("error[format-unsupported]: GroundTruth cannot read .gpkg files yet;")
+        let kml = ran(["info", "a.kml"])?
+        assert kml.code == 1 && kml.err.starts_with("error[format-unsupported]: GroundTruth cannot read .kml files yet;")
         assert ran(["info", "a.dbf"])?.err.starts_with("error[usage]: `a.dbf` is one of the files of a shapefile; give its .shp\n")
         assert ran(["info", "a.xyz"])?.err.starts_with("error[usage]: cannot tell the format of `a.xyz` from its name; give `--input-format`")
-        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp, fgb, parquet, arrow or arrows, not `kml`")
+        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp, fgb, gpkg, parquet, arrow or arrows, not `kml`")
         // A shapefile is several files, so it cannot come through a pipe; OUTPUT is checked first.
         assert ran(["info", "-", "--input-format", "shp"])?.err.starts_with("error[usage]: a shapefile is several files, so it cannot be read from standard input")
         let piped = ran(["select", "nope.shp", "--fields", "NAME", "--format", "shp"])?
@@ -633,7 +633,7 @@ test "open_layer reads a file as gtx does, and nothing but local files" {
 /// Why `save_layer` could not write `l` to `path`.
 priv fn save_error(l: gtx.table.Layer, path: str) -> OpenError needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        let _ = save_layer(l, path)?
+        let _ = save_layer(l, path, "2026-12-29T10:00:00Z")?
         OpenError { code: "none", message: "" }
     } catch {
         e => e,
@@ -645,8 +645,8 @@ test "save_layer writes a layer as gtx convert does, and only to local files" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         let o = open_layer("countries.geojson")?
-        for path in ["out/countries.fgb", "countries.parquet", "countries.csv", "shp/countries.shp"] {
-            let wrote = try { "${save_layer(o.layer, path)?.len()}" } catch { e => "${e.code}: ${e.message}" }
+        for path in ["out/countries.fgb", "countries.parquet", "countries.csv", "shp/countries.shp", "countries.gpkg"] {
+            let wrote = try { "${save_layer(o.layer, path, "2026-12-29T10:00:00Z")?.len()}" } catch { e => "${e.code}: ${e.message}" }
             assert wrote == "0"
             let read = try { "${open_layer(path)?.layer.len()}" } catch { e => "${e.code}: ${e.message}" }
             assert read == "177"
@@ -654,7 +654,7 @@ test "save_layer writes a layer as gtx convert does, and only to local files" {
         assert std.sys.Fs.exists("shp/countries.dbf")?
         assert save_error(o.layer, "https://example.com/a.fgb").code == "open-local"
         assert save_error(o.layer, "-").code == "open-local" && save_error(o.layer, "").code == "open-local"
-        assert save_error(o.layer, "countries.gpkg").code == "format-unsupported"
+        assert save_error(o.layer, "countries.kml").code == "format-unsupported"
         save_bytes("map/picture.png", [1u8, 2u8, 3u8])?
         assert std.sys.Fs.read("map/picture.png")?.len() == 3
         assert std.sys.Stdio.Capture.stdout_text()? == ""
