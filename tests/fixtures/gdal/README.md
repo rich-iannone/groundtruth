@@ -1,25 +1,30 @@
 # GDAL fixtures
 
-Shapefiles and FlatGeobuf files written by GDAL 3.12, and GeoParquet and Arrow IPC files written
-by GDAL 3.13, so that GroundTruth's readers are tested on files as most software writes them,
-not only on files GroundTruth wrote itself.
+Shapefiles, FlatGeobuf files and GeoPackages written by GDAL 3.12, and GeoParquet and Arrow IPC
+files written by GDAL 3.13, so that GroundTruth's readers are tested on files as most software
+writes them, not only on files GroundTruth wrote itself.
 
 The four Natural Earth layers in `../ne/` are each written as a shapefile (`.shp`, `.shx`,
-`.dbf`, `.prj`, `.cpg`) and as FlatGeobuf with GDAL's defaults: shells clockwise in the
-shapefiles, and the features in Hilbert order behind a spatial index in the FlatGeobuf files.
-A few small hand-made layers cover what Natural Earth does not:
+`.dbf`, `.prj`, `.cpg`), as FlatGeobuf and as a GeoPackage with GDAL's defaults: shells
+clockwise in the shapefiles, the features in Hilbert order behind a spatial index in the
+FlatGeobuf files, and in the GeoPackages, an R-tree spatial index, GDAL's own table of feature
+counts and the empty tables of tiles GDAL always makes. A few small hand-made layers cover what
+Natural Earth does not:
 
-| File         | What it holds                                                                    |
-|--------------|----------------------------------------------------------------------------------|
-| `kinds.fgb`  | every geometry type, a feature with no geometry, a column of each type; no index |
-| `kinds.shp`  | a polygon with two holes, a multipolygon, a null shape, and each `.dbf` type      |
-| `z.shp`      | a line and a multiline with Z values                                             |
-| `z.fgb`      | the same lines, as multilines, since a FlatGeobuf file with Z has one type      |
-| `cp1252.shp` | names in Windows-1252, which the `.cpg` says                                     |
+| File               | What it holds                                                              |
+|--------------------|----------------------------------------------------------------------------|
+| `kinds.fgb`        | every geometry type, a feature with no geometry, a column of each type; no index |
+| `kinds.gpkg`       | the same, with GDAL's `DATE` and `DATETIME` columns                        |
+| `kinds.shp`        | a polygon with two holes, a multipolygon, a null shape, and each `.dbf` type |
+| `z.shp`            | a line and a multiline with Z values                                       |
+| `z.fgb`            | the same lines, as multilines, since a FlatGeobuf file with Z has one type |
+| `cp1252.shp`       | names in Windows-1252, which the `.cpg` says                               |
+| `places-3857.gpkg` | the places in Web Mercator (EPSG:3857), a CRS besides WGS 84 in the file   |
+| `two.gpkg`         | the lakes and the rivers: two tables of features in one file               |
 
 Five more layers have Z or M values, or both. Each is written as a shapefile, as FlatGeobuf, as
-GeoParquet in WKB (`.parquet`) and in GeoArrow's native encoding (`-geoarrow.parquet`), and as
-Arrow IPC in GeoArrow's native encoding (`.arrow`):
+a GeoPackage, as GeoParquet in WKB (`.parquet`) and in GeoArrow's native encoding
+(`-geoarrow.parquet`), and as Arrow IPC in GeoArrow's native encoding (`.arrow`):
 
 | Layer            | What it holds                                                                |
 |------------------|------------------------------------------------------------------------------|
@@ -36,6 +41,9 @@ in WKB GeoParquet, but leaves them as they are in the native encoding and in Arr
 The `.dbf` of `kinds.shp` has a character field, integers as `N` fields 9 and 18 wide, a real
 as `N` 24.15, a logical and a date, with GDAL's encodings of null in each: blanks, asterisks,
 `?` and `00000000`.
+
+The GeoPackages say they last changed at 2026-01-01T00:00:00Z (GDAL's `OGR_CURRENT_DATE`), so
+that building them again gives the same files.
 
 `tools/fixtures/make_gdal_fixtures.py` builds them all. pyogrio's GDAL has neither the Parquet
 nor the Arrow driver, so the GeoParquet and Arrow files need `ogr2ogr` from a GDAL built with
