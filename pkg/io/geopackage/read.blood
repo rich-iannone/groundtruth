@@ -1,0 +1,377 @@
+/// Reading a GeoPackage: the first table of features that `gpkg_contents` names, or failing
+/// that, its first table of attributes.
+///
+/// The geometry is the column `gpkg_geometry_columns` gives, in GeoPackage's own blobs (a short
+/// header, then WKB), and the CRS is its row of `gpkg_spatial_ref_sys`: by its EPSG or ESRI code
+/// when it has one GroundTruth knows, or else by its WKT. The undefined CRSs of the standard (ids
+/// 0 and -1) are read as longitude/latitude, with a warning. Z and M values are kept. Columns
+/// take their types from what the table declares, widened to hold what is in them; binary
+/// columns are dropped, with a warning. Feature ids are the table's `fid`s, unless they are just
+/// 1, 2, 3 … in order.
+///
+/// What a GeoPackage may hold besides is not read, and needs nothing from GroundTruth to be left
+/// out: the spatial index (`rtree_*`), extensions, metadata, styles, and tables of tiles.
+namespace gtx.io.geopackage
+
+/// Why a GeoPackage could not be read or written. `code` is `geopackage-invalid` for a file that
+/// is not a GeoPackage or is damaged, `geopackage-unsupported` for one that uses what GroundTruth
+/// does not read, `geopackage-limit` for a layer a GeoPackage cannot hold, or a `gtx.crs` code
+/// for a CRS GroundTruth cannot read.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// How to read a file.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The CRS of the coordinates, taken instead of the one the file gives.
+    pub crs: Option<gtx.crs.Crs>
+    /// Read only the features whose geometry meets this box, given in the file's CRS.
+    pub bbox: Option<gtx.geom.Bbox>
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .None } }
+
+/// A layer read from a GeoPackage, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "geopackage-invalid", message } }
+
+priv fn unsupported(move message: str) -> Error { Error { code: "geopackage-unsupported", message } }
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// A row of `sqlite_schema`: a table, index, view or trigger.
+@derive(Eq, Show)
+priv struct Entry {
+    kind: str
+    name: str
+    root: u64
+    sql: str
+}
+
+/// A table as read: its declared columns and its rows' values, with their rowids.
+priv struct Table {
+    declared: Declared
+    rowids: Vec<i64>
+    rows: Vec<Vec<Sql>>
+}
+
+priv fn text_of(v: Sql) -> str {
+    match v {
+        .Text(t) => t.clone(),
+        .Int(i) => "$i",
+        _ => "",
+    }
+}
+
+priv fn int_of(v: Sql) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        .Real(x) => if x == x.trunc() && x.abs() < 9.0e15 { .Some(x.to_i64()) } else { .None },
+        .Text(t) => (try { std.text.parse_i64(std.text.trim(t))? }).ok(),
+        _ => .None,
+    }
+}
+
+/// The rows of `sqlite_schema`.
+priv fn schema_of(src: [u8], l: Layout) -> Vec<Entry> fails { Error } {
+    let out: Vec<Entry> = []
+    for r in rows_of(src, l, 1)? {
+        let v = values_of(r.record)?
+        if v.len() < 5 { fail damaged("a row of `sqlite_schema` has ${v.len()} columns rather than 5") }
+        out.push(Entry { kind: text_of(v[0]), name: text_of(v[1]), root: (int_of(v[3]) ?? 0).to_u64(), sql: text_of(v[4]) })
+    }
+    out
+}
+
+/// The entry for the table or view `name`, which SQLite takes without case.
+priv fn entry_of(schema: [Entry], name: str) -> Option<Entry> {
+    for e in schema {
+        if (e.kind == "table" || e.kind == "view") && std.text.eq_ignore_ascii_case(e.name, name) { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// The table `name`, read whole.
+priv fn table_of(src: [u8], l: Layout, schema: [Entry], name: str) -> Table fails { Error } {
+    let e: Entry = match entry_of(schema, name) {
+        .Some(e) => e,
+        .None => fail invalid("not a GeoPackage: the database has no `$name` table"),
+    }
+    if e.kind == "view" { fail unsupported("`$name` is a view, which GroundTruth does not read; copy it to a table first, as `ogr2ogr` does") }
+    let declared = declared(e.sql)?
+    if declared.without_rowid { fail unsupported("`$name` is a table `WITHOUT ROWID`, which GroundTruth does not read") }
+    let rowids: Vec<i64> = []
+    let rows: Vec<Vec<Sql>> = []
+    for r in rows_of(src, l, e.root)? {
+        let stored = values_of(r.record)?
+        // A record may hold fewer values than the table has columns, when columns were added after
+        // it was written; the rest are their defaults, taken as null. The rowid's column holds
+        // null, standing for the rowid.
+        let values: Vec<Sql> = []
+        let at: u64 = 0
+        for c in declared.columns {
+            if !c.stored {
+                values.push(.Null)
+                continue
+            }
+            let v: Sql = if at < stored.len() { stored[at].clone() } else { .Null }
+            at += 1
+            values.push(if c.rowid { .Int(r.rowid) } else { v })
+        }
+        rowids.push(r.rowid)
+        rows.push(values)
+    }
+    Table { declared, rowids, rows }
+}
+
+/// The index of column `name` of `t`.
+priv fn column_index(t: Table, name: str) -> Option<u64> {
+    for i in 0..t.declared.columns.len() {
+        if std.text.eq_ignore_ascii_case(t.declared.columns[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// The value of column `name` in row `r` of `t`, or null.
+priv fn cell(t: Table, r: u64, name: str) -> Sql {
+    if column_index(t, name) is .Some(c) { return t.rows[r][c].clone() }
+    .Null
+}
+
+/// The table of features to read, and its kind of data, from `gpkg_contents`.
+priv fn chosen(contents: Table, mut warnings: Vec<str>) -> (str, bool) fails { Error } {
+    let features: Vec<str> = []
+    let attributes: Vec<str> = []
+    let tiles: u64 = 0
+    for r in 0..contents.rows.len() {
+        let name = text_of(cell(contents, r, "table_name"))
+        let kind = std.text.ascii_lower_str(text_of(cell(contents, r, "data_type")))
+        if kind == "features" { features.push(name) } else if kind == "attributes" { attributes.push(name) } else if kind == "tiles" || kind == "2d-gridded-coverage" { tiles += 1 }
+    }
+    if features.len() > 0 {
+        if features.len() > 1 {
+            let names: Vec<str> = []
+            for f in features { names.push("`$f`") }
+            warnings.push("the file has ${features.len()} tables of features (${std.text.join(names, ", ")}); GroundTruth read the first, `${features[0]}`")
+        }
+        return (features[0].clone(), true)
+    }
+    if attributes.len() > 0 {
+        warnings.push("the file has no table of features; GroundTruth read its table of attributes `${attributes[0]}`, whose rows have no geometry")
+        return (attributes[0].clone(), false)
+    }
+    if tiles > 0 { fail unsupported("the GeoPackage holds tiles, which are rasters; GroundTruth reads GeoPackages of features") }
+    fail invalid("the GeoPackage holds no table of features: `gpkg_contents` names none")
+}
+
+/// The CRS of `srs_id`, from `gpkg_spatial_ref_sys`.
+priv fn crs_of(src: [u8], l: Layout, schema: [Entry], srs_id: i64, mut warnings: Vec<str>) -> gtx.crs.Crs fails { Error } {
+    let undefined = "the file says its CRS is undefined; it was read as longitude/latitude on WGS 84 (OGC:CRS84)"
+    if srs_id == 0 || srs_id == -1 {
+        warnings.push(undefined)
+        return gtx.crs.Crs.wgs84()
+    }
+    let srs = table_of(src, l, schema, "gpkg_spatial_ref_sys")?
+    for r in 0..srs.rows.len() {
+        if int_of(cell(srs, r, "srs_id")) != .Some(srs_id) { continue }
+        let organization = std.text.upper(std.text.trim(text_of(cell(srs, r, "organization"))))
+        let code = int_of(cell(srs, r, "organization_coordsys_id")) ?? 0
+        let definition = std.text.trim(text_of(cell(srs, r, "definition")))
+        let first: Option<gtx.crs.Error> = .None
+        if (organization == "EPSG" || organization == "ESRI" || organization == "OGC") && code > 0 {
+            match try { gtx.crs.Crs.parse("$organization:$code")? } {
+                .Ok(c) => return c,
+                .Err(e) => first = .Some(e),
+            }
+        }
+        if definition == "" || std.text.eq_ignore_ascii_case(definition, "undefined") {
+            if first is .Some(e) { fail Error { code: e.code.clone(), message: "the file's CRS: ${e.message}" } }
+            warnings.push(undefined)
+            return gtx.crs.Crs.wgs84()
+        }
+        match try { gtx.crs.Crs.parse(definition)? } {
+            .Ok(c) => return c,
+            .Err(e) => {
+                let why = first ?? e
+                fail Error { code: why.code.clone(), message: "the file's CRS: ${why.message}" }
+            },
+        }
+    }
+    fail invalid("the geometry column's CRS, srs_id $srs_id, is not in `gpkg_spatial_ref_sys`")
+}
+
+/// What reading the geometry met: the ordinates the geometries have, and what the layer cannot
+/// keep.
+priv struct Tally {
+    dims: gtx.geom.Dims
+    unsupported: u64
+    unsupported_first: str
+}
+
+/// The geometry in the GeoPackage blob `b` of feature `fid`: a header (`GP`, a version, flags, an
+/// SRS id and an envelope, which may be empty) and then WKB.
+priv fn blob_geometry(b: [u8], fid: i64, mut tally: Tally) -> (gtx.geom.Geometry, gtx.geom.Dims) fails { Error } {
+    if b.len() < 8 || b[0] != 'G' || b[1] != 'P' { fail invalid("feature $fid: the geometry is not a GeoPackage geometry, which starts with `GP`") }
+    let flags = b[3]
+    let envelope = (flags >> 1) & 7
+    let size: u64 = if envelope == 0 { 0 } else if envelope == 1 { 32 } else if envelope == 2 || envelope == 3 { 48 } else if envelope == 4 { 64 } else {
+        fail invalid("feature $fid: the geometry's header has envelope type $envelope, which the standard does not define")
+    }
+    if flags & 0x20 != 0 { fail unsupported("feature $fid: the geometry is of an extended type, which GroundTruth does not read") }
+    if 8 + size > b.len() { fail invalid("feature $fid: the geometry ends inside its header") }
+    // An empty geometry's WKB, when it has one, may be a point of NaNs.
+    if flags & 0x10 != 0 { return (.Empty, .XY) }
+    match try { gtx.geom.read_wkb(b[8 + size..])? } {
+        .Ok(r) => {
+            if r.unsupported != "" {
+                if tally.unsupported == 0 { tally.unsupported_first = r.unsupported.clone() }
+                tally.unsupported += 1
+            }
+            (r.geom, r.dims)
+        },
+        .Err(gtx.geom.WkbError { at, message }) => fail invalid("feature $fid: the geometry is not valid WKB: $message (at byte ${8 + size + at})"),
+    }
+}
+
+/// The field type a column declared as `kind` is read as, or none for a binary column.
+priv fn declared_kind(kind: str) -> Option<gtx.table.FieldType> {
+    if kind == "" { return .Some(.Null) }
+    if kind == "BOOLEAN" || kind == "BOOL" { return .Some(.Bool) }
+    if std.text.contains(kind, "INT") { return .Some(.Int) }
+    if std.text.contains(kind, "CHAR") || std.text.contains(kind, "CLOB") || std.text.contains(kind, "TEXT") || std.text.contains(kind, "DATE") || std.text.contains(kind, "TIME") { return .Some(.Str) }
+    if std.text.contains(kind, "BLOB") { return .None }
+    .Some(.Float)
+}
+
+/// The values of a column declared as `declared` (`Null` for no type), as one field type: the
+/// declared one, widened to hold what is in it. Binary values in it are taken as null and
+/// counted in `blobs`.
+priv fn settle(declared: gtx.table.FieldType, values: [Sql], mut blobs: u64) -> (gtx.table.FieldType, Vec<gtx.table.Value>) {
+    let ints = false
+    let reals = false
+    let texts = false
+    for v in values {
+        match v {
+            .Int(_) => ints = true,
+            .Real(_) => reals = true,
+            .Text(_) => texts = true,
+            .Blob(_) => blobs += 1,
+            .Null => {},
+        }
+    }
+    let kind = declared
+    if kind == .Null { kind = if texts { .Str } else if reals { .Float } else if ints { .Int } else { .Str } }
+    if kind == .Int && reals { kind = .Float }
+    if kind == .Bool && reals { kind = .Float }
+    if kind != .Str && texts { kind = .Str }
+    let out: Vec<gtx.table.Value> = []
+    for v in values {
+        out.push(match v {
+            .Null | .Blob(_) => .Null,
+            .Int(i) => {
+                if kind == .Bool { .Bool(i != 0) } else if kind == .Float { .Float(i.to_f64()) } else if kind == .Str { .Str("$i") } else { .Int(i) }
+            },
+            .Real(x) => if kind == .Str { .Str(gtx.table.Value.Float(x).to_text()) } else { .Float(x) },
+            .Text(t) => .Str(t.clone()),
+        })
+    }
+    (kind, out)
+}
+
+/// Reads the GeoPackage `src` as the layer `name`.
+pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
+    let warnings: Vec<str> = []
+    let l = layout(src)?
+    let schema = schema_of(src, l)?
+    if entry_of(schema, "gpkg_contents") == .None { fail invalid("not a GeoPackage: the SQLite database has no `gpkg_contents` table") }
+    let contents = table_of(src, l, schema, "gpkg_contents")?
+    let (table, spatial) = chosen(contents, mut warnings)?
+    let geometry: Option<str> = .None
+    let srs_id: i64 = 0
+    if spatial {
+        let columns = table_of(src, l, schema, "gpkg_geometry_columns")?
+        for r in 0..columns.rows.len() {
+            if std.text.eq_ignore_ascii_case(text_of(cell(columns, r, "table_name")), table) {
+                geometry = .Some(text_of(cell(columns, r, "column_name")))
+                srs_id = int_of(cell(columns, r, "srs_id")) ?? 0
+            }
+        }
+        if geometry == .None { fail invalid("`gpkg_geometry_columns` has no row for the table of features `$table`") }
+    }
+    let crs: gtx.crs.Crs = if options.crs is .Some(c) { c.clone() } else if spatial { crs_of(src, l, schema, srs_id, mut warnings)? } else { gtx.crs.Crs.wgs84() }
+    let t = table_of(src, l, schema, table)?
+    let gcol: Option<u64> = .None
+    if geometry is .Some(g) {
+        gcol = column_index(t, g)
+        if gcol == .None { fail invalid("the table `$table` has no column `$g`, which `gpkg_geometry_columns` says holds its geometry") }
+    }
+    // The columns that are fields: all but the geometry and the rowid's.
+    let fields: Vec<u64> = []
+    for c in 0..t.declared.columns.len() {
+        let col = t.declared.columns[c]
+        if gcol == .Some(c) || col.rowid { continue }
+        if declared_kind(col.kind) == .None {
+            warnings.push("column `${col.name}` was dropped; GroundTruth has no type for binary data")
+            continue
+        }
+        fields.push(c)
+    }
+    let out = gtx.table.Layer.new(name, crs)
+    let tally = Tally { dims: .XY, unsupported: 0, unsupported_first: "" }
+    let kept: Vec<u64> = []
+    let fids: Vec<i64> = []
+    for r in 0..t.rows.len() {
+        let fid = t.rowids[r]
+        let geom: gtx.geom.Geometry = .Empty
+        let dims: gtx.geom.Dims = .XY
+        if gcol is .Some(c) {
+            match t.rows[r][c] {
+                .Blob(b) => {
+                    let (g, d) = blob_geometry(b, fid, mut tally)?
+                    geom = g
+                    dims = d
+                },
+                .Null => {},
+                _ => fail invalid("feature $fid: the geometry column holds a value that is not a blob"),
+            }
+        }
+        if options.bbox is .Some(q) {
+            if !geom.bbox().intersects(q) { continue }
+        }
+        tally.dims = tally.dims.union(dims)
+        out.geoms.push(geom)
+        kept.push(r)
+        fids.push(fid)
+    }
+    out.dims = tally.dims
+    // Feature ids that are just 1, 2, 3 … say no more than the order does.
+    let counted = true
+    for i in 0..fids.len() {
+        if fids[i] != (i + 1).to_i64() { counted = false }
+    }
+    for f in fids { out.ids.push(if counted { .Null } else { .Int(f) }) }
+    let blobs: u64 = 0
+    for c in fields {
+        let col = t.declared.columns[c]
+        let values: Vec<Sql> = []
+        for r in kept { values.push(t.rows[r][c].clone()) }
+        let (kind, column) = settle(declared_kind(col.kind) ?? .Str, values, mut blobs)
+        out.fields.push(gtx.table.Field { name: col.name.clone(), kind })
+        out.columns.push(column)
+    }
+    if blobs > 0 { warnings.push("${plural(blobs, "value was", "values were")} binary data, which GroundTruth has no type for, so read as null") }
+    if tally.unsupported == 1 {
+        warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
+    } else if tally.unsupported > 1 {
+        warnings.push("${tally.unsupported} features have geometry GroundTruth cannot hold (the first is a ${tally.unsupported_first}), so they have none")
+    }
+    Read { layer: out, warnings }
+}
