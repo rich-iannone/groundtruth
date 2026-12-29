@@ -32,6 +32,8 @@ pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .
 pub struct Read {
     pub layer: gtx.table.Layer
     pub warnings: Vec<str>
+    /// How many features the file has: all of them were read unless a box was given.
+    pub total: u64
 }
 
 /// FlatGeobuf's geometry types, as the header and each geometry store them.
@@ -73,11 +75,13 @@ priv fn invalid(move message: str) -> Error { Error { code: "flatgeobuf-invalid"
 
 priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
+@derive(Eq, Show)
 priv struct Column {
     name: str
     kind: u8
 }
 
+@derive(Eq, Show)
 priv struct Header {
     geometry_type: u8
     columns: Vec<Column>
@@ -99,17 +103,61 @@ priv struct Tally {
 
 /// Reads FlatGeobuf into a layer called `name`.
 pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
-    if !is_flatgeobuf(src) { fail invalid("not FlatGeobuf: the file does not start with `fgb`") }
-    if src[3] != 3 { fail invalid("FlatGeobuf version ${src[3]}; GroundTruth reads version 3") }
-    if src.len() < 12 { fail invalid("the file ends before its header") }
-    let size = fb_u32(src, 8)?
-    if size > src.len() - 12 { fail invalid("the header is $size bytes, and the file has ${src.len() - 12} after the magic number") }
-    let hb = src[12..12 + size]
+    provide { gtx.vfs.Source.Memory(src) } { read_from(name, options)? }
+}
+
+/// Reads the FlatGeobuf file that `gtx.vfs.Source` holds into a layer called `name`. Given a
+/// box, only the index's nodes that meet it are read, then the features they point to: a file
+/// on a server is read in part.
+pub fn read_from(move name: str, options: ReadOptions) -> Read needs { gtx.vfs.Source } fails { Error } {
+    let o = open_from(options.crs)?
+    read_opened(o, name, options.bbox)?
+}
+
+/// What a file's start says: how it is laid out, and what CRS it is in.
+@derive(Eq, Show)
+pub struct Opened {
+    h: Header
+    /// The CRS of the coordinates: the one given, or the header's.
+    pub crs: gtx.crs.Crs
+    /// How many features the header says the file has; 0 if it does not say.
+    pub count: u64
+    /// Whether the file has an index, so that a box can be read in part.
+    pub indexed: bool
+    warnings: Vec<str>
+    index_start: u64
+    index_size: u64
+    size: u64
+}
+
+priv fn span(at: u64, len: u64) -> Vec<u8> needs { gtx.vfs.Source } fails { Error } {
+    try { gtx.vfs.read_span(at, len)? } catch {
+        gtx.vfs.Error { code, message } => fail Error { code, message },
+    }
+}
+
+priv fn spans(want: [gtx.vfs.Span]) -> Vec<Vec<u8>> needs { gtx.vfs.Source } fails { Error } {
+    try { gtx.vfs.Source.read(want)? } catch {
+        gtx.vfs.Error { code, message } => fail Error { code, message },
+    }
+}
+
+/// Reads the header of the FlatGeobuf file that `gtx.vfs.Source` holds, taking `crs` instead
+/// of the header's when given.
+pub fn open_from(crs: Option<gtx.crs.Crs>) -> Opened needs { gtx.vfs.Source } fails { Error } {
+    let total = gtx.vfs.Source.size()
+    let start = span(0, std.num.min(total, 12))?
+    if !is_flatgeobuf(start) { fail invalid("not FlatGeobuf: the file does not start with `fgb`") }
+    if start[3] != 3 { fail invalid("FlatGeobuf version ${start[3]}; GroundTruth reads version 3") }
+    if start.len() < 12 { fail invalid("the file ends before its header") }
+    let size = fb_u32(start, 8)?
+    if size > total - 12 { fail invalid("the header is $size bytes, and the file has ${total - 12} after the magic number") }
+    let hb = span(12, size)?
     let h = try { header(hb)? } catch {
         Error { code, message } => fail Error { code, message: "the header: $message" },
     }
     let warnings: Vec<str> = []
-    let crs = if options.crs is .Some(c) {
+    let used = if crs is .Some(c) {
         c.clone()
     } else if header_crs(hb)? is .Some(c) {
         c
@@ -117,8 +165,20 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
         warnings.push("the file does not say what CRS it is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)")
         gtx.crs.Crs.wgs84()
     }
-    let l = gtx.table.Layer.new(name, crs)
-    for c in h.columns {
+    let index_start = 12 + size
+    let index_size = if h.node_size > 0 && h.count > 0 { gtx.index.byte_size(h.count, h.node_size) } else { 0 }
+    if index_size > total - index_start {
+        fail invalid("the index of ${h.count} features is $index_size bytes, and the file has ${total - index_start} after the header")
+    }
+    let count = h.count
+    Opened { h, crs: used, count, indexed: index_size > 0, warnings, index_start, index_size, size: total }
+}
+
+/// Reads the features of the file `o` was opened from into a layer called `name`: those whose
+/// bounding boxes meet `bbox`, given in `o.crs`, or all of them.
+pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Read needs { gtx.vfs.Source } fails { Error } {
+    let l = gtx.table.Layer.new(name, o.crs.clone())
+    for c in o.h.columns {
         let kind: gtx.table.FieldType = match c.kind {
             COLUMN_BOOL => .Bool,
             COLUMN_FLOAT | COLUMN_DOUBLE => .Float,
@@ -130,29 +190,22 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
         l.columns.push([])
     }
     let tally = Tally { zm_here: false, zm: 0, unsupported: 0, unsupported_first: "", own_columns: 0, bad_json: 0, binary: 0 }
-    let index_start = 12 + size
-    let index_size = if h.node_size > 0 && h.count > 0 { gtx.index.byte_size(h.count, h.node_size) } else { 0 }
-    if index_size > src.len() - index_start {
-        fail invalid("the index of ${h.count} features is $index_size bytes, and the file has ${src.len() - index_start} after the header")
-    }
-    let start = index_start + index_size
-    if options.bbox is .Some(q) && index_size > 0 {
-        let tree = try { gtx.index.Tree.from_bytes(src[index_start..start], h.count, h.node_size)? } catch {
-            gtx.index.Error { code: _, message } => fail invalid("the index: $message"),
-        }
-        for off in tree.search(q) {
-            if off >= src.len() - start { fail invalid("the index points to byte ${start + off}, past the end") }
-            read_feature(src, start + off, h, options.bbox, mut l, mut tally)?
-        }
+    let start = o.index_start + o.index_size
+    let total = o.count
+    if bbox is .Some(q) && o.index_size > 0 {
+        read_found(o, q, mut l, mut tally)?
     } else {
-        let pos = start
+        let src = span(start, o.size - start)?
+        let pos: u64 = 0
         let n: u64 = 0
-        while pos < src.len() && (h.count == 0 || n < h.count) {
-            pos = read_feature(src, pos, h, options.bbox, mut l, mut tally)?
+        while pos < src.len() && (o.count == 0 || n < o.count) {
+            pos = read_feature(src, pos, start, o.h, bbox, mut l, mut tally)?
             n += 1
         }
-        if n < h.count { fail invalid("the header says there are ${h.count} features, and the file ends after $n") }
+        if n < o.count { fail invalid("the header says there are ${o.count} features, and the file ends after $n") }
+        total = n
     }
+    let warnings = o.warnings.clone()
     if tally.zm > 0 { warnings.push("${plural(tally.zm, "feature has", "features have")} Z or M values; GroundTruth keeps x and y only") }
     if tally.unsupported == 1 {
         warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
@@ -170,7 +223,48 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
     } else if tally.own_columns > 1 {
         warnings.push("${tally.own_columns} features list their own columns, which GroundTruth does not read; their properties are null")
     }
-    Read { layer: l, warnings }
+    Read { layer: l, warnings, total }
+}
+
+/// Reads the features whose boxes in the index meet `q`: the index a level at a time, then each
+/// feature's size, then the features, each step in one batch of reads.
+priv fn read_found(o: Opened, q: gtx.geom.Bbox, mut l: gtx.table.Layer, mut tally: Tally) needs { gtx.vfs.Source } fails { Error } {
+    let search = try { gtx.index.Search.start(o.h.count, o.h.node_size, q)? } catch {
+        gtx.index.Error { code: _, message } => fail invalid("the index: $message"),
+    }
+    while !search.done() {
+        let want: Vec<gtx.vfs.Span> = []
+        for r in search.wanted() {
+            want.push(gtx.vfs.Span { at: o.index_start + r.0 * gtx.index.NODE_BYTES, len: (r.1 - r.0) * gtx.index.NODE_BYTES })
+        }
+        let nodes: Vec<gtx.index.Node> = []
+        for b in spans(want)? {
+            for n in gtx.index.decode_nodes(b) { nodes.push(n) }
+        }
+        try { search.feed(nodes)? } catch {
+            gtx.index.Error { code: _, message } => fail invalid("the index: $message"),
+        }
+    }
+    let start = o.index_start + o.index_size
+    let heads: Vec<gtx.vfs.Span> = []
+    for off in search.found {
+        if off >= o.size - start || o.size - start - off < 4 { fail invalid("the index points to byte ${start + off}, past the end") }
+        heads.push(gtx.vfs.Span { at: start + off, len: 4 })
+    }
+    let bodies: Vec<gtx.vfs.Span> = []
+    let sizes = spans(heads)?
+    for i in 0..heads.len() {
+        let at = heads[i].at + 4
+        let size = fb_u32(sizes[i], 0)?
+        if size > o.size - at {
+            fail invalid("the feature at byte ${heads[i].at} is $size bytes, and the file has ${o.size - at} after it")
+        }
+        bodies.push(gtx.vfs.Span { at, len: size })
+    }
+    let features = spans(bodies)?
+    for i in 0..bodies.len() {
+        add_feature(features[i], heads[i].at, o.h, .Some(q), mut l, mut tally)?
+    }
 }
 
 priv fn header(hb: [u8]) -> Header fails { Error } {
@@ -219,20 +313,27 @@ priv fn header_crs(hb: [u8]) -> Option<gtx.crs.Crs> fails { Error } {
     fail first ?? invalid("the header's CRS")
 }
 
-/// Reads the feature at `pos` into `l`, unless `bbox` is given and its geometry does not meet
-/// it, and gives where the next feature starts.
-priv fn read_feature(src: [u8], pos: u64, h: Header, bbox: Option<gtx.geom.Bbox>, mut l: gtx.table.Layer, mut tally: Tally) -> u64 fails { Error } {
+/// Reads the feature at `pos` in `src`, which starts at byte `base` of the file, into `l`, and
+/// gives where the next feature starts.
+priv fn read_feature(src: [u8], pos: u64, base: u64, h: Header, bbox: Option<gtx.geom.Bbox>, mut l: gtx.table.Layer, mut tally: Tally) -> u64 fails { Error } {
+    if src.len() - pos < 4 { fail invalid("the feature at byte ${base + pos} is cut short") }
     let size = fb_u32(src, pos)?
     if size > src.len() - pos - 4 {
-        fail invalid("the feature at byte $pos is $size bytes, and the file has ${src.len() - pos - 4} after it")
+        fail invalid("the feature at byte ${base + pos} is $size bytes, and the file has ${src.len() - pos - 4} after it")
     }
-    let fb = src[pos + 4..pos + 4 + size]
+    add_feature(src[pos + 4..pos + 4 + size], base + pos, h, bbox, mut l, mut tally)?
+    pos + 4 + size
+}
+
+/// Reads the feature `fb`, which is at byte `pos` of the file, into `l`, unless `bbox` is given
+/// and its geometry does not meet it.
+priv fn add_feature(fb: [u8], pos: u64, h: Header, bbox: Option<gtx.geom.Bbox>, mut l: gtx.table.Layer, mut tally: Tally) fails { Error } {
     try {
         let root = fb_deref(fb, 0)?
         tally.zm_here = false
         let g: gtx.geom.Geometry = if fb_table(fb, root, 0)? is .Some(gt) { read_geometry(fb, gt, h.geometry_type, mut tally)? } else { .Empty }
         if bbox is .Some(q) {
-            if !g.bbox().intersects(q) { return pos + 4 + size }
+            if !g.bbox().intersects(q) { return }
         }
         if tally.zm_here { tally.zm += 1 }
         let row = l.len()
@@ -250,7 +351,6 @@ priv fn read_feature(src: [u8], pos: u64, h: Header, bbox: Option<gtx.geom.Bbox>
     } catch {
         Error { code, message } => fail Error { code, message: "the feature at byte $pos: $message" },
     }
-    pos + 4 + size
 }
 
 priv fn short() -> Error { invalid("a property value runs past the end of the feature") }
