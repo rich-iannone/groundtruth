@@ -68,6 +68,9 @@ map income.svg "gtx render countries.geojson --style income.json -o income.svg"
 map coarse.svg \
   "gtx simplify countries.geojson coarse.geojson --tolerance 1.5" \
   "gtx render coarse.geojson -o coarse.svg --crs EPSG:8857"
+map smooth.svg \
+  "gtx simplify countries.geojson smooth.geojson --tolerance 1.5 --method visvalingam" \
+  "gtx render smooth.geojson -o smooth.svg --crs EPSG:8857"
 
 # Reading and writing layers: this one is fetched from flatgeobuf.org, about 2 MB of it
 map counties.svg \
