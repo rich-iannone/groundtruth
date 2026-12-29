@@ -1,0 +1,171 @@
+namespace gtx.vfs
+
+/// `n` bytes that differ from their neighbours.
+priv fn pattern(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i % 251).to_u8()) }
+    out
+}
+
+priv fn spans_of(v: [(u64, u64)]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for p in v { out.push(Span { at: p.0, len: p.1 }) }
+    out
+}
+
+test "memory gives the spans asked for" {
+    let data = pattern(1000)
+    provide { Source.Memory(data) } {
+        assert Source.size() == 1000
+        let got = Source.read(spans_of([(0, 3), (998, 2), (500, 0)]))?
+        assert got == [[0u8, 1u8, 2u8], [245u8, 246u8], []]
+        assert read_span(250, 3)? == [250u8, 0u8, 1u8]
+        assert read_all()?.len() == 1000
+        assert Source.traffic() == Traffic { requests: 0, bytes: 1008 }
+        let past = try { Source.read(spans_of([(999, 2)]))? }
+        if past is .Err(e) { assert e.code == "vfs-range" } else { assert false }
+    }
+}
+
+test "a file is read in place" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/x.bin", pattern(70000))?
+        provide { Source.File("/x.bin") } {
+            assert Source.size() == 70000
+            assert read_span(69999, 1)? == [221u8]
+            assert Source.read(spans_of([(1, 2), (300, 1)]))? == [[1u8, 2u8], [49u8]]
+            assert Source.traffic() == Traffic { requests: 0, bytes: 4 }
+        }
+        let missing = try { provide { Source.File("/nope.bin") } { Source.size() } }
+        if missing is .Err(e) {
+            assert e.code == "io"
+            assert e.message.starts_with("cannot read `/nope.bin`: ")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "runs join near blocks and batches cap their bytes" {
+    assert runs([1, 2, 5, 9], 1000000) == spans_of([(65536, 327680), (589824, 65536)])
+    // The file's last block is short.
+    assert runs([15], 1000000) == spans_of([(983040, 16960)])
+    // At most 128 blocks to a request.
+    let many: Vec<u64> = []
+    for n in 0..200 { many.push(n) }
+    assert runs(many, 200 * BLOCK) == spans_of([(0, 128 * BLOCK), (128 * BLOCK, 72 * BLOCK)])
+    let big = spans_of([(0, 40000000), (40000000, 40000000), (80000000, 10)])
+    assert batches(big) == [(0, 1), (1, 3)]
+    assert batches([]) == []
+}
+
+test "a remote file is fetched in blocks, each block once" {
+    let data = pattern(300000)
+    let url = "https://example.com/data/f.bin"
+    let files: Vec<(str, Vec<u8>)> = [(url.clone(), data.clone())]
+    provide { Net.Memory(files, true), Source.Remote(url) } {
+        // Opening it fetches the first block.
+        assert Source.size() == 300000
+        assert Source.traffic() == Traffic { requests: 1, bytes: 65536 }
+        assert read_span(10, 5)? == data[10..15].to_vec()
+        assert Source.traffic().requests == 1
+        assert read_span(100000, 10)? == data[100000..100010].to_vec()
+        assert Source.traffic() == Traffic { requests: 2, bytes: 131072 }
+        assert read_span(100005, 20)? == data[100005..100025].to_vec()
+        assert Source.traffic().requests == 2
+        // Blocks 3 and 4 come in one request; block 0 is held.
+        let got = Source.read(spans_of([(0, 5), (250000, 50000)]))?
+        assert got[0] == data[0..5].to_vec()
+        assert got[1] == data[250000..300000].to_vec()
+        assert Source.traffic() == Traffic { requests: 3, bytes: 131072 + 65536 + 37856 }
+        // A span across blocks that are held and blocks that are not.
+        assert read_span(60000, 100000)? == data[60000..160000].to_vec()
+        assert Source.traffic().requests == 4
+        assert read_all()? == data
+        assert Source.traffic().requests == 4
+        let past = try { read_span(299990, 11)? }
+        if past is .Err(e) { assert e.code == "vfs-range" } else { assert false }
+    }
+}
+
+test "a server that ignores ranges is asked once" {
+    let data = pattern(200000)
+    let url = "https://example.com/f.bin"
+    let files: Vec<(str, Vec<u8>)> = [(url.clone(), data.clone())]
+    provide { Net.Memory(files, false), Source.Remote(url) } {
+        assert Source.size() == 200000
+        assert read_span(150000, 30000)? == data[150000..180000].to_vec()
+        assert read_all()? == data
+        assert Source.traffic() == Traffic { requests: 1, bytes: 200000 }
+    }
+}
+
+test "small and empty remote files" {
+    let files: Vec<(str, Vec<u8>)> = [("https://example.com/small", [7u8, 8u8, 9u8]), ("https://example.com/empty", [])]
+    provide { Net.Memory(files, true) } {
+        provide { Source.Remote("https://example.com/small") } {
+            assert read_all()? == [7u8, 8u8, 9u8]
+            assert Source.traffic() == Traffic { requests: 1, bytes: 3 }
+        }
+        provide { Source.Remote("https://example.com/empty") } {
+            assert Source.size() == 0
+            assert read_all()? == []
+        }
+        let none = try { provide { Source.Remote("https://example.com/none") } { Source.size() } }
+        if none is .Err(e) {
+            assert e == Error { code: "net-not-found", message: "cannot read `https://example.com/none`: there is nothing there" }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "without a network, a remote file cannot be read" {
+    provide { Net.Off } {
+        let r = try { provide { Source.Remote("https://example.com/f.fgb") } { Source.size() } }
+        if r is .Err(e) { assert e.code == "net-off" } else { assert false }
+    }
+}
+
+priv fn refused(path: str) -> str {
+    let r = try { place(path)? }
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "paths and URLs have places" {
+    assert is_url("https://example.com/x")
+    assert is_url("file:///tmp/x")
+    assert is_url("s3://bucket/key")
+    assert !is_url("data/x.fgb")
+    assert !is_url("C:\\data\\x.fgb")
+    assert !is_url("-")
+    assert !is_url("://x")
+    assert !is_url("a:/b")
+    assert place("data/x.fgb")? == .Local("data/x.fgb")
+    assert place("file:///tmp/a%20b.fgb")? == .Local("/tmp/a b.fgb")
+    assert place("file://localhost/tmp/x.fgb")? == .Local("/tmp/x.fgb")
+    assert place("https://Example.com/a/b.fgb")? == .Remote("https://example.com/a/b.fgb")
+    assert place("https://example.com/a.parquet?raw=true")? == .Remote("https://example.com/a.parquet?raw=true")
+    assert refused("http://example.com/a.fgb").starts_with("`http://example.com/a.fgb` is a plain http URL")
+    assert refused("s3://bucket/a.parquet") == "GroundTruth cannot read `s3://` URLs; give the file's https URL, if it is public"
+    assert refused("ftp://example.com/a.fgb") == "GroundTruth reads https URLs, not `ftp://` ones"
+    assert refused("file://server/share/a.fgb") == "`file://server/share/a.fgb` is a file on another computer, `server`"
+    // Credentials are refused, and not repeated.
+    let user = refused("https://me:hunter2@example.com/a.fgb")
+    assert user.starts_with("`https://example.com/a.fgb` is given with a user name or password")
+    assert !user.contains("hunter2")
+    let signed = refused("https://bucket.s3.amazonaws.com/a.fgb?X-Amz-Signature=abc123&X-Amz-Date=1")
+    assert signed.starts_with("`https://bucket.s3.amazonaws.com/a.fgb` is given with a credential, `X-Amz-Signature`")
+    assert !signed.contains("abc123")
+    assert refused("https://tiles.example.com/a.pmtiles?access_token=pk.1") != ""
+    assert refused("https://example.com/a.fgb?KEY=1") != ""
+}
+
+test "URL paths, siblings and references" {
+    assert url_path("https://example.com/a%20b/c.fgb?x=1") == "/a b/c.fgb"
+    assert url_beside("https://example.com/d/c.shp?raw=1", "dbf") == "https://example.com/d/c.dbf?raw=1"
+    assert url_beside("https://example.com/d.x/c", "prj") == "https://example.com/d.x/c.prj"
+    assert url_beside("https://example.com:8443/c.SHP", "shx") == "https://example.com:8443/c.shx"
+    assert resolve("https://example.com/s/style.json", "data.geojson")? == "https://example.com/s/data.geojson"
+    assert resolve("https://example.com/s/style.json", "https://other.org/x.fgb")? == "https://other.org/x.fgb"
+}
