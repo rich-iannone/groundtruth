@@ -990,16 +990,16 @@ priv fn Painter.load_glyph(mut p: Painter, slot: u64) {
     p.glyphs[slot] = path
 }
 
-/// Draws a label's lines in `color`, placed in points, with `ratio` pixels to a point and `dy`
-/// pixels above the canvas; with a stroke round each glyph as well when `halo` is given, as the
-/// SVG halo has.
-priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dy: f64, color: u32, halo: Option<svg.StrokeStyle>) {
+/// Draws a label's lines in `color`, placed in points, with `ratio` pixels to a point and the
+/// canvas's top left corner at pixel (`dx`, `dy`); with a stroke round each glyph as well when
+/// `halo` is given, as the SVG halo has.
+priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dx: f64, dy: f64, color: u32, halo: Option<svg.StrokeStyle>) {
     let k = lb.size / 1000.0
     for i in 0..lb.lines.len() {
         for (slot, x) in glyph_run(lb.lines[i]) {
             p.load_glyph(slot)
             if p.glyphs[slot].is_empty() { continue }
-            let tf = svg.Transform { a: k * ratio, b: 0.0, c: 0.0, d: -k * ratio, e: (lb.xs[i] + x.to_f64() * k) * ratio, f: lb.baselines[i] * ratio - dy }
+            let tf = svg.Transform { a: k * ratio, b: 0.0, c: 0.0, d: -k * ratio, e: (lb.xs[i] + x.to_f64() * k) * ratio - dx, f: lb.baselines[i] * ratio - dy }
             svg.raster_fill_solid(mut p.canvas, p.glyphs[slot], tf, .NonZero, color, mut p.raster)
             if halo is .Some(st) {
                 svg.expand_stroke(p.glyphs[slot], st, 0.08 / (k * ratio), mut p.stroker, mut p.outline)
@@ -1009,23 +1009,26 @@ priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dy: f64, colo
     }
 }
 
-/// Draws labels placed in points, with `ratio` pixels to a point and `dy` pixels above the
-/// canvas.
-priv fn Painter.labels(mut p: Painter, labels: [Label], ratio: f64, dy: f64) {
+/// Draws labels placed in points, with `ratio` pixels to a point and the canvas's top left
+/// corner at pixel (`dx`, `dy`).
+priv fn Painter.labels(mut p: Painter, labels: [Label], ratio: f64, dx: f64, dy: f64) {
     for lb in labels {
         let fill = packed(lb.color)
         if fill == 0 || lb.baselines.len() == 0 { continue }
         // Passed over when no glyph reaches the canvas: none rises a size above its baseline,
-        // nor falls half one below.
+        // nor falls half one below, nor reaches past its block by more than its halo and a bit.
         let top = (lb.baselines[0] - 1.2 * lb.size - lb.halo_width) * ratio - dy
         let bottom = (lb.baselines[lb.baselines.len() - 1] + 0.5 * lb.size + lb.halo_width) * ratio - dy
         if bottom < -1.0 || top > p.canvas.height.to_f64() + 1.0 { continue }
+        let left = (lb.left - 0.25 * lb.size - lb.halo_width) * ratio - dx
+        let right = (lb.left + lb.width + 0.25 * lb.size + lb.halo_width) * ratio - dx
+        if right < -1.0 || left > p.canvas.width.to_f64() + 1.0 { continue }
         let halo = packed(lb.halo)
         if lb.halo_width > 0.0 && halo != 0 {
             let width = std.f64.round(2.0 * lb.halo_width / (lb.size / 1000.0))
-            p.glyph_lines(lb, ratio, dy, halo, .Some(svg.StrokeStyle { width, cap: .Butt, join: .Round, miter_limit: 4.0 }))
+            p.glyph_lines(lb, ratio, dx, dy, halo, .Some(svg.StrokeStyle { width, cap: .Butt, join: .Round, miter_limit: 4.0 }))
         }
-        p.glyph_lines(lb, ratio, dy, fill, .None)
+        p.glyph_lines(lb, ratio, dx, dy, fill, .None)
     }
 }
 
@@ -1434,7 +1437,7 @@ priv fn LiveMap.draw_rows(m: LiveMap, v: Viewport, top: u64, height: u64, labels
             continue
         }
         if sl.kind == .Symbol {
-            p.labels(labels[i], v.ratio, dy)
+            p.labels(labels[i], v.ratio, 0.0, dy)
             continue
         }
         let j = m.source_of[i] ?? continue
@@ -1526,62 +1529,152 @@ priv struct Strip {
 }
 
 /// What draws a view in strips across it, the strips drawn at once, and the picture they make.
+/// A view may be drawn all at once, by `draw_strips`, or begun and then drawn a few strips at a
+/// time, by `begin` and `go_on`, so that a window stays awake while a big one is drawn.
 pub struct Strips {
     /// The picture last drawn, as `Painter.rgba` holds one.
     pub rgba: Vec<u8>
     pub width: u64
     pub height: u64
     parts: Vec<Strip>
+    /// The view `rgba` shows, if one has been drawn, and the labels placed in it.
+    shown: Option<Viewport>
+    shown_labels: Vec<Vec<Label>>
+    /// Whether a view is begun and not yet all drawn; that view, its labels, how many rows each
+    /// of its strips has, how many strips there are and how many are drawn.
+    going: bool
+    view: Viewport
+    placed: Placed
+    rows: u64
+    count: u64
+    done: u64
+    /// What the strips drawn so far drew, and their picture, one strip under another.
+    drawn: Drawing
+    next: Vec<u8>
 }
 
-pub fn Strips.new() -> Strips { Strips { rgba: [], width: 0, height: 0, parts: [] } }
+pub fn Strips.new() -> Strips {
+    Strips {
+        rgba: []
+        width: 0
+        height: 0
+        parts: []
+        shown: .None
+        shown_labels: []
+        going: false
+        view: Viewport { width: 0, height: 0, x: 0.0, y: 0.0, scale: 1.0, ratio: 1.0 }
+        placed: Placed { labels: [], count: 0, crowded: 0 }
+        rows: 0
+        count: 0
+        done: 0
+        drawn: no_drawing()
+        next: []
+    }
+}
 
-/// Draws view `v` into `st.rgba` as `draw` draws it into a painter's, in `n` strips across it
-/// (no more than it has rows) drawn at once by `std.tasks`, a strip on each worker free. Labels
-/// are placed for the whole view first, finding where each feature's go at once. What it drew
-/// is counted as `draw` counts it, but for the positions of features in more than one strip,
-/// counted in each.
-pub fn LiveMap.draw_strips(m: LiveMap, v: Viewport, mut st: Strips, n: u64) -> Drawing needs { std.tasks.Tasks } fails { Error } {
+priv fn no_drawing() -> Drawing { Drawing { features: 0, positions: 0, labels: 0, crowded: 0 } }
+
+/// The view being drawn, while one is begun and some of it is still to draw.
+pub fn Strips.under_way(st: Strips) -> Option<Viewport> { if st.going { .Some(st.view) } else { .None } }
+
+/// How much of the view begun is drawn, from 0 to 1; 1 when none is under way.
+pub fn Strips.progress(st: Strips) -> f64 {
+    if !st.going || st.count == 0 { return 1.0 }
+    st.done.to_f64() / st.count.to_f64()
+}
+
+/// Stops drawing the view begun. The picture stays the one drawn last.
+pub fn Strips.stop(mut st: Strips) { st.going = false }
+
+/// The view the picture in `rgba` shows; `.None` before one is drawn.
+pub fn Strips.shown(st: Strips) -> Option<Viewport> { st.shown }
+
+/// Begins drawing view `v` in `n` strips across it (no more than it has rows), placing its
+/// labels for the whole view first, finding where each feature's go at once by `std.tasks`.
+/// The strips are drawn by `go_on`. Begun again, the view drawing before is left.
+pub fn LiveMap.begin(m: LiveMap, v: Viewport, mut st: Strips, n: u64) needs { std.tasks.Tasks } fails { Error } {
     if v.width == 0 || v.height == 0 || v.width > MAX_SIZE || v.height > MAX_SIZE {
         fail Error { code: "render-size", message: "a view must be from 1 to $MAX_SIZE pixels a side, not ${v.width} by ${v.height}" }
     }
-    let placed = m.place_at_once(v)
+    st.placed = m.place_at_once(v)
     let k = if n == 0 { 1 } else if n > v.height { v.height } else { n }
-    let rows = (v.height + k - 1) / k
-    let count = (v.height + rows - 1) / rows
-    let margin = MARGIN * v.ratio
-    while st.parts.len() < count {
-        st.parts.push(Strip { painter: Painter.new(), top: 0, height: 0, drawing: Drawing { features: 0, positions: 0, labels: 0, crowded: 0 }, failed: .None })
+    st.rows = (v.height + k - 1) / k
+    st.count = (v.height + st.rows - 1) / st.rows
+    st.done = 0
+    st.view = v
+    st.drawn = Drawing { features: 0, positions: 0, labels: st.placed.count, crowded: st.placed.crowded }
+    st.next.clear()
+    st.next.reserve_u8(4 * v.width * v.height)
+    st.going = true
+}
+
+/// Draws the next `k` strips of the view begun (at least one), at once by `std.tasks`, a strip
+/// on each worker free. When they are the last, the picture they make is put in `st.rgba` and
+/// what drawing the view drew is returned, counted as `draw` counts it, but for the positions of
+/// features in more than one strip, counted in each. `.None` while strips are left to draw, and
+/// when no view is begun.
+pub fn LiveMap.go_on(m: LiveMap, mut st: Strips, k: u64) -> Option<Drawing> needs { std.tasks.Tasks } fails { Error } {
+    if !st.going { return .None }
+    if st.placed.labels.len() != m.style.layers.len() {
+        st.going = false
+        fail Error { code: "render-begun", message: "the map has other layers than when the view was begun" }
     }
-    for i in 0..count {
-        st.parts[i].top = i * rows
-        st.parts[i].height = if (i + 1) * rows > v.height { v.height - i * rows } else { rows }
+    let v = st.view
+    let rows = st.rows
+    let from = st.done
+    let upto = std.num.min(st.count, from + std.num.max(k, 1))
+    let n = upto - from
+    let margin = MARGIN * v.ratio
+    while st.parts.len() < n {
+        st.parts.push(Strip { painter: Painter.new(), top: 0, height: 0, drawing: no_drawing(), failed: .None })
+    }
+    for i in 0..n {
+        let top = (from + i) * rows
+        st.parts[i].top = top
+        st.parts[i].height = if top + rows > v.height { v.height - top } else { rows }
         st.parts[i].failed = .None
     }
+    let placed = std.mem.replace(mut st.placed, Placed { labels: [], count: 0, crowded: 0 })
     let labels = placed.labels.view_of()
-    let used: [Strip] = st.parts.slice_mut(0, count)
+    let used: [Strip] = st.parts.slice_mut(0, n)
     std.tasks.par_for_chunks_mut<Strip>(mut used, 1) { _i: u64, mut part: [Strip] => {
         let top = part[0].top
         let prior = if top == 0 { gtx.geom.Bbox.empty() } else { v.rows_bounds(top - rows, rows, margin) }
         part[0].drawing = try { m.draw_rows(v, top, part[0].height, labels, prior, mut part[0].painter)? } catch {
             e => {
                 part[0].failed = .Some(e)
-                Drawing { features: 0, positions: 0, labels: 0, crowded: 0 }
+                no_drawing()
             },
         }
     } }
-    let out = Drawing { features: 0, positions: 0, labels: placed.count, crowded: placed.crowded }
-    st.rgba.clear()
-    st.rgba.reserve_u8(4 * v.width * v.height)
-    for i in 0..count {
-        if st.parts[i].failed is .Some(e) { fail e.clone() }
-        st.rgba.push_bytes(st.parts[i].painter.rgba.view_of())
-        out.features += st.parts[i].drawing.features
-        out.positions += st.parts[i].drawing.positions
+    st.placed = placed
+    for i in 0..n {
+        if st.parts[i].failed is .Some(e) {
+            st.going = false
+            fail e.clone()
+        }
+        st.next.push_bytes(st.parts[i].painter.rgba.view_of())
+        st.drawn.features += st.parts[i].drawing.features
+        st.drawn.positions += st.parts[i].drawing.positions
     }
+    st.done = upto
+    if st.done < st.count { return .None }
+    st.going = false
+    std.mem.swap(mut st.rgba, mut st.next)
     st.width = v.width
     st.height = v.height
-    out
+    st.shown = .Some(v)
+    st.shown_labels = std.mem.replace(mut st.placed.labels, [])
+    .Some(st.drawn)
+}
+
+/// Draws view `v` into `st.rgba` as `draw` draws it into a painter's, in `n` strips across it
+/// (no more than it has rows) drawn at once by `std.tasks`, a strip on each worker free: `begin`
+/// and then `go_on` with every strip.
+pub fn LiveMap.draw_strips(m: LiveMap, v: Viewport, mut st: Strips, n: u64) -> Drawing needs { std.tasks.Tasks } fails { Error } {
+    m.begin(v, mut st, n)?
+    let d = m.go_on(mut st, std.u64.MAX)?
+    d ?? no_drawing()
 }
 
 priv fn segment_d2(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
@@ -1673,6 +1766,9 @@ pub struct Highlight {
     /// The pixel of the view the picture's top left corner goes on.
     pub left: u64
     pub top: u64
+    /// The first style layer drawn over the features highlighted, whose labels `labels_over`
+    /// draws over the highlight as well.
+    pub under: u64
 }
 
 /// The kind of layer that draws feature `r` of `s`: a fill for areas, a line for lines, a circle
@@ -1765,6 +1861,7 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
     let seen = v.bounds(MARGIN * v.ratio)
     // The rows in view, each with its layer, and the pixels they cover.
     let drawn: Vec<(u64, LayerKind, Paint)> = []
+    let under = m.style.layers.len()
     let x0 = std.f64.INFINITY
     let y0 = std.f64.INFINITY
     let x1 = -std.f64.INFINITY
@@ -1775,6 +1872,7 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
         if b.is_empty() || !s.meets(r, seen) { continue }
         let at = if layer is .Some(i) { Option<u64>.Some(i) } else { m.layer_of(j, r) }
         let (kind, pa, pad) = m.highlight_paint(j, r, at, zoom, v.ratio)
+        under = std.num.min(under, if at is .Some(i) { i + 1 } else { 0 })
         x0 = std.f64.min(x0, std.f64.floor(aff.ox + b.minx * aff.s - pad))
         y0 = std.f64.min(y0, std.f64.floor(aff.oy - b.maxy * aff.s - pad))
         x1 = std.f64.max(x1, std.f64.ceil(aff.ox + b.maxx * aff.s + pad))
@@ -1793,7 +1891,22 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
     let clip = gtx.geom.Bbox.of(-margin, -margin, x1 - x0 + margin, y1 - y0 + margin)
     for (r, kind, pa) in drawn { p.highlight_one(s, r, kind, pa, a, clip, color, v.ratio) }
     p.finish()
-    .Some(Highlight { left: x0.to_u64(), top: y0.to_u64() })
+    .Some(Highlight { left: x0.to_u64(), top: y0.to_u64(), under })
+}
+
+/// Draws over highlight `at`, in `p.rgba`, the labels that the picture in `st` shows over the
+/// features highlighted, so that a highlight does not hide them. The highlight must have been
+/// drawn for the view `st` shows; when it was not, `p` is left as it is.
+pub fn LiveMap.labels_over(m: LiveMap, st: Strips, v: Viewport, at: Highlight, mut p: Painter) {
+    if st.shown != .Some(v) || st.shown_labels.len() != m.style.layers.len() { return }
+    if p.canvas.width == 0 || p.canvas.height == 0 { return }
+    let any = false
+    for i in at.under..st.shown_labels.len() {
+        if st.shown_labels[i].len() == 0 { continue }
+        p.labels(st.shown_labels[i], v.ratio, at.left.to_f64(), at.top.to_f64())
+        any = true
+    }
+    if any { p.finish() }
 }
 
 /// The picture last drawn, as PNG.
