@@ -530,6 +530,7 @@ test "proj strings are read strictly" {
     assert error_code("+proj=merc +lon_0=x") == "crs-syntax"
     assert error_code("+proj=utm") == "crs-syntax"
     assert error_code("+proj=lcc +lat_1=30 +lat_2=-30") == "crs-syntax"
+    assert error_code("+proj=eqc +lat_ts=90") == "crs-syntax"
     assert error_code("EPSG:999999") == "crs-unknown"
     assert error_code("hello") == "crs-syntax"
 }
@@ -600,8 +601,8 @@ test "the poles of world projections come back" {
 
 /// Checks a CRS against PROJ's projections of lon/lat points: `v` holds lon, lat, x, y rows.
 /// Forward must agree to 1 mm; the inverse of PROJ's x/y must give back the point to 1e-7
-/// degrees (PROJ's own inverses use truncated series in places, so the reference is the input),
-/// and our own forward and inverse must round trip to 1e-9 degrees.
+/// degrees (PROJ's own inverses miss it by more in places, so the reference is the input), and
+/// our own forward and inverse must round trip to 1e-9 degrees.
 priv fn check_vectors(spec: str, v: Vec<f64>) needs { std.r#test.Asserts } {
     let crs = try { Crs.parse(spec)? } catch {
         e => {
@@ -615,12 +616,7 @@ priv fn check_vectors(spec: str, v: Vec<f64>) needs { std.r#test.Asserts } {
             return
         },
     }
-    // At the poles PROJ itself is good only to a few decimetres: it takes the cosine of the
-    // authalic latitude as sqrt(1 - sin^2), and several methods are flat in latitude there, so a
-    // millimetre in y is many in latitude. Pole points get 0.5 m forward and 1e-5 degrees inverse;
-    // GroundTruth's own round trip is held to 1e-9 degrees everywhere.
     let tol = 1e-3 / crs.params.to_meter
-    let pole_tol = 0.5 / crs.params.to_meter
     let bad: str = ""
     let i: u64 = 0
     while i + 3 < v.len() {
@@ -629,17 +625,16 @@ priv fn check_vectors(spec: str, v: Vec<f64>) needs { std.r#test.Asserts } {
         let x = v[i + 2]
         let y = v[i + 3]
         i += 4
+        // At a pole every longitude is the same place, so only the latitude is checked there.
         let near_pole = lat.abs() > 89.999
-        let ftol = if near_pole { pole_tol } else { tol }
         let f = p.forward(lon, lat)
-        if !((f.x - x).abs() <= ftol && (f.y - y).abs() <= ftol) {
+        if !((f.x - x).abs() <= tol && (f.y - y).abs() <= tol) {
             bad.push("forward($lon, $lat) = (${f.x}, ${f.y}), PROJ (${x}, ${y}); ")
         }
-        let itol = if near_pole { 1e-5 } else { 1e-7 }
         let g = p.inverse(x, y)
         let dlon = (g.x - lon).abs()
         if dlon > 180.0 { dlon = 360.0 - dlon }
-        if !((g.y - lat).abs() <= itol && (near_pole || dlon <= 1e-7)) {
+        if !((g.y - lat).abs() <= 1e-7 && (near_pole || dlon <= 1e-7)) {
             bad.push("inverse(${x}, ${y}) = (${g.x}, ${g.y}), want ($lon, $lat); ")
         }
         let h = p.inverse(f.x, f.y)
