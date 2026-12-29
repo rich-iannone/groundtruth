@@ -306,6 +306,10 @@ const FORMATS = [
     about: "Compact and binary, made for speed. It starts with a spatial index, so a program can go straight to the features in one area without reading the rest: see the next section.",
   },
   {
+    ext: "gpkg", name: "GeoPackage",
+    about: "A small database in one file, and the format QGIS saves in. It is the modern replacement for the shapefile: one file rather than five, with no limits on field names or file size.",
+  },
+  {
     ext: "parquet", name: "GeoParquet",
     about: "The table format of data tools such as pandas, DuckDB and Spark. It keeps each column together and compresses it, which usually makes it the smallest.",
   },
@@ -659,6 +663,7 @@ const THRESHOLDS = [100e3, 250e3, 500e3, 1e6, 2e6, 5e6, 10e6, 20e6];
 const PIPE_FORMATS = [
   { format: "geojson", name: "GeoJSON", mark: 1, starts: "GeoJSON is text, and starts with {" },
   { format: "fgb", name: "FlatGeobuf", mark: 3, starts: "FlatGeobuf starts with the letters fgb" },
+  { format: "gpkg", name: "GeoPackage", mark: 6, starts: "A GeoPackage is a SQLite database, and starts with the words SQLite format 3" },
   { format: "parquet", name: "GeoParquet", mark: 4, starts: "GeoParquet starts with the letters PAR1" },
   { format: "arrows", name: "Arrow stream", mark: 4, starts: "An Arrow stream starts with the bytes FF FF FF FF" },
 ];
@@ -679,7 +684,7 @@ function pipes() {
   ws.put("places.geojson", data["places.geojson"]);
   ws.put("countries.geojson", data["countries.geojson"]);
   const slider = $("gp-pipe-n");
-  let format = PIPE_FORMATS[2];
+  let format = PIPE_FORMATS.find(f => f.format === "parquet");
 
   function update() {
     const n = THRESHOLDS[Number(slider.value)];
@@ -853,7 +858,7 @@ function projections() {
 // ------------------------------------------------------------------------------------------------
 // 5. Open your own file
 
-const READS = ["shp", "geojson", "json", "geojsonl", "geojsons", "geojsonseq", "ndjson", "jsonl", "fgb", "parquet", "geoparquet", "arrow", "feather", "ipc", "arrows", "csv", "tsv", "txt"];
+const READS = ["shp", "geojson", "json", "geojsonl", "geojsons", "geojsonseq", "ndjson", "jsonl", "fgb", "gpkg", "parquet", "geoparquet", "arrow", "feather", "ipc", "arrows", "csv", "tsv", "txt"];
 
 function yours() {
   const ws = gtx.workspace();
@@ -888,7 +893,7 @@ function yours() {
     const names = entries.map(([name]) => name);
     const main = names.find(n => extOf(n) === "shp") ?? names.find(n => READS.includes(extOf(n)));
     if (!main) {
-      problem(`GroundTruth does not read ${names.map(n => `.${extOf(n) || n}`).join(", ")} files. It reads GeoJSON, CSV, shapefiles, FlatGeobuf, GeoParquet and Arrow.`);
+      problem(`GroundTruth does not read ${names.map(n => `.${extOf(n) || n}`).join(", ")} files. It reads GeoJSON, CSV, shapefiles, FlatGeobuf, GeoPackages, GeoParquet and Arrow.`);
       return;
     }
     drop.querySelector("strong").textContent = `Reading ${main}…`;
