@@ -1,5 +1,691 @@
-# GroundTruth
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/groundtruth-logo-dark.svg">
+    <img src="assets/logo/groundtruth-logo.svg" width="440" alt="GroundTruth">
+  </picture>
+</p>
 
-A fast, single-binary GIS for people and for agents. GroundTruth opens common geodata in seconds, checks that the data is right, and records everything it does, so the work can be replayed, scripted and trusted.
+<p align="center">
+  <strong>A fast, single-binary GIS for people and for agents.</strong><br>
+  Open, check, transform and map vector geodata from one command line, <code>gtx</code>, or one
+  desktop app, GroundTruth, with every step recorded so that the work can be replayed and trusted.
+</p>
 
-**Status:** planning. Nothing is usable yet.
+<p align="center">
+  <a href="LICENSE"><img
+    src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license"></a>
+  <a href="#stability"><img
+    src="https://img.shields.io/badge/version-0.1.0-0e7490" alt="Version 0.1.0"></a>
+  <a href="https://www.repostatus.org/#wip"><img
+    src="https://www.repostatus.org/badges/latest/wip.svg"
+    alt="Project status: WIP, initial development is in progress"></a>
+  <a href="https://github.com/anomalyco/blood"><img
+    src="https://img.shields.io/badge/written_in-Blood_0.0.25-a3122b" alt="Written in Blood 0.0.25"></a>
+  <a href="#installation"><img
+    src="https://img.shields.io/badge/run--time_dependencies-none-2ea44f"
+    alt="No run-time dependencies"></a>
+</p>
+
+<p align="center">
+  <a href="#tested-and-validated"><img
+    src="https://img.shields.io/badge/tests-616_passing-2ea44f" alt="616 tests, all passing"></a>
+  <a href="#tested-and-validated"><img
+    src="https://img.shields.io/badge/GDAL_oracle-876_checks-5a9b3e" alt="876 checks against GDAL"></a>
+  <a href="#tested-and-validated"><img
+    src="https://img.shields.io/badge/round_trips_with_GDAL-100%25_agree-5a9b3e"
+    alt="Round trips through GDAL agree on 100% of cells"></a>
+  <a href="#coordinate-reference-systems"><img
+    src="https://img.shields.io/badge/checked_against-PROJ_9.8.1-5a9b3e"
+    alt="Projections checked against PROJ 9.8.1"></a>
+  <a href="#the-op-log"><img
+    src="https://img.shields.io/badge/deterministic-82%2F82_commands-0e7490"
+    alt="82 of 82 commands give the same bytes every run"></a>
+</p>
+
+<p align="center">
+  <a href="#formats"><img
+    src="https://img.shields.io/badge/formats-10%2C_read_and_written-0e7490"
+    alt="Ten formats, read and written"></a>
+  <a href="#operations"><img
+    src="https://img.shields.io/badge/operations-11-0e7490" alt="Eleven operations"></a>
+  <a href="#coordinate-reference-systems"><img
+    src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
+    alt="39 named CRSs, the UTM zones and PROJ strings"></a>
+  <a href="#coordinate-reference-systems"><img
+    src="https://img.shields.io/badge/projection_methods-14-0e7490" alt="Fourteen projection methods"></a>
+  <a href="#performance"><img
+    src="https://img.shields.io/badge/vs_ogr2ogr-54%2F54_jobs_within_2%C3%97-f5a524"
+    alt="All 54 benchmark jobs within twice ogr2ogr's time"></a>
+</p>
+
+<p align="center">
+  <a href="#the-desktop-app"><img
+    src="https://img.shields.io/badge/desktop_app-GroundTruth-0b1f33?logo=apple&logoColor=white"
+    alt="The GroundTruth desktop app"></a>
+  <a href="https://rich-iannone.github.io/groundtruth/playground/"><img
+    src="https://img.shields.io/badge/playground-in_the_browser-654ff0?logo=webassembly&logoColor=white"
+    alt="The playground, gtx in WebAssembly"></a>
+  <a href="https://rich-iannone.github.io/groundtruth/"><img
+    src="https://img.shields.io/badge/docs-project_website-blue.svg" alt="Documentation"></a>
+  <a href="https://rich-iannone.github.io/groundtruth/user-guide/introduction.html"><img
+    src="https://img.shields.io/badge/User_Guide-14_chapters-blue" alt="User Guide"></a>
+  <a href="https://github.com/rich-iannone/groundtruth/commits/main"><img
+    src="https://img.shields.io/github/last-commit/rich-iannone/groundtruth" alt="Last commit"></a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero.dark.svg">
+    <img src="assets/readme/hero.light.svg" width="100%" alt="The world's countries, coloured by GDP per person in six classes, morphing from one coordinate reference system to the next as the command that makes each one types in: gtx reproject world.geojson world.gpkg --to OGC:CRS84 (longitude and latitude, as the data came), then EPSG:8857 (Equal Earth, equal-area), ESRI:54030 (Robinson, a compromise) and ESRI:54009 (Mollweide, equal-area). The graticule and the edge of the world bend with the countries, and the world's cities of ten million people or more are marked in amber. Under each map, gtx reports: wrote world.gpkg (177 features).">
+  </picture>
+</p>
+
+---
+
+## Why GroundTruth
+
+- **One program, nothing beside it.** `gtx` is a single executable. It needs no GDAL, PROJ,
+  SQLite or Python at run time, and even the font it labels maps with is built in. GeoPackages
+  are read and written without SQLite, and Parquet without Arrow's C++ library.
+- **It checks your data, and it is checked.** `gtx validate` tests every geometry against the
+  OGC Simple Features rules and for coordinates that are suspect without being invalid. Every
+  format is checked against GDAL, and every projection against PROJ. See
+  [Tested and validated](#tested-and-validated).
+- **Every step is recorded.** Set `GTX_LOG` and each operation adds a line to an op log: the
+  command, who ran it, when, where, and the BLAKE3 hash of every file it read and wrote.
+  `gtx replay --check` runs the log again and shows that each step still makes what it made.
+- **Made for scripts and agents as well as people.** Every operation has a name, a version and
+  a JSON Schema for its parameters, with hints (read-only, destructive, idempotent,
+  deterministic). `gtx ops --json` lists them all, `--json` gives any report as data, and every
+  error has a code that does not change.
+- **Ten formats, read and written.** GeoJSON and GeoJSON sequences, CSV and TSV, shapefiles,
+  FlatGeobuf, GeoPackage, GeoParquet, and Arrow IPC files and streams, with Z and M values kept
+  wherever the format has room for them.
+- **It reads only what it needs.** A bounding box of a FlatGeobuf file is read through its
+  spatial index, and of GeoParquet through its row-group statistics, on disk or over https. A
+  corner of a 14 MB file on the web costs 1.5 MB.
+- **Maps in any projection.** `gtx render` draws SVG and PNG, styled with a subset of the
+  MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ string of 14
+  methods.
+- **A desktop app for everyone else.** GroundTruth opens the same files on a map you can style,
+  query, select, measure and transform, with a table, a legend, a command palette and every
+  operation a click away. See [The desktop app](#the-desktop-app).
+- **It runs in a browser too.** The [Playground](https://rich-iannone.github.io/groundtruth/playground/)
+  is `gtx` compiled to WebAssembly, with nothing to install.
+
+## Installation
+
+GroundTruth is built from source with the [Blood](https://github.com/anomalyco/blood) toolchain.
+Its workspace pins Blood 0.0.25; if yours is another version, add that one:
+
+```bash
+blood toolchain install 0.0.25
+```
+
+Then clone the repository and build `gtx`:
+
+```bash
+git clone https://github.com/rich-iannone/groundtruth.git
+cd groundtruth
+blood build gtx.main -o build/gtx
+export PATH="$PWD/build:$PATH"
+gtx --version
+```
+
+```text
+gtx 0.1.0
+```
+
+The desktop app is a second executable, built the same way:
+
+```bash
+blood build gtx.app.main -o build/GroundTruth
+```
+
+On a Mac, `app/bundle.sh` builds it into `build/GroundTruth.app`, with its icon, ready to drag to
+`/Applications`, and `--open` opens it:
+
+```bash
+app/bundle.sh --open
+```
+
+Shell completions for bash, zsh and fish come from `gtx --completions SHELL`; the
+[installation guide](https://rich-iannone.github.io/groundtruth/user-guide/installation.html)
+says where each one goes.
+
+## A 60-second tour
+
+The repository's `tests/fixtures/ne` holds Natural Earth's 1:110m countries, places, lakes and
+rivers, which are in the public domain, and the user guide has two map styles for them. Copy them
+all to a scratch directory, and record what is done there in an op log:
+
+```bash
+mkdir ~/gt-tour
+cp tests/fixtures/ne/*.geojson docs/user_guide/styles/*.json ~/gt-tour/
+cd ~/gt-tour
+export GTX_LOG=ops.jsonl
+```
+
+Take a first look:
+
+```bash
+gtx info countries.geojson
+```
+
+```text
+countries
+  features  177
+  geometry  Polygon 148, MultiPolygon 29
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -180, -90, 180, 83.64513
+  fields    NAME        string
+            NAME_LONG   string
+            ADM0_A3     string
+            ISO_A2      string
+            ISO_A3      string
+            CONTINENT   string
+            REGION_UN   string
+            SUBREGION   string
+            POP_EST     float
+            GDP_MD      int
+            ECONOMY     string
+            INCOME_GRP  string
+            MAPCOLOR7   int
+            MAPCOLOR9   int
+            LABELRANK   int
+            LABEL_X     float
+            LABEL_Y     float
+```
+
+Check it before trusting it. Natural Earth's countries have two real flaws, and `gtx validate`
+says where they are (and exits with status 1, so a script can stop there):
+
+```bash
+gtx validate countries.geojson
+```
+
+```text
+countries: 177 features, 2 with errors, 177 with warnings
+errors
+  feature 4 "United States of America": self-intersection: a ring crosses or touches itself at -140.986, 69.712
+  feature 14 "Sudan": self-intersection: a ring crosses or touches itself at 33.963393, 9.464285
+warnings
+  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 "Fiji"
+  duplicate-points: consecutive positions repeat: 4 features, the first feature 4 "United States of America"
+  wrong-orientation: a hole runs counter-clockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
+```
+
+Keep Africa's countries, as a GeoPackage. Measure their areas on the globe, into GeoParquet.
+Then reproject them to a Lambert azimuthal equal-area projection centred on Africa, as
+FlatGeobuf. Each command reads the last one's file:
+
+```bash
+gtx filter countries.geojson africa.gpkg --where "CONTINENT = 'Africa'"
+gtx area africa.gpkg africa.parquet --unit km2
+gtx reproject africa.parquet africa.fgb --to "+proj=laea +lat_0=5 +lon_0=20"
+```
+
+```text
+kept 51 of 177 features
+wrote africa.gpkg (51 features)
+added `area` (km2, geodesic); the total is 30042768.91 km2
+wrote africa.parquet (51 features)
+wrote africa.fgb (51 features)
+```
+
+Draw it, with the lakes and rivers, which are still in longitude and latitude. The map is drawn
+in the first layer's CRS:
+
+```bash
+gtx render africa.fgb lakes.geojson rivers.geojson -o africa.svg --bbox -20,-36,52,38 --width 600
+```
+
+```text
+read africa.fgb: the 51 of 51 features that meet the box, all 54.9 kB of it
+wrote africa.svg: 600 × 644 px, in +proj=laea +lat_0=5 +lon_0=20 +x_0=0 +y_0=0 +ellps=GRS80 +units=m
+```
+
+<p align="center">
+  <img src="assets/readme/africa.svg" width="600" alt="A map of Africa's 51 countries in a Lambert azimuthal equal-area projection centred at 5° N, 20° E, each country labelled, with the Nile, the Congo and the great lakes (Victoria, Tanganyika, Malawi and Tana) drawn in blue, as gtx render drew it.">
+</p>
+
+The op log has recorded every operation, with a BLAKE3 hash of each file it read and wrote.
+(`gtx render` draws a picture and is not an operation, so it is not logged.)
+
+```bash
+gtx log ops.jsonl
+```
+
+```text
+ops.jsonl: 4 operations
+
+1. gtx validate countries.geojson
+   2026-12-29T21:55:15.748Z, by user, in 3 ms
+   ran in /home/ana/gt-tour
+   read countries.geojson: 309.9 kB, blake3 236a2661
+
+2. gtx filter countries.geojson africa.gpkg --where 'CONTINENT = '\''Africa'\'''
+   2026-12-29T21:55:15.76Z, by user, in 1 ms
+   ran in /home/ana/gt-tour
+   read countries.geojson: 309.9 kB, blake3 236a2661
+   wrote africa.gpkg: 90.1 kB, blake3 5edc019e
+
+3. gtx area africa.gpkg africa.parquet --unit km2
+   2026-12-29T21:55:15.77Z, by user, in 0 ms
+   ran in /home/ana/gt-tour
+   read africa.gpkg: 90.1 kB, blake3 5edc019e
+   wrote africa.parquet: 30.2 kB, blake3 46c6eeb9
+
+4. gtx reproject africa.parquet africa.fgb --to '+proj=laea +lat_0=5 +lon_0=20'
+   2026-12-29T21:55:15.78Z, by user, in 0 ms
+   ran in /home/ana/gt-tour
+   read africa.parquet: 30.2 kB, blake3 46c6eeb9
+   wrote africa.fgb: 54.9 kB, blake3 c3faba28
+```
+
+A month from now, replay it to show that the work still holds: each step reads the same bytes,
+and makes the same bytes.
+
+```bash
+gtx replay ops.jsonl --check
+```
+
+```text
+checked 1: gtx validate countries.geojson
+checked 2: gtx filter countries.geojson africa.gpkg --where 'CONTINENT = '\''Africa'\'''
+checked 3: gtx area africa.gpkg africa.parquet --unit km2
+checked 4: gtx reproject africa.parquet africa.fgb --to '+proj=laea +lat_0=5 +lon_0=20'
+checked 4 operations of ops.jsonl: each still reads what it read, and makes what it made
+```
+
+## The desktop app
+
+GroundTruth is the same engine in a window. Open a few files and they are layers on a map, drawn
+by GroundTruth's own renderer, in any CRS it knows:
+
+```bash
+build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
+```
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-map.dark.webp">
+    <img src="assets/readme/app-map.light.webp" width="100%" alt="GroundTruth's window. The layers panel on the left lists countries, lakes, rivers and places, with the countries' legend of five population classes under their name. The map in the middle shows the world in Equal Earth, the countries coloured by population estimate in Viridis, with the places marked and labelled. The Style tab on the right holds the colour swatches, the field to colour by, the number of classes, quantile, equal or natural breaks, six colour ramps, the legend, the opacity, the labels and a filter. The status bar says how many features were drawn, and how fast.">
+  </picture>
+</p>
+
+- **Style by any field.** Colour a layer by a field, in three to seven classes by quantile,
+  equal or natural breaks, from six ramps, with the legend drawn for it; set its opacity and its
+  labels.
+- **Point, click, select.** Point at a feature to see its fields; click to select it, shift-click
+  to add more, or select every feature that meets a condition such as
+  `POP_EST > 10000000 and CONTINENT = 'Africa'`. Selected features are drawn in front, labels
+  and all.
+- **The attribute table.** Every feature and field, page by page, with the selection shown in
+  it; copy the selected rows as TSV, ready for a spreadsheet.
+- **Measure.** Click out a path to measure its length along great circles, and the area it
+  closes.
+- **Every operation is a tool.** The Tools tab runs `gtx`'s eleven operations on a layer, with a
+  form for their parameters, and shows the `gtx` command that does the same from a shell.
+- **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
+  the map redraws in it, with the globe's edge and graticule.
+- **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
+  a PNG.
+- **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, tools,
+  projections and features by name.
+- **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
+  button switches it. The map stays paper-white either way, as a printed map would.
+- **Smooth with big layers.** The map is drawn a strip at a time, the strips of a slice in
+  parallel, between events, so the window keeps answering while a large layer draws.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-table.dark.webp">
+    <img src="assets/readme/app-table.light.webp" width="100%" alt="GroundTruth with Africa's 51 countries selected by the condition CONTINENT = 'Africa' and drawn in blue on the map. The attribute table under the map lists all 177 countries, with the selected rows highlighted. The Inspect tab on the right shows the selection, with buttons to zoom to it, show it in the table, copy, export, run a tool on it or clear it, and the layer's 17 fields with their types.">
+  </picture>
+</p>
+
+<details>
+<summary>Keyboard shortcuts</summary>
+
+| Key | Action |
+|---|---|
+| ⌘K or / | Search commands, layers, tools, projections and features |
+| ⌘O | Open files |
+| 0 | Fit the map to the layers |
+| + and − | Zoom in and out |
+| Arrow keys | Pan |
+| Click | Select a feature |
+| ⇧-click | Add a feature to the selection, or take it out |
+| ⌘A | Select every feature of the top layer |
+| ⌘C | Copy the selection as TSV |
+| Esc | Close a panel, stop measuring, or clear the selection |
+| T | Show or hide the table |
+| M | Measure |
+| Delete | Take back the last measured point |
+| L | Show or hide the labels |
+| P | Pick a projection |
+| ⌘E | Export the layer |
+| ⌘⇧E | Save the map as a picture |
+| ? | Show the shortcuts |
+| ⌘Q | Quit |
+
+</details>
+
+<details>
+<summary>The app's command line</summary>
+
+The options open the window as they say, which is handy for scripts and for screenshots;
+`--screenshot` draws the window to a PNG without showing it.
+
+```text
+usage: GroundTruth [OPTIONS] [FILE...]
+       GroundTruth --screenshot PNG [--size WxH] [OPTIONS] [FILE...]
+       GroundTruth --bench [--live] [--size WxH] [--points N] [FILE...]
+       GroundTruth --version
+       GroundTruth --help
+options, to start the window so:
+  --crs CODE, --color-by FIELD, --where COND (select the top file's features), --pin LON,LAT,
+  --table, --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/..., --shortcuts,
+  --theme light|dark
+```
+
+The pictures above were taken that way, by `tools/brand/readme.py`:
+
+```bash
+GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by POP_EST \
+  --tab style places.geojson rivers.geojson lakes.geojson countries.geojson
+```
+
+</details>
+
+The app opens local files only, and never touches the network. It runs on macOS today; Linux
+needs testing.
+
+## Use cases
+
+### Check a dataset before you trust it
+
+`gtx validate` finds what breaks spatial operations downstream: self-intersections, rings that
+cross or do not close, holes outside their shells, overlapping parts, too few points, coordinates
+that are NaN or infinite, longitudes and latitudes out of range, repeated points and rings wound the
+wrong way. Errors give status 1 and warnings give 0, so it
+can guard a pipeline:
+
+```bash
+gtx validate parcels.gpkg --json > parcels-report.json || echo "fix the parcels first"
+```
+
+### Read a corner of a big file on the web
+
+A FlatGeobuf file carries a spatial index, and `gtx` reads a box of it through that index, in
+HTTP range requests. Here are New York's counties from a 14 MB file of every US county:
+
+```bash
+gtx clip https://flatgeobuf.org/test/data/UScounties.fgb ny.fgb --bbox -80,40,-72,45
+```
+
+```text
+note: GroundTruth fetches https URLs with Blood's own TLS, which has not been audited; it reads only public data that way, and sends no credentials
+read https://flatgeobuf.org/test/data/UScounties.fgb: the 173 of 3221 features that meet the box, fetching 1.5 MB of 14.1 MB in 6 requests
+kept 172 of 173 features; cut 37 features at the box's edge
+wrote ny.fgb (172 features)
+```
+
+GeoParquet works the same way, through its row groups' statistics. `gtx` reads public data over
+https only: it sends no credentials, and refuses URLs with them.
+
+### Pipe one command into the next
+
+`-` reads standard input or writes standard output, so commands chain like any Unix tools:
+
+```bash
+gtx filter places.geojson --where "pop_max > 5e6" | gtx reproject - big.fgb --to EPSG:8857
+```
+
+```text
+kept 38 of 243 features
+wrote big.fgb (38 features)
+```
+
+### Give an agent the operations as data
+
+`gtx ops --json` describes every operation, with its parameters as JSON Schema, its hints and
+worked examples, so a program or an LLM agent can call `gtx` without scraping its help. Here is
+the first, cut short:
+
+```text
+{"id": "layer.info", "version": 1, "key": "layer.info@1", "command": "info",
+ "summary": "Describes a layer: its features, geometry types and ordinates, extent, CRS and fields.",
+ "output": "report",
+ "hints": {"readOnly": true, "destructive": false, "idempotent": true, "deterministic": true},
+ "params": {"$schema": "https://json-schema.org/draft/2020-12/schema", "title": "layer.info@1", ...},
+ "examples": [{"description": "Describe the countries.", "command": "gtx info countries.geojson", ...}]}
+```
+
+Every report has a `--json` form, as in `gtx simplify countries.geojson simple.fgb --tolerance 0.1 --json`:
+
+```json
+{"op":"vector.simplify@1","features_in":177,"features_out":177,"positions_in":10654,"positions_out":8417}
+```
+
+## Operations
+
+| Command | Operation | What it does |
+|---|---|---|
+| [`info`](https://rich-iannone.github.io/groundtruth/operations/info.html) | `layer.info@1` | Describes a layer: its features, geometry types and ordinates, extent, CRS and fields |
+| [`convert`](https://rich-iannone.github.io/groundtruth/operations/convert.html) | `layer.convert@1` | Copies a layer unchanged, so that it can be written in another format |
+| [`reproject`](https://rich-iannone.github.io/groundtruth/operations/reproject.html) | `crs.reproject@1` | Transforms coordinates to another coordinate reference system |
+| [`filter`](https://rich-iannone.github.io/groundtruth/operations/filter.html) | `table.filter@1` | Keeps the features for which a condition holds |
+| [`select`](https://rich-iannone.github.io/groundtruth/operations/select.html) | `table.select@1` | Keeps only the named fields, in the order given |
+| [`clip`](https://rich-iannone.github.io/groundtruth/operations/clip.html) | `vector.clip@1` | Keeps the parts of features inside a bounding box |
+| [`simplify`](https://rich-iannone.github.io/groundtruth/operations/simplify.html) | `vector.simplify@1` | Simplifies lines and polygons, by Douglas-Peucker or Visvalingam-Whyatt |
+| [`validate`](https://rich-iannone.github.io/groundtruth/operations/validate.html) | `vector.validate@1` | Checks every geometry against the OGC Simple Features rules and for suspect coordinates |
+| [`centroid`](https://rich-iannone.github.io/groundtruth/operations/centroid.html) | `vector.centroid@1` | Replaces each geometry with its centroid |
+| [`area`](https://rich-iannone.github.io/groundtruth/operations/area.html) | `vector.area@1` | Adds a field with the area of each feature |
+| [`length`](https://rich-iannone.github.io/groundtruth/operations/length.html) | `vector.length@1` | Adds a field with the length of each feature's lines, or the perimeter of its polygons |
+
+Besides these, `render` draws maps, `log` and `replay` read and check op logs, `ops` lists the
+operations as data, `crs` lists or describes coordinate reference systems, and `help` explains any
+command. `--where` takes a small SQL-like language: comparisons, `and`/`or`/`not`, `in`, `between`,
+`like`, `is null`, arithmetic and functions of the geometry.
+
+## Formats
+
+Every format is read and written, from files, standard input and output, or (to read) public
+https URLs.
+
+| Format | Extensions | Notes |
+|---|---|---|
+| GeoJSON | `.geojson`, `.json` | RFC 7946; `--rewind` winds polygons as it asks |
+| GeoJSON sequence | `.geojsonl`, `.geojsons`, `.ndjson`, `.jsonl` | RFC 8142, one feature a line; what `-` reads and writes when no format is named |
+| CSV and TSV | `.csv`, `.tsv` | Geometry in a WKT column or in coordinate columns such as `longitude` and `latitude` |
+| Shapefile | `.shp` | With its `.shx`, `.dbf`, `.prj` and `.cpg` |
+| FlatGeobuf | `.fgb` | Written with a packed Hilbert R-tree; a box is read through the index |
+| GeoPackage | `.gpkg` | The SQLite file read and written without SQLite |
+| GeoParquet | `.parquet` | Read in every version from 0.1 to 2.0, in WKB and GeoArrow's encodings, and in every Parquet encoding and codec that writers use; a box is read through row-group statistics |
+| Arrow IPC file | `.arrow`, `.feather` | Feather v2, with GeoArrow geometry |
+| Arrow IPC stream | `.arrows` | With GeoArrow geometry |
+
+Z (height) and M (measure) values are kept by every format with a place for them, which is all of
+them but GeoJSON's M. `--format` names the format when a file's name does not say.
+
+## Coordinate reference systems
+
+`gtx` knows 39 CRSs by their EPSG, ESRI and OGC codes, makes any UTM zone on request
+(EPSG:32601–32660, 32701–32760, 25828–25838 and 26901–26923), and reads PROJ strings, WKT 1 and 2,
+and PROJJSON for 14 projection methods:
+
+| Method | Named CRSs |
+|---|---|
+| Longitude and latitude | OGC:CRS84, EPSG:4326, 4979, 4258, 4269, 4171, 4283, 4167, 4619 |
+| Mercator | EPSG:3857, EPSG:3395, ESRI:102100 |
+| Transverse Mercator | EPSG:3067, 3006, 2193, and the UTM zones |
+| Lambert azimuthal equal-area | EPSG:3035, 6931, 6932 |
+| Albers equal-area | EPSG:5070, 3338, 3577, ESRI:102003, 102008 |
+| Lambert conformal conic | EPSG:3034, 2154, 3978, 3112 |
+| Polar stereographic | EPSG:3413, 3995, 3031, 3976 |
+| Equal Earth, Mollweide, Natural Earth, Robinson | EPSG:8857, ESRI:54009, ESRI:54077, ESRI:54030 |
+| Equidistant cylindrical | EPSG:4087, ESRI:54001, 54002 |
+| Cylindrical equal-area | EPSG:6933 |
+| Orthographic | as a PROJ string, such as `+proj=ortho +lat_0=30 +lon_0=10` |
+
+`gtx crs CODE` describes any of them: its method, datum, ellipsoid, unit, area of use and PROJ
+string. Every projection is checked against PROJ 9.8.1, on a grid of points across each CRS's
+area of use, forward and inverse.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/projections.dark.svg">
+    <img src="assets/readme/projections.light.svg" width="100%" alt="Six maps that gtx render drew of the same Natural Earth layers, each in another CRS: the world in Equal Earth (EPSG:8857), the globe seen from above Europe in an orthographic projection (+proj=ortho +lat_0=30 +lon_0=10), the Arctic in polar stereographic (EPSG:3995), Europe in Lambert azimuthal equal-area (EPSG:3035), the United States in Conus Albers (EPSG:5070) and Australia in Australian Albers (EPSG:3577).">
+  </picture>
+</p>
+
+## Maps
+
+`gtx render` draws one or more layers as SVG or PNG, in the first layer's CRS or any other given
+with `--crs`, framed by `--bbox` or fitted to the layers. A style in the
+[MapLibre style specification](https://maplibre.org/maplibre-style-spec/) sets how each layer
+looks. GroundTruth reads a subset of it: background, fill, line, circle and symbol layers,
+filters, and expressions such as `match`, `case`, `step` and `interpolate`. Labels are placed by
+rank, and a label that would overlap another is left out. The tour's directory has the guide's
+world style:
+
+```bash
+gtx render --style world.json -o world.png --crs EPSG:8857 --width 2000
+```
+
+Without a style, `gtx render` picks quiet colours for each layer and labels what has a name. The
+[map styles guide](https://rich-iannone.github.io/groundtruth/user-guide/map-styles.html) covers
+the rest.
+
+## The op log
+
+With `GTX_LOG` set to a file, each operation appends one JSON line to it: the command as given,
+the directory it ran in, who ran it (`GTX_ACTOR`, or `user`), when, how long it took, the
+operation's id and version, its parameters, and the size and BLAKE3 hash of each file it read and
+wrote. The log is opened before the operation reads anything, so a log that cannot be added to
+stops the operation before it makes anything.
+
+- `gtx log ops.jsonl` shows it, as in the [tour](#a-60-second-tour).
+- `gtx replay ops.jsonl` runs every operation again, in the directory it ran in, and writes its
+  files again.
+- `gtx replay ops.jsonl --check` runs them without writing anything. It checks that each file an
+  operation reads holds what it held, and that each file it makes, and its report, are what they
+  were. The first that differs stops the replay with status 1, and says how it differs.
+
+Nothing `gtx` writes varies from run to run but the times in the log (and the time a GeoPackage
+records). Set `GTX_DETERMINISTIC=1` and those are fixed too, or taken from `SOURCE_DATE_EPOCH`,
+so the same commands give the same bytes, log and all. That is checked: 82 commands, run twice
+natively and once as WebAssembly, give the same output, byte for byte, every file of it.
+
+## Performance
+
+`gtx convert` and `gtx reproject` were timed against GDAL's `ogr2ogr` on 54 jobs, between the
+formats, with Natural Earth's 1:10m layers and a million points, on an Apple M3 Pro. Each job's
+two outputs were read back by `ogrinfo`, and had to have the same features:
+
+- **All 54 jobs finished within twice `ogr2ogr`'s time**, and the geometric mean of `gtx`'s time
+  over `ogr2ogr`'s was 0.32, about three times as fast.
+- The slowest, compared, was reprojecting a million points in GeoParquet to Equal Earth, at 1.23
+  times `ogr2ogr`'s time.
+- `gtx` does not stream yet, so its peak memory can be up to ten times `ogr2ogr`'s. Streaming is
+  next on the list.
+
+The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench.py`.
+
+## Tested and validated
+
+- **616 tests** in Blood, across the geometry, CRS, expression, table, index, format, render and
+  ops packages, the command line and the app, all passing.
+- **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
+  ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
+  read back by them, the files they write are read by `gtx`, and GDAL queries the FlatGeobuf
+  files `gtx` writes through their spatial index.
+- **Round trips through GDAL 3.13** (`tools/oracle/roundtrip.py`): 294 trips of 14 layers through
+  the 10 formats, written by `gtx` and by GDAL. All 207,441 cells (every geometry, with its Z and
+  M, and every field's value) agree, to the last bit. Four trips were refused, by GDAL or by
+  `gtx`, for reasons the report gives, such as a shapefile's room for one geometry type only.
+- **Projections against PROJ 9.8.1** (`tools/oracle/crs_grid.py`, through pyproj 3.8.0): 30,575
+  of 30,625 forward and 29,699 of 29,958 inverse points agree, and every difference is explained,
+  such as the poles of Mercator, where `gtx` refuses and PROJ answers with 171,751 km.
+- **CRS definitions generated from PROJ**: every named CRS's parameters, WKT and PROJJSON come
+  from PROJ's own database, and parsing them is tested against what PROJ says they mean.
+- **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
+
+## What's inside
+
+<details>
+<summary>The packages</summary>
+
+GroundTruth is a Blood workspace of 20 packages, about 34,000 lines of code and 9,000 of tests.
+Blood code can use any of the libraries directly; the
+[Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
+
+| Package | What it holds |
+|---|---|
+| `gtx.geom` | Geometry types, measures, predicates, validity and WKT |
+| `gtx.crs` | CRS parsing, from codes, PROJ strings, WKT and PROJJSON, the registry and the projections |
+| `gtx.table` | Layers: features, fields and their types |
+| `gtx.expr` | The expression language of `--where` |
+| `gtx.index` | The packed Hilbert R-tree that FlatGeobuf uses |
+| `gtx.vfs` | Where a layer's bytes come from: a file, memory or an https URL, read in spans |
+| `gtx.parquet` | Apache Parquet, read in every encoding and codec that writers use, and written |
+| `gtx.io.geojson` | GeoJSON and GeoJSON sequences |
+| `gtx.io.csv` | CSV and TSV layers |
+| `gtx.io.shapefile` | Shapefiles: the `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` |
+| `gtx.io.flatgeobuf` | FlatGeobuf, read whole or by box through its index |
+| `gtx.io.geopackage` | GeoPackages: the SQLite database read and written without SQLite |
+| `gtx.io.geoparquet` | GeoParquet, of every version from 0.1 to 2.0 |
+| `gtx.io.arrow` | Arrow IPC files and streams, with GeoArrow geometry |
+| `gtx.ops` | The registry of operations and their JSON Schemas |
+| `gtx.render` | Maps from MapLibre styles, as SVG and PNG, and the app's live map |
+| `cli` | The `gtx` command line |
+| `bin/gtx` | Its entry point, the one program with network access |
+| `web` | The command line in a web page, as WebAssembly, for the Playground |
+| `app` | GroundTruth, the desktop app |
+
+</details>
+
+<details>
+<summary>The logo and icons</summary>
+
+The mark is a trig point, the survey pillar at a hill's summit that maps are measured from, on a
+hill drawn in contour lines. `tools/brand/brand.py` draws every variant, and
+`tools/brand/readme.py` draws this README's pictures.
+
+| File | What it is |
+|---|---|
+| `assets/logo/groundtruth-logo.svg`, `-dark.svg` | The mark and the wordmark side by side, for light and dark backgrounds |
+| `assets/logo/groundtruth-logo-stacked.svg`, `-dark.svg` | The mark over the wordmark |
+| `assets/logo/groundtruth-wordmark.svg`, `-dark.svg` | The wordmark alone |
+| `assets/logo/groundtruth-mark.svg`, `-small.svg`, `-tiny.svg` | The mark alone, with less detail at smaller sizes |
+| `assets/logo/favicon.svg`, `.ico`, `favicon-*.png`, `apple-touch-icon.png` | Icons for the web |
+| `assets/logo/social-card.png` | A 1200 × 630 card for links on social sites |
+| `assets/app/GroundTruth.icns` | The app's icon, from 16 to 1024 px |
+
+</details>
+
+## Documentation
+
+The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 14
+chapters, from installation and a quickstart through each kind of operation, coordinate reference
+systems, drawing maps and writing styles, scripting, the op log and the app. There is a page for
+every operation, with its parameters and examples, an API reference for every library, and the
+[Playground](https://rich-iannone.github.io/groundtruth/playground/), which runs `gtx` in the
+browser.
+
+## Stability
+
+GroundTruth is at version 0.1.0 and in early development. Its commands, options, formats and
+APIs may change before 1.0. Operations are versioned (`table.filter@1`), so a change to what one
+does will come as a new version, and op logs name the version they ran.
+
+Not there yet: raster data, datum shifts, other vector formats such as KML and GPX, streaming of
+large files, and the app on Linux and Windows.
+
+## License
+
+GroundTruth is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+© 2026 Richard Iannone
