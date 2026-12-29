@@ -2,15 +2,12 @@
 /// as an `error[code]: message` line on standard error.
 namespace gtx.cli
 
-priv const VERSION: str = "0.1.0"
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    run(std.os.args())
-}
+pub const VERSION: str = "0.1.0"
 
 /// Runs `gtx` on `args`, which leave out the program's name, and gives the exit status: 0 when it
-/// worked, 1 when it failed or a check found errors, and 2 for a mistake in the arguments.
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// worked, 1 when it failed or a check found errors, and 2 for a mistake in the arguments. Remote
+/// files are fetched through `gtx.vfs.Net`.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     try {
         dispatch(args)?
     } catch {
@@ -46,7 +43,7 @@ priv fn usage_topic(args: [str]) -> str {
     "gtx help"
 }
 
-priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     if args.len() == 0 {
         say(overview())?
         return 0
@@ -60,7 +57,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     }
 }
 
-priv fn run_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+priv fn run_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let c = p.command
     if has_flag(p, "help") {
         say(help_of(c)?)?
@@ -133,10 +130,11 @@ priv fn overview() -> str {
         ("--completions SHELL", "Print a script that completes commands and options as they are typed, in bash, zsh or fish."),
     ]))
     out.push("\n")
-    out.push(wrapped("Layers are read from and written to GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows). `-` reads standard input, and a layer is written to standard output as GeoJSON when no OUTPUT is given, so commands can be piped together.", 0, COLUMNS))
+    out.push(wrapped("Layers are read from and written to GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows). `-` reads standard input, and a layer is written to standard output as GeoJSON when no OUTPUT is given, so commands can be piped together. A layer can also be read from an https URL of public data; FlatGeobuf and GeoParquet are fetched in part, and with a box (`clip --bbox`, `render --bbox`) only the features that meet it are fetched.", 0, COLUMNS))
     out.push("\n\nExamples:\n")
     out.push("  gtx info countries.geojson\n")
     out.push("  gtx clip countries.geojson europe.geojson --bbox -25,34,45,72\n")
+    out.push("  gtx clip https://flatgeobuf.org/test/data/UScounties.fgb ny.fgb --bbox -80,40,-72,45\n")
     out.push("  gtx filter places.csv --where \"pop_max > 5e6\" | gtx reproject - big.geojson --to EPSG:8857\n")
     out.push("  gtx render countries.geojson lakes.geojson -o world.svg --crs EPSG:8857\n")
     out.push("\nRun `gtx help COMMAND` for a command's arguments and options.\n")
