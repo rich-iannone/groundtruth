@@ -1,0 +1,141 @@
+namespace gtx.ops
+
+priv fn log_error(text: str) -> Error {
+    try {
+        let _ = read_log(text)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn actor_error(actor: str) -> str {
+    let r = try { check_actor(actor)? }
+    if r is .Err(e) { "${e.code}: ${e.message}" } else { "" }
+}
+
+priv fn hex(n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push("ab") }
+    out
+}
+
+/// An entry as `gtx clip` would log it.
+priv fn clip_entry() -> Entry {
+    let report = (try { std.json.Value.parse("{\"op\":\"vector.clip@1\",\"features_in\":177,\"features_out\":53}")? }).ok() ?? .Null
+    Entry {
+        gtx: "0.1.0"
+        op: "vector.clip@1"
+        params: (try { given_params("clip", [("bbox", "-25,34,45,72")])? }).ok() ?? []
+        cwd: "/home/ana/atlas"
+        input: "data/countries.fgb"
+        output: "out/europe.geojson"
+        options: [("input-crs", .Str { value: "EPSG:4326" }), ("rewind", .Bool { value: true })]
+        read: [FileDigest { path: "data/countries.fgb", size: 232528, read: 64434, blake3: hex(32) }]
+        wrote: [FileDigest.of("out/europe.geojson", [])]
+        report
+        actor: "script:nightly"
+        at: "2026-12-28T09:30:00.25Z"
+        ms: 412
+    }
+}
+
+test "the parameters given are logged as JSON, in the operation's order" {
+    let clip = given_params("clip", [("crs", " EPSG:3857 "), ("bbox", "-25, 34,45,72.5")])?
+    assert clip.len() == 2 && clip[0].0 == "bbox" && clip[1].0 == "crs"
+    assert clip[0].1.encode() == "[-25,34,45,72.5]" && clip[1].1.encode() == "\"EPSG:3857\""
+    assert given_params("centroid", [("inside", "")])?[0].1 == .Bool { value: true }
+    assert given_params("centroid", [("inside", "no")])?[0].1 == .Bool { value: false }
+    assert given_params("simplify", [("tolerance", "0.50")])?[0].1.encode() == "0.5"
+    assert given_params("select", [("fields", "name, pop_max")])?[0].1.encode() == "[\"name\",\"pop_max\"]"
+    assert given_params("area", [("unit", " km2")])?[0].1.encode() == "\"km2\""
+    assert given_params("filter", [("where", "pop > 1e7")])?[0].1.encode() == "\"pop > 1e7\""
+    // Defaults are left out; what `run` would refuse is refused.
+    let none: Vec<(str, str)> = []
+    assert given_params("area", none)?.len() == 0
+    let bad = try { given_params("clip", [("box", "0,0,1,1")])? }
+    if bad is .Err(e) { assert e.code == "param-unknown" } else { assert false }
+    let missing = try { given_params("clip", none)? }
+    if missing is .Err(e) { assert e.code == "param-missing" } else { assert false }
+}
+
+test "an entry gives the command line that runs it again" {
+    let e = clip_entry()
+    assert e.args("clip") == ["clip", "data/countries.fgb", "out/europe.geojson", "--bbox", "-25,34,45,72", "--input-crs", "EPSG:4326", "--rewind"]
+    // Standard output is left out, and a report has no OUTPUT.
+    e.output = "-"
+    assert e.args("vector.clip@1")[..3].to_vec() == ["vector.clip@1", "data/countries.fgb", "--bbox"]
+    e.output = ""
+    assert e.args("clip").len() == 7
+    // An operand that begins with a dash comes after `--`, and a value that does, joined by `=`.
+    e.input = "-odd.geojson"
+    e.options = []
+    e.params = [("where", .Str { value: "-x > 1" })]
+    assert e.args("filter") == ["filter", "--where=-x > 1", "--", "-odd.geojson"]
+    e.input = "-"
+    assert e.args("filter") == ["filter", "-", "--where=-x > 1"]
+}
+
+test "words are quoted for the shell only when they need it" {
+    assert shell_word("data/countries.fgb") == "data/countries.fgb"
+    assert shell_word("--bbox=-25,34,45,72") == "--bbox=-25,34,45,72"
+    assert shell_word("EPSG:3857") == "EPSG:3857"
+    assert shell_word("pop_max > 1e7") == "'pop_max > 1e7'"
+    assert shell_word("name = 'it''s'") == "'name = '\\''it'\\'''\\''s'\\'''"
+    assert shell_word("") == "''"
+    assert shell_word("a$$b") == "'a$$b'"
+    assert shell_word("~/x") == "'~/x'"
+    assert shell_line(["filter", "p.csv", "--where", "pop > 1"]) == "filter p.csv --where 'pop > 1'"
+}
+
+test "an entry is a line of JSON, and reads back" {
+    let e = clip_entry()
+    let line = e.to_json()
+    let want = "{\"gtx\":\"0.1.0\",\"op\":\"vector.clip@1\",\"params\":{\"bbox\":[-25,34,45,72]},\"cwd\":\"/home/ana/atlas\",\"input\":\"data/countries.fgb\",\"output\":\"out/europe.geojson\",\"options\":{\"input-crs\":\"EPSG:4326\",\"rewind\":true},\"read\":[{\"path\":\"data/countries.fgb\",\"size\":232528,\"read\":64434,\"blake3\":\"${hex(32)}\"}],\"wrote\":[{\"path\":\"out/europe.geojson\",\"size\":0,\"blake3\":\"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\"}],\"report\":{\"op\":\"vector.clip@1\",\"features_in\":177,\"features_out\":53},\"actor\":\"script:nightly\",\"at\":\"2026-12-28T09:30:00.25Z\",\"ms\":412}"
+    assert line == want
+    assert Entry.parse(line)? == e
+    // A report has no OUTPUT; options are left out when there are none, and the directory when
+    // the file system has none.
+    e.output = ""
+    e.options = []
+    e.cwd = ""
+    let report = e.to_json()
+    assert !std.text.contains(report, "\"output\"") && !std.text.contains(report, "\"options\"") && !std.text.contains(report, "\"cwd\"")
+    assert Entry.parse(report)? == e
+    // What a log can leave out.
+    let short = Entry.parse("{\"gtx\":\"0.1.0\",\"op\":\"layer.info@1\",\"input\":\"a.geojson\"}")?
+    assert short.actor == "user" && short.output == "" && short.cwd == "" && short.read == [] && short.report == .Null && short.ms == 0
+    // A directory is absolute, on POSIX or on Windows.
+    let windows = Entry.parse("{\"gtx\":\"0.1.0\",\"op\":\"layer.info@1\",\"cwd\":\"C:\\\\atlas\",\"input\":\"a.geojson\"}")?
+    assert windows.cwd == "C:\\atlas"
+    let abc: [u8] = "abc"
+    assert FileDigest.of("x", abc).blake3 == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+}
+
+test "a log is read line by line, and a bad line says where it is" {
+    let a = clip_entry().to_json()
+    let b = clip_entry()
+    b.op = "layer.info@1"
+    let log = "$a\n\n${b.to_json()}\n"
+    let entries = read_log(log)?
+    assert entries.len() == 2 && entries[1].op == "layer.info@1"
+    assert read_log("")?.len() == 0
+    let broken = log_error("$a\n{\"gtx\":")
+    assert broken.code == "log-invalid" && broken.message.starts_with("line 2: it is not JSON: ")
+    assert log_error("[1]").message == "line 1: it is not a JSON object"
+    assert log_error("{\"gtx\":\"0.1.0\",\"input\":\"a\"}").message == "line 1: `op` is missing"
+    assert log_error("{\"gtx\":\"0.1.0\",\"op\":7,\"input\":\"a\"}").message == "line 1: `op` must be a string"
+    assert log_error("{\"gtx\":\"0.1.0\",\"op\":\"x\",\"input\":\"a\",\"ms\":-1}").message == "line 1: `ms` must be a whole number"
+    let file = "{\"gtx\":\"0.1.0\",\"op\":\"x\",\"input\":\"a\",\"read\":[{\"path\":\"a\",\"size\":3,\"blake3\":\"abc\"}]}"
+    assert log_error(file).message == "line 1: `read` 1: `blake3` must be 64 hex digits"
+    let over = "{\"gtx\":\"0.1.0\",\"op\":\"x\",\"input\":\"a\",\"wrote\":[{\"path\":\"a\",\"size\":3,\"read\":4,\"blake3\":\"${hex(32)}\"}]}"
+    assert log_error(over).message == "line 1: `wrote` 1: it cannot have read more than its size"
+    assert log_error("{\"gtx\":\"0.1.0\",\"op\":\"x\",\"input\":\"a\",\"read\":{}}").message == "line 1: `read` must be an array of files"
+    assert log_error("{\"gtx\":\"0.1.0\",\"op\":\"x\",\"cwd\":\"atlas\",\"input\":\"a\"}").message == "line 1: `cwd` must be an absolute path"
+}
+
+test "an actor is the user, a script or an agent" {
+    assert actor_error("user") == "" && actor_error("script:nightly") == "" && actor_error("agent:claude") == ""
+    assert actor_error("bob") == "log-actor: `bob` is not an actor the log takes; it is `user`, `script:NAME` or `agent:NAME`"
+    assert actor_error("agent:") != "" && actor_error("script:x ") != "" && actor_error("") != ""
+}
