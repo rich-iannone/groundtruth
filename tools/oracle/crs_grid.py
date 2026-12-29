@@ -25,9 +25,9 @@ geographic CRSs in the registry are the ones reached, in turn for those on WGS 8
 The results go to DATA/results.json and DATA/index.html, which says what each difference found
 is. The status is 1 when any point is outside the tolerances.
 
-Usage: uv run --python 3.12 --with pyproj==3.6.1 python tools/oracle/crs_grid.py [--data DIR] [--gtx PATH]
+Usage: uv run --with pyproj==3.8.0 python tools/oracle/crs_grid.py [--data DIR] [--gtx PATH]
 
-(pyproj 3.6.1 has PROJ 9.3.0, which the registry and the test vectors come from; needs build/gtx:
+(pyproj 3.8.0 has PROJ 9.8.1, which the registry and the test vectors come from; needs build/gtx:
 `blood build gtx.main -o build/gtx`)
 """
 
@@ -165,38 +165,21 @@ CLASSES = {
 
 
 # What the differences found are, each with the CRSs, the check and the classes that show it, so
-# that the report explains the ones it finds, and with the PROJs it was found with. They were
-# looked into with PROJ 9.3.0, which the registry comes from, and 9.8.1.
-EQUAL_AREA = ["EPSG:6933", "EPSG:3035", "EPSG:6931", "EPSG:6932", "EPSG:8857", "+proj=laea +lat_0=0 +lon_0=20 +ellps=WGS84"]
+# that the report explains the ones it finds. They were looked into with PROJ 9.8.1, which the
+# registry and the test vectors come from.
 EDGES = ["ESRI:54009", "+proj=moll +lon_0=150 +R=6371000", "ESRI:54030", "+proj=robin +lon_0=150 +R=6371000"]
+
+
 def pole(lon, lat):
     return abs(lat) == 90.0
 
 
-def not_pole(lon, lat):
-    return abs(lat) != 90.0
-
-
 CAUSES = [
-    {
-        "title": "The authalic latitude", "crs": EQUAL_AREA, "kind": "inverse", "classes": ["gtx"],
-        "where": not_pole, "proj": lambda v: v < (9, 6),
-        "text": "The equal-area projections on an ellipsoid, the cylindrical, Lambert azimuthal and Equal Earth, "
-        "project an authalic latitude, and PROJ 9.5 and earlier turn it back into a geodetic one with a short series "
-        "that is out by up to 1.4e-8°, 1.6 mm on the ground, so their inverse misses the grid point at most "
-        "latitudes. gtx's conversion goes back to it, and PROJ 9.8 agrees with gtx.",
-    },
     {
         "title": "The poles of Equal Earth", "crs": ["EPSG:8857"], "kind": "inverse", "classes": ["gtx"], "where": pole,
         "text": "Near a pole of Equal Earth the latitude changes fast with y, so that a unit in the last place of y "
         "is about 1e-6° of latitude. PROJ's inverse takes its own positions of the poles to 89.9999934°, 0.7 m from "
         "them, and gtx's takes them to the poles.",
-    },
-    {
-        "title": "The south pole of Equal Earth", "crs": ["EPSG:8857"], "kind": "inverse", "classes": ["neither"],
-        "where": pole,
-        "text": "PROJ's position of the south pole is a few units in the last place short of its position of "
-        "the north pole, and gtx's inverse takes it to 89.9999987°S, so that neither answer is the pole.",
     },
     {
         "title": "The edges of Mollweide and Robinson", "crs": EDGES, "kind": "inverse", "classes": ["only-gtx"],
@@ -217,43 +200,20 @@ CAUSES = [
         "9 cm from it, and gtx's at the equator.",
     },
     {
-        "title": "The south pole of an equatorial Lambert azimuthal projection",
-        "crs": ["+proj=laea +lat_0=0 +lon_0=20 +ellps=WGS84"], "kind": "forward", "classes": ["gtx"],
-        "where": pole,
-        "text": "PROJ takes the cosine of the authalic latitude from its sine, and so projects the south pole "
-        "where 89.9999983°S would be, at each longitude, up to 0.27 m from it. gtx puts the pole at x = 0, which "
-        "goes back to it, and so does PROJ 9.8.",
-    },
-    {
-        "title": "PROJ's positions of that pole", "crs": ["+proj=laea +lat_0=0 +lon_0=20 +ellps=WGS84"],
-        "kind": "inverse", "classes": ["neither"], "where": pole,
-        "text": "gtx's inverse takes PROJ's positions of the south pole to 89.9999983°S, where they came from, "
-        "and PROJ's puts some at 89.9999979°S or 89.9999985°S, so that neither answer is the pole.",
-    },
-    {
         "title": "The poles of Mercator", "crs": ["+proj=merc +lat_ts=45 +lon_0=0 +ellps=WGS84"], "kind": "forward",
         "classes": ["only-proj"], "where": pole,
         "text": "A pole is infinitely far from the equator in Mercator, and gtx gives it no position. PROJ gives "
         "y = ±171,751,098 m, from the tangent of 90° in floating point, which is the position of a latitude "
         "3.5e-15° from the pole, so its inverse takes it to the pole.",
     },
-    {
-        "title": "Equidistant cylindrical on the ellipsoid", "crs": ["EPSG:4087", "ESRI:54001", "ESRI:54002"],
-        "kind": "forward", "classes": ["own"],
-        "text": "gtx, like PROJ 9.5 and earlier, projects these CRSs as on a sphere with the ellipsoid's semi-major "
-        "axis. Later PROJs follow EPSG's method 1028, in which y is the distance along the meridian on the "
-        "ellipsoid, so the two differ by up to 36 km, and each one's inverse takes its own positions back.",
-    },
-    {
-        "title": "Equidistant cylindrical on the ellipsoid, back", "crs": ["EPSG:4087", "ESRI:54001", "ESRI:54002"],
-        "kind": "inverse", "classes": ["proj"],
-        "text": "For the same reason, gtx's inverse of PROJ's ellipsoidal positions is not the grid point.",
-    },
 ]
 
 
-def proj_version():
-    return tuple(int(n) for n in re.findall(r"\d+", pyproj.proj_version_str)[:3])
+def registry_proj():
+    """The PROJ the registry and the test vectors were generated from, as their header says."""
+    head = (ROOT / "pkg" / "crs" / "registry_data.blood").read_text().splitlines()[0]
+    m = re.search(r"from PROJ ([\d.]+)\. ", head)
+    return m.group(1) if m else "an unknown PROJ"
 
 
 def verdict(w, g, w_ok, g_ok):
@@ -430,12 +390,9 @@ def report(data, meta, results):
             classes.append(f"<tr><td>{html.escape(label)}</td><td class='n'>{fw:,}</td><td class='n'>{iv:,}</td>"
                            f"<td class='wrap'>{html.escape(', '.join(where))}</td></tr>")
     # The causes that explain what this run found, and what is left unexplained.
-    version = proj_version()
     explained = set()
     causes = []
     for cause in CAUSES:
-        if not cause.get("proj", lambda v: True)(version):
-            continue
         kind, test = cause["kind"], cause.get("where", lambda lon, lat: True)
         hits = []
         for crs in cause["crs"]:
@@ -451,7 +408,7 @@ def report(data, meta, results):
     unexplained = sum(len(points) for kind in origins for points in origins[kind].values()) - len(explained)
     if unexplained:
         causes.append(f"<li><b>{unexplained:,} differences have no explanation here.</b> The causes above were looked into "
-                      "with PROJ 9.3.0 and 9.8.1.</li>")
+                      "with PROJ 9.8.1.</li>")
     differences = ""
     if differ:
         differences = f"""<h2>Where They Differ</h2>
@@ -497,7 +454,7 @@ The geographic CRSs reached are {', '.join(geos)}. The methods are {', '.join(me
 <table><thead><tr><th>CRS</th><th>Name</th><th>Method</th><th>From</th><th>Forward within 1 mm</th><th>Largest (mm)</th>
 <th>Inverse within 1e-9°</th><th>Largest (°)</th><th>Differences and notes</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table>
-<p class="meta">The registry and the test vectors in pkg/crs come from PROJ 9.3.0, by tools/oracle/gen_crs.py.</p>
+<p class="meta">The registry and the test vectors in pkg/crs come from PROJ {html.escape(registry_proj())}, by tools/oracle/gen_crs.py.</p>
 </body></html>
 """
     (data / "index.html").write_text(page)
