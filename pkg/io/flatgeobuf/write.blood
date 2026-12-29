@@ -129,6 +129,8 @@ priv fn header_blob(l: gtx.table.Layer, types: [u8], kind: u8, indexed: bool) ->
     let b = l.bbox()
     if !b.is_empty() { fields.push((1, .Ref(fb_build_f64s([b.minx, b.miny, b.maxx, b.maxy])))) }
     fields.push((2, .U8(kind)))
+    if l.dims.has_z() { fields.push((3, .U8(1))) }
+    if l.dims.has_m() { fields.push((4, .U8(1))) }
     if l.fields.len() > 0 {
         let columns: Vec<Blob> = []
         for c in 0..l.fields.len() {
@@ -171,7 +173,7 @@ priv fn crs_blob(c: gtx.crs.Crs) -> Blob {
 priv fn feature_blob(l: gtx.table.Layer, row: u64, types: [u8], kind: u8) -> Blob {
     let fields: Vec<(u64, Slot)> = []
     let g = l.geoms[row]
-    if !g.is_empty() { fields.push((0, .Ref(geometry_blob(g, kind == GEOMETRY_UNKNOWN)))) }
+    if !g.is_empty() { fields.push((0, .Ref(geometry_blob(g, kind == GEOMETRY_UNKNOWN, l.dims)))) }
     let w = std.bytes.Writer.new()
     for c in 0..types.len() {
         let v = l.columns[c][row]
@@ -197,42 +199,49 @@ priv fn feature_blob(l: gtx.table.Layer, row: u64, types: [u8], kind: u8) -> Blo
     fb_build_table(fields)
 }
 
-/// The coordinates of `parts`, one after another, and where each part ends when there is more
-/// than one.
-priv fn parts_fields(mut fields: Vec<(u64, Slot)>, parts: [Vec<gtx.geom.Coord>]) {
+/// The coordinates of `parts`, one after another, with their Z and M values when `dims` has
+/// them, and where each part ends when there is more than one.
+priv fn parts_fields(mut fields: Vec<(u64, Slot)>, parts: [Vec<gtx.geom.Coord>], dims: gtx.geom.Dims) {
     let xy: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let ms: Vec<f64> = []
     let ends: Vec<u64> = []
     for p in parts {
         for c in p {
             xy.push(c.x)
             xy.push(c.y)
+            if dims.has_z() { zs.push(c.z) }
+            if dims.has_m() { ms.push(c.m) }
         }
         ends.push(xy.len() / 2)
     }
     if ends.len() > 1 { fields.push((0, .Ref(fb_build_u32s(ends)))) }
     fields.push((1, .Ref(fb_build_f64s(xy))))
+    if zs.len() > 0 { fields.push((2, .Ref(fb_build_f64s(zs)))) }
+    if ms.len() > 0 { fields.push((3, .Ref(fb_build_f64s(ms)))) }
 }
 
-/// A geometry that is not empty; `typed` says to give its type, which the header does not when
-/// the features have different types, and which parts always give.
-priv fn geometry_blob(g: gtx.geom.Geometry, typed: bool) -> Blob {
+/// A geometry that is not empty, with the ordinates `dims` has; `typed` says to give its type,
+/// which the header does not when the features have different types, and which parts always
+/// give.
+priv fn geometry_blob(g: gtx.geom.Geometry, typed: bool, dims: gtx.geom.Dims) -> Blob {
     let fields: Vec<(u64, Slot)> = []
     match g {
         .Empty => {},
-        .Point(c) => fields.push((1, .Ref(fb_build_f64s([c.x, c.y])))),
-        .MultiPoint(pts) | .LineString(pts) => parts_fields(mut fields, [pts.clone()]),
+        .Point(c) => parts_fields(mut fields, [[c]], dims),
+        .MultiPoint(pts) | .LineString(pts) => parts_fields(mut fields, [pts.clone()], dims),
         .MultiLineString(parts) | .Polygon(parts) => {
             let kept: Vec<Vec<gtx.geom.Coord>> = []
             for p in parts {
                 if p.len() > 0 { kept.push(p.clone()) }
             }
-            parts_fields(mut fields, kept)
+            parts_fields(mut fields, kept, dims)
         },
         .MultiPolygon(polys) => {
             let blobs: Vec<Blob> = []
             for p in polys {
                 if p.len() == 0 || p[0].len() == 0 { continue }
-                blobs.push(geometry_blob(.Polygon(p.clone()), true))
+                blobs.push(geometry_blob(.Polygon(p.clone()), true, dims))
             }
             fields.push((7, .Ref(fb_build_tables(blobs))))
         },
@@ -240,7 +249,7 @@ priv fn geometry_blob(g: gtx.geom.Geometry, typed: bool) -> Blob {
             let blobs: Vec<Blob> = []
             for p in parts {
                 if p.is_empty() { continue }
-                blobs.push(geometry_blob(p, true))
+                blobs.push(geometry_blob(p, true, dims))
             }
             fields.push((7, .Ref(fb_build_tables(blobs))))
         },
