@@ -122,7 +122,7 @@ cat > "$page" <<HTML
 layers in <code>tests/fixtures/ne</code>. Every map and every block of output here comes from running the
 commands shown, in <code>demo/out</code>, when <code>demo/build.sh</code> built this page. In the output,
 <span style="color:#b07a1e">amber</span> is standard error.</p>
-<nav><a href="#maps">Maps</a><a href="#layers">Working with layers</a><a href="#crs">Coordinate reference systems</a><a href="#errors">When something is wrong</a><a href="#reference">Reference</a></nav>
+<nav><a href="#maps">Maps</a><a href="#layers">Working with layers</a><a href="#crs">Coordinate reference systems</a><a href="#history">The op log</a><a href="#errors">When something is wrong</a><a href="#reference">Reference</a></nav>
 </header>
 HTML
 
@@ -196,6 +196,35 @@ term "Describing a CRS" "" \
   "gtx crs EPSG:32633 --json"
 end_section
 
+echo "history" >&2
+# The op log's own copy of places.csv, which the last of these changes.
+cp places.csv cities.csv
+section history "The op log" "With <code>--log</code>, or <code>GTX_LOG</code>, an operation adds a line of JSON to an op log: what it was given, what it read and wrote, with the BLAKE3 hash of each file, its report, who ran it (<code>GTX_ACTOR</code>), where and when. <code>gtx log</code> shows a log, and <code>gtx replay</code> runs it again, checking that the same inputs still make the same outputs. <code>cities.csv</code> is a copy of <code>places.csv</code>." terms
+term "Recording operations" "A person clips Europe, a script picks the largest cities and pipes them to a reprojection, and an agent measures Europe. Each command adds a line to <code>ops.jsonl</code>." \
+  "gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --log ops.jsonl" \
+  "export GTX_LOG=ops.jsonl GTX_ACTOR=script:cities; gtx filter cities.csv --where \"pop_max > 5e6\" --quiet | gtx reproject - cities-8857.geojson --to EPSG:8857 --quiet" \
+  "GTX_LOG=ops.jsonl GTX_ACTOR=agent:claude gtx area europe.geojson europe-areas.geojson --unit km2 --quiet" \
+  "GTX_ACTOR=claude gtx info europe.geojson --log ops.jsonl" \
+  "head -1 ops.jsonl"
+term "Showing a log" "Each operation as the command that runs it again, when it ran, who ran it, the directory it ran in, and the files it read and wrote, with the start of each hash. What the filter wrote to standard output is what the reprojection read." \
+  "gtx log ops.jsonl"
+term "As a script" "Each operation by its key, so the script fails rather than run an operation whose parameters have changed, in the directory it ran in, with the pipe put back." \
+  "gtx log ops.jsonl --script"
+term "Replaying" "<code>--check</code> writes nothing: what an operation would write is kept in memory for the operations after it. Without it, the files are made again." \
+  "rm europe-areas.geojson cities-8857.geojson" \
+  "gtx replay ops.jsonl --check" \
+  "ls europe-areas.geojson" \
+  "gtx replay ops.jsonl" \
+  "ls europe-areas.geojson"
+term "From another directory" "Each entry's relative paths are taken from the directory it ran in, so a log replays from anywhere, and names each file as it is found from there." \
+  "cd .. && gtx replay out/ops.jsonl --check"
+term "When a replay differs" "The first operation that reads or would make something else stops the replay, before it writes anything." \
+  "echo \"Atlantis,Atlantis,Admin-0 capital,6000000,-30,35\" >> cities.csv" \
+  "gtx replay ops.jsonl --check" \
+  "sed 's/\"cut\":14/\"cut\":13/' ops.jsonl > edited.jsonl" \
+  "gtx replay edited.jsonl --check --quiet"
+end_section
+
 echo "errors" >&2
 section errors "When something is wrong" "Errors are one line, <code>error[code]: message</code>, with a stable code and a hint where there is one. A mistake in the arguments exits with status 2; a failure, such as a file that cannot be read, with 1." terms
 term "Mistakes in the arguments" "" \
@@ -221,6 +250,7 @@ term "Operations" "Each is a versioned entry in a registry, with its parameters 
   "gtx ops clip"
 term "The CRS registry" "" "gtx crs"
 term "Rendering" "" "gtx help render"
+term "Replaying" "" "gtx help replay"
 end_section
 
 cat >> "$page" <<HTML
