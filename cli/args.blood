@@ -1,4 +1,5 @@
-/// Reading the command line: positional arguments and `--name value` options.
+/// Reading the command line with std's `cli`: one spec holds every command and option, made from
+/// the operation registry, so the parser and the shell completions cannot disagree.
 namespace gtx.cli
 
 /// A failure to report: `code` is stable and kebab-case. Usage failures exit with 2, others 1.
@@ -13,81 +14,33 @@ priv fn usage(move message: str) -> Failure { Failure { code: "usage", message, 
 
 priv fn failure(move code: str, move message: str) -> Failure { Failure { code, message, usage: false } }
 
-@derive(Eq, Show)
+/// A command line that matched the spec.
 priv struct Parsed {
+    m: cli.Matches
+    cmd: cli.CmdId
+    /// The command's name, or empty for `gtx` alone.
+    command: str
+    /// The INPUTs, OUTPUT and other operands, in order.
     positionals: Vec<str>
-    /// Option names without their dashes, in the order given; flags have the value `true`.
-    options: Vec<(str, str)>
 }
 
-/// `args` split into positionals and options. `flags` are the options that take no value; any
-/// other option takes the next argument, so values may start with a dash (`--bbox -10,35,30,60`).
-/// `--name=value` also works, and `--` ends the options.
-priv fn parse_args(args: [str], flags: [str]) -> Parsed fails { Failure } {
-    let out = Parsed { positionals: [], options: [] }
-    let i: u64 = 0
-    let rest = false
-    while i < args.len() {
-        let a = args[i]
-        i += 1
-        if rest || a == "-" || !a.starts_with("-") {
-            out.positionals.push(a.clone())
-            continue
-        }
-        if a == "--" {
-            rest = true
-            continue
-        }
-        let name: str = if a.starts_with("--") { a[2..].clone() } else { a[1..].clone() }
-        if name == "o" { name = "output" }
-        if name == "h" { name = "help" }
-        let value: Option<str> = .None
-        let eq: Option<u64> = try { .Some(std.text.find(name, "=")?) } catch { std.NotFound { .. } => .None }
-        if eq is .Some(k) {
-            value = .Some(name[k + 1..].clone())
-            name = name[..k].clone()
-        }
-        if name == "" { fail usage("`$a` is not an option") }
-        if value is .Some(v) {
-            out.options.push((name, v))
-        } else if listed(flags, name) {
-            out.options.push((name, "true"))
-        } else if i < args.len() {
-            out.options.push((name, args[i].clone()))
-            i += 1
-        } else {
-            fail usage("`--$name` needs a value")
-        }
-    }
-    out
-}
-
-priv fn listed(names: [str], name: str) -> bool {
-    for n in names {
-        if n == name { return true }
-    }
-    false
+/// What a command line asks for.
+priv enum Asked {
+    /// What std's `cli` answers by itself: `--version`, or a shell's `--completions` script.
+    Answer(str)
+    Command(Parsed)
 }
 
 /// The value of option `name`, the last one given.
 priv fn option(p: Parsed, name: str) -> Option<str> {
-    let found: Option<str> = .None
-    for (n, v) in p.options {
-        if n == name { found = .Some(v.clone()) }
-    }
-    found
+    let all = cli.texts(p.m, p.cmd, name)
+    if all.len() == 0 { .None } else { .Some(all[all.len() - 1].clone()) }
 }
 
-priv fn has_flag(p: Parsed, name: str) -> bool { option(p, name) == .Some("true") }
+/// Every value given for option `name`, in order.
+priv fn options(p: Parsed, name: str) -> Vec<str> { cli.texts(p.m, p.cmd, name) }
 
-/// Fails for options other than `known`, with a hint.
-priv fn check_options(p: Parsed, known: [str], command: str) fails { Failure } {
-    for (n, _) in p.options {
-        if listed(known, n) { continue }
-        let hint = if gtx.table.closest(n, known) is .Some(c) { "; did you mean `--$c`?" } else { "" }
-        fail usage("`$command` has no option `--$n`$hint")
-    }
-}
+priv fn has_flag(p: Parsed, name: str) -> bool { cli.count_hits(p.m, p.cmd, name) > 0 }
 
 /// A whole number for option `name`.
 priv fn count_option(p: Parsed, name: str, default: u64) -> u64 fails { Failure } {
@@ -99,4 +52,146 @@ priv fn count_option(p: Parsed, name: str, default: u64) -> u64 fails { Failure 
     } else {
         default
     }
+}
+
+/// `args` matched against the spec of every command. A first word that names an operation by its
+/// id or key (`vector.clip@1`) is read as its command.
+priv fn read_line(args: [str]) -> Asked fails { Failure } {
+    let line: Vec<str> = args.to_vec()
+    if line.len() > 0 && !line[0].starts_with("-") && !command_names().contains(line[0]) {
+        line[0] = find_op(line[0])?.command.clone()
+    }
+    let s = spec()
+    let m = try { cli.matches(s.clone(), line)? } catch {
+        cli.Usage { message, code, kind, .. } => {
+            if code == 0 { return .Answer(message) }
+            match kind {
+                .Error { err } => fail refusal(s, err, line),
+                _ => fail usage(message),
+            }
+        },
+    }
+    let cmd = cli.chosen(m, cli.ROOT_CMD)
+    let command = if cmd == cli.ROOT_CMD { "" } else { m.spec.command_name(cmd).to_owned() }
+    let positionals = cli.texts(m, cmd, OPERANDS)
+    .Command(Parsed { m, cmd, command, positionals })
+}
+
+/// `gtx` or `gtx COMMAND`, for messages.
+priv fn command_shown(s: cli.Spec, cmd: cli.CmdId) -> str {
+    if cmd == cli.ROOT_CMD { "gtx" } else { "gtx ${s.command_name(cmd)}" }
+}
+
+/// The token in `line` that a short option `flag` the spec refused was part of: `-bbox` for `-b`.
+priv fn typed_token(line: [str], flag: str) -> str {
+    for t in line {
+        if t == "--" { break }
+        if t.starts_with(flag) && !t.starts_with("--") {
+            let eq: Option<u64> = try { .Some(std.text.find(t, "=")?) } catch { std.NotFound { .. } => .None }
+            return if eq is .Some(k) { t[..k].clone() } else { t.clone() }
+        }
+    }
+    flag.clone()
+}
+
+/// The usage failure for a command line the spec refused, worded as `gtx` words its others.
+priv fn refusal(s: cli.Spec, err: cli.ParseError, line: [str]) -> Failure {
+    match err {
+        .UnknownFlag { cmd, flag, suggestion, .. } => {
+            // `-bbox` is read as `-b -b -o -x`, but was meant as `--bbox`.
+            let typed = if flag.starts_with("--") { flag.clone() } else { typed_token(line, flag) }
+            let long: Option<str> = if typed.len() > 2 && !typed.starts_with("--") && s.find_option(cmd, "-$typed") != .None { .Some("-$typed") } else { suggestion }
+            let hint = if long is .Some(c) { "; did you mean `$c`?" } else { "" }
+            if cmd == cli.ROOT_CMD && hint == "" {
+                return usage("`gtx` has no option `$typed`; options go after a command, as in `gtx info countries.geojson --json`")
+            }
+            let name = if cmd == cli.ROOT_CMD { "gtx" } else { s.command_name(cmd).to_owned() }
+            usage("`$name` has no option `$typed`$hint")
+        },
+        .UnknownSubcommand { name, .. } => unknown_command(name),
+        .UnexpectedArgument { cmd, token } => usage("`${command_shown(s, cmd)}` takes no arguments, not `$token`"),
+        .UnexpectedValue { flag, value, .. } => usage("`$flag` takes no value, not `$value`"),
+        .MissingValue { flag, .. } => usage("`$flag` needs a value"),
+        .Custom { message, .. } => usage(message.clone()),
+        _ => usage(cli.render_error(s, err, cli.ErrorStyle.Compact { prefix: "" }).trim_end()),
+    }
+}
+
+// ---- The spec
+
+/// The field the operands of every command are read into.
+priv const OPERANDS: str = "operands"
+
+/// `-h` and `--help` on `cmd`, which print its help whatever else is given.
+priv fn help_arg(mut s: cli.Spec, cmd: cli.CmdId) {
+    let role = cli.ArgRole.Flag { short: "h", long: "help", aliases: ["help-all"] }
+    let _ = cli.arg(mut s, cmd, "help", cli.Kind.Flag, cli.Attrs { role, help: "Show how to use the command.", opts: cli.ArgOptions { early_exit: true } })
+}
+
+/// A flag, `--name`, on `cmd`.
+priv fn flag_arg(mut s: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
+    let _ = cli.arg(mut s, cmd, name.clone(), cli.Kind.Flag, cli.Attrs { role: cli.ArgRole.Flag { long: name.clone() }, help: help.clone() })
+}
+
+/// What a shell offers for a value as it is typed.
+priv enum Offer {
+    Files
+    Nothing
+    Words(Vec<str>)
+}
+
+/// `offer` as std's `cli` spells it.
+priv fn offered(offer: Offer) -> str {
+    match offer {
+        .Files => "files",
+        .Nothing => "none",
+        .Words(words) => std.text.join(words, " "),
+    }
+}
+
+/// An option that takes a value, `--name VALUE`, on `cmd`; the last one given counts.
+priv fn value_arg(mut s: cli.Spec, cmd: cli.CmdId, name: str, value: str, help: str, offer: Offer) {
+    let role = cli.ArgRole.Option { long: name.clone(), last_wins: true, value_name: value.clone() }
+    let _ = cli.arg(mut s, cmd, name.clone(), cli.Kind.Maybe, cli.Attrs { role, help: help.clone(), complete: offered(offer) })
+}
+
+/// `-o PATH` and `--output PATH` on `cmd`.
+priv fn output_arg(mut s: cli.Spec, cmd: cli.CmdId, help: str) {
+    let role = cli.ArgRole.Option { short: "o", long: "output", last_wins: true, value_name: "PATH" }
+    let _ = cli.arg(mut s, cmd, "output", cli.Kind.Maybe, cli.Attrs { role, help: help.clone(), complete: "files" })
+}
+
+/// The operands of `cmd`, any number of them; each command says how many it takes.
+priv fn operands_arg(mut s: cli.Spec, cmd: cli.CmdId, value: str, offer: Offer) {
+    let role = cli.ArgRole.Positional { value_name: value.clone() }
+    let _ = cli.arg(mut s, cmd, OPERANDS.clone(), cli.Kind.Many, cli.Attrs { role, complete: offered(offer) })
+}
+
+/// A command of `gtx`, with `-h` and `--help`.
+priv fn command(mut s: cli.Spec, name: str, help: str) -> cli.CmdId {
+    let cmd = cli.sub(mut s, cli.ROOT_CMD, name.clone(), help.clone())
+    help_arg(mut s, cmd)
+    cmd
+}
+
+/// The codes of the CRSs GroundTruth knows, for shell completion.
+priv fn crs_codes() -> Offer {
+    let codes: Vec<str> = []
+    for c in gtx.crs.Crs.listed() { codes.push(c.code.clone()) }
+    .Words(codes)
+}
+
+/// Every command and option of `gtx`.
+priv fn spec() -> cli.Spec {
+    let s = cli.with_version(cli.root("gtx", "The GroundTruth command line."), "gtx $VERSION")
+    help_arg(mut s, cli.ROOT_CMD)
+    for o in gtx.ops.registry() { op_spec(mut s, o) }
+    render_spec(mut s)
+    ops_spec(mut s)
+    crs_spec(mut s)
+    let help = command(mut s, "help", "Shows how to use a command.")
+    operands_arg(mut s, help, "COMMAND", .Words(command_names()))
+    let version = command(mut s, "version", "Prints the version of gtx.")
+    cli.hide(mut s, version)
+    s
 }

@@ -4,31 +4,38 @@ namespace gtx.cli
 
 priv fn is_report(o: gtx.ops.Op) -> bool { o.output == .Report }
 
-/// The options an operation command takes besides its parameters.
-priv fn op_options(o: gtx.ops.Op) -> Vec<str> {
-    let known = input_options()
-    if !is_report(o) {
-        for n in output_options() { known.push(n.clone()) }
+/// An operation's command: its parameters, then the options for reading and writing layers.
+priv fn op_spec(mut s: cli.Spec, o: gtx.ops.Op) {
+    let cmd = command(mut s, o.command, o.summary)
+    operands_arg(mut s, cmd, "INPUT", .Files)
+    for param in o.params {
+        if param.kind == .Flag {
+            flag_arg(mut s, cmd, param.name, param.doc)
+        } else {
+            value_arg(mut s, cmd, param.name, param.kind.metavar(), param.doc, param_offer(param.kind))
+        }
     }
-    known.push("json")
-    known.push("quiet")
-    known.push("help")
-    known
+    input_spec(mut s, cmd)
+    if is_report(o) {
+        flag_arg(mut s, cmd, "json", "Print the report as JSON instead of text.")
+        flag_arg(mut s, cmd, "quiet", "Print no warnings on standard error.")
+    } else {
+        output_spec(mut s, cmd)
+        flag_arg(mut s, cmd, "json", "Print the operation's report as JSON on standard output.")
+        flag_arg(mut s, cmd, "quiet", "Print no summary or warnings on standard error.")
+    }
 }
 
-priv fn op_command(o: gtx.ops.Op, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
-    let flags: Vec<str> = ["json", "quiet", "help", "rewind"]
-    let known = op_options(o)
-    for param in o.params {
-        if param.kind == .Flag { flags.push(param.name.clone()) }
-        known.push(param.name.clone())
+/// What a shell offers for the value of a parameter of `kind`.
+priv fn param_offer(kind: gtx.ops.Kind) -> Offer {
+    match kind {
+        .Crs => crs_codes(),
+        .Choice(words) => .Words(words.clone()),
+        _ => .Nothing,
     }
-    let p = parse_args(args, flags)?
-    if has_flag(p, "help") {
-        say(op_help(o))?
-        return 0
-    }
-    check_options(p, known, o.command)?
+}
+
+priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
     let cmd = o.command
     if p.positionals.len() == 0 { fail usage("`gtx $cmd` needs an INPUT layer: a file, or `-` for GeoJSON on standard input") }
     let most: u64 = if is_report(o) { 1 } else { 2 }
@@ -50,11 +57,10 @@ priv fn op_command(o: gtx.ops.Op, args: [str]) -> u8 needs { std.sys.Fs, std.sys
     // A bad OUTPUT is found before INPUT is read.
     if !is_report(o) { let _ = output_format(output, p)? }
     let (layer, read_notes) = read_layer(input, stem_of(input), p)?
+    // Every value given, so that a parameter given twice is an error.
     let params: Vec<(str, str)> = []
-    for (n, v) in p.options {
-        for param in o.params {
-            if param.name == n { params.push((n.clone(), v.clone())) }
-        }
+    for param in o.params {
+        for v in options(p, param.name) { params.push((param.name.clone(), v.clone())) }
     }
     let r = try { gtx.ops.run(o.command, layer, params)? } catch {
         gtx.ops.Error { code, message } => {
@@ -85,19 +91,24 @@ priv fn param_usage(param: gtx.ops.Param) -> str {
     if meta == "" { "--${param.name}" } else { "--${param.name} $meta" }
 }
 
-/// The rows of help on reading INPUT.
-priv fn input_rows() -> Vec<(str, str)> {
+/// What an INPUT can be.
+priv fn input_kinds() -> str {
+    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it."
+}
+
+/// The rows of help on reading INPUT, after the row for INPUT itself.
+priv fn input_rows(move input: (str, str)) -> Vec<(str, str)> {
     [
-        ("INPUT", "The layer: a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it."),
+        input,
         ("--input-format FORMAT", "${format_names()}, when INPUT's name does not say."),
         ("--input-crs CRS", "The CRS of INPUT's coordinates, when the file does not say or says it wrongly."),
-        ("--x FIELD --y FIELD", "For CSV: the columns holding the coordinates, when they are not named like lon and lat or x and y."),
+        ("--x FIELD", "For CSV: the column of x coordinates, or longitudes, with `--y`, when the columns are not named like lon and lat or x and y."),
+        ("--y FIELD", "For CSV: the column of y coordinates, or latitudes, with `--x`."),
         ("--wkt FIELD", "For CSV: a column of WKT geometries, when it is not named like wkt or geometry."),
         ("--delimiter CHAR", "For CSV: the field separator (`tab` for a tab), when it is not the comma, semicolon, tab or pipe the header uses."),
     ]
 }
 
-/// What `gtx OP --help` prints.
 /// The expression language, in brief.
 priv fn expression_rows() -> Vec<(str, str)> {
     let calls: Vec<str> = []
@@ -112,9 +123,11 @@ priv fn expression_rows() -> Vec<(str, str)> {
     ]
 }
 
+/// What `gtx OP --help` prints. Every row is under a heading, as clap lays out help, so that the
+/// docs' CLI reference can read it.
 priv fn op_help(o: gtx.ops.Op) -> str {
     let cmd = o.command
-    let out: str = "${wrapped("gtx $cmd: ${o.summary}", 0, COLUMNS)}\n\nUsage: gtx $cmd INPUT"
+    let out: str = "${wrapped(o.summary, 0, COLUMNS)}\n\nUsage: gtx $cmd INPUT"
     if !is_report(o) { out.push(" [OUTPUT]") }
     for param in o.params {
         out.push(if param.required { " ${param_usage(param)}" } else { " [${param_usage(param)}]" })
@@ -123,7 +136,6 @@ priv fn op_help(o: gtx.ops.Op) -> str {
     let items: Vec<(str, str)> = []
     for param in o.params {
         let text = param.doc.clone()
-        if param.required { text.push(" Required.") }
         if param.default != "" && param.kind != .Flag { text.push(" The default is `${param.default}`.") }
         items.push((param_usage(param), text))
     }
@@ -134,7 +146,8 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         ]
     } else {
         [
-            ("OUTPUT, -o PATH", "Where to write the result. GeoJSON goes to standard output when there is none, or it is `-`. A .shp is written with a .shx, .dbf, .prj and .cpg beside it. A .arrow or .feather is an Arrow IPC file, and a .arrows an Arrow IPC stream."),
+            ("[OUTPUT]", "Where to write the result. GeoJSON goes to standard output when there is none, or it is `-`. A .shp is written with a .shx, .dbf, .prj and .cpg beside it. A .arrow or .feather is an Arrow IPC file, and a .arrows an Arrow IPC stream."),
+            ("-o, --output PATH", "OUTPUT, given as an option instead."),
             ("--format FORMAT", "${format_names()}, when OUTPUT's name does not say."),
             ("--digits N", "Decimal places for coordinates in GeoJSON and CSV; without it each is written in the shortest form that reads back exactly."),
             ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise."),
@@ -142,13 +155,14 @@ priv fn op_help(o: gtx.ops.Op) -> str {
             ("--quiet", "Print no summary or warnings on standard error."),
         ]
     }
-    let w = wider(wider(name_width(items), name_width(input_rows())), name_width(outputs))
+    let inputs = input_rows(("INPUT", "The layer: ${input_kinds()}"))
+    let w = wider(wider(name_width(items), name_width(inputs)), name_width(outputs))
     if items.len() > 0 {
         out.push("\nParameters:\n")
         out.push(rows_at(items, w))
     }
     out.push("\nInput:\n")
-    out.push(rows_at(input_rows(), w))
+    out.push(rows_at(inputs, w))
     out.push("\nOutput:\n")
     out.push(rows_at(outputs, w))
     let takes_expr = for param in o.params {
@@ -168,14 +182,16 @@ priv fn op_help(o: gtx.ops.Op) -> str {
     out
 }
 
+priv fn ops_spec(mut s: cli.Spec) {
+    let cmd = command(mut s, "ops", "Lists the operations, with their parameters as JSON Schema.")
+    let names: Vec<str> = []
+    for o in gtx.ops.registry() { names.push(o.command.clone()) }
+    operands_arg(mut s, cmd, "OP", .Words(names))
+    flag_arg(mut s, cmd, "json", "Print every operation as JSON, instead of the list.")
+}
+
 /// `gtx ops [OP] [--json]`.
-priv fn ops_command(args: [str]) -> u8 needs { std.sys.Stdio } fails { Failure } {
-    let p = parse_args(args, ["json", "help"])?
-    if has_flag(p, "help") {
-        say(ops_help())?
-        return 0
-    }
-    check_options(p, ["json", "help"], "ops")?
+priv fn ops_command(p: Parsed) -> u8 needs { std.sys.Stdio } fails { Failure } {
     if p.positionals.len() > 1 { fail usage("`gtx ops` takes at most one operation, not ${std.text.join(p.positionals, " ")}") }
     if p.positionals.len() == 1 {
         say("${find_op(p.positionals[0])?.to_json()}\n")?
@@ -204,10 +220,13 @@ priv fn ops_command(args: [str]) -> u8 needs { std.sys.Stdio } fails { Failure }
 }
 
 priv fn ops_help() -> str {
-    let out: str = "gtx ops: Lists the operations, with their parameters as JSON Schema.\n\nUsage: gtx ops [OP] [--json]\n\n"
-    out.push(rows([
-        ("OP", "An operation, by command (`clip`), id (`vector.clip`) or key (`vector.clip@1`): print its description and JSON Schema."),
-        ("--json", "Print every operation as JSON, instead of the list."),
-    ]))
+    let out: str = "Lists the operations, with their parameters as JSON Schema.\n\nUsage: gtx ops [OP] [--json]\n"
+    let operands: Vec<(str, str)> = [("[OP]", "An operation, by command (`clip`), id (`vector.clip`) or key (`vector.clip@1`): print its description and JSON Schema.")]
+    let flags: Vec<(str, str)> = [("--json", "Print every operation as JSON, instead of the list.")]
+    let w = wider(name_width(operands), name_width(flags))
+    out.push("\nArguments:\n")
+    out.push(rows_at(operands, w))
+    out.push("\nOptions:\n")
+    out.push(rows_at(flags, w))
     out
 }

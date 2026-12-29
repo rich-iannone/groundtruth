@@ -17,8 +17,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         Failure { code, message, usage: in_usage } => {
             std.sys.Stdio.eprintln("error[$code]: $message")
             if in_usage {
-                let topic = if args.len() > 0 && command_names().contains(args[0]) { "gtx help ${args[0]}" } else { "gtx help" }
-                std.sys.Stdio.eprintln("run `$topic` for usage")
+                std.sys.Stdio.eprintln("run `${usage_topic(args)}` for usage")
                 2
             } else {
                 1
@@ -35,7 +34,16 @@ priv fn command_names() -> Vec<str> {
     names.push("ops")
     names.push("crs")
     names.push("help")
+    names.push("version")
     names
+}
+
+/// Where the usage of the command `args` run is: `gtx help clip`, or `gtx help`.
+priv fn usage_topic(args: [str]) -> str {
+    if args.len() == 0 || args[0] == "help" { return "gtx help" }
+    if command_names().contains(args[0]) { return "gtx help ${args[0]}" }
+    if (try { gtx.ops.find(args[0])? }).ok() is .Some(o) { return "gtx help ${o.command}" }
+    "gtx help"
 }
 
 priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
@@ -43,19 +51,30 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
         say(overview())?
         return 0
     }
-    let first = args[0]
-    let rest = args[1..]
-    if first == "--version" || first == "-V" || first == "version" {
+    match read_line(args)? {
+        .Answer(text) => {
+            say(text)?
+            0
+        },
+        .Command(p) => run_command(p)?,
+    }
+}
+
+priv fn run_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let c = p.command
+    if has_flag(p, "help") {
+        say(help_of(c)?)?
+        return 0
+    }
+    if c == "version" {
         say("gtx $VERSION\n")?
         return 0
     }
-    if first == "help" || first == "--help" || first == "-h" { return help_command(rest)? }
-    if first == "render" { return render_command(rest)? }
-    if first == "ops" { return ops_command(rest)? }
-    if first == "crs" { return crs_command(rest)? }
-    if first.starts_with("-") { fail usage("`gtx` has no option `$first`; options go after a command, as in `gtx info countries.geojson --json`") }
-    let o = find_op(first)?
-    op_command(o, rest)?
+    if c == "help" { return help_command(p)? }
+    if c == "render" { return render_command(p)? }
+    if c == "ops" { return ops_command(p)? }
+    if c == "crs" { return crs_command(p)? }
+    op_command(find_op(c)?, p)?
 }
 
 /// The operation a command names.
@@ -63,36 +82,39 @@ priv fn find_op(name: str) -> gtx.ops.Op fails { Failure } {
     try { gtx.ops.find(name)? } catch {
         gtx.ops.Error { code, message } => {
             if code != "op-unknown" { fail Failure { code, message, usage: true } }
-            let hint = if gtx.table.closest(name, command_names()) is .Some(c) { "; did you mean `$c`?" } else { "" }
-            fail Failure { code: "command-unknown", message: "there is no command `$name`$hint", usage: true }
+            fail unknown_command(name)
         },
     }
 }
 
-priv fn help_command(args: [str]) -> u8 needs { std.sys.Stdio } fails { Failure } {
-    if args.len() == 0 || args[0] == "help" {
-        say(overview())?
-        return 0
-    }
-    if args.len() > 1 { fail usage("`gtx help` takes one command, not ${args.len()}") }
-    let topic = args[0]
-    if topic == "render" {
-        say(render_help())?
-    } else if topic == "ops" {
-        say(ops_help())?
-    } else if topic == "crs" {
-        say(crs_help())?
-    } else {
-        say(op_help(find_op(topic)?))?
-    }
+/// The failure for a command that does not exist, with the one meant when it is close.
+priv fn unknown_command(name: str) -> Failure {
+    let hint = if gtx.table.closest(name, command_names()) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    Failure { code: "command-unknown", message: "there is no command `$name`$hint", usage: true }
+}
+
+priv fn help_command(p: Parsed) -> u8 needs { std.sys.Stdio } fails { Failure } {
+    let topics = p.positionals
+    if topics.len() > 1 { fail usage("`gtx help` takes one command, not ${topics.len()}") }
+    say(help_of(if topics.len() == 0 { "" } else { topics[0] })?)?
     0
+}
+
+/// What `gtx help TOPIC` and `gtx TOPIC --help` print; `gtx` alone and `help` print the overview.
+priv fn help_of(topic: str) -> str fails { Failure } {
+    if topic == "" || topic == "help" { return overview() }
+    if topic == "render" { return render_help() }
+    if topic == "ops" { return ops_help() }
+    if topic == "crs" { return crs_help() }
+    if topic == "version" { return "Prints the version of gtx, as `gtx --version` does.\n\nUsage: gtx version\n" }
+    op_help(find_op(topic)?)
 }
 
 /// What `gtx` and `gtx help` print.
 priv fn overview() -> str {
     let layer_ops: Vec<(str, str)> = []
     for o in gtx.ops.registry() { layer_ops.push((o.command.clone(), o.summary.clone())) }
-    let out: str = "gtx $VERSION, the GroundTruth command line\n\nUsage: gtx COMMAND [ARGUMENTS] [OPTIONS]\n\n"
+    let out: str = "${wrapped("gtx is the GroundTruth command line: it reads and writes vector layers, and reprojects, filters, clips, simplifies, checks, measures and draws them.", 0, COLUMNS)}\n\nUsage: gtx COMMAND [ARGUMENTS] [OPTIONS]\n\n"
     let w = name_width(layer_ops)
     out.push("Operations on layers:\n")
     out.push(rows_at(layer_ops, w))
@@ -104,6 +126,12 @@ priv fn overview() -> str {
         ("crs", "Lists the coordinate reference systems GroundTruth knows, or describes one."),
         ("help", "Shows how to use a command."),
     ], w))
+    out.push("\nOptions:\n")
+    out.push(rows([
+        ("-h, --help", "Print this help. `gtx help COMMAND` prints a command's."),
+        ("-V, --version", "Print the version of gtx."),
+        ("--completions SHELL", "Print a script that completes commands and options as they are typed, in bash, zsh or fish."),
+    ]))
     out.push("\n")
     out.push(wrapped("Layers are read from and written to GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows). `-` reads standard input, and a layer is written to standard output as GeoJSON when no OUTPUT is given, so commands can be piped together.", 0, COLUMNS))
     out.push("\n\nExamples:\n")

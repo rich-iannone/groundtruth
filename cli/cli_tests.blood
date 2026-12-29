@@ -31,7 +31,7 @@ test "help, the version, and unknown commands" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let none: Vec<str> = []
         let top = ran(none)?
-        assert top.code == 0 && top.out.starts_with("gtx 0.1.0, the GroundTruth command line\n") && top.err == ""
+        assert top.code == 0 && top.out.starts_with("gtx is the GroundTruth command line: it reads and writes vector layers,") && top.err == ""
         assert std.text.contains(top.out, "\n  clip       Keeps the parts of features inside a bounding box;")
         assert std.text.contains(top.out, "\n  render     Draws layers as a map, in SVG or PNG.\n")
         assert ran(["help"])?.out == top.out && ran(["--help"])?.out == top.out
@@ -44,7 +44,7 @@ test "help, the version, and unknown commands" {
         let clip = ran(["help", "clip"])?
         assert clip.code == 0
         assert std.text.contains(clip.out, "\nUsage: gtx clip INPUT [OUTPUT] --bbox MINX,MINY,MAXX,MAXY [--crs CRS] [OPTIONS]\n")
-        assert std.text.contains(clip.out, "\n  --bbox MINX,MINY,MAXX,MAXY  The box to keep. Required.\n")
+        assert std.text.contains(clip.out, "\n  --bbox MINX,MINY,MAXX,MAXY  The box to keep.\n")
         assert clip.out.ends_with("This is operation vector.clip@1; `gtx ops clip` gives its parameters as JSON Schema.\n")
         assert ran(["clip", "--help"])?.out == clip.out && ran(["clip", "-h"])?.out == clip.out
         let info = ran(["help", "info"])?.out
@@ -58,6 +58,43 @@ test "help, the version, and unknown commands" {
         for o in gtx.ops.registry() { assert lines_fit(ran(["help", o.command.clone()])?.out) }
         assert lines_fit(ran(["help", "render"])?.out) && lines_fit(ran(["help", "crs"])?.out) && lines_fit(ran(["help", "ops"])?.out)
         assert ran(["help", "nope"])?.err.starts_with("error[command-unknown]: there is no command `nope`")
+    }
+}
+
+/// Whether every indented line of a help page is under a heading, as clap lays out help and the
+/// docs' CLI reference reads it.
+priv fn rows_headed(text: str) -> bool {
+    let headed = false
+    for line in std.text.split(text, "\n") {
+        if line == "" { continue }
+        if line.starts_with(" ") {
+            if !headed { return false }
+        } else {
+            headed = line.ends_with(":")
+        }
+    }
+    true
+}
+
+test "help is laid out as the docs' CLI reference reads it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let none: Vec<str> = []
+        let top = ran(none)?.out
+        assert rows_headed(top) && std.text.contains(top, "\nOptions:\n  -h, --help  ")
+        let topics: Vec<str> = ["render", "crs", "ops"]
+        for o in gtx.ops.registry() { topics.push(o.command.clone()) }
+        // Each page begins with its summary, which the reference takes as its subject.
+        for t in topics {
+            let page = ran(["help", t.clone()])?.out
+            assert rows_headed(page) && !page.starts_with("gtx ")
+        }
+        // One option or operand to a row.
+        let clip = ran(["help", "clip"])?.out
+        assert std.text.contains(clip, "\nOutput:\n  [OUTPUT]  ") && std.text.contains(clip, "\n  -o, --output PATH  ")
+        assert std.text.contains(clip, "\n  --x FIELD  ") && std.text.contains(clip, "\n  --y FIELD  ")
+        assert std.text.contains(ran(["help", "render"])?.out, "\nInput:\n  [INPUT]...  ")
+        assert std.text.contains(ran(["help", "crs"])?.out, "\nArguments:\n  [CRS]  ")
+        assert std.text.contains(ran(["help", "ops"])?.out, "\nArguments:\n  [OP]  ")
     }
 }
 
@@ -83,6 +120,65 @@ test "the command line is checked before anything is read" {
         assert piped.code == 2 && piped.err.starts_with("error[usage]: a shapefile is several files, so it cannot go to standard output")
         let io = ran(["info", "nope.geojson"])?
         assert io.code == 1 && io.err.starts_with("error[io]: cannot read `nope.geojson`: ") && !std.text.contains(io.err, "gtx help")
+    }
+}
+
+/// The long options named in `text`: `--bbox` from `  --bbox <MINX,MINY,MAXX,MAXY>  The box`.
+priv fn long_options(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        for word in std.text.split(line, " ") {
+            if !word.starts_with("--") { continue }
+            // Up to the first byte that is not a lowercase letter, a digit or `-`.
+            let b: [u8] = word
+            let end = 2u64
+            while end < b.len && ((b[end] >= 0x61u8 && b[end] <= 0x7a) || (b[end] >= 0x30 && b[end] <= 0x39) || b[end] == 0x2d) { end = end + 1 }
+            if end > 2 { found.push(word[..end].clone()) }
+        }
+    }
+    found
+}
+
+test "the command line is read with std's cli" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        // A long option with one dash is a typo for two.
+        assert ran(["clip", "countries.geojson", "-bbox", "0,0,1,1"])?.err == "error[usage]: `clip` has no option `-bbox`; did you mean `--bbox`?\nrun `gtx help clip` for usage\n"
+        assert ran(["info", "countries.geojson", "--json=yes"])?.err.starts_with("error[usage]: `--json` takes no value, not `yes`\n")
+        assert ran(["version", "extra"])?.err.starts_with("error[usage]: `gtx version` takes no arguments, not `extra`\n")
+        assert ran(["help", "clip", "info"])?.err.starts_with("error[usage]: `gtx help` takes one command, not 2\n")
+        // Values can follow `=` or be joined to a short option, and may start with a dash.
+        let joined = ran(["clip", "countries.geojson", "--bbox=-25,34,45,72", "-oe.geojson"])?
+        assert joined.code == 0 && joined.err == "kept 53 of 177 features; cut 14 features at the box's edge\nwrote e.geojson (53 features)\n"
+        // After `--`, a word that starts with a dash is an operand.
+        std.sys.Fs.write("-odd.geojson", std.sys.Fs.read("countries.geojson")?)?
+        assert ran(["info", "--", "-odd.geojson"])?.out.starts_with("-odd\n  features  177\n")
+        // An operation's id or key names its command.
+        assert ran(["vector.clip@1", "countries.geojson", "--bbox", "-25,34,45,72", "--quiet"])?.code == 0
+        assert ran(["layer.info", "countries.geojson"])?.out.starts_with("countries\n  features  177\n")
+        assert ran(["clip", "--version"])? == Ran { code: 0, out: "gtx 0.1.0\n", err: "" }
+        assert ran(["version"])?.out == "gtx 0.1.0\n"
+        // Shells complete what the spec holds.
+        let zsh = ran(["--completions", "zsh"])?
+        assert zsh.code == 0 && zsh.out.starts_with("#compdef gtx\n") && std.text.contains(zsh.out, "'clip:Keeps the parts of features inside a bounding box;")
+        assert ran(["--completions", "bash"])?.code == 0 && ran(["--completions", "fish"])?.code == 0
+        assert ran(["--completions", "tcsh"])?.code == 2
+        // gtx writes its own help, so every option std's cli takes must be in it.
+        let s = spec()
+        let builtin: Vec<str> = ["--help", "--help-all", "--version", "--completions"]
+        for name in command_names() {
+            if name == "help" || name == "version" { continue }
+            let found = s.find_child(cli.ROOT_CMD, name)
+            assert found != .None
+            if found is .Some(cmd) {
+                let shown = ran(["help", name.clone()])?.out
+                for long in long_options(cli.help(s, cmd, cli.HelpLevel.Long)) {
+                    if builtin.contains(long) { continue }
+                    assert std.text.contains(shown, long)
+                }
+            }
+        }
     }
 }
 
