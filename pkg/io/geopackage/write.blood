@@ -1,0 +1,316 @@
+/// Writing a GeoPackage 1.2: a SQLite database with the tables the standard requires (its CRSs,
+/// its contents and its geometry columns) and one table of features, the layer's.
+///
+/// The table is named for the layer and has an integer `fid`, a `geom` column of GeoPackage
+/// geometry blobs, and a column for each field. The CRS is written by its EPSG or ESRI code when
+/// it has one, and otherwise as a CRS of the file's own, by its WKT. Feature ids are the `fid`s
+/// when they are whole numbers in increasing order; otherwise the features are numbered from 1,
+/// with a warning. No spatial index is written; GDAL and QGIS make one when asked.
+///
+/// The same layer and `last_change` always give the same bytes, so a GeoPackage written by a
+/// logged operation replays to the same hash.
+namespace gtx.io.geopackage
+
+/// A layer written as a GeoPackage, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+}
+
+/// How to write a layer.
+@derive(Eq, Show)
+pub struct WriteOptions {
+    /// When the layer last changed, in RFC 3339, for `gpkg_contents`; it is written in UTC to the
+    /// millisecond, as the standard asks.
+    pub last_change: str
+}
+
+pub fn WriteOptions.defaults() -> WriteOptions { WriteOptions { last_change: "1970-01-01T00:00:00Z" } }
+
+/// The most columns a SQLite table has unless SQLite is built for more.
+priv const MAX_COLUMNS: u64 = 2000
+
+/// WGS 84 as GDAL writes it to `gpkg_spatial_ref_sys`.
+priv const WGS84_WKT: str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]"
+
+/// A row of `gpkg_spatial_ref_sys`.
+@derive(Eq, Show)
+priv struct Srs {
+    name: str
+    id: i64
+    organization: str
+    code: i64
+    definition: str
+    description: str
+}
+
+priv fn wgs84_srs() -> Srs {
+    Srs { name: "WGS 84 geodetic", id: 4326, organization: "EPSG", code: 4326, definition: WGS84_WKT, description: "longitude/latitude coordinates in decimal degrees on the WGS 84 spheroid" }
+}
+
+/// The rows of `gpkg_spatial_ref_sys` the standard requires.
+priv fn required_srs() -> Vec<Srs> {
+    [
+        Srs { name: "Undefined Cartesian SRS", id: -1, organization: "NONE", code: -1, definition: "undefined", description: "undefined Cartesian coordinate reference system" },
+        Srs { name: "Undefined geographic SRS", id: 0, organization: "NONE", code: 0, definition: "undefined", description: "undefined geographic coordinate reference system" },
+        wgs84_srs(),
+    ]
+}
+
+/// The row for `c`: under its EPSG or ESRI code where it has one, or else a CRS of the file's own.
+priv fn srs_of(c: gtx.crs.Crs) -> Srs {
+    if c.code == "OGC:CRS84" || c.code == "EPSG:4326" { return wgs84_srs() }
+    let name = if c.name == "" { "unnamed" } else { c.name.clone() }
+    if (try { std.text.split_once(c.code, ":")? }).ok() is .Some(p) {
+        let n = (try { std.text.parse_i64(p.after)? }).ok() ?? 0
+        if (p.before == "EPSG" || p.before == "ESRI") && n > 0 {
+            return Srs { name, id: n, organization: p.before.clone(), code: n, definition: c.to_wkt(), description: "" }
+        }
+    }
+    Srs { name, id: 100000, organization: "NONE", code: 100000, definition: c.to_wkt(), description: "" }
+}
+
+/// `t`, an RFC 3339 time in UTC, as the standard writes times: `2026-01-02T03:04:05.678Z`.
+priv fn stamp(t: str) -> str {
+    let b: [u8] = t
+    if b.len() < 19 || b[10] != 'T' { return t.clone() }
+    let ms = ""
+    if b.len() > 20 && b[19] == '.' {
+        let i: u64 = 20
+        while i < b.len() && ms.len() < 3 && b[i] >= '0' && b[i] <= '9' {
+            ms.push(t[i..i + 1])
+            i += 1
+        }
+    }
+    while ms.len() < 3 { ms.push("0") }
+    "${t[..19]}.${ms}Z"
+}
+
+priv fn kind_name(k: gtx.geom.Kind) -> str {
+    match k {
+        .Point => "POINT",
+        .MultiPoint => "MULTIPOINT",
+        .LineString => "LINESTRING",
+        .MultiLineString => "MULTILINESTRING",
+        .Polygon => "POLYGON",
+        .MultiPolygon => "MULTIPOLYGON",
+        .GeometryCollection => "GEOMETRYCOLLECTION",
+        .Empty => "GEOMETRY",
+    }
+}
+
+/// The geometry type the layer's geometries share, or `GEOMETRY` for a mix.
+priv fn geometry_type(l: gtx.table.Layer) -> str {
+    let found: Option<gtx.geom.Kind> = .None
+    for g in l.geoms {
+        if g == .Empty { continue }
+        let k = g.kind()
+        if found is .Some(f) {
+            if f != k { return "GEOMETRY" }
+        } else {
+            found = .Some(k)
+        }
+    }
+    if found is .Some(f) { kind_name(f) } else { "GEOMETRY" }
+}
+
+/// The SQL type of field `c`: a 32-bit `MEDIUMINT` for integers that fit one, as GDAL reads them.
+priv fn column_type(l: gtx.table.Layer, c: u64) -> str {
+    match l.fields[c].kind {
+        .Bool => "BOOLEAN",
+        .Float => "REAL",
+        .Int => {
+            for v in l.columns[c] {
+                if v is .Int(i) {
+                    if i < -2147483648 || i > 2147483647 { return "INTEGER" }
+                }
+            }
+            "MEDIUMINT"
+        },
+        .Str | .Json | .Null => "TEXT",
+    }
+}
+
+/// `v` as a value of a column of `kind`, stored as that column's type has SQLite store it.
+priv fn sql_of(v: gtx.table.Value, kind: gtx.table.FieldType) -> Sql {
+    if v == .Null { return .Null }
+    if kind == .Str || kind == .Json || kind == .Null { return .Text(v.to_text()) }
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Int(if b { 1 } else { 0 }),
+        .Int(i) => if kind == .Float { .Real(i.to_f64()) } else { .Int(i) },
+        .Float(x) => if x.is_nan() { .Null } else { .Real(x) },
+        .Str(s) => .Text(s.clone()),
+        .Json(s) => .Text(s.clone()),
+    }
+}
+
+/// `g` as a GeoPackage geometry blob of the CRS `srs_id`, its coordinates having `dims`.
+priv fn blob(g: gtx.geom.Geometry, dims: gtx.geom.Dims, srs_id: i64) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8('G')
+    w.push_u8('P')
+    w.push_u8(0)
+    // Little-endian; an envelope of x and y but for points, whose envelope is themselves; and the
+    // flag for an empty geometry.
+    let empty = g.is_empty()
+    let envelope = !empty && g.kind() != .Point
+    w.push_u8(0x01 | (if envelope { 0x02 } else { 0x00 }) | (if empty { 0x10 } else { 0x00 }))
+    w.push_u32_le(srs_id.to_u32())
+    if envelope {
+        let b = g.bbox()
+        w.push_u64_le(std.f64.to_bits(b.minx))
+        w.push_u64_le(std.f64.to_bits(b.maxx))
+        w.push_u64_le(std.f64.to_bits(b.miny))
+        w.push_u64_le(std.f64.to_bits(b.maxy))
+    }
+    w.push_bytes(g.to_wkb_as(dims))
+    w.into_vec()
+}
+
+/// The corner `x` of the box `b`, or null for an empty box.
+priv fn corner(b: gtx.geom.Bbox, x: f64) -> Sql { if b.is_empty() { .Null } else { .Real(x) } }
+
+/// Whether `name` is in `taken`, as SQLite compares names: without case.
+priv fn is_taken(taken: [str], name: str) -> bool {
+    for t in taken {
+        if std.text.eq_ignore_ascii_case(t, name) { return true }
+    }
+    false
+}
+
+/// `name`, or the first of `name_2`, `name_3` … not in `taken`.
+priv fn unique(name: str, taken: [str]) -> str {
+    if !is_taken(taken, name) { return name.clone() }
+    let n: u64 = 2
+    while is_taken(taken, "${name}_$n") { n += 1 }
+    "${name}_$n"
+}
+
+/// A row of `sqlite_schema`.
+priv fn schema_row(kind: str, name: str, table: str, root: u64, sql: Option<str>) -> Vec<u8> {
+    let sql_value: Sql = if sql is .Some(s) { .Text(s.clone()) } else { .Null }
+    let values: Vec<Sql> = [.Text(kind.clone()), .Text(name.clone()), .Text(table.clone()), .Int(root.to_i64()), sql_value]
+    record(values)
+}
+
+priv const SRS_SQL: str = "CREATE TABLE gpkg_spatial_ref_sys (srs_name TEXT NOT NULL, srs_id INTEGER NOT NULL PRIMARY KEY, organization TEXT NOT NULL, organization_coordsys_id INTEGER NOT NULL, definition  TEXT NOT NULL, description TEXT)"
+
+priv const CONTENTS_SQL: str = "CREATE TABLE gpkg_contents (table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL, identifier TEXT UNIQUE, description TEXT DEFAULT '', last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER, CONSTRAINT fk_gc_r_srs_id FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id))"
+
+priv const GEOMETRY_COLUMNS_SQL: str = "CREATE TABLE gpkg_geometry_columns (table_name TEXT NOT NULL, column_name TEXT NOT NULL, geometry_type_name TEXT NOT NULL, srs_id INTEGER NOT NULL, z TINYINT NOT NULL, m TINYINT NOT NULL, CONSTRAINT pk_geom_cols PRIMARY KEY (table_name, column_name), CONSTRAINT uk_gc_table_name UNIQUE (table_name), CONSTRAINT fk_gc_tn FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name), CONSTRAINT fk_gc_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys (srs_id))"
+
+/// Writes `l` as a GeoPackage.
+pub fn write(l: gtx.table.Layer, options: WriteOptions) -> Written fails { Error } {
+    if l.fields.len() + 2 > MAX_COLUMNS {
+        fail Error { code: "geopackage-limit", message: "the layer has ${l.fields.len()} fields; a GeoPackage's table holds at most ${MAX_COLUMNS - 2} besides its id and geometry" }
+    }
+    let warnings: Vec<str> = []
+    // The table's name, which may not be one SQLite or the standard keeps for itself.
+    let table = if l.name == "" { "layer" } else { l.name.clone() }
+    let lower = std.text.ascii_lower_str(table)
+    if lower.starts_with("gpkg_") || lower.starts_with("sqlite_") || lower.starts_with("rtree_") {
+        warnings.push("the table was named `layer_$table`, as names starting `gpkg_`, `rtree_` or `sqlite_` are kept for GeoPackage and SQLite")
+        table = "layer_$table"
+    }
+    // Column names: SQLite takes them without case, so two may not differ only in case.
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    let fid = unique("fid", names)
+    let geom = unique(if is_taken(names, "geom") { "geometry" } else { "geom" }, names)
+    let taken: Vec<str> = [fid.clone(), geom.clone()]
+    let columns: Vec<str> = []
+    for c in 0..l.fields.len() {
+        let given = if l.fields[c].name == "" { "field_${c + 1}" } else { l.fields[c].name.clone() }
+        let name = unique(given, taken)
+        if name != l.fields[c].name { warnings.push("field `${l.fields[c].name}` was written as `$name`, as SQLite takes names without case and another column has it") }
+        taken.push(name.clone())
+        columns.push(name)
+    }
+    let srs = srs_of(l.crs)
+    let srs_rows = required_srs()
+    if srs.id != 4326 { srs_rows.push(srs.clone()) }
+    // Feature ids are kept when they can be the table's `fid`s.
+    let n = l.len()
+    let ids: u64 = 0
+    let increasing = true
+    let last: Option<i64> = .None
+    for id in l.ids {
+        if id != .Null { ids += 1 }
+        if id is .Int(i) {
+            if last is .Some(p) {
+                if i <= p { increasing = false }
+            }
+            last = .Some(i)
+        } else {
+            increasing = false
+        }
+    }
+    let keep_ids = n > 0 && increasing
+    if !keep_ids && ids > 0 {
+        warnings.push("${plural(ids, "feature id was", "feature ids were")} dropped; a GeoPackage keeps ids only when they are whole numbers in increasing order")
+    }
+    let pages = new_pages()
+    // gpkg_spatial_ref_sys, by `srs_id`.
+    srs_rows.sort_by_key(|s| s.id)
+    let cells: Vec<Vec<u8>> = []
+    let keys: Vec<i64> = []
+    for s in srs_rows {
+        let description: Sql = if s.description == "" { .Null } else { .Text(s.description.clone()) }
+        let values: Vec<Sql> = [.Text(s.name.clone()), .Null, .Text(s.organization.clone()), .Int(s.code), .Text(s.definition.clone()), description]
+        cells.push(table_cell(mut pages, s.id, record(values)))
+        keys.push(s.id)
+    }
+    let srs_root = table_tree(mut pages, cells, keys, false)
+    // gpkg_contents and its two indexes, on `table_name` and on `identifier`.
+    let b = l.bbox()
+    let contents: Vec<Sql> = [.Text(table.clone()), .Text("features"), .Text(table.clone()), .Text(""), .Text(stamp(options.last_change)), corner(b, b.minx), corner(b, b.miny), corner(b, b.maxx), corner(b, b.maxy), .Int(srs.id)]
+    let contents_cells: Vec<Vec<u8>> = [table_cell(mut pages, 1, record(contents))]
+    let one: Vec<i64> = [1]
+    let contents_root = table_tree(mut pages, contents_cells, one, false)
+    let by_name: Vec<Sql> = [.Text(table.clone()), .Int(1)]
+    let contents_1 = index_tree(mut pages, record(by_name))
+    let contents_2 = index_tree(mut pages, record(by_name))
+    // gpkg_geometry_columns and its two indexes, on `(table_name, column_name)` and on `table_name`.
+    let gc: Vec<Sql> = [.Text(table.clone()), .Text(geom.clone()), .Text(geometry_type(l)), .Int(srs.id), .Int(if l.dims.has_z() { 1 } else { 0 }), .Int(if l.dims.has_m() { 1 } else { 0 })]
+    let gc_cells: Vec<Vec<u8>> = [table_cell(mut pages, 1, record(gc))]
+    let gc_root = table_tree(mut pages, gc_cells, one, false)
+    let by_column: Vec<Sql> = [.Text(table.clone()), .Text(geom.clone()), .Int(1)]
+    let gc_1 = index_tree(mut pages, record(by_column))
+    let gc_2 = index_tree(mut pages, record(by_name))
+    // The features.
+    let cells: Vec<Vec<u8>> = []
+    let keys: Vec<i64> = []
+    for r in 0..n {
+        let key: i64 = if keep_ids { if l.ids[r] is .Int(i) { i } else { 0 } } else { (r + 1).to_i64() }
+        let g = l.geoms[r]
+        let values: Vec<Sql> = [.Null, if g == .Empty { .Null } else { .Blob(blob(g, l.dims, srs.id)) }]
+        for c in 0..l.fields.len() { values.push(sql_of(l.columns[c][r], l.fields[c].kind)) }
+        cells.push(table_cell(mut pages, key, record(values)))
+        keys.push(key)
+    }
+    let feature_root = table_tree(mut pages, cells, keys, false)
+    let sql = "CREATE TABLE ${quoted(table)} (${quoted(fid)} INTEGER PRIMARY KEY NOT NULL, ${quoted(geom)} ${geometry_type(l)}"
+    for c in 0..columns.len() { sql.push(", ${quoted(columns[c])} ${column_type(l, c)}") }
+    sql.push(")")
+    // The schema, with each table before the indexes SQLite makes for its keys.
+    let schema: Vec<Vec<u8>> = [
+        schema_row("table", "gpkg_spatial_ref_sys", "gpkg_spatial_ref_sys", srs_root, .Some(SRS_SQL)),
+        schema_row("table", "gpkg_contents", "gpkg_contents", contents_root, .Some(CONTENTS_SQL)),
+        schema_row("index", "sqlite_autoindex_gpkg_contents_1", "gpkg_contents", contents_1, .None),
+        schema_row("index", "sqlite_autoindex_gpkg_contents_2", "gpkg_contents", contents_2, .None),
+        schema_row("table", "gpkg_geometry_columns", "gpkg_geometry_columns", gc_root, .Some(GEOMETRY_COLUMNS_SQL)),
+        schema_row("index", "sqlite_autoindex_gpkg_geometry_columns_1", "gpkg_geometry_columns", gc_1, .None),
+        schema_row("index", "sqlite_autoindex_gpkg_geometry_columns_2", "gpkg_geometry_columns", gc_2, .None),
+        schema_row("table", table, table, feature_root, .Some(sql)),
+    ]
+    let schema_cells: Vec<Vec<u8>> = []
+    let schema_keys: Vec<i64> = []
+    for i in 0..schema.len() {
+        schema_cells.push(table_cell(mut pages, (i + 1).to_i64(), schema[i]))
+        schema_keys.push((i + 1).to_i64())
+    }
+    let _ = table_tree(mut pages, schema_cells, schema_keys, true)
+    Written { bytes: database(pages), warnings }
+}
