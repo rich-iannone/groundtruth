@@ -1,0 +1,330 @@
+---
+title: "The Op Log"
+guide-section: "Automation"
+---
+
+# The Op Log
+
+An op log records the operations run on some data. Each line says what an operation was given,
+what it read and wrote, with the [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) hash of each
+file, what it reported, who ran it, where and when. `gtx log` shows a log as a history, or writes it out
+as a script, and `gtx replay` runs it again, to check that the same inputs still make the same
+outputs.
+
+## Recording Operations
+
+With `--log` and a file, an operation adds a line to that log:
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --log ops.jsonl
+```
+
+The log and its directory are made if they are not there, and each operation adds to the end of
+it. `GTX_LOG` names a log too, so a whole session or script can be recorded without changing its
+commands. This script picks the largest cities, saying who it is with `GTX_ACTOR`:
+
+```{.bash filename="cities.sh"}
+#!/usr/bin/env bash
+set -euo pipefail
+export GTX_ACTOR=script:cities
+
+gtx filter places.csv --where 'pop_max > 5e6' --quiet \
+  | gtx reproject - big-cities.geojson --to EPSG:8857 --quiet
+```
+
+It is run with the log set, and then a person measures Europe:
+
+```{.bash filename="Terminal"}
+export GTX_LOG=ops.jsonl
+bash cities.sh
+gtx area europe.geojson europe-areas.geojson --unit km2 --quiet
+```
+
+When both are given, `--log` is the log. Only operations are logged, the commands that
+`gtx ops` lists, so `render`, `crs` and `help` are not. An operation that fails is not logged,
+since it made nothing, but `validate` is logged when it finds invalid geometry: it ran, and its
+report says what it found. The log is opened before the operation reads anything, so a log that
+cannot be added to is the `io` error before anything is made, and a log that was made for an
+operation that fails is removed again, with any directories made for it.
+
+### Who Ran It
+
+`GTX_ACTOR` says who is running the operations:
+
+| `GTX_ACTOR` | Who |
+|-------------|-----|
+| `user` | a person at the command line; the default |
+| `script:NAME` | a script, such as `script:nightly` |
+| `agent:NAME` | an AI agent, such as `agent:claude` |
+
+Anything else is the `log-actor` error, before the operation reads anything:
+
+```text
+error[log-actor]: `GTX_ACTOR`: `claude` is not an actor the log takes; it is `user`, `script:NAME` or `agent:NAME`
+```
+
+## What a Line Holds
+
+A log is [JSON Lines](https://jsonlines.org): one JSON object to a line. The first line of
+`ops.jsonl`, pretty-printed by jq:
+
+```{.bash filename="Terminal"}
+head -1 ops.jsonl | jq
+```
+
+```text
+{
+  "gtx": "0.1.0",
+  "op": "vector.clip@1",
+  "params": {
+    "bbox": [
+      -25,
+      34,
+      45,
+      72
+    ]
+  },
+  "cwd": "/home/ana/atlas",
+  "input": "countries.geojson",
+  "output": "europe.geojson",
+  "read": [
+    {
+      "path": "countries.geojson",
+      "size": 309921,
+      "read": 309921,
+      "blake3": "236a2661b934f213bdcc47c6b8142ef6b82e2d031c7bfb8cafc23b272918030f"
+    }
+  ],
+  "wrote": [
+    {
+      "path": "europe.geojson",
+      "size": 59982,
+      "blake3": "a4d846c142bac775f1556d9a4ca4c945745aa8ffda2257d65d9defa5df586f1f"
+    }
+  ],
+  "report": {
+    "op": "vector.clip@1",
+    "features_in": 177,
+    "features_out": 53,
+    "cut": 14
+  },
+  "actor": "user",
+  "at": "2026-12-29T05:35:14.752Z",
+  "ms": 2
+}
+```
+
+| Member | What it holds |
+|--------|---------------|
+| `gtx` | the version of `gtx` that ran the operation |
+| `op` | the operation's key, as in its [report](scripting.qmd#json-reports) |
+| `params` | the parameters given, as JSON, as `gtx ops` describes them: numbers, arrays for boxes and field names, `true` for a flag, and strings for the rest. Defaults are left out. |
+| `cwd` | the directory it ran in, as an absolute path, which its relative paths are relative to. It is left out when the file system has none, as in the browser playground. |
+| `input` | INPUT, as given, or `-` for standard input |
+| `output` | OUTPUT, as given, or `-` for standard output. A report has none. |
+| `options` | the options for reading and writing layers that were given, such as `input-crs`, `format` or `digits`. It is left out when there are none. |
+| `read` | each file read: its `path`, its `size`, how many bytes were `read`, and the `blake3` hash of those bytes |
+| `wrote` | each file written, with its `path`, `size` and `blake3` hash |
+| `report` | the operation's [report](scripting.qmd#json-reports) |
+| `actor` | who ran it, from `GTX_ACTOR` |
+| `at` | when it started, in UTC to the millisecond |
+| `ms` | how long it took, in whole milliseconds |
+
+A shapefile is several files, and each is in `read` or `wrote`. What went through a pipe is
+hashed as well, under the path `-`, which is how a replay knows that one operation read what the
+one before it wrote. Paths are as they were given, and `cwd` says what the relative ones are
+relative to, so a log can be shown, or replayed, from any directory.
+
+When an index or row-group statistics say which parts of a file are needed, as with a box on a
+FlatGeobuf file, `read` is less than `size`, and the hash is of the bytes read, in the order of
+the file:
+
+```text
+read countries.fgb: 64.4 kB of 232.5 kB, blake3 70f3fba4
+```
+
+The hashes are for integrity, not security. They say whether a file holds the bytes it held, not
+who made it.
+
+Since each line is JSON, jq answers questions of a log. This lists what agents have written:
+
+```{.bash filename="Terminal"}
+jq -r 'select(.actor | startswith("agent:")) | .wrote[].path' ops.jsonl
+```
+
+## Showing a Log
+
+`gtx log` shows each operation as the command that runs it again, with when it ran, who ran it,
+the directory it ran in, and the files it read and wrote:
+
+```{.bash filename="Terminal"}
+gtx log ops.jsonl
+```
+
+```text
+ops.jsonl: 4 operations
+
+1. gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+   2026-12-29T05:35:14.752Z, by user, in 2 ms
+   ran in /home/ana/atlas
+   read countries.geojson: 309.9 kB, blake3 236a2661
+   wrote europe.geojson: 60.0 kB, blake3 a4d846c1
+
+2. gtx filter places.csv --where 'pop_max > 5e6'
+   2026-12-29T05:35:14.778Z, by script:cities, in 0 ms
+   ran in /home/ana/atlas
+   read places.csv: 15.3 kB, blake3 d8858312
+   wrote standard output: 8.9 kB, blake3 f15819d8
+
+3. gtx reproject - big-cities.geojson --to EPSG:8857
+   2026-12-29T05:35:14.778Z, by script:cities, in 2 ms
+   ran in /home/ana/atlas
+   read standard input: 8.9 kB, blake3 f15819d8
+   wrote big-cities.geojson: 9.6 kB, blake3 c3420e29
+
+4. gtx area europe.geojson europe-areas.geojson --unit km2
+   2026-12-29T05:35:14.791Z, by user, in 1 ms
+   ran in /home/ana/atlas
+   read europe.geojson: 60.0 kB, blake3 a4d846c1
+   wrote europe-areas.geojson: 61.3 kB, blake3 a696ea4a
+```
+
+The second operation wrote to standard output what the third read, with the same hash. An entry
+run by an older `gtx` names its version, as in `by user, in 2 ms, with gtx 0.0.9`.
+
+### As a Script
+
+`--script` prints the log as a bash script that runs it again:
+
+```{.bash filename="Terminal"}
+gtx log ops.jsonl --script > again.sh
+```
+
+```{.bash filename="again.sh"}
+#!/usr/bin/env bash
+# The operations of the op log ops.jsonl, as gtx log --script writes them. Each runs
+# in the directory it ran in, at the version of its operation that ran then, and fails
+# when gtx no longer has it.
+set -euo pipefail
+
+# 1: 2026-12-29T05:35:14.752Z, user
+cd /home/ana/atlas
+gtx vector.clip@1 countries.geojson europe.geojson --bbox -25,34,45,72
+
+# 2: 2026-12-29T05:35:14.778Z, script:cities
+# 3: 2026-12-29T05:35:14.778Z, script:cities
+gtx table.filter@1 places.csv --where 'pop_max > 5e6' \
+  | gtx crs.reproject@1 - big-cities.geojson --to EPSG:8857
+
+# 4: 2026-12-29T05:35:14.791Z, user
+gtx vector.area@1 europe.geojson europe-areas.geojson --unit km2
+```
+
+Each operation is named by its key, so the script fails with `op-version` rather than run an
+operation whose parameters have changed (see [Versions](scripting.qmd#versions)). The script goes
+to the directory each operation ran in with `cd`, so it can be run from anywhere, and operations
+that were piped together are piped again. A log does not hold what came through a pipe from outside
+`gtx`, so an operation that read standard input with nothing before it to give it has a comment
+saying so, with the size and hash of what it read.
+
+## Replaying a Log
+
+With `--check`, `gtx replay` runs each operation of a log again, and checks that it still reads
+what it read and makes what it made, without writing anything:
+
+```{.bash filename="Terminal"}
+gtx replay ops.jsonl --check
+```
+
+```text
+checked 1: gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+checked 2: gtx filter places.csv --where 'pop_max > 5e6'
+checked 3: gtx reproject - big-cities.geojson --to EPSG:8857
+checked 4: gtx area europe.geojson europe-areas.geojson --unit km2
+checked 4 operations of ops.jsonl: each still reads what it read, and makes what it made
+```
+
+What an operation would have written is kept in memory for the operations after it that read it,
+so a check works when those files have been deleted. Without `--check`, `gtx replay` writes the
+files again:
+
+```{.bash filename="Terminal"}
+gtx replay ops.jsonl
+```
+
+```text
+replayed 1: gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+replayed 2: gtx filter places.csv --where 'pop_max > 5e6'
+replayed 3: gtx reproject - big-cities.geojson --to EPSG:8857
+replayed 4: gtx area europe.geojson europe-areas.geojson --unit km2
+replayed 4 operations of ops.jsonl: each read what it read, and made what it made
+```
+
+Every entry runs at the version of its operation that ran then, and the replay checks that:
+
+- each file it reads holds what it held, by size and hash, before the operation runs, and is
+  found from the directory the operation ran in
+- each file it makes, and its report, are what they were, before anything is written
+
+The first entry that differs stops the replay with status 1, and says how it differs. A file
+that has changed is the `replay-input` error:
+
+```text
+checked 1: gtx clip countries.geojson europe.geojson --bbox -25,34,45,72
+error[replay-input]: entry 2: `places.csv` has changed since it was read: it had 15326 bytes, and has 15375
+```
+
+What would be made differently is the `replay-output` error, which names the file, or the member
+of the report, that would change:
+
+```text
+error[replay-output]: entry 1: its report's `cut` was 13, and would be 14
+```
+
+An entry that an older `gtx` ran says so at the end of the message, as in
+`(it ran with gtx 0.0.9; this is gtx 0.1.0)`, since a change in what `gtx` makes is the likeliest
+reason for a difference.
+
+Every entry is read before any is run, so a log with an operation that this `gtx` does not have,
+or an entry that read standard input that the log does not hold, changes nothing. What an entry
+wrote to standard output is given to the next one when that one read standard input, as the pipe
+did, but it is not printed. A replay adds nothing to a log, even with `GTX_LOG` set. Files that
+were read over https are fetched again, after the same notice as when they were first read (see
+[Reading over HTTPS](reading-and-writing-layers.qmd#reading-over-https)).
+
+### From Another Directory
+
+Since each entry says the directory it ran in, a log replays from anywhere. A replay names each
+file as it finds it from where it runs: relative to that directory when the file is inside it,
+and by its absolute path when it is not:
+
+```{.bash filename="Terminal"}
+cd /home/ana
+gtx replay atlas/ops.jsonl --check
+```
+
+```text
+checked 1: gtx clip atlas/countries.geojson atlas/europe.geojson --bbox -25,34,45,72
+checked 2: gtx filter atlas/places.csv --where 'pop_max > 5e6'
+checked 3: gtx reproject - atlas/big-cities.geojson --to EPSG:8857
+checked 4: gtx area atlas/europe.geojson atlas/europe-areas.geojson --unit km2
+checked 4 operations of atlas/ops.jsonl: each still reads what it read, and makes what it made
+```
+
+The files must still be where they were, so a log copied to another computer replays there only
+when its files are in the same directories. In `--check`, an operation that reads a file an
+earlier one would have made finds it however its path is written: `out/a.geojson`,
+`./out/a.geojson` and the absolute path they name are one file.
+
+## Errors
+
+| Code | What is wrong |
+|------|---------------|
+| `log-invalid` | a line of a log is not an entry, or the log is not UTF-8 text; the message gives the line |
+| `log-actor` | `GTX_ACTOR` is not `user`, `script:NAME` or `agent:NAME` |
+| `replay-input` | a file an entry read has changed or is gone, or it read standard input that the log does not hold |
+| `replay-output` | an entry would make a file, or a report, that is not what it made |
+
+Each has status 1. A replay's other errors are those its entries would have on the command line,
+such as `op-version`, after `entry N:`, and also have status 1, since the mistake is in the log
+rather than in the command.
