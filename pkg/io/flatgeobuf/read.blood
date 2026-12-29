@@ -2,7 +2,8 @@
 /// the order they are stored. Given a box, the reader uses the file's index to read only the
 /// features that meet it; a file without an index is read through, testing each geometry.
 ///
-/// Z and M values are dropped, with a warning, as are binary values. Curved geometries and the
+/// Z and M values are kept, when the header says the file has them or a geometry has them.
+/// Binary values are dropped, with a warning. Curved geometries and the
 /// other types GroundTruth cannot hold (TINs, polyhedral surfaces) are read as empty, with a
 /// warning. Per-feature columns, which FlatGeobuf allows but GDAL never writes, are not read.
 namespace gtx.io.flatgeobuf
@@ -84,16 +85,16 @@ priv struct Column {
 @derive(Eq, Show)
 priv struct Header {
     geometry_type: u8
+    /// The ordinates the header says the geometries have.
+    dims: gtx.geom.Dims
     columns: Vec<Column>
     count: u64
     node_size: u64
 }
 
-/// What reading the features met that the layer cannot keep.
+/// What reading the features met: the ordinates they have, and what the layer cannot keep.
 priv struct Tally {
-    /// Whether the feature being read has Z or M values.
-    zm_here: bool
-    zm: u64
+    dims: gtx.geom.Dims
     unsupported: u64
     unsupported_first: str
     own_columns: u64
@@ -189,7 +190,7 @@ pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Re
         l.fields.push(gtx.table.Field { name: c.name.clone(), kind })
         l.columns.push([])
     }
-    let tally = Tally { zm_here: false, zm: 0, unsupported: 0, unsupported_first: "", own_columns: 0, bad_json: 0, binary: 0 }
+    let tally = Tally { dims: o.h.dims, unsupported: 0, unsupported_first: "", own_columns: 0, bad_json: 0, binary: 0 }
     let start = o.index_start + o.index_size
     let total = o.count
     if bbox is .Some(q) && o.index_size > 0 {
@@ -205,8 +206,8 @@ pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Re
         if n < o.count { fail invalid("the header says there are ${o.count} features, and the file ends after $n") }
         total = n
     }
+    l.dims = tally.dims
     let warnings = o.warnings.clone()
-    if tally.zm > 0 { warnings.push("${plural(tally.zm, "feature has", "features have")} Z or M values; GroundTruth keeps x and y only") }
     if tally.unsupported == 1 {
         warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
     } else if tally.unsupported > 1 {
@@ -280,6 +281,7 @@ priv fn header(hb: [u8]) -> Header fails { Error } {
     }
     Header {
         geometry_type: fb_get_u8(hb, root, 2, 0)?
+        dims: gtx.geom.Dims.of(fb_get_u8(hb, root, 3, 0)? != 0, fb_get_u8(hb, root, 4, 0)? != 0)
         columns
         count: fb_get_u64(hb, root, 8)?
         node_size: fb_get_u16(hb, root, 9, 16)?
@@ -330,12 +332,10 @@ priv fn read_feature(src: [u8], pos: u64, base: u64, h: Header, bbox: Option<gtx
 priv fn add_feature(fb: [u8], pos: u64, h: Header, bbox: Option<gtx.geom.Bbox>, mut l: gtx.table.Layer, mut tally: Tally) fails { Error } {
     try {
         let root = fb_deref(fb, 0)?
-        tally.zm_here = false
         let g: gtx.geom.Geometry = if fb_table(fb, root, 0)? is .Some(gt) { read_geometry(fb, gt, h.geometry_type, mut tally)? } else { .Empty }
         if bbox is .Some(q) {
             if !g.bbox().intersects(q) { return }
         }
-        if tally.zm_here { tally.zm += 1 }
         let row = l.len()
         l.geoms.push(g)
         l.ids.push(.Null)
@@ -424,9 +424,6 @@ priv fn unsupported_name(t: u8) -> str {
 /// The geometry in the table at `g`, of type `kind` unless it gives its own.
 priv fn read_geometry(b: [u8], g: u64, kind: u8, mut tally: Tally) -> gtx.geom.Geometry fails { Error } {
     let t = fb_get_u8(b, g, 6, kind)?
-    let (zs, nz) = fb_vector(b, g, 2, 8)?
-    let (ms, nm) = fb_vector(b, g, 3, 8)?
-    if nz > 0 || nm > 0 { tally.zm_here = true }
     if t == GEOMETRY_MULTIPOLYGON || t == GEOMETRY_COLLECTION {
         let (ps, np) = fb_vector(b, g, 7, 4)?
         if np > 0 {
@@ -449,7 +446,7 @@ priv fn read_geometry(b: [u8], g: u64, kind: u8, mut tally: Tally) -> gtx.geom.G
             return .MultiPolygon(polys)
         }
     }
-    let pts = coords(b, g)?
+    let pts = coords(b, g, mut tally)?
     if pts.len() == 0 { return .Empty }
     match t {
         GEOMETRY_POINT => .Point(pts[0]),
@@ -468,8 +465,8 @@ priv fn read_geometry(b: [u8], g: u64, kind: u8, mut tally: Tally) -> gtx.geom.G
     }
 }
 
-/// The XY coordinates of the geometry at `g`.
-priv fn coords(b: [u8], g: u64) -> Vec<gtx.geom.Coord> fails { Error } {
+/// The coordinates of the geometry at `g`, with the Z and M values it has.
+priv fn coords(b: [u8], g: u64, mut tally: Tally) -> Vec<gtx.geom.Coord> fails { Error } {
     let (xs, n) = fb_vector(b, g, 1, 8)?
     if n % 2 != 0 { fail invalid("a geometry has an odd number of x and y values ($n)") }
     let pts: Vec<gtx.geom.Coord> = Vec.with_capacity(n / 2)
@@ -478,6 +475,17 @@ priv fn coords(b: [u8], g: u64) -> Vec<gtx.geom.Coord> fails { Error } {
         let x = std.f64.from_bits(r.u64_le() ?? fail fb_bad(xs))
         let y = std.f64.from_bits(r.u64_le() ?? fail fb_bad(xs))
         pts.push(gtx.geom.xy(x, y))
+    }
+    for f in [2u64, 3] {
+        let (vs, nv) = fb_vector(b, g, f, 8)?
+        if nv == 0 { continue }
+        if nv != pts.len() { fail invalid("a geometry has ${pts.len()} positions and $nv ${if f == 2 { "z" } else { "m" }} values") }
+        let vr = fb_reader(b, vs)?
+        for i in 0..nv {
+            let v = std.f64.from_bits(vr.u64_le() ?? fail fb_bad(vs))
+            if f == 2 { pts[i].z = v } else { pts[i].m = v }
+        }
+        tally.dims = tally.dims.union(if f == 2 { .XYZ } else { .XYM })
     }
     pts
 }
@@ -492,7 +500,7 @@ priv fn split(b: [u8], g: u64, pts: [gtx.geom.Coord], rings: bool) -> Vec<Vec<gt
         let to = if ne == 0 { pts.len() } else { fb_u32(b, es + 4 * i)? }
         if to < from || to > pts.len() { fail invalid("a geometry's part ends at point $to, and it has ${pts.len()}") }
         let part = pts[from..to].to_vec()
-        if rings && part.len() > 0 && part[0] != part[part.len() - 1] { part.push(part[0]) }
+        if rings && part.len() > 0 && !part[0].same_xy(part[part.len() - 1]) { part.push(part[0]) }
         if part.len() > 0 { parts.push(part) }
         from = to
     }
