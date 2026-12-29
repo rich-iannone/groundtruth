@@ -146,6 +146,88 @@ pub fn Tree.search(t: Tree, b: gtx.geom.Bbox) -> Vec<u64> {
     found
 }
 
+/// A search of a tree that is read as it goes, one level at a time, for a tree in a file that
+/// is not read whole: `wanted` gives the nodes to read next, `feed` takes them, and once it is
+/// `done`, `found` holds the offsets of the leaves that meet the box, as `Tree.search` gives them.
+@derive(Eq, Show)
+pub struct Search {
+    node_size: u64
+    bbox: gtx.geom.Bbox
+    bounds: Vec<(u64, u64)>
+    /// The level of the nodes wanted next.
+    level: u64
+    /// The nodes wanted next, as runs of positions from start to end.
+    want: Vec<(u64, u64)>
+    /// The offsets of the leaves found, in ascending order once the search is done.
+    pub found: Vec<u64>
+}
+
+/// A search for the leaves that meet `b` in a tree over `num_items` leaves of `node_size`; it
+/// wants the root first.
+pub fn Search.start(num_items: u64, node_size: u64, b: gtx.geom.Bbox) -> Search fails { Error } {
+    if node_size < 2 { fail Error { code: "index-invalid", message: "the node size is $node_size; it must be at least 2" } }
+    let bounds = level_bounds(num_items, node_size)
+    let level = if bounds.len() == 0 { 0 } else { bounds.len() - 1 }
+    let want: Vec<(u64, u64)> = if bounds.len() == 0 || b.is_empty() { [] } else { [(0, 1)] }
+    Search { node_size, bbox: b, bounds, level, want, found: [] }
+}
+
+/// Whether the search has read all it needs.
+pub fn Search.done(s: Search) -> bool { s.want.len() == 0 }
+
+/// The nodes to read next, as runs of positions from start to end, in order. A node is
+/// `NODE_BYTES` long, so the run from `a` to `b` is `(b - a) * NODE_BYTES` bytes from
+/// `a * NODE_BYTES` in the index.
+pub fn Search.wanted(s: Search) -> Vec<(u64, u64)> { s.want.clone() }
+
+/// Takes the nodes `wanted` asked for, in the order it gave them, and works out what is wanted
+/// next.
+pub fn Search.feed(mut s: Search, nodes: [Node]) fails { Error } {
+    let asked: u64 = 0
+    for r in s.want { asked += r.1 - r.0 }
+    if nodes.len() != asked { fail Error { code: "index-invalid", message: "$asked nodes were wanted, and ${nodes.len()} were given" } }
+    let next: Vec<(u64, u64)> = []
+    for n in nodes {
+        if !n.bbox.intersects(s.bbox) { continue }
+        if s.level == 0 {
+            s.found.push(n.offset)
+            continue
+        }
+        let (start, end) = s.bounds[s.level - 1]
+        if n.offset < start || n.offset >= end { continue }
+        let stop = std.num.min(n.offset + s.node_size, end)
+        let last = next.len()
+        if last > 0 && next[last - 1].1 == n.offset {
+            next[last - 1] = (next[last - 1].0, stop)
+        } else {
+            next.push((n.offset, stop))
+        }
+    }
+    if s.level == 0 {
+        s.want = []
+        s.found.sort_by_key { o => o }
+        return
+    }
+    next.sort_by_key { r => r.0 }
+    s.want = next
+    s.level -= 1
+}
+
+/// The nodes in `bytes`, as FlatGeobuf stores them: one in each `NODE_BYTES`.
+pub fn decode_nodes(bytes: [u8]) -> Vec<Node> {
+    let count = bytes.len() / NODE_BYTES
+    let r = std.bytes.Reader.new(bytes)
+    let nodes: Vec<Node> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let minx = std.f64.from_bits(r.u64_le() ?? 0)
+        let miny = std.f64.from_bits(r.u64_le() ?? 0)
+        let maxx = std.f64.from_bits(r.u64_le() ?? 0)
+        let maxy = std.f64.from_bits(r.u64_le() ?? 0)
+        nodes.push(Node { bbox: gtx.geom.Bbox.of(minx, miny, maxx, maxy), offset: r.u64_le() ?? 0 })
+    }
+    nodes
+}
+
 /// The tree as FlatGeobuf stores it: each node in `NODE_BYTES`, the root first.
 pub fn Tree.to_bytes(t: Tree) -> Vec<u8> {
     let w = std.bytes.Writer.with_capacity(t.nodes.len() * NODE_BYTES)
@@ -166,16 +248,7 @@ pub fn Tree.from_bytes(bytes: [u8], num_items: u64, node_size: u64) -> Tree fail
     if bytes.len() / NODE_BYTES < count {
         fail Error { code: "index-invalid", message: "the index of $num_items items needs ${count * NODE_BYTES} bytes, and there are ${bytes.len()}" }
     }
-    let r = std.bytes.Reader.new(bytes)
-    let nodes: Vec<Node> = Vec.with_capacity(count)
-    for _ in 0..count {
-        let minx = std.f64.from_bits(r.u64_le() ?? 0)
-        let miny = std.f64.from_bits(r.u64_le() ?? 0)
-        let maxx = std.f64.from_bits(r.u64_le() ?? 0)
-        let maxy = std.f64.from_bits(r.u64_le() ?? 0)
-        nodes.push(Node { bbox: gtx.geom.Bbox.of(minx, miny, maxx, maxy), offset: r.u64_le() ?? 0 })
-    }
-    Tree { node_size, num_items, nodes }
+    Tree { node_size, num_items, nodes: decode_nodes(bytes[0..count * NODE_BYTES]) }
 }
 
 /// The position of `(x, y)` along the Hilbert curve that fills a 65536 × 65536 grid.
