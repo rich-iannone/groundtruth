@@ -1,0 +1,491 @@
+/// Where a layer's bytes come from. A reader asks its `Source` for the spans of bytes it needs,
+/// so that a format with an index (FlatGeobuf) or with statistics in its footer (GeoParquet) can
+/// be read in part, from a disk or over the network.
+///
+/// `gtx.vfs` has no authority of its own: `Source.File` needs `std.sys.Fs`, and
+/// `Source.Remote` fetches through `Net`, which is `Net.Off` unless a program provides a
+/// network. Every request GroundTruth makes goes through `Net`.
+namespace gtx.vfs
+
+/// Why bytes could not be read. `code` is `io` for a local file that cannot be read,
+/// `vfs-range` for a span past the end, `vfs-url` for a URL GroundTruth does not read, `net-off`
+/// where there is no network, `net-not-found` for a URL with nothing there, `net-denied` for one
+/// that is not public, `net-status` for another HTTP error, `net-fetch` for a request that
+/// failed, and `net-reply` for an answer that is not what was asked for. The message names the
+/// file or URL.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// `len` bytes from `at`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub at: u64
+    pub len: u64
+}
+
+/// Where a span ends.
+pub fn Span.end(s: Span) -> u64 { s.at + s.len }
+
+/// What reading a source has taken.
+@derive(Copy, Eq, Show)
+pub struct Traffic {
+    /// Requests made over the network; 0 for a local file.
+    pub requests: u64
+    /// Bytes read, or fetched.
+    pub bytes: u64
+}
+
+/// The bytes of a layer.
+pub service Source {
+    /// How many bytes there are.
+    fn size() -> u64;
+    /// The bytes of each span, in order. Fails with `vfs-range` if one runs past the end.
+    fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error };
+    /// What reading has taken so far.
+    fn traffic() -> Traffic;
+}
+
+/// The bytes from `at` to `at + len`.
+pub fn read_span(at: u64, len: u64) -> Vec<u8> needs { Source } fails { Error } {
+    let got = Source.read([Span { at, len }])?
+    got.try_pop() ?? []
+}
+
+/// All of the bytes.
+pub fn read_all() -> Vec<u8> needs { Source } fails { Error } {
+    read_span(0, Source.size())?
+}
+
+priv fn check_spans(spans: [Span], size: u64) fails { Error } {
+    for s in spans {
+        if s.at > size || s.len > size - s.at {
+            fail Error { code: "vfs-range", message: "bytes ${s.at} to ${s.at + s.len} were asked for, and there are only $size" }
+        }
+    }
+}
+
+priv fn total_len(spans: [Span]) -> u64 {
+    let n: u64 = 0
+    for s in spans { n += s.len }
+    n
+}
+
+/// Bytes in memory.
+pub layer Source.Memory(bytes: [u8]): Source {
+    let read_so_far: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn size() -> u64 { bytes.len() }
+    fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error } {
+        check_spans(spans, bytes.len())?
+        let out: Vec<Vec<u8>> = []
+        for s in spans { out.push(bytes[s.at..s.end()].to_vec()) }
+        let n = total_len(spans)
+        std.sync.Shared.with_mutex<u64, ()>(read_so_far) { mut b => b += n }
+        out
+    }
+    fn traffic() -> Traffic {
+        let n = std.sync.Shared.with_mutex<u64, u64>(read_so_far) { mut b => b }
+        Traffic { requests: 0, bytes: n }
+    }
+}
+
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: "io", message: "cannot read `$path`: ${kind.message()}" },
+    }
+}
+
+priv fn file_size(fd: std.os.Fd, path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: "io", message: "cannot read `$path`: ${kind.message()}" },
+    }
+}
+
+priv fn read_file_span(fd: std.os.Fd, path: str, s: Span) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    let n = try { std.sys.Fs.read_at(fd, s.at, s.len, mut b)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: "io", message: "cannot read `$path`: ${kind.message()}" },
+    }
+    if n != s.len {
+        fail Error { code: "io", message: "cannot read `$path`: it is shorter than it was" }
+    }
+    b.into_vec()
+}
+
+/// A file on this computer, kept open while the layer is.
+pub layer Source.File(move path: str): Source needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = open_file(path)?
+    defer std.sys.close_quiet(move fd)
+    let file_bytes: u64 = file_size(fd, path)?
+    let read_so_far: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn size() -> u64 { file_bytes }
+    fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error } {
+        check_spans(spans, file_bytes)?
+        let out: Vec<Vec<u8>> = []
+        for s in spans { out.push(read_file_span(fd, path, s)?) }
+        let n = total_len(spans)
+        std.sync.Shared.with_mutex<u64, ()>(read_so_far) { mut b => b += n }
+        out
+    }
+    fn traffic() -> Traffic {
+        let n = std.sync.Shared.with_mutex<u64, u64>(read_so_far) { mut b => b }
+        Traffic { requests: 0, bytes: n }
+    }
+}
+
+/// Bytes fetched from a URL.
+@derive(Eq, Show)
+pub struct Got {
+    /// Where they start in the whole.
+    pub at: u64
+    pub bytes: Vec<u8>
+    /// How many bytes the whole has.
+    pub size: u64
+}
+
+/// The network, as GroundTruth uses it: fetching parts of what is at a URL.
+pub service Net default Net.Off {
+    /// One `Got` for each span of what is at `url`, in order: the span's bytes (cut short at the
+    /// end), or all of the bytes from 0 when the server sends the whole instead.
+    fn get(url: str, spans: [Span]) -> Vec<Got> fails { Error };
+}
+
+/// No network: every fetch fails with `net-off`.
+pub layer Net.Off: Net {
+    fn get(url: str, _spans: [Span]) -> Vec<Got> fails { Error } {
+        fail Error { code: "net-off", message: "cannot read `$url`: this build of GroundTruth has no network access" }
+    }
+}
+
+/// Files served from memory, by URL, for tests. With `ranges`, each span comes back as a server
+/// that honours `Range` sends it; without, the whole file comes back every time, as from a server
+/// that ignores `Range`. A URL that is not in `files` fails with `net-not-found`.
+pub layer Net.Memory(files: [(str, Vec<u8>)], ranges: bool): Net {
+    fn get(url: str, spans: [Span]) -> Vec<Got> fails { Error } {
+        for (name, bytes) in files {
+            if name != url { continue }
+            let n = bytes.len()
+            let out: Vec<Got> = []
+            for s in spans {
+                if ranges {
+                    let at = std.num.min(s.at, n)
+                    out.push(Got { at, bytes: bytes[at..std.num.min(s.end(), n)].to_vec(), size: n })
+                } else {
+                    out.push(Got { at: 0, bytes: bytes.clone(), size: n })
+                }
+            }
+            return out
+        }
+        fail Error { code: "net-not-found", message: "cannot read `$url`: there is nothing there" }
+    }
+}
+
+/// The size of the blocks a remote file is fetched and kept in.
+pub const BLOCK: u64 = 65536
+
+/// How many blocks that are not needed may sit between two that are, and still be fetched with
+/// them in one request.
+priv const GAP_BLOCKS: u64 = 2
+
+/// The most blocks one request asks for: 8 MiB.
+priv const RUN_BLOCKS: u64 = 128
+
+/// The most bytes one call to `Net.get` asks for.
+priv const BATCH_BYTES: u64 = 67108864
+
+/// The blocks of a remote file fetched so far.
+priv struct Blocks {
+    /// Each block's number and its place in `data`, in order of number.
+    index: Vec<(u64, u64)>
+    data: Vec<Vec<u8>>
+    traffic: Traffic
+}
+
+/// Where block `n` is in `b.data`.
+priv fn Blocks.find(b: Blocks, n: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = b.index.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = b.index[mid]
+        if e.0 == n { return .Some(e.1) }
+        if e.0 < n { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// The numbers of the blocks that `spans` need and `b` does not have, in order.
+priv fn missing(b: Blocks, spans: [Span]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in spans {
+        if s.len == 0 { continue }
+        for n in s.at / BLOCK..(s.end() - 1) / BLOCK + 1 {
+            if b.find(n) == .None { out.push(n) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The spans to fetch for `blocks`, in order: neighbours, and blocks with a short gap between
+/// them, go in one request.
+priv fn runs(blocks: [u64], size: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < blocks.len() {
+        let first = blocks[i]
+        let last = first
+        i += 1
+        while i < blocks.len() && blocks[i] - last <= GAP_BLOCKS + 1 && blocks[i] - first < RUN_BLOCKS {
+            last = blocks[i]
+            i += 1
+        }
+        let at = first * BLOCK
+        out.push(Span { at, len: std.num.min((last + 1) * BLOCK, size) - at })
+    }
+    out
+}
+
+/// `runs` cut into batches of at most `BATCH_BYTES`, as ranges of their indices.
+priv fn batches(runs: [Span]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..runs.len() {
+        if i > from && bytes + runs[i].len > BATCH_BYTES {
+            out.push((from, i))
+            from = i
+            bytes = 0
+        }
+        bytes += runs[i].len
+    }
+    if from < runs.len() { out.push((from, runs.len())) }
+    out
+}
+
+/// Fails unless `got` answers `asked`: for each span, its bytes from its start or the whole file.
+priv fn check_got(url: str, asked: [Span], got: [Got], size: u64) fails { Error } {
+    if got.len() != asked.len() {
+        fail Error { code: "net-reply", message: "cannot read `$url`: ${asked.len()} ranges were asked for, and ${got.len()} came back" }
+    }
+    for i in 0..asked.len() {
+        let a = asked[i]
+        let g = got[i]
+        if g.size != size {
+            fail Error { code: "net-reply", message: "cannot read `$url`: it changed while it was being read, from $size bytes to ${g.size}" }
+        }
+        let whole = g.at == 0 && g.bytes.len() == size
+        let span = g.at == a.at && g.bytes.len() == std.num.min(a.len, size - a.at)
+        if !whole && !span {
+            fail Error { code: "net-reply", message: "cannot read `$url`: bytes ${a.at} to ${a.end()} were asked for, and ${g.bytes.len()} bytes from ${g.at} came back" }
+        }
+    }
+}
+
+/// Keeps the blocks in `got` that `b` does not have yet: whole blocks, and the file's last one.
+priv fn store(mut b: Blocks, got: [Got], size: u64) {
+    for g in got {
+        let first = g.at / BLOCK
+        let n = g.bytes.len()
+        let from: u64 = 0
+        while from < n {
+            let to = std.num.min(from + BLOCK, n)
+            let number = first + from / BLOCK
+            if (to - from == BLOCK || g.at + to == size) && b.find(number) == .None {
+                b.data.push(g.bytes[from..to].to_vec())
+                b.index.push((number, b.data.len() - 1))
+            }
+            from = to
+        }
+        b.traffic.bytes += n
+    }
+    b.traffic.requests += got.len()
+    b.index.sort_by_key { e => e.0 }
+}
+
+/// The bytes of each span, from the blocks in `b`; a span is cut short where a block is missing.
+priv fn assemble(b: Blocks, spans: [Span]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for s in spans {
+        let bytes: Vec<u8> = Vec.with_capacity(s.len)
+        let pos = s.at
+        while pos < s.end() {
+            let number = pos / BLOCK
+            let start = number * BLOCK
+            let slot = b.find(number) ?? break
+            let block = b.data[slot]
+            let to = std.num.min(block.len(), s.end() - start)
+            if to <= pos - start { break }
+            bytes.push_bytes(block[pos - start..to])
+            pos = start + to
+        }
+        out.push(bytes)
+    }
+    out
+}
+
+/// What the first block of `url` says about it: its size. Fails unless the answer holds the
+/// first block, or the whole file.
+priv fn probe_size(url: str, got: [Got]) -> u64 fails { Error } {
+    if got.len() != 1 {
+        fail Error { code: "net-reply", message: "cannot read `$url`: one range was asked for, and ${got.len()} came back" }
+    }
+    let g = got[0]
+    if g.at != 0 || g.bytes.len() != std.num.min(BLOCK, g.size) && g.bytes.len() != g.size {
+        fail Error { code: "net-reply", message: "cannot read `$url`: its first bytes were asked for, and ${g.bytes.len()} bytes from ${g.at} came back" }
+    }
+    g.size
+}
+
+/// The first block of `url`.
+priv fn probe(url: str) -> Vec<Got> needs { Net } fails { Error } {
+    Net.get(url, [Span { at: 0, len: BLOCK }])?
+}
+
+/// The blocks of `got`, the first, to share between reads.
+priv fn start_blocks(got: [Got], size: u64) -> std.sync.Shared<std.sync.Mutex<Blocks>> {
+    let b = Blocks { index: [], data: [], traffic: Traffic { requests: 0, bytes: 0 } }
+    store(mut b, got, size)
+    std.sync.Shared.new_mutex<Blocks>(b)
+}
+
+/// A file at an HTTPS URL, fetched through `Net` in blocks of `BLOCK` bytes, each block once.
+/// Making the layer fetches the first block, which gives the size; a server that ignores
+/// `Range` sends the whole file then, and nothing more is fetched.
+pub layer Source.Remote(move url: str): Source needs { Net } fails { Error } {
+    let first: Vec<Got> = probe(url)?
+    let file_bytes: u64 = probe_size(url, first)?
+    let blocks: std.sync.Shared<std.sync.Mutex<Blocks>> = start_blocks(first, file_bytes)
+    fn size() -> u64 { file_bytes }
+    fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error } {
+        check_spans(spans, file_bytes)?
+        let want = std.sync.Shared.with_mutex<Blocks, Vec<u64>>(blocks) { mut b => missing(b, spans) }
+        let rs = runs(want, file_bytes)
+        for (from, to) in batches(rs) {
+            let asked = rs[from..to]
+            let got = Net.get(url, asked)?
+            check_got(url, asked, got, file_bytes)?
+            std.sync.Shared.with_mutex<Blocks, ()>(blocks) { mut b => store(mut b, got, file_bytes) }
+        }
+        let out = std.sync.Shared.with_mutex<Blocks, Vec<Vec<u8>>>(blocks) { mut b => assemble(b, spans) }
+        for i in 0..spans.len() {
+            if out[i].len() != spans[i].len {
+                fail Error { code: "net-reply", message: "cannot read `$url`: bytes ${spans[i].at} to ${spans[i].end()} did not all come back" }
+            }
+        }
+        out
+    }
+    fn traffic() -> Traffic {
+        std.sync.Shared.with_mutex<Blocks, Traffic>(blocks) { mut b => b.traffic }
+    }
+}
+
+/// Where a layer is: a path on this computer, or an HTTPS URL.
+@derive(Eq, Show)
+pub enum Place {
+    Local(str)
+    Remote(str)
+}
+
+/// Whether `path` is written as a URL, `scheme://…`, rather than as a path.
+pub fn is_url(path: str) -> bool {
+    let b: [u8] = path
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let letter = (c >= 0x61u8 && c <= 0x7au8) || (c >= 0x41u8 && c <= 0x5au8)
+        let other = (c >= 0x30u8 && c <= 0x39u8) || c == 0x2bu8 || c == 0x2du8 || c == 0x2eu8
+        if !letter && !(i > 0 && other) { break }
+        i += 1
+    }
+    i > 0 && b.len() >= i + 3 && b[i] == 0x3au8 && b[i + 1] == 0x2fu8 && b[i + 2] == 0x2fu8
+}
+
+/// Query keys that carry credentials: API keys, tokens and the signatures of signed URLs.
+priv fn credential_keys() -> Vec<str> {
+    ["access_token", "api_key", "apikey", "key", "password", "secret", "sig", "signature", "token", "x-amz-credential", "x-amz-security-token", "x-amz-signature", "x-goog-credential", "x-goog-signature"]
+}
+
+/// The first key in `query` that carries a credential.
+priv fn credential_in(query: str) -> Option<str> {
+    let keys = credential_keys()
+    let at: u64 = 0
+    while at <= query.len() {
+        let p = (try { std.url.next_param(query, mut at)? }).ok() ?? (return .None)
+        if keys.contains(std.text.lower(p.key)) { return .Some(p.key.clone()) }
+    }
+    .None
+}
+
+priv fn url_error(move message: str) -> Error { Error { code: "vfs-url", message } }
+
+/// Where `path` is. A path, or a `file://` URL, is on this computer; an `https://` URL is
+/// remote. Fails with `vfs-url` for other URLs, and for an HTTPS URL that holds credentials
+/// (a user name, a password, a key or a signature): GroundTruth reads only public data over the
+/// network, and sends no credentials over its own TLS.
+pub fn place(path: str) -> Place fails { Error } {
+    if !is_url(path) { return .Local(path.clone()) }
+    let u = try { std.url.parse(path)? } catch {
+        std.Malformed { .. } => fail url_error("`$path` is not a URL that GroundTruth can read"),
+    }
+    let scheme = u.scheme.clone()
+    if scheme == "file" {
+        if u.host != "" && u.host != "localhost" {
+            fail url_error("`$path` is a file on another computer, `${u.host}`")
+        }
+        let local: str = ""
+        try { std.url.decode_segment(u.path, mut local)? } catch {
+            std.Malformed { .. } => fail url_error("`$path` is not a URL that GroundTruth can read"),
+        }
+        return .Local(local)
+    }
+    if scheme == "http" {
+        fail url_error("`$path` is a plain http URL; GroundTruth reads https URLs only, so that what it reads cannot be changed on the way")
+    }
+    let stores: Vec<str> = ["s3", "gs", "gcs", "az", "abfs", "abfss"]
+    if stores.contains(scheme) {
+        fail url_error("GroundTruth cannot read `$scheme://` URLs; give the file's https URL, if it is public")
+    }
+    if scheme != "https" { fail url_error("GroundTruth reads https URLs, not `$scheme://` ones") }
+    let where_ = "https://${u.host}${u.path}"
+    if u.userinfo != "" {
+        fail url_error("`$where_` is given with a user name or password; GroundTruth reads only public data over https, and sends no credentials")
+    }
+    if u.query is .Some(q) {
+        if credential_in(q) is .Some(key) {
+            fail url_error("`$where_` is given with a credential, `$key`; GroundTruth reads only public data over https, and sends no credentials")
+        }
+    }
+    .Remote(u.href())
+}
+
+/// The path of `url`, decoded: what its file name and extension are read from.
+pub fn url_path(url: str) -> str {
+    let u = (try { std.url.parse(url)? }).ok() ?? (return url.clone())
+    let out: str = ""
+    if (try { std.url.decode_segment(u.path, mut out)? }).is_err() { return u.path.clone() }
+    out
+}
+
+/// `url` with the extension of its file name changed to `ext`, its query kept: where a
+/// shapefile's `.dbf` is, beside its `.shp`.
+pub fn url_beside(url: str, ext: str) -> str {
+    let u = (try { std.url.parse(url)? }).ok() ?? (return url.clone())
+    let path = u.path.clone()
+    let slash = (try { std.text.rfind(path, "/")? }).ok() ?? 0
+    let dot = (try { std.text.rfind(path, ".")? }).ok() ?? path.len()
+    let stem = if dot > slash { path[0..dot].clone() } else { path.clone() }
+    let query = if u.query is .Some(q) { "?$q" } else { "" }
+    "${u.origin()}$stem.$ext$query"
+}
+
+/// `reference` read relative to `base`, a URL: where a style's `data` is.
+pub fn resolve(base: str, reference: str) -> str fails { Error } {
+    let u = try { std.url.resolve(base, reference)? } catch {
+        std.Malformed { .. } => fail url_error("`$reference` is not a URL that GroundTruth can read, beside `$base`"),
+    }
+    u.href()
+}
