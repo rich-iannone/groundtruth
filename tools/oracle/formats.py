@@ -18,7 +18,7 @@ IPC against geopandas, pyarrow and DuckDB, both ways.
 
 Usage: uv run --with pyogrio --with pyarrow --with shapely --with geopandas --with duckdb \
          python tools/oracle/formats.py
-(needs build/gtx: `blood build gtx.cli.main -o build/gtx`, and DuckDB's spatial extension, which
+(needs build/gtx: `blood build gtx.main -o build/gtx`, and DuckDB's spatial extension, which
 DuckDB installs the first time)
 """
 
@@ -215,7 +215,7 @@ def written_by_geopandas(gdf, dst):
 
 def main():
     if not GTX.exists():
-        sys.exit("build gtx first: blood build gtx.cli.main -o build/gtx")
+        sys.exit("build gtx first: blood build gtx.main -o build/gtx")
     print(pyogrio.__gdal_version_string__ and f"GDAL {pyogrio.__gdal_version_string__}")
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp)

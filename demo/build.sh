@@ -12,7 +12,7 @@ page="$out/index.html"
 
 if [[ ! -x "$root/build/gtx" ]]; then
   echo "building build/gtx" >&2
-  (cd "$root" && blood build gtx.cli.main -o build/gtx)
+  (cd "$root" && blood build gtx.main -o build/gtx)
 fi
 export PATH="$root/build:$PATH"
 
