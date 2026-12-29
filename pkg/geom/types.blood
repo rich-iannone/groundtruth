@@ -1,19 +1,107 @@
 /// Geometry values: coordinates, bounding boxes and the OGC Simple Features geometry types.
 ///
-/// A geometry holds XY coordinates only for now. Readers drop Z and M ordinates and say so.
-/// `Empty` stands for both an empty geometry and a missing (null) one.
+/// A position may have a Z ordinate (a height) and an M ordinate (a measure) as well as X and Y;
+/// which of them a layer's positions have is its `Dims`. Every operation but reprojection, which
+/// moves X and Y and keeps Z and M, works in the plane: lengths, areas, validity and maps take no
+/// account of Z or M. `Empty` stands for both an empty geometry and a missing (null) one.
 namespace gtx.geom
 
-/// One XY position. In a geographic CRS, `x` is longitude and `y` is latitude, in degrees.
+/// One position. In a geographic CRS, `x` is longitude and `y` is latitude, in degrees. `z` and
+/// `m` are 0 where the positions have none; the layer's `Dims` say which they have.
 @derive(Copy, Eq, Show)
 pub struct Coord {
     pub x: f64
     pub y: f64
+    pub z: f64 = 0.0
+    pub m: f64 = 0.0
 }
 
 pub fn xy(x: f64, y: f64) -> Coord { Coord { x, y } }
 
+pub fn xyz(x: f64, y: f64, z: f64) -> Coord { Coord { x, y, z } }
+
+pub fn xym(x: f64, y: f64, m: f64) -> Coord { Coord { x, y, m } }
+
+pub fn xyzm(x: f64, y: f64, z: f64, m: f64) -> Coord { Coord { x, y, z, m } }
+
 pub fn Coord.is_finite(c: Coord) -> bool { c.x.is_finite() && c.y.is_finite() }
+
+/// Whether `a` and `b` are at the same place in the plane, whatever their Z and M. A ring is
+/// closed when its last position is at its first's.
+pub fn Coord.same_xy(a: Coord, b: Coord) -> bool { a.x == b.x && a.y == b.y }
+
+/// The position `t` of the way from `a` to `b`, with Z and M taken the same way.
+pub fn Coord.lerp(a: Coord, b: Coord, t: f64) -> Coord {
+    Coord { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, m: a.m + (b.m - a.m) * t }
+}
+
+/// The ordinates a layer's positions have: X and Y, and a Z, an M, or both.
+@derive(Copy, Eq, Show)
+pub enum Dims {
+    XY
+    XYZ
+    XYM
+    XYZM
+}
+
+pub fn Dims.of(z: bool, m: bool) -> Dims {
+    if z && m { .XYZM } else if z { .XYZ } else if m { .XYM } else { .XY }
+}
+
+pub fn Dims.has_z(d: Dims) -> bool { d == .XYZ || d == .XYZM }
+
+pub fn Dims.has_m(d: Dims) -> bool { d == .XYM || d == .XYZM }
+
+/// How many ordinates a position has: 2, 3 or 4.
+pub fn Dims.count(d: Dims) -> u64 {
+    match d {
+        .XY => 2,
+        .XYZ | .XYM => 3,
+        .XYZM => 4,
+    }
+}
+
+/// The ordinates either has.
+pub fn Dims.union(a: Dims, b: Dims) -> Dims { Dims.of(a.has_z() || b.has_z(), a.has_m() || b.has_m()) }
+
+/// The ordinates both have.
+pub fn Dims.common(a: Dims, b: Dims) -> Dims { Dims.of(a.has_z() && b.has_z(), a.has_m() && b.has_m()) }
+
+/// `"XY"`, `"XYZ"`, `"XYM"` or `"XYZM"`.
+pub fn Dims.name(d: Dims) -> str {
+    match d {
+        .XY => "XY",
+        .XYZ => "XYZ",
+        .XYM => "XYM",
+        .XYZM => "XYZM",
+    }
+}
+
+/// What follows a type's name in WKT and GeoParquet (`"Polygon Z"`): `""`, `" Z"`, `" M"` or
+/// `" ZM"`.
+pub fn Dims.suffix(d: Dims) -> str {
+    match d {
+        .XY => "",
+        .XYZ => " Z",
+        .XYM => " M",
+        .XYZM => " ZM",
+    }
+}
+
+/// The dims named by `text`, as `Dims.name` writes them, in any case.
+pub fn Dims.parse(text: str) -> Option<Dims> {
+    let t = text.upper()
+    if t == "XY" { return .Some(.XY) }
+    if t == "XYZ" { return .Some(.XYZ) }
+    if t == "XYM" { return .Some(.XYM) }
+    if t == "XYZM" { return .Some(.XYZM) }
+    .None
+}
+
+/// The position with only the ordinates `d` has: the others are 0.
+pub fn Coord.keep(c: Coord, d: Dims) -> Coord {
+    Coord { x: c.x, y: c.y, z: if d.has_z() { c.z } else { 0.0 }, m: if d.has_m() { c.m } else { 0.0 } }
+}
 
 /// An axis-aligned box. An empty box has `min > max` and absorbs whatever is added to it.
 @derive(Copy, Eq, Show)
@@ -319,6 +407,21 @@ test "map_coords shifts every vertex" {
     let g = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0)])
     let moved = g.map_coords { c => xy(c.x + 10.0, c.y) }
     assert moved == Geometry.LineString([xy(10.0, 0.0), xy(11.0, 1.0)])
+}
+
+test "positions keep Z and M, and rings close in the plane" {
+    let a = xyzm(1.0, 2.0, 3.0, 4.0)
+    assert a.z == 3.0 && a.m == 4.0
+    assert xy(1.0, 2.0).z == 0.0
+    assert a.same_xy(xy(1.0, 2.0))
+    assert a != xy(1.0, 2.0)
+    assert a.lerp(xyzm(3.0, 2.0, 5.0, 8.0), 0.5) == xyzm(2.0, 2.0, 4.0, 6.0)
+    assert a.keep(.XYM) == xym(1.0, 2.0, 4.0)
+    assert Dims.of(true, false) == Dims.XYZ
+    assert Dims.XYZ.union(.XYM) == Dims.XYZM
+    assert Dims.XYZ.common(.XYZM) == Dims.XYZ
+    assert Dims.XYZM.suffix() == " ZM" && Dims.XYM.count() == 3
+    assert Dims.parse("xyz") == .Some(Dims.XYZ)
 }
 
 test "collection dimension is its highest part" {
