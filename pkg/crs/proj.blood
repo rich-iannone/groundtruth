@@ -21,13 +21,14 @@ pub enum Method {
     Eqearth
     Moll
     Natearth
+    Robin
     Eqc
     Cea
     Ortho
 }
 
 pub fn Method.all() -> Vec<Method> {
-    [.LonLat, .Merc, .Tmerc, .Laea, .Aea, .Lcc, .Stere, .Eqearth, .Moll, .Natearth, .Eqc, .Cea, .Ortho]
+    [.LonLat, .Merc, .Tmerc, .Laea, .Aea, .Lcc, .Stere, .Eqearth, .Moll, .Natearth, .Robin, .Eqc, .Cea, .Ortho]
 }
 
 /// The PROJ name, as in `+proj=merc`.
@@ -43,6 +44,7 @@ pub fn Method.proj_name(m: Method) -> str {
         .Eqearth => "eqearth",
         .Moll => "moll",
         .Natearth => "natearth",
+        .Robin => "robin",
         .Eqc => "eqc",
         .Cea => "cea",
         .Ortho => "ortho",
@@ -61,6 +63,7 @@ pub fn Method.title(m: Method) -> str {
         .Eqearth => "Equal Earth",
         .Moll => "Mollweide",
         .Natearth => "Natural Earth",
+        .Robin => "Robinson",
         .Eqc => "Equidistant Cylindrical",
         .Cea => "Cylindrical Equal Area",
         .Ortho => "Orthographic",
@@ -331,7 +334,7 @@ pub fn Proj.new(method: Method, ell: Ellipsoid, p: Params) -> Proj fails { Error
             }
         },
         .Eqearth => q.rq = std.f64.sqrt(0.5 * q.qp),
-        .Moll | .Natearth => {
+        .Moll | .Natearth | .Robin => {
             // Spherical methods use the semi-major axis as the radius, as PROJ does.
             q.e = 0.0
             q.es = 0.0
@@ -481,6 +484,7 @@ pub fn Proj.forward(p: Proj, lon: f64, lat: f64) -> gtx.geom.Coord {
         .Eqearth => eqearth_fwd(p, phi, lam),
         .Moll => moll_fwd(phi, lam),
         .Natearth => natearth_fwd(phi, lam),
+        .Robin => robin_fwd(phi, lam),
         .Eqc => pt(p.rc * lam, phi - p.phi0),
         .Cea => pt(p.k0 * lam, 0.5 * qsfn(std.f64.sin(phi), p.e, 1.0 - p.es) / p.k0),
         .Ortho => ortho_fwd(p, phi, lam),
@@ -507,6 +511,7 @@ pub fn Proj.inverse(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
         .Eqearth => eqearth_inv(p, xn, yn),
         .Moll => moll_inv(xn, yn),
         .Natearth => natearth_inv(xn, yn),
+        .Robin => robin_inv(xn, yn),
         .Eqc => pt(xn / p.rc, yn + p.phi0),
         .Cea => pt(xn / p.k0, authlat_q(2.0 * yn * p.k0, p.e, p.es, p.qp)),
         .Ortho => ortho_inv(p, xn, yn),
@@ -734,7 +739,13 @@ priv fn moll_inv(x: f64, y: f64) -> gtx.geom.Coord {
     if s.abs() > 1.0 + EPS10 { return nan_pt() }
     let t = std.f64.asin(std.f64.clamp(s, -1.0, 1.0))
     let lam = x / (2.0 * std.f64.sqrt(2.0) / std.f64.PI * std.f64.cos(t))
-    if lam.abs() > std.f64.PI + EPS10 { return nan_pt() }
+    if lam.abs() > std.f64.PI + EPS10 {
+        // Near a pole the parallels are short, and the longitude a position gives is much less
+        // certain than the position: the forward projection of the pole itself can come out a
+        // little beyond the edge. What counts is how far beyond it the position is.
+        if (lam.abs() - std.f64.PI) * std.f64.cos(t) > EPS10 { return nan_pt() }
+        lam = std.f64.clamp(lam, -std.f64.PI, std.f64.PI)
+    }
     let t2 = 2.0 * t
     pt(lam, std.f64.asin(std.f64.clamp((t2 + std.f64.sin(t2)) / std.f64.PI, -1.0, 1.0)))
 }
@@ -778,6 +789,119 @@ priv fn natearth_inv(x: f64, y: f64) -> gtx.geom.Coord {
     let lam = x / ne_xscale(yc * yc)
     if lam.abs() > std.f64.PI + EPS10 { return nan_pt() }
     pt(lam, yc)
+}
+
+// Robinson (1974), after PROJ's robin.cpp (MIT): Robinson's table of the length of each
+// parallel and its distance from the equator, at every 5 degrees of latitude, with a cubic in
+// the degrees past each row. PROJ holds the coefficients as single-precision floats, and so
+// they are here, so that the coordinates are PROJ's to the bit.
+priv const ROBIN_X: [f32; 76] = [
+    1.0, 2.2199e-17, -7.15515e-05, 3.1103e-06,
+    0.9986, -0.000482243, -2.4897e-05, -1.3309e-06,
+    0.9954, -0.00083103, -4.48605e-05, -9.86701e-07,
+    0.99, -0.00135364, -5.9661e-05, 3.6777e-06,
+    0.9822, -0.00167442, -4.49547e-06, -5.72411e-06,
+    0.973, -0.00214868, -9.03571e-05, 1.8736e-08,
+    0.96, -0.00305085, -9.00761e-05, 1.64917e-06,
+    0.9427, -0.00382792, -6.53386e-05, -2.6154e-06,
+    0.9216, -0.00467746, -0.00010457, 4.81243e-06,
+    0.8962, -0.00536223, -3.23831e-05, -5.43432e-06,
+    0.8679, -0.00609363, -0.000113898, 3.32484e-06,
+    0.835, -0.00698325, -6.40253e-05, 9.34959e-07,
+    0.7986, -0.00755338, -5.00009e-05, 9.35324e-07,
+    0.7597, -0.00798324, -3.5971e-05, -2.27626e-06,
+    0.7186, -0.00851367, -7.01149e-05, -8.6303e-06,
+    0.6732, -0.00986209, -0.000199569, 1.91974e-05,
+    0.6213, -0.010418, 8.83923e-05, 6.24051e-06,
+    0.5722, -0.00906601, 0.000182, 6.24051e-06,
+    0.5322, -0.00677797, 0.000275608, 6.24051e-06,
+]
+
+priv const ROBIN_Y: [f32; 76] = [
+    -5.20417e-18, 0.0124, 1.21431e-18, -8.45284e-11,
+    0.062, 0.0124, -1.26793e-09, 4.22642e-10,
+    0.124, 0.0124, 5.07171e-09, -1.60604e-09,
+    0.186, 0.0123999, -1.90189e-08, 6.00152e-09,
+    0.248, 0.0124002, 7.10039e-08, -2.24e-08,
+    0.31, 0.0123992, -2.64997e-07, 8.35986e-08,
+    0.372, 0.0124029, 9.88983e-07, -3.11994e-07,
+    0.434, 0.0123893, -3.69093e-06, -4.35621e-07,
+    0.4958, 0.0123198, -1.02252e-05, -3.45523e-07,
+    0.5571, 0.0121916, -1.54081e-05, -5.82288e-07,
+    0.6176, 0.0119938, -2.41424e-05, -5.25327e-07,
+    0.6769, 0.011713, -3.20223e-05, -5.16405e-07,
+    0.7346, 0.0113541, -3.97684e-05, -6.09052e-07,
+    0.7903, 0.0109107, -4.89042e-05, -1.04739e-06,
+    0.8435, 0.0103431, -6.4615e-05, -1.40374e-09,
+    0.8936, 0.00969686, -6.4636e-05, -8.547e-06,
+    0.9394, 0.00840947, -0.000192841, -4.2106e-06,
+    0.9761, 0.00616527, -0.000256, -4.2106e-06,
+    1.0, 0.00328947, -0.000319159, -4.2106e-06,
+]
+
+priv const ROBIN_FXC: f64 = 0.8487
+priv const ROBIN_FYC: f64 = 1.3523
+/// Rows of the table to a radian, and a row's radians.
+priv const ROBIN_C1: f64 = 11.45915590261646417544
+priv const ROBIN_RC1: f64 = 0.08726646259971647884
+/// The last row, at the pole.
+priv const ROBIN_NODES: u64 = 18
+priv const ROBIN_RAD_TO_DEG: f64 = 57.295779513082321
+priv const ROBIN_DEG_TO_RAD: f64 = 0.017453292519943296
+
+/// Row `i`'s cubic of table `t`, `z` degrees past the row.
+priv fn robin_v(t: [f32; 76], i: u64, z: f64) -> f64 {
+    t[4 * i].to_f64() + z * (t[4 * i + 1].to_f64() + z * (t[4 * i + 2].to_f64() + z * t[4 * i + 3].to_f64()))
+}
+
+/// The cubic's derivative.
+priv fn robin_dv(t: [f32; 76], i: u64, z: f64) -> f64 {
+    t[4 * i + 1].to_f64() + 2.0 * z * t[4 * i + 2].to_f64() + z * z * 3.0 * t[4 * i + 3].to_f64()
+}
+
+priv fn robin_fwd(phi: f64, lam: f64) -> gtx.geom.Coord {
+    let dphi = phi.abs()
+    let i = std.f64.min(std.f64.floor(dphi * ROBIN_C1 + 1e-15), ROBIN_NODES.to_f64()).to_u64()
+    let z = ROBIN_RAD_TO_DEG * (dphi - ROBIN_RC1 * i.to_f64())
+    let y = robin_v(ROBIN_Y, i, z) * ROBIN_FYC
+    pt(robin_v(ROBIN_X, i, z) * ROBIN_FXC * lam, if phi < 0.0 { -y } else { y })
+}
+
+priv fn robin_inv(x: f64, y: f64) -> gtx.geom.Coord {
+    let lam = x / ROBIN_FXC
+    let phi = (y / ROBIN_FYC).abs()
+    if phi >= 1.0 {
+        // At the pole, give or take a millionth.
+        if phi > 1.000001 { return nan_pt() }
+        return pt(lam / ROBIN_X[4 * ROBIN_NODES].to_f64(), if y < 0.0 { -std.f64.HALF_PI } else { std.f64.HALF_PI })
+    }
+    // The row below, then Newton's method on its cubic, from a linear guess.
+    let i = std.f64.floor(phi * ROBIN_NODES.to_f64()).to_u64()
+    while true {
+        if ROBIN_Y[4 * i].to_f64() > phi {
+            i -= 1
+        } else if ROBIN_Y[4 * (i + 1)].to_f64() <= phi {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let c0 = ROBIN_Y[4 * i].to_f64()
+    let t = 5.0 * (phi - c0) / (ROBIN_Y[4 * (i + 1)] - ROBIN_Y[4 * i]).to_f64()
+    let iters: u64 = 100
+    while iters > 0 {
+        let step = (robin_v(ROBIN_Y, i, t) - phi) / robin_dv(ROBIN_Y, i, t)
+        t -= step
+        if step.abs() < 1e-10 { break }
+        iters -= 1
+    }
+    if iters == 0 { return nan_pt() }
+    let lat = (5.0 * i.to_f64() + t) * ROBIN_DEG_TO_RAD
+    let lon = lam / robin_v(ROBIN_X, i, t)
+    // PROJ refuses a longitude past 180 degrees by any amount, and so the map's own edge at
+    // most latitudes; this lets rounding through, as the other methods do.
+    if lon.abs() > std.f64.PI + EPS10 { return nan_pt() }
+    pt(lon, if y < 0.0 { -lat } else { lat })
 }
 
 priv fn ortho_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
