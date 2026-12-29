@@ -80,6 +80,7 @@ FORMATS = {
     "TSV": ("tsv", "CSV", ["GEOMETRY=AS_WKT", "SEPARATOR=TAB"], CSV_OPEN),
     "Shapefile": ("shp", "ESRI Shapefile", ["ENCODING=UTF-8"], []),
     "FlatGeobuf": ("fgb", "FlatGeobuf", [], []),
+    "GeoPackage": ("gpkg", "GPKG", [], []),
     "GeoParquet": ("parquet", "Parquet", [], []),
     "GeoParquet, GeoArrow": ("parquet", "Parquet", ["GEOMETRY_ENCODING=GEOARROW"], []),
     "Arrow IPC file": ("arrow", "Arrow", [], []),
