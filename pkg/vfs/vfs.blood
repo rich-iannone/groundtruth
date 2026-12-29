@@ -46,6 +46,8 @@ pub service Source {
     fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error };
     /// What reading has taken so far.
     fn traffic() -> Traffic;
+    /// The spans read so far, in order, with those that overlap or meet made one.
+    fn spans() -> Vec<Span>;
 }
 
 /// The bytes from `at` to `at + len`.
@@ -73,22 +75,92 @@ priv fn total_len(spans: [Span]) -> u64 {
     n
 }
 
+/// `spans` in order, with those that overlap or meet made one, and empty ones left out.
+pub fn merged(spans: [Span]) -> Vec<Span> {
+    let sorted: Vec<Span> = []
+    for s in spans {
+        if s.len > 0 { sorted.push(s) }
+    }
+    sorted.sort_by_key { s => s.at }
+    let out: Vec<Span> = []
+    for s in sorted {
+        let n = out.len()
+        if n > 0 && s.at <= out[n - 1].end() {
+            if s.end() > out[n - 1].end() { out[n - 1].len = s.end() - out[n - 1].at }
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// What a source has read: how many bytes, and which.
+priv struct Reads {
+    bytes: u64
+    spans: Vec<Span>
+}
+
+/// The spans past which `Reads.spans` is merged again, so that it stays small.
+priv const READS_KEPT: u64 = 4096
+
+priv fn new_reads() -> std.sync.Shared<std.sync.Mutex<Reads>> {
+    std.sync.Shared.new_mutex<Reads>(Reads { bytes: 0, spans: [] })
+}
+
+/// Notes that `spans` were read.
+priv fn note_reads(reads: std.sync.Shared<std.sync.Mutex<Reads>>, spans: [Span]) {
+    std.sync.Shared.with_mutex<Reads, ()>(reads) { mut r =>
+        r.bytes += total_len(spans)
+        for s in spans {
+            if s.len > 0 { r.spans.push(s) }
+        }
+        if r.spans.len() > READS_KEPT { r.spans = merged(r.spans) }
+    }
+}
+
+priv fn bytes_read(reads: std.sync.Shared<std.sync.Mutex<Reads>>) -> u64 {
+    std.sync.Shared.with_mutex<Reads, u64>(reads) { mut r => r.bytes }
+}
+
+priv fn spans_read(reads: std.sync.Shared<std.sync.Mutex<Reads>>) -> Vec<Span> {
+    std.sync.Shared.with_mutex<Reads, Vec<Span>>(reads) { mut r => merged(r.spans) }
+}
+
+/// The most bytes `digest_read` reads at once.
+priv const DIGEST_PIECE: u64 = 8388608
+
+/// The BLAKE3 hash of the bytes read so far, the spans of `Source.spans()` one after another, and
+/// how many bytes they hold: when that is every byte, the hash is the file's own. The bytes are
+/// read again to hash them, which for `Source.Remote` comes from the blocks it has kept, so that
+/// nothing more is fetched; a caller that reports what reading took asks for `traffic` first.
+pub fn digest_read() -> ([u8; 32], u64) needs { Source } fails { Error } {
+    let h = std.hash.Blake3.new()
+    let n: u64 = 0
+    for s in Source.spans() {
+        let at = s.at
+        while at < s.end() {
+            let len = std.num.min(DIGEST_PIECE, s.end() - at)
+            std.hash.Blake3.update(mut h, read_span(at, len)?)
+            at += len
+        }
+        n += s.len
+    }
+    (std.hash.Blake3.finish(h), n)
+}
+
 /// Bytes in memory.
 pub layer Source.Memory(bytes: [u8]): Source {
-    let read_so_far: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let reads: std.sync.Shared<std.sync.Mutex<Reads>> = new_reads()
     fn size() -> u64 { bytes.len() }
     fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error } {
         check_spans(spans, bytes.len())?
         let out: Vec<Vec<u8>> = []
         for s in spans { out.push(bytes[s.at..s.end()].to_vec()) }
-        let n = total_len(spans)
-        std.sync.Shared.with_mutex<u64, ()>(read_so_far) { mut b => b += n }
+        note_reads(reads, spans)
         out
     }
-    fn traffic() -> Traffic {
-        let n = std.sync.Shared.with_mutex<u64, u64>(read_so_far) { mut b => b }
-        Traffic { requests: 0, bytes: n }
-    }
+    fn traffic() -> Traffic { Traffic { requests: 0, bytes: bytes_read(reads) } }
+    fn spans() -> Vec<Span> { spans_read(reads) }
 }
 
 priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
@@ -119,20 +191,17 @@ pub layer Source.File(move path: str): Source needs { std.sys.Fs } fails { Error
     let fd: std.os.Fd = open_file(path)?
     defer std.sys.close_quiet(move fd)
     let file_bytes: u64 = file_size(fd, path)?
-    let read_so_far: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let reads: std.sync.Shared<std.sync.Mutex<Reads>> = new_reads()
     fn size() -> u64 { file_bytes }
     fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error } {
         check_spans(spans, file_bytes)?
         let out: Vec<Vec<u8>> = []
         for s in spans { out.push(read_file_span(fd, path, s)?) }
-        let n = total_len(spans)
-        std.sync.Shared.with_mutex<u64, ()>(read_so_far) { mut b => b += n }
+        note_reads(reads, spans)
         out
     }
-    fn traffic() -> Traffic {
-        let n = std.sync.Shared.with_mutex<u64, u64>(read_so_far) { mut b => b }
-        Traffic { requests: 0, bytes: n }
-    }
+    fn traffic() -> Traffic { Traffic { requests: 0, bytes: bytes_read(reads) } }
+    fn spans() -> Vec<Span> { spans_read(reads) }
 }
 
 /// Bytes fetched from a URL.
@@ -359,6 +428,7 @@ pub layer Source.Remote(move url: str): Source needs { Net } fails { Error } {
     let first: Vec<Got> = probe(url)?
     let file_bytes: u64 = probe_size(url, first)?
     let blocks: std.sync.Shared<std.sync.Mutex<Blocks>> = start_blocks(first, file_bytes)
+    let reads: std.sync.Shared<std.sync.Mutex<Reads>> = new_reads()
     fn size() -> u64 { file_bytes }
     fn read(spans: [Span]) -> Vec<Vec<u8>> fails { Error } {
         check_spans(spans, file_bytes)?
@@ -376,11 +446,13 @@ pub layer Source.Remote(move url: str): Source needs { Net } fails { Error } {
                 fail Error { code: "net-reply", message: "cannot read `$url`: bytes ${spans[i].at} to ${spans[i].end()} did not all come back" }
             }
         }
+        note_reads(reads, spans)
         out
     }
     fn traffic() -> Traffic {
         std.sync.Shared.with_mutex<Blocks, Traffic>(blocks) { mut b => b.traffic }
     }
+    fn spans() -> Vec<Span> { spans_read(reads) }
 }
 
 /// Where a layer is: a path on this computer, or an HTTPS URL.
