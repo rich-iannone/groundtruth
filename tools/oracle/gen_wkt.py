@@ -65,6 +65,7 @@ DEFINITIONS = [
     "+proj=cea +datum=WGS84",
     "+proj=moll +lon_0=10 +datum=WGS84",
     "+proj=natearth +datum=WGS84",
+    "+proj=robin +lon_0=-160 +datum=WGS84",
     "+proj=eqearth +lon_0=150 +datum=WGS84",
     "+proj=aea +lat_1=29.5 +lat_2=45.5 +lat_0=23 +lon_0=-96 +ellps=GRS80",
     "+proj=longlat +ellps=GRS80",
