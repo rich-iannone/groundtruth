@@ -130,6 +130,85 @@ test "the op log keeps times to the millisecond" {
     assert to_ms("2026-12-28T09:30:00Z") == "2026-12-28T09:30:00Z"
 }
 
+/// Runs `gtx args` with the environment `vars`, on a clock that reads 2026-12-29T12:00:00Z and
+/// moves on 3 ms each time it is read.
+priv fn ran_ticking(args: [str], vars: [(str, str)]) -> Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, gtx.vfs.Net } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    let code = provide { std.sys.Env.Fixed(env), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1798545600))
+        std.sys.Clock.Test.set_step(std.time.millis(3))
+        run(args)
+    }
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    let err = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    Ran { code, out, err }
+}
+
+test "in deterministic mode, the same operations make the same op log" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        let clip: Vec<str> = ["clip", "countries.geojson", "europe.geojson", "--bbox", "-25,34,45,72", "--quiet"]
+        // Otherwise, a line says when the operation ran, and how long it took.
+        let live: Vec<(str, str)> = [("GTX_LOG", "live.jsonl")]
+        assert ran_ticking(clip, live)? == Ran { code: 0, out: "", err: "" }
+        let e = gtx.ops.Entry.parse(log_lines("live.jsonl")?[0])?
+        assert e.at.starts_with("2026-12-29T12:00:00") && e.ms > 0
+        // In deterministic mode it ran at 1970-01-01T00:00:00Z, in 0 ms, so two runs make the
+        // same bytes.
+        for log in ["a.jsonl", "b.jsonl"] {
+            let fixed: Vec<(str, str)> = [("GTX_LOG", log.clone()), ("GTX_DETERMINISTIC", "1")]
+            assert ran_ticking(clip, fixed)?.code == 0
+        }
+        let a = log_text("a.jsonl")?
+        assert a == log_text("b.jsonl")?
+        let d = gtx.ops.Entry.parse(log_lines("a.jsonl")?[0])?
+        assert d.at == "1970-01-01T00:00:00Z" && d.ms == 0
+        assert std.text.contains(a, ",\"at\":\"1970-01-01T00:00:00Z\",\"ms\":0}")
+        // Everything else in the line is as it was.
+        e.at = d.at.clone()
+        e.ms = 0
+        assert e == d
+        // `SOURCE_DATE_EPOCH` gives the time, in deterministic mode or not, as the Reproducible
+        // Builds specification asks.
+        let dated: Vec<(str, str)> = [("GTX_LOG", "dated.jsonl"), ("GTX_DETERMINISTIC", "1"), ("SOURCE_DATE_EPOCH", "1798502400")]
+        assert ran_ticking(clip, dated)?.code == 0
+        let built: Vec<(str, str)> = [("GTX_LOG", "dated.jsonl"), ("SOURCE_DATE_EPOCH", "1798502400")]
+        assert ran_ticking(clip, built)?.code == 0
+        let both = gtx.ops.read_log(log_text("dated.jsonl")?)?
+        assert both[0].at == "2026-12-29T00:00:00Z" && both[0].ms == 0
+        assert both[1].at == "2026-12-29T00:00:00Z" && both[1].ms > 0
+        // `0` is the mode's being off, as when it is not set.
+        let off: Vec<(str, str)> = [("GTX_LOG", "off.jsonl"), ("GTX_DETERMINISTIC", "0")]
+        assert ran_ticking(clip, off)?.code == 0
+        assert gtx.ops.Entry.parse(log_lines("off.jsonl")?[0])?.ms > 0
+        // Another mode is an error before anything is read, logged or not; a time that is not one
+        // is an error when there is a log to write it in.
+        let wrong: Vec<(str, str)> = [("GTX_DETERMINISTIC", "yes")]
+        let refused = ran_ticking(["clip", "countries.geojson", "wrong.geojson", "--bbox", "-25,34,45,72"], wrong)?
+        assert refused == Ran { code: 1, out: "", err: "error[env-invalid]: `GTX_DETERMINISTIC`: `yes` is not a mode; it is `1`, for deterministic mode, or `0`\n" }
+        assert !std.sys.Fs.exists("wrong.geojson")?
+        let undated: Vec<(str, str)> = [("GTX_LOG", "undated.jsonl"), ("SOURCE_DATE_EPOCH", "yesterday")]
+        let late = ran_ticking(["clip", "countries.geojson", "late.geojson", "--bbox", "-25,34,45,72"], undated)?
+        assert late.code == 1 && late.err.starts_with("error[env-invalid]: `SOURCE_DATE_EPOCH`: `yesterday` is not a time; ")
+        assert !std.sys.Fs.exists("late.geojson")? && !std.sys.Fs.exists("undated.jsonl")?
+        let unlogged: Vec<(str, str)> = [("SOURCE_DATE_EPOCH", "yesterday")]
+        assert ran_ticking(clip, unlogged)?.code == 0
+    }
+}
+
+test "SOURCE_DATE_EPOCH is a whole number of seconds since 1970" {
+    assert epoch_time("0")? == "1970-01-01T00:00:00Z"
+    assert epoch_time("1798545600")? == "2026-12-29T12:00:00Z"
+    assert epoch_time("951782399")? == "2000-02-28T23:59:59Z"
+    assert epoch_time("253402300799")? == "9999-12-31T23:59:59Z"
+    for v in ["253402300800", "-1", "1.5", "1e9", " 1", "18446744073709551616"] {
+        assert (try { epoch_time(v)? }).ok() == .None
+    }
+}
+
 test "gtx log shows a log as a history, or writes it as a script" {
     let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
     let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }

@@ -140,14 +140,15 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool) -> Done needs {
 /// `gtx OP INPUT [OUTPUT] ...`: runs the operation, and adds what it did to the op log that
 /// `--log` or `GTX_LOG` names, if one does.
 priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net, std.sys.Env, std.sys.Clock } fails { Failure } {
+    let fixed = deterministic()?
     let log = option(p, "log") ?? (std.sys.Env.var_non_empty("GTX_LOG") ?? "")
     if log == "" { return op_run(o, p, .Run, false)?.status }
-    // Who is running it, and the log, are checked before anything is run.
+    // Who is running it, when it says it ran, and the log, are checked before anything is run.
     let actor = std.sys.Env.var_non_empty("GTX_ACTOR") ?? "user"
     try { gtx.ops.check_actor(actor)? } catch { gtx.ops.Error { code, message } => fail failure(code, "`GTX_ACTOR`: $message") }
+    let at = start_time(fixed)?
     let made = open_log(log)?
     let cwd = working_dir()?
-    let at = now_text()
     let timer = std.time.Timer.start()
     let done = try { op_run(o, p, .Run, true)? } catch {
         // An operation that fails leaves nothing behind, not even a log it made.
@@ -156,7 +157,7 @@ priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.S
             fail Failure { code, message, usage }
         },
     }
-    let ms = timer.elapsed_ms()
+    let ms = if fixed { 0 } else { timer.elapsed_ms() }
     let params = try { gtx.ops.given_params(o.command, done.params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
     let e = gtx.ops.Entry {
         gtx: VERSION.clone()
@@ -190,6 +191,43 @@ priv fn to_ms(t: str) -> str {
 
 /// Now, as the op log records it.
 priv fn now_text() -> str needs { std.sys.Clock } { to_ms(std.time.format_rfc3339(std.sys.Clock.wall())) }
+
+/// Whether `gtx` is in deterministic mode, where the same operations make the same op log:
+/// `GTX_DETERMINISTIC` is `1`. It is not when the variable is `0` or not set, and anything else
+/// is the `env-invalid` error.
+priv fn deterministic() -> bool needs { std.sys.Env } fails { Failure } {
+    let v = std.sys.Env.var_non_empty("GTX_DETERMINISTIC") ?? return false
+    if v == "1" { return true }
+    if v == "0" { return false }
+    fail failure("env-invalid", "`GTX_DETERMINISTIC`: `$v` is not a mode; it is `1`, for deterministic mode, or `0`")
+}
+
+/// When an operation started, as the op log records it: `SOURCE_DATE_EPOCH`, when it is set, as
+/// the Reproducible Builds specification asks of a time written into what a program makes; then
+/// 1970-01-01T00:00:00Z in deterministic mode, and otherwise now.
+priv fn start_time(fixed: bool) -> str needs { std.sys.Env, std.sys.Clock } fails { Failure } {
+    if std.sys.Env.var_non_empty("SOURCE_DATE_EPOCH") is .Some(v) { return epoch_time(v)? }
+    if fixed { return "1970-01-01T00:00:00Z" }
+    now_text()
+}
+
+/// The last second of the year 9999, the last that RFC 3339 can write.
+priv const LAST_SECOND: u64 = 253402300799
+
+/// `SOURCE_DATE_EPOCH`, `v` seconds after 1970-01-01T00:00:00Z, in RFC 3339.
+priv fn epoch_time(v: str) -> str fails { Failure } {
+    let secs = (try { std.text.parse_u64(v)? }).ok() ?? fail bad_epoch(v)
+    if secs > LAST_SECOND { fail bad_epoch(v) }
+    let day = std.time.civil_from_days((secs / 86400).to_i64())
+    let s = secs % 86400
+    "${std.time.format_date(day)}T${two_digits(s / 3600)}:${two_digits(s / 60 % 60)}:${two_digits(s % 60)}Z"
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn bad_epoch(v: str) -> Failure {
+    failure("env-invalid", "`SOURCE_DATE_EPOCH`: `$v` is not a time; it is a whole number of seconds since 1970-01-01T00:00:00Z, as `date +%s` prints, up to the end of the year 9999")
+}
 
 /// The options for reading, and for a layer operation writing, that `p` gives, as the op log
 /// records them.
@@ -286,7 +324,7 @@ priv fn input_rows(move input: (str, str)) -> Vec<(str, str)> {
 
 /// The row of help on `--log`.
 priv fn log_row() -> (str, str) {
-    ("--log FILE", "Add a line to the op log FILE saying what the operation read, wrote and reported, with the BLAKE3 hash of each file, who ran it and when; `GTX_LOG` names a log too, and `GTX_ACTOR` who is running it: `user`, the default, `script:NAME` or `agent:NAME`. `gtx log` shows a log, and `gtx replay` runs it again.")
+    ("--log FILE", "Add a line to the op log FILE saying what the operation read, wrote and reported, with the BLAKE3 hash of each file, who ran it and when; `GTX_LOG` names a log too, and `GTX_ACTOR` who is running it: `user`, the default, `script:NAME` or `agent:NAME`. `SOURCE_DATE_EPOCH` sets when a line says the operation ran; with `GTX_DETERMINISTIC=1`, that is 1970-01-01T00:00:00Z when it is not set, and the operation took 0 ms, so the same operations make the same log. `gtx log` shows a log, and `gtx replay` runs it again.")
 }
 
 /// The expression language, in brief.
