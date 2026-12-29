@@ -647,25 +647,6 @@ Blood code can use any of the libraries directly; the
 
 </details>
 
-<details>
-<summary>The logo and icons</summary>
-
-The mark is a trig point, the survey pillar at a hill's summit that maps are measured from, on a
-hill drawn in contour lines. `tools/brand/brand.py` draws every variant, and
-`tools/brand/readme.py` draws this README's pictures.
-
-| File | What it is |
-|---|---|
-| `assets/logo/groundtruth-logo.svg`, `-dark.svg` | The mark and the wordmark side by side, for light and dark backgrounds |
-| `assets/logo/groundtruth-logo-stacked.svg`, `-dark.svg` | The mark over the wordmark |
-| `assets/logo/groundtruth-wordmark.svg`, `-dark.svg` | The wordmark alone |
-| `assets/logo/groundtruth-mark.svg`, `-small.svg`, `-tiny.svg` | The mark alone, with less detail at smaller sizes |
-| `assets/logo/favicon.svg`, `.ico`, `favicon-*.png`, `apple-touch-icon.png` | Icons for the web |
-| `assets/logo/social-card.png` | A 1200 × 630 card for links on social sites |
-| `assets/app/GroundTruth.icns` | The app's icon, from 16 to 1024 px |
-
-</details>
-
 ## Documentation
 
 The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 14
