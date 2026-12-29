@@ -8,6 +8,7 @@ priv const USAGE: str = "usage: GroundTruth [OPTIONS] [FILE...]
        GroundTruth --screenshot PNG [--size WxH] [OPTIONS] [FILE...]
        GroundTruth --bench [--live] [--size WxH] [--points N] [FILE...]
        GroundTruth --version
+       GroundTruth --help
 
 options, to start the window so:
   --crs CODE              draw the map in this CRS (EPSG:8857, ESRI:54030, a PROJ string...)
@@ -19,7 +20,8 @@ options, to start the window so:
                           show this tab of the panel at the right
   --palette TEXT          open the command palette, searching for TEXT
   --measure LON,LAT/...   measure along these points
-  --shortcuts             show the keyboard shortcuts"
+  --shortcuts             show the keyboard shortcuts
+  --theme light|dark      show the window in this theme; on a Mac, it starts as the system's"
 
 /// How the app is to run, from its arguments.
 priv struct Options {
@@ -37,12 +39,15 @@ priv struct Options {
     palette: Option<str>
     measure: Vec<gtx.geom.Coord>
     shortcuts: bool
+    /// The light theme, or the dark; without one, the system's.
+    light: Option<bool>
     /// Measures the app instead (see bench.blood), in a window shown when `live`.
     bench: bool
     live: bool
     /// Random points to measure along with the files.
     points: u64
     version: bool
+    help: bool
     /// The window's size, in points.
     width: f64
     height: f64
@@ -65,8 +70,8 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, crs: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], shortcuts: false, bench: false, live: false, points: 0, version: false, width: 1280.0, height: 800.0 }
-    let valued: Vec<str> = ["--screenshot", "--pin", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure"]
+    let o = Options { files: [], screenshot: .None, pin: .None, crs: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], shortcuts: false, light: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure", "--theme"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -88,6 +93,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                 o.condition = .Some(value.clone())
             } else if a == "--palette" {
                 o.palette = .Some(value.clone())
+            } else if a == "--theme" {
+                o.light = .Some(if value == "light" { true } else if value == "dark" { false } else { fail Usage { message: "`--theme` is light or dark, not `$value`" } })
             } else if a == "--tab" {
                 o.tab = .Some(if value == "inspect" { Tab.Inspect } else if value == "style" { Tab.Style } else if value == "tools" { Tab.Tools } else { fail Usage { message: "`--tab` is inspect, style or tools, not `$value`" } })
             } else if a == "--measure" {
@@ -119,8 +126,12 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.shortcuts = true
         } else if a == "--live" {
             o.live = true
-        } else if a == "--version" {
+        } else if a == "--version" || a == "-V" {
             o.version = true
+        } else if a == "--help" || a == "-h" {
+            o.help = true
+        } else if a.starts_with("-psn_") {
+            // The process serial number older macOS gives an app that Finder opens.
         } else if a.starts_with("-") && a != "-" {
             fail Usage { message: "unknown option `$a`" }
         } else {
@@ -161,6 +172,20 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
 /// work better, but each finds the features in view again.
 priv fn strips_for() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() }
 
+/// How long a slice of the map's picture should take to draw, in milliseconds: a frame or two,
+/// so that the window keeps up while a big picture is drawn.
+priv const SLICE_MS: f64 = 30.0
+
+/// How many slices to draw the next picture in, each of a strip for every worker: one when the
+/// last took no longer than a slice should, and more the longer it took, up to eight. The first
+/// picture of many features is drawn in four.
+pub fn slices_for(s: App) -> u64 {
+    if s.draw_ms > 0.0 { return std.num.min(8, std.num.max(1, std.f64.ceil(s.draw_ms / SLICE_MS).to_u64())) }
+    let n: u64 = 0
+    for i in 0..s.files.len() { n += s.rows_in(i) }
+    if n > 200000 { 4 } else { 1 }
+}
+
 /// The pictures drawn for the window, kept to draw the next into: the map's, the feature
 /// pointed at's and the selection's.
 priv struct Pictures {
@@ -175,9 +200,29 @@ priv struct Pictures {
     /// last framed in.
     window: ui.Size
     framed: gtx.render.Viewport
+    /// Whether the window's own parts, its title bar and buttons, are drawn light.
+    light: bool
+    /// Whether each picture is drawn in one go, as offscreen and for the bench, rather than a
+    /// slice at a time; and the time spent drawing the picture under way, in nanoseconds.
+    whole: bool
+    spent_ns: u64
 }
 
-fn Pictures.new() -> Pictures { Pictures { map: gtx.render.Strips.new(), mark: gtx.render.Painter.new(), mark_image: ui.ImageId.none(), sel: gtx.render.Painter.new(), sel_image: ui.ImageId.none(), resized_at: 0, window: ui.Size { w: 0.0, h: 0.0 }, framed: no_view() } }
+fn Pictures.new() -> Pictures {
+    Pictures {
+        map: gtx.render.Strips.new()
+        mark: gtx.render.Painter.new()
+        mark_image: ui.ImageId.none()
+        sel: gtx.render.Painter.new()
+        sel_image: ui.ImageId.none()
+        resized_at: 0
+        window: ui.Size { w: 0.0, h: 0.0 }
+        framed: no_view()
+        light: false
+        whole: false
+        spent_ns: 0
+    }
+}
 
 /// Pixels to a point on the window's display. An offscreen window is drawn at two.
 priv fn display_ratio(sh: ui.Window, offscreen: bool) -> f64 needs { ui.WindowHost } {
@@ -189,29 +234,67 @@ priv fn display_ratio(sh: ui.Window, offscreen: bool) -> f64 needs { ui.WindowHo
     2.0
 }
 
-/// Draws the map's picture at the view, and uploads it.
-priv fn paint(mut s: App, mut sh: ui.Window, mut pics: Pictures) needs { std.tasks.Tasks, ui.WindowHost } {
+/// Begins drawing the map's picture at the view: in one slice offscreen, else in as many as
+/// `slices_for` says. `go_on` draws them.
+priv fn paint(mut s: App, mut pics: Pictures, offscreen: bool) needs { std.tasks.Tasks } {
     s.stale = false
+    pics.map.stop()
+    s.painting = .None
     if s.view.width == 0 || s.view.height == 0 { return }
+    let slices = if offscreen || pics.whole { 1 } else { slices_for(s) }
+    let t0 = std.perf.now_ns()
+    let failed = ""
+    if s.map is .Some(m) {
+        failed = try {
+            m.begin(s.view, mut pics.map, strips_for() * slices)?
+            ""
+        } catch {
+            e => e.message.clone(),
+        }
+    }
+    pics.spent_ns = std.perf.now_ns() - t0
+    if failed != "" { s.note = "cannot draw the map: $failed" }
+}
+
+/// Draws the next slice of the picture begun, and when it is the last, uploads it. A picture of
+/// a view the window has moved on from is left, to begin again once the view settles. Whether
+/// there was a picture under way.
+priv fn go_on(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs { std.tasks.Tasks, ui.WindowHost } {
+    let v = pics.map.under_way() ?? return false
+    if v != s.view {
+        pics.map.stop()
+        s.painting = .None
+        return true
+    }
     let t0 = std.perf.now_ns()
     let drawn: Option<gtx.render.Drawing> = .None
     let failed = ""
     if s.map is .Some(m) {
-        drawn = try { Option.Some(m.draw_strips(s.view, mut pics.map, strips_for())?) } catch {
+        drawn = try { m.go_on(mut pics.map, strips_for())? } catch {
             e => {
                 failed = e.message.clone()
                 .None
             },
         }
+    } else {
+        pics.map.stop()
     }
+    pics.spent_ns += std.perf.now_ns() - t0
     if drawn is .Some(d) {
         s.drawing = d
-        s.draw_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        s.draw_ms = pics.spent_ns.to_f64() / 1000000.0
         s.picture = sh.replace_image(s.picture, pics.map.rgba.view_of(), pics.map.width, pics.map.height)
-        s.shown = s.view
+        s.shown = v
+        s.painting = .None
     } else if failed != "" {
         s.note = "cannot draw the map: $failed"
+        s.painting = .None
+    } else if pics.map.under_way() != .None {
+        s.painting = .Some(pics.map.progress())
+    } else {
+        s.painting = .None
     }
+    true
 }
 
 /// The colours the feature pointed at, and those selected, are marked in.
@@ -230,6 +313,7 @@ priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs 
         if s.map is .Some(m) {
             let at = (try { m.highlight(s.shown, h, hover_color(), mut pics.mark)? }).ok() ?? .None
             if at is .Some(hl) {
+                m.labels_over(pics.map, s.shown, hl, mut pics.mark)
                 pics.mark_image = sh.replace_image(pics.mark_image, pics.mark.rgba.view_of(), pics.mark.width, pics.mark.height)
                 let r = s.shown.ratio
                 placed = .Some(Mark { image: pics.mark_image, x: hl.left.to_f64() / r, y: hl.top.to_f64() / r, w: pics.mark.width.to_f64() / r, h: pics.mark.height.to_f64() / r })
@@ -253,6 +337,7 @@ priv fn reselect(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool need
             if s.map is .Some(m) {
                 let at = (try { m.highlight_rows(s.shown, j, s.sel_rows, selected_color(), mut pics.sel)? }).ok() ?? .None
                 if at is .Some(hl) {
+                    m.labels_over(pics.map, s.shown, hl, mut pics.sel)
                     pics.sel_image = sh.replace_image(pics.sel_image, pics.sel.rgba.view_of(), pics.sel.width, pics.sel.height)
                     let r = s.shown.ratio
                     placed = .Some(Mark { image: pics.sel_image, x: hl.left.to_f64() / r, y: hl.top.to_f64() / r, w: pics.sel.width.to_f64() / r, h: pics.sel.height.to_f64() / r })
@@ -265,11 +350,11 @@ priv fn reselect(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool need
 }
 
 /// The formats a layer can be exported in, by their extensions.
-priv fn export_extensions() -> Vec<str> { ["geojson", "geojsonl", "fgb", "parquet", "csv", "tsv", "shp", "arrow"] }
+priv fn export_extensions() -> Vec<str> { ["geojson", "geojsonl", "gpkg", "fgb", "parquet", "csv", "tsv", "shp", "arrow"] }
 
 /// Asks where to write what `what` is, and writes it there: the active file's features as the map
 /// draws them, those selected, or the map's picture. `note` says how that went.
-priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
     let i = if what == .Selection { s.sel_file } else { s.active }
     if i >= s.files.len() { return }
     let name = s.files[i].name.clone()
@@ -309,10 +394,12 @@ priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.s
     let whole = what == .Layer && filter == ""
     let n = if whole { s.rows_in(i) } else { rows.len() }
     let said = ""
+    // A GeoPackage records when it was written.
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
     if s.map is .Some(m) {
         let l = m.sources[j].layer
         said = try {
-            let lost = if whole { gtx.cli.save_layer(l, path)? } else { gtx.cli.save_layer(l.take(rows), path)? }
+            let lost = if whole { gtx.cli.save_layer(l, path, now)? } else { gtx.cli.save_layer(l.take(rows), path, now)? }
             let things = if n == 1 { "feature" } else { "features" }
             let warned = if lost.len() > 0 { "; ${std.text.join(lost, "; ")}" } else { "" }
             "exported ${grouped(n)} $things to `$path`$warned"
@@ -338,7 +425,7 @@ priv fn dialog_failure(e: ui.desktop.Error) -> str {
 /// Brings the window up to date after its messages: opens the files asked for, sizes the view to
 /// the pane and frames it, and draws the map's picture and mark again where they are out of date.
 /// Whether anything changed.
-priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures, offscreen: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures, offscreen: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
     let changed = false
     if s.asking {
         s.asking = false
@@ -386,15 +473,21 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         s.stale = true
     }
     if s.stale {
-        paint(mut s, mut sh, mut pics)
+        paint(mut s, mut pics, offscreen)
         changed = true
     }
+    if go_on(mut s, mut sh, mut pics) { changed = true }
     if remark(mut s, mut sh, mut pics) { changed = true }
     if reselect(mut s, mut sh, mut pics) { changed = true }
     if s.saving != .Nothing {
         let what = s.saving
         s.saving = .Nothing
         save(mut s, what, pics)
+        changed = true
+    }
+    if s.light != pics.light {
+        pics.light = s.light
+        let _ = sh.set_theme(theme_of(s.light))
         changed = true
     }
     let copied = s.copy.take()
@@ -478,6 +571,9 @@ priv fn wrote(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
+/// The window's theme, light or dark.
+priv fn theme_of(light: bool) -> ui.tokens.Theme { if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark } }
+
 /// How to open the window: offscreen, or on the screen with the bar as its title bar.
 priv fn window_mode(offscreen: bool) -> ui.SurfaceMode {
     if offscreen { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.Standard { unified_toolbar: true } }
@@ -486,7 +582,7 @@ priv fn window_mode(offscreen: bool) -> ui.SurfaceMode {
 /// Whether the window's title bar lies over the bar: on a Mac's screen, but not offscreen.
 priv fn under_titlebar(offscreen: bool) -> bool { !offscreen && std.os.target_os() == 1u8 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
     let o = try { parse(args)? } catch {
         Usage { message } => {
             std.sys.Stdio.eprintln("error: $message")
@@ -498,9 +594,15 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
         if !wrote("GroundTruth $VERSION\n") { return 1 }
         return 0
     }
+    if o.help {
+        if !wrote("$USAGE\n") { return 1 }
+        return 0
+    }
     if o.bench { return bench(o) }
     let offscreen = o.screenshot != .None
-    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "GroundTruth", ui.tokens.Theme.Dark, window_mode(offscreen))
+    // A screenshot is dark unless asked otherwise, whatever the system's appearance.
+    let light = o.light ?? (if offscreen { false } else { system_light() })
+    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "GroundTruth", theme_of(light), window_mode(offscreen))
     if !sh.is_open() {
         std.sys.Stdio.eprintln("error: cannot open a window")
         return 2
@@ -508,6 +610,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     let w = ui.Scene.open<Msg>(2048, o.width.to_f32(), o.height.to_f32())
     let app = App.new()
     app.titlebar = under_titlebar(offscreen)
+    app.light = light
     app.open(o.files)
     let wrong = start(mut app, o)
     if wrong != "" {
@@ -516,6 +619,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
         return 2
     }
     let pics = Pictures.new()
+    pics.light = light
     if o.screenshot is .Some(path) {
         // Lay out, then size and draw the map to the pane, then the marks.
         for round in 0..5 {
@@ -537,7 +641,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     while open {
         // Wait long for the next event when there is nothing to do, so an idle window costs
         // next to nothing.
-        let wait: u64 = if busy || w.wants_frame() || pics.resized_at > 0 { 16 } else { 1000 }
+        // While a picture is drawn a slice at a time, wait for nothing between them.
+        let wait: u64 = if pics.map.under_way() != .None { 0 } else if busy || w.wants_frame() || pics.resized_at > 0 { 16 } else { 1000 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
             sh.poll_inputs_with(wait, mut into, mut w, mut app, text, draw, on)
