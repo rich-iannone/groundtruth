@@ -93,6 +93,32 @@ test "a box read through the index finds what reading every feature finds" {
     assert kinds.len() == 8
 }
 
+test "a box is read in part from a server, through the index" {
+    let bytes = provide { std.sys.Host } { fixture("countries")? }
+    let url = "https://example.com/countries.fgb"
+    let files: Vec<(str, Vec<u8>)> = [(url.clone(), bytes.clone())]
+    let q = gtx.geom.Bbox.of(6.0, 46.0, 10.0, 47.5)
+    let local = read(bytes, "countries", ReadOptions { crs: .None, bbox: .Some(q) })?
+    let (opened, remote, traffic) = provide { gtx.vfs.Net.Memory(files, true), gtx.vfs.Source.Remote(url.clone()) } {
+        let o = open_from(.None)?
+        let r = read_opened(o, "countries", .Some(q))?
+        (o, r, gtx.vfs.Source.traffic())
+    }
+    assert opened.crs.code == "EPSG:4326" && opened.count == 177 && opened.indexed
+    assert remote == local
+    assert remote.total == 177 && remote.layer.len() == 6
+    // The header and the index come in the first block; the six features, in the next request.
+    assert traffic == gtx.vfs.Traffic { requests: 2, bytes: 3 * gtx.vfs.BLOCK }
+    // Without a box, the whole file is read.
+    let all = provide { gtx.vfs.Net.Memory(files, true), gtx.vfs.Source.Remote(url) } {
+        let r = read_from("countries", ReadOptions.defaults())?
+        assert gtx.vfs.Source.traffic().bytes == bytes.len()
+        r
+    }
+    assert all == read(bytes, "countries", ReadOptions.defaults())?
+    assert all.total == 177
+}
+
 test "every geometry type and column type GDAL writes reads" {
     let r = provide { std.sys.Host } { read_fixture("kinds")? }
     assert r.warnings == []
