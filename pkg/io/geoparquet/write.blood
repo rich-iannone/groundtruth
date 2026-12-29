@@ -82,7 +82,15 @@ pub fn geometry_name(l: gtx.table.Layer) -> str {
 }
 
 /// The `geo` metadata of GeoParquet `version` for `l`, its geometry as WKB in column `name`.
+/// The geometry types have " Z" after them when the layer has Z. GeoParquet has no names for
+/// types with M, so a layer with M lists none, which says they are not known. The CRS is left
+/// out when it is OGC:CRS84, which is what no CRS means.
 pub fn geo_json(l: gtx.table.Layer, name: str, version: str) -> str {
+    geo_json_with(l, name, version, l.crs.code != "OGC:CRS84")
+}
+
+/// `geo_json`, with the CRS written even when it is OGC:CRS84 when `crs` is true.
+pub fn geo_json_with(l: gtx.table.Layer, name: str, version: str, crs: bool) -> str {
     let out = "{\"version\":"
     gtx.table.push_json_str(mut out, version)
     out.push(",\"primary_column\":")
@@ -93,6 +101,7 @@ pub fn geo_json(l: gtx.table.Layer, name: str, version: str) -> str {
     let kinds: [gtx.geom.Kind] = [.Point, .LineString, .Polygon, .MultiPoint, .MultiLineString, .MultiPolygon, .GeometryCollection]
     let first = true
     for k in kinds {
+        if l.dims.has_m() { break }
         let found = false
         for g in l.geoms {
             if !g.is_empty() && g.kind() == k { found = true }
@@ -100,10 +109,10 @@ pub fn geo_json(l: gtx.table.Layer, name: str, version: str) -> str {
         if !found { continue }
         if !first { out.push(",") }
         first = false
-        gtx.table.push_json_str(mut out, k.name())
+        gtx.table.push_json_str(mut out, if l.dims.has_z() { "${k.name()} Z" } else { k.name() })
     }
     out.push("]")
-    if l.crs.code != "OGC:CRS84" {
+    if crs {
         out.push(",\"crs\":")
         out.push(gtx.crs.Crs.to_projjson(l.crs))
     }
@@ -148,9 +157,9 @@ priv fn write_rows(l: gtx.table.Layer, rows_per_group: u64) -> Written fails { E
             boxes.push(gtx.geom.Bbox.empty())
             kinds.push(0)
         } else {
-            values.push(.Bytes(g.to_wkb()))
+            values.push(.Bytes(g.to_wkb_as(l.dims)))
             boxes.push(g.bbox())
-            kinds.push(g.kind().wkb_code())
+            kinds.push(gtx.geom.wkb_code_with(g.kind().wkb_code(), l.dims))
         }
         if l.ids[i] != .Null { ids += 1 }
     }
