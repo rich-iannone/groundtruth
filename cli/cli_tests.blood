@@ -438,6 +438,30 @@ test "a CRS that cannot be read can be given instead" {
     }
 }
 
+test "every operation's examples run on Natural Earth" {
+    let files: Vec<(str, Vec<u8>)> = []
+    for name in ["countries.geojson", "lakes.geojson", "rivers.geojson", "places.csv"] {
+        files.push((name.clone(), provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/$name")? }))
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        for (name, bytes) in files { std.sys.Fs.write(name, bytes)? }
+        for o in gtx.ops.registry() {
+            for x in o.examples {
+                let args = o.example_args(x)?
+                args.push("--quiet")
+                let r = ran(args)?
+                // Natural Earth's countries cross themselves in two places.
+                let want: u8 = if o.command == "validate" && x.input == "countries.geojson" { 1 } else { 0 }
+                assert r.code == want && r.err == ""
+                if x.output != "" { assert std.sys.Fs.read(x.output)?.len() > 0 }
+            }
+        }
+        assert std.text.contains(ran(["help", "clip"])?.out, "\nExamples:\n  gtx clip countries.geojson europe.geojson --bbox -25,34,45,72\n")
+        let clip = std.json.Value.parse(ran(["ops", "clip"])?.out)?
+        assert clip.get("examples")?.len() == 2
+    }
+}
+
 test "ops and crs describe what GroundTruth can do" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let list = ran(["ops"])?
