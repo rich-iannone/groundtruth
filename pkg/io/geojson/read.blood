@@ -3,8 +3,10 @@
 ///
 /// The reader streams: features go into the layer as they are parsed, and members may come in
 /// any order (`coordinates` before `type` costs one extra pass over that array). Foreign members
-/// and `bbox` are skipped. Z and M values are dropped, with a warning. A legacy `crs` member
-/// (GeoJSON 2008) sets the layer's CRS; without one the CRS is OGC:CRS84.
+/// and `bbox` are skipped. A position's third number is its Z, and the layer is XYZ when any
+/// position has one; positions without one then have Z 0, and a warning says so. Numbers past
+/// the third are dropped, with a warning. A legacy `crs` member (GeoJSON 2008) sets the layer's
+/// CRS; without one the CRS is OGC:CRS84.
 namespace gtx.io.geojson
 
 /// Why GeoJSON could not be read. `code` is `geojson-syntax` for malformed JSON,
@@ -31,7 +33,9 @@ priv struct Invalid {
 
 priv struct State {
     builder: gtx.table.Builder
-    /// Positions with more than two numbers.
+    /// Positions with two numbers, with three, and with more.
+    flat: u64
+    with_z: u64
     extra_dims: u64
     crs: Option<str>
 }
@@ -53,7 +57,7 @@ priv struct Obj {
 /// Reads GeoJSON into a layer called `name`. A `crs` given is taken for the coordinates' CRS,
 /// and the `crs` member, if there is one, is not read.
 pub fn read(src: [u8], move name: str, crs: Option<gtx.crs.Crs> = .None) -> Read fails { Error } {
-    let st = State { builder: gtx.table.Builder.new(name, gtx.crs.Crs.wgs84()), extra_dims: 0, crs: .None }
+    let st = State { builder: gtx.table.Builder.new(name, gtx.crs.Crs.wgs84()), flat: 0, with_z: 0, extra_dims: 0, crs: .None }
     // RFC 8142 puts a record separator (0x1E) before each text; JSON does not allow it, so it
     // becomes a newline.
     let has_rs = for b in src {
@@ -82,7 +86,14 @@ pub fn read(src: [u8], move name: str, crs: Option<gtx.crs.Crs> = .None) -> Read
     let warnings: Vec<str> = []
     if st.extra_dims > 0 {
         let what = if st.extra_dims == 1 { "1 position has" } else { "${st.extra_dims} positions have" }
-        warnings.push("$what a third or fourth ordinate (Z or M); GroundTruth keeps x and y only")
+        warnings.push("$what more than three numbers; GeoJSON's are x, y and z, and the rest were dropped")
+    }
+    if st.with_z + st.extra_dims > 0 {
+        st.builder.add_dims(.XYZ)
+        if st.flat > 0 {
+            let what = if st.flat == 1 { "1 position has" } else { "${st.flat} positions have" }
+            warnings.push("$what no z where others have one, and was given 0")
+        }
     }
     if crs is .Some(c) {
         st.builder.set_crs(c.clone())
@@ -255,16 +266,17 @@ priv fn read_numbers(mut p: std.json.Pull, at: u64, mut st: State) -> Option<gtx
     let n: u64 = 0
     let x: f64 = 0.0
     let y: f64 = 0.0
+    let z: f64 = 0.0
     while p.next_elem_kind()? is .Some(k) {
         if k != .Number { fail Invalid { at: p.offset(), message: "a position holds numbers only" } }
         let v = p.read_f64()?
-        if n == 0 { x = v } else if n == 1 { y = v }
+        if n == 0 { x = v } else if n == 1 { y = v } else if n == 2 { z = v }
         n += 1
     }
     if n == 0 { return .None }
     if n < 2 { fail Invalid { at, message: "a position needs at least two numbers" } }
-    if n > 2 { st.extra_dims += 1 }
-    .Some(gtx.geom.xy(x, y))
+    if n == 2 { st.flat += 1 } else if n == 3 { st.with_z += 1 } else { st.extra_dims += 1 }
+    .Some(gtx.geom.xyz(x, y, z))
 }
 
 /// An array of positions.
