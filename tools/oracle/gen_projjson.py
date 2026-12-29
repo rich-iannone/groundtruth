@@ -38,6 +38,7 @@ EXTRA = [
     "+proj=ortho +lat_0=90 +datum=WGS84",
     "+proj=lcc +lat_1=33 +lat_2=45 +lon_0=-96 +k_0=0.99 +datum=NAD83",
     "+proj=natearth +R=6371000",
+    "+proj=robin +R=6371000",
     "+proj=longlat +datum=WGS84",
     "+proj=longlat +datum=OSGB36",
     "+proj=longlat +ellps=WGS84",
