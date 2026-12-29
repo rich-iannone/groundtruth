@@ -1,0 +1,362 @@
+namespace gtx.cli
+
+/// The start of the BLAKE3 hash of `bytes`, as `gtx log` shows it.
+priv fn hash8(bytes: [u8]) -> str { gtx.ops.FileDigest.of("", bytes).blake3[..8].clone() }
+
+priv fn log_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { text_of(std.sys.Fs.read(path)?) }
+
+priv fn log_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for line in std.text.split(log_text(path)?, "\n") {
+        if line != "" { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Writes `lines` as an op log at `path`.
+priv fn put_log(path: str, lines: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = ""
+    for line in lines { text.push("$line\n") }
+    let bytes: [u8] = text
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+/// Runs, with `ops.jsonl` as the log: a clip of `countries.fgb`, a filter of `places.csv` piped to
+/// a reprojection, by a script, and an info of what the clip wrote.
+priv fn logged_session() needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, gtx.vfs.Net } fails { std.Malformed } {
+    let log: Vec<(str, str)> = [("GTX_LOG", "ops.jsonl")]
+    let script: Vec<(str, str)> = [("GTX_LOG", "ops.jsonl"), ("GTX_ACTOR", "script:nightly")]
+    assert ran_with(["clip", "countries.fgb", "out/europe.geojson", "--bbox", "-25,34,45,72", "--quiet"], log)?.code == 0
+    let big = ran_with(["filter", "places.csv", "--where", "pop_max > 5e6", "--quiet"], script)?
+    assert big.code == 0
+    std.sys.Stdio.Capture.feed_text(big.out)
+    assert ran_with(["reproject", "-", "out/big.geojson", "--to", "EPSG:8857", "--quiet"], script)?.code == 0
+    assert ran_with(["info", "out/europe.geojson"], log)?.code == 0
+}
+
+/// What a replay of `logged_session`'s log says of each entry, as it is `verb`.
+priv fn replay_said(verb: str) -> str {
+    let out: str = "$verb 1: gtx clip countries.fgb out/europe.geojson --bbox -25,34,45,72\n"
+    out.push("$verb 2: gtx filter places.csv --where 'pop_max > 5e6'\n")
+    out.push("$verb 3: gtx reproject - out/big.geojson --to EPSG:8857\n")
+    out.push("$verb 4: gtx info out/europe.geojson\n")
+    out
+}
+
+test "an operation adds what it did to an op log, when one is named" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        std.sys.Fs.write("places.csv", places)?
+        // Nothing is logged unless a log is named; the operation says what it always does.
+        let clip = ran(["clip", "countries.geojson", "out/europe.geojson", "--bbox", "-25,34,45,72", "--input-crs", "EPSG:4326", "--rewind", "--log", "logs/ops.jsonl"])?
+        assert clip == Ran { code: 0, out: "", err: "kept 53 of 177 features; cut 14 features at the box's edge\nwrote out/europe.geojson (53 features)\n" }
+        let lines = log_lines("logs/ops.jsonl")?
+        assert lines.len() == 1 && log_text("logs/ops.jsonl")?.ends_with("}\n")
+        // The parameters and options as given, each file read and written with its hash, the
+        // report, who ran it, and when: on the tests' clock, 1970.
+        let europe = std.sys.Fs.read("out/europe.geojson")?
+        let options: Vec<(str, std.json.Value)> = [("input-crs", .Str { value: "EPSG:4326" }), ("rewind", .Bool { value: true })]
+        let report = "{\"op\":\"vector.clip@1\",\"features_in\":177,\"features_out\":53,\"cut\":14}"
+        let want = gtx.ops.Entry {
+            gtx: VERSION.clone()
+            op: "vector.clip@1"
+            params: gtx.ops.given_params("clip", [("bbox", "-25,34,45,72")])?
+            // The tests' file system has no directory above the one they run in to name.
+            cwd: ""
+            input: "countries.geojson"
+            output: "out/europe.geojson"
+            options
+            read: [gtx.ops.FileDigest.of("countries.geojson", countries)]
+            wrote: [gtx.ops.FileDigest.of("out/europe.geojson", europe)]
+            report: std.json.Value.parse(report)?
+            actor: "user"
+            at: "1970-01-01T00:00:00Z"
+            ms: 0
+        }
+        assert gtx.ops.Entry.parse(lines[0])? == want
+        assert std.text.contains(lines[0].clone(), ",\"options\":{\"input-crs\":\"EPSG:4326\",\"rewind\":true},")
+        // `GTX_LOG` names a log too, and `GTX_ACTOR` who ran the operation. What a pipe carries
+        // is logged by its hash, on both sides.
+        let script: Vec<(str, str)> = [("GTX_LOG", "logs/ops.jsonl"), ("GTX_ACTOR", "script:nightly")]
+        let big = ran_with(["filter", "places.csv", "--where", "pop_max > 5e6", "--quiet"], script)?
+        assert big.code == 0
+        std.sys.Stdio.Capture.feed_text(big.out)
+        assert ran_with(["reproject", "-", "out/big.geojson", "--to", "EPSG:8857", "--quiet"], script)?.code == 0
+        let info = ran_with(["info", "out/europe.geojson", "--json"], script)?
+        let entries = gtx.ops.read_log(log_text("logs/ops.jsonl")?)?
+        assert entries.len() == 4
+        let piped: [u8] = big.out
+        assert entries[1].actor == "script:nightly" && entries[1].output == "-" && entries[1].wrote == [gtx.ops.FileDigest.of("-", piped)]
+        assert entries[2].input == "-" && entries[2].read == [gtx.ops.FileDigest.of("-", piped)]
+        assert entries[2].wrote == [gtx.ops.FileDigest.of("out/big.geojson", std.sys.Fs.read("out/big.geojson")?)]
+        // A report writes nothing, and its report is logged whether it was printed as JSON or not.
+        assert entries[3].op == "layer.info@1" && entries[3].output == "" && entries[3].wrote == []
+        assert entries[3].report == std.json.Value.parse(info.out)?
+        // `--log` is the log when both are given; a check that fails is logged, as it ran.
+        let other = ran_with(["validate", "countries.geojson", "--log", "other.jsonl"], script)?
+        assert other.code == 1 && log_lines("other.jsonl")?.len() == 1 && log_lines("logs/ops.jsonl")?.len() == 4
+        // What fails before it runs is not logged, nor what fails as it runs.
+        assert ran(["clip", "countries.geojson", "--bbox", "1,2,3", "--log", "logs/ops.jsonl"])?.code == 2
+        assert ran(["clip", "nope.geojson", "x.geojson", "--bbox", "0,0,1,1", "--log", "logs/ops.jsonl"])?.code == 1
+        assert log_lines("logs/ops.jsonl")?.len() == 4
+        // A log made for an operation that fails is not left behind.
+        assert ran(["clip", "countries.geojson", "--bbox", "1,2,3", "--log", "fresh.jsonl"])?.code == 2
+        assert ran(["clip", "nope.geojson", "x.geojson", "--bbox", "0,0,1,1", "--log", "new/logs/fresh.jsonl"])?.code == 1
+        assert !std.sys.Fs.exists("fresh.jsonl")? && !std.sys.Fs.exists("new")?
+        // An actor the log does not take stops the operation before it reads anything.
+        let bob: Vec<(str, str)> = [("GTX_LOG", "logs/ops.jsonl"), ("GTX_ACTOR", "bob")]
+        let refused = ran_with(["clip", "countries.geojson", "bob.geojson", "--bbox", "-25,34,45,72"], bob)?
+        assert refused == Ran { code: 1, out: "", err: "error[log-actor]: `GTX_ACTOR`: `bob` is not an actor the log takes; it is `user`, `script:NAME` or `agent:NAME`\n" }
+        assert !std.sys.Fs.exists("bob.geojson")? && log_lines("logs/ops.jsonl")?.len() == 4
+        // `GTX_ACTOR` means nothing without a log.
+        let none: Vec<(str, str)> = [("GTX_ACTOR", "bob")]
+        assert ran_with(["info", "countries.geojson"], none)?.code == 0
+        // A log that cannot be added to fails the run before the operation reads anything.
+        let dir = ran(["info", "countries.geojson", "--log", "out"])?
+        assert dir.code == 1 && dir.out == "" && dir.err.starts_with("error[io]: cannot add to the op log `out`: ")
+        std.sys.Fs.remove("out/europe.geojson")?
+        let unmade = ran(["clip", "countries.geojson", "out/europe.geojson", "--bbox", "-25,34,45,72", "--log", "out"])?
+        assert unmade.code == 1 && unmade.err.starts_with("error[io]: cannot add to the op log `out`: ") && !std.sys.Fs.exists("out/europe.geojson")?
+    }
+}
+
+test "the op log keeps times to the millisecond" {
+    assert to_ms("2026-12-28T09:30:00.250918Z") == "2026-12-28T09:30:00.25Z"
+    assert to_ms("2026-12-28T09:30:00.123456789Z") == "2026-12-28T09:30:00.123Z"
+    assert to_ms("2026-12-28T09:30:00.000918Z") == "2026-12-28T09:30:00Z"
+    assert to_ms("2026-12-28T09:30:00.1Z") == "2026-12-28T09:30:00.1Z"
+    assert to_ms("2026-12-28T09:30:00Z") == "2026-12-28T09:30:00Z"
+}
+
+test "gtx log shows a log as a history, or writes it as a script" {
+    let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.fgb", fgb)?
+        std.sys.Fs.write("places.csv", places)?
+        logged_session()?
+        let entries = gtx.ops.read_log(log_text("ops.jsonl")?)?
+        let europe = std.sys.Fs.read("out/europe.geojson")?
+        let big = std.sys.Fs.read("out/big.geojson")?
+        let piped = entries[1].wrote[0]
+        // The box was read through the file's index, so only part of it was read, and hashed.
+        let part = entries[0].read[0]
+        assert part.size == fgb.len() && part.read < part.size
+        let history = ran(["log", "ops.jsonl"])?
+        let at = "   1970-01-01T00:00:00Z"
+        let want: str = "ops.jsonl: 4 operations\n"
+        want.push("\n1. gtx clip countries.fgb out/europe.geojson --bbox -25,34,45,72\n$at, by user, in 0 ms\n")
+        want.push("   read countries.fgb: ${bytes_text(part.read)} of ${bytes_text(fgb.len())}, blake3 ${part.blake3[..8]}\n")
+        want.push("   wrote out/europe.geojson: ${bytes_text(europe.len())}, blake3 ${hash8(europe)}\n")
+        want.push("\n2. gtx filter places.csv --where 'pop_max > 5e6'\n$at, by script:nightly, in 0 ms\n")
+        want.push("   read places.csv: ${bytes_text(places.len())}, blake3 ${hash8(places)}\n")
+        want.push("   wrote standard output: ${bytes_text(piped.size)}, blake3 ${piped.blake3[..8]}\n")
+        want.push("\n3. gtx reproject - out/big.geojson --to EPSG:8857\n$at, by script:nightly, in 0 ms\n")
+        want.push("   read standard input: ${bytes_text(piped.size)}, blake3 ${piped.blake3[..8]}\n")
+        want.push("   wrote out/big.geojson: ${bytes_text(big.len())}, blake3 ${hash8(big)}\n")
+        want.push("\n4. gtx info out/europe.geojson\n$at, by user, in 0 ms\n")
+        want.push("   read out/europe.geojson: ${bytes_text(europe.len())}, blake3 ${hash8(europe)}\n")
+        assert history == Ran { code: 0, out: want, err: "" }
+        // The script runs each operation by its key, with the pipe put back.
+        let script = ran(["log", "ops.jsonl", "--script"])?
+        let when = "1970-01-01T00:00:00Z"
+        let lines_of_script: Vec<str> = [
+            "#!/usr/bin/env bash",
+            "# The operations of the op log ops.jsonl, as gtx log --script writes them. Each runs",
+            "# in the directory it ran in, at the version of its operation that ran then, and fails",
+            "# when gtx no longer has it.",
+            "set -euo pipefail",
+            "",
+            "# 1: $when, user",
+            "gtx vector.clip@1 countries.fgb out/europe.geojson --bbox -25,34,45,72",
+            "",
+            "# 2: $when, script:nightly",
+            "# 3: $when, script:nightly",
+            "gtx table.filter@1 places.csv --where 'pop_max > 5e6' \\",
+            "  | gtx crs.reproject@1 - out/big.geojson --to EPSG:8857",
+            "",
+            "# 4: $when, user",
+            "gtx layer.info@1 out/europe.geojson",
+            "",
+        ]
+        assert script == Ran { code: 0, out: std.text.join(lines_of_script, "\n"), err: "" }
+        // Standard input that no entry wrote is noted, and an older gtx is named.
+        let lines = log_lines("ops.jsonl")?
+        put_log("tail.jsonl", [std.text.replace(lines[2].clone(), "\"gtx\":\"0.1.0\"", "\"gtx\":\"0.0.9\"")])?
+        let tail = ran(["log", "tail.jsonl", "--script"])?.out
+        assert std.text.contains(tail, "\n# 1: $when, script:nightly\n# It read standard input, which the log does not hold: ${bytes_text(piped.size)}, blake3 ${piped.blake3[..8]}.\ngtx crs.reproject@1 - out/big.geojson --to EPSG:8857\n")
+        assert std.text.contains(ran(["log", "tail.jsonl"])?.out, "\n$at, by script:nightly, in 0 ms, with gtx 0.0.9\n")
+        // A log can come through a pipe, and may be empty.
+        std.sys.Stdio.Capture.feed_text(log_text("ops.jsonl")?)
+        assert ran(["log", "-"])?.out.starts_with("stdin: 4 operations\n\n1. gtx clip ")
+        put_log("empty.jsonl", [])?
+        assert ran(["log", "empty.jsonl"])? == Ran { code: 0, out: "empty.jsonl: 0 operations\n", err: "" }
+        // What is not a log says why.
+        let none: Vec<str> = ["log"]
+        assert ran(none)?.err.starts_with("error[usage]: `gtx log` needs a LOG: a file of the operations run, as `--log` writes it\n")
+        assert ran(["log", "a.jsonl", "b.jsonl"])?.err.starts_with("error[usage]: `gtx log` takes one LOG, not a.jsonl b.jsonl\n")
+        put_log("bad.jsonl", [lines[0].clone(), "{\"gtx\":"])?
+        let bad = ran(["log", "bad.jsonl"])?
+        assert bad.code == 1 && bad.err.starts_with("error[log-invalid]: bad.jsonl: line 2: it is not JSON: ")
+        std.sys.Fs.write("bin.jsonl", [0xffu8, 0xfeu8])?
+        assert ran(["log", "bin.jsonl"])?.err == "error[log-invalid]: bin.jsonl: it is not UTF-8 text\n"
+        assert ran(["log", "nope.jsonl"])?.err.starts_with("error[io]: cannot read `nope.jsonl`: ")
+    }
+}
+
+test "gtx replay runs a log again, and checks what each operation reads and makes" {
+    let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.fgb", fgb)?
+        std.sys.Fs.write("places.csv", places)?
+        logged_session()?
+        let europe = std.sys.Fs.read("out/europe.geojson")?
+        let big = std.sys.Fs.read("out/big.geojson")?
+        let lines = log_lines("ops.jsonl")?
+        // A check writes nothing: what the clip would make is kept in memory for the info after it.
+        std.sys.Fs.remove("out/europe.geojson")?
+        std.sys.Fs.remove("out/big.geojson")?
+        let check = ran(["replay", "ops.jsonl", "--check"])?
+        assert check == Ran { code: 0, out: "", err: "${replay_said("checked")}checked 4 operations of ops.jsonl: each still reads what it read, and makes what it made\n" }
+        assert !std.sys.Fs.exists("out/europe.geojson")? && !std.sys.Fs.exists("out/big.geojson")?
+        assert ran(["replay", "ops.jsonl", "--check", "--quiet"])? == Ran { code: 0, out: "", err: "" }
+        // A replay makes the files again, and adds nothing to a log; what went to standard output
+        // goes to the next operation, and is not printed.
+        let log: Vec<(str, str)> = [("GTX_LOG", "ops.jsonl")]
+        let replay = ran_with(["replay", "ops.jsonl"], log)?
+        assert replay == Ran { code: 0, out: "", err: "${replay_said("replayed")}replayed 4 operations of ops.jsonl: each read what it read, and made what it made\n" }
+        assert std.sys.Fs.read("out/europe.geojson")? == europe && std.sys.Fs.read("out/big.geojson")? == big
+        assert log_lines("ops.jsonl")? == lines
+        // A file that is read again must hold what it held.
+        let more: Vec<u8> = places.clone()
+        more.push(0x0au8)
+        std.sys.Fs.write("places.csv", more)?
+        assert ran(["replay", "ops.jsonl", "--check"])?.err.ends_with("\nerror[replay-input]: entry 2: `places.csv` has changed since it was read: it had ${places.len()} bytes, and has ${places.len() + 1}\n")
+        let changed: Vec<u8> = places.clone()
+        changed[0] = 0x4eu8
+        std.sys.Fs.write("places.csv", changed)?
+        let hashed = ran(["replay", "ops.jsonl", "--check", "--quiet"])?
+        assert hashed.code == 1 && hashed.err == "error[replay-input]: entry 2: `places.csv` has changed since it was read: its BLAKE3 hash was ${hash8(places)}, and is ${hash8(changed)}\n"
+        std.sys.Fs.write("places.csv", places)?
+        std.sys.Fs.rename("countries.fgb", "moved.fgb")?
+        assert ran(["replay", "ops.jsonl", "--quiet"])?.err == "error[replay-input]: entry 1: `countries.fgb` was read then, and is not there now\n"
+        std.sys.Fs.rename("moved.fgb", "countries.fgb")?
+        // What an operation makes, and its report, must be what they were, before it writes
+        // anything; the version that ran it is named when it is not this one.
+        let zeros: str = ""
+        for _ in 0..64 { zeros.push("0") }
+        let wrong: Vec<str> = [lines[0].clone(), lines[1].clone(), std.text.replace(lines[2].clone(), gtx.ops.FileDigest.of("", big).blake3, zeros), lines[3].clone()]
+        put_log("wrong.jsonl", wrong)?
+        let kept: [u8] = "kept"
+        std.sys.Fs.write("out/big.geojson", kept.to_vec())?
+        let made = ran(["replay", "wrong.jsonl", "--quiet"])?
+        assert made == Ran { code: 1, out: "", err: "error[replay-output]: entry 3: `out/big.geojson` would not be what it was: its BLAKE3 hash was 00000000, and would be ${hash8(big)}\n" }
+        assert std.sys.Fs.read("out/big.geojson")? == kept.to_vec()
+        let old = std.text.replace(std.text.replace(lines[0].clone(), "\"features_out\":53", "\"features_out\":52"), "\"gtx\":\"0.1.0\"", "\"gtx\":\"0.0.9\"")
+        put_log("old.jsonl", [old])?
+        assert ran(["replay", "old.jsonl", "--check"])?.err == "error[replay-output]: entry 1: its report's `features_out` was 52, and would be 53 (it ran with gtx 0.0.9; this is gtx 0.1.0)\n"
+        // Standard input must come from the entry before, as the log does not hold it.
+        put_log("tail.jsonl", [lines[2].clone()])?
+        assert ran(["replay", "tail.jsonl"])?.err == "error[replay-input]: entry 1: it read standard input, which the log does not hold\n"
+        put_log("gap.jsonl", [lines[0].clone(), lines[2].clone()])?
+        assert ran(["replay", "gap.jsonl"])?.err == "error[replay-input]: entry 2: it read standard input, which the log does not hold, and entry 1 did not write it\n"
+        // Every entry is read before any runs, so a log gtx cannot run changes nothing.
+        std.sys.Fs.remove("out/europe.geojson")?
+        put_log("later.jsonl", [lines[0].clone(), std.text.replace(lines[3].clone(), "\"layer.info@1\"", "\"layer.info@7\"")])?
+        let later = ran(["replay", "later.jsonl"])?
+        assert later.code == 1 && later.err.starts_with("error[op-version]: entry 2: `layer.info` has no version 7")
+        assert !std.sys.Fs.exists("out/europe.geojson")?
+        put_log("empty.jsonl", [])?
+        assert ran(["replay", "empty.jsonl"])? == Ran { code: 0, out: "", err: "empty.jsonl has no operations to replay\n" }
+        // A file is the one an entry before made however its path is written.
+        assert ran(["clip", "countries.fgb", "out/europe.geojson", "--bbox", "-25,34,45,72", "--quiet", "--log", "dot.jsonl"])?.code == 0
+        assert ran(["info", "./out/../out/europe.geojson", "--log", "dot.jsonl"])?.code == 0
+        std.sys.Fs.remove("out/europe.geojson")?
+        assert ran(["replay", "dot.jsonl", "--check", "--quiet"])?.err == ""
+    }
+}
+
+/// `line` as an entry that ran in the directory `dir`.
+priv fn ran_in(line: str, dir: str) -> str { std.text.replace(line, ",\"input\":", ",\"cwd\":\"$dir\",\"input\":") }
+
+test "an entry says the directory it ran in, and a replay finds its files from there" {
+    let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.fgb", fgb)?
+        std.sys.Fs.write("places.csv", places)?
+        logged_session()?
+        let europe = std.sys.Fs.read("out/europe.geojson")?
+        let big = std.sys.Fs.read("out/big.geojson")?
+        // The same session, as if it had run in `/atlas`: the tests' file system names no
+        // directory for the one they run in, so a log made here holds none.
+        let lines = log_lines("ops.jsonl")?
+        assert !std.text.contains(lines[0].clone(), "\"cwd\"")
+        let moved: Vec<str> = []
+        for line in lines { moved.push(ran_in(line, "/atlas")) }
+        put_log("atlas.jsonl", moved)?
+        std.sys.Fs.make_dir_all("/atlas")?
+        std.sys.Fs.write("/atlas/countries.fgb", fgb)?
+        std.sys.Fs.write("/atlas/places.csv", places)?
+        assert gtx.ops.read_log(log_text("atlas.jsonl")?)?[0].cwd == "/atlas"
+        // The history says where each ran, and the script goes there.
+        let history = ran(["log", "atlas.jsonl"])?.out
+        assert std.text.contains(history, "\n1. gtx clip countries.fgb out/europe.geojson --bbox -25,34,45,72\n   1970-01-01T00:00:00Z, by user, in 0 ms\n   ran in /atlas\n   read countries.fgb: ")
+        let script = ran(["log", "atlas.jsonl", "--script"])?.out
+        assert std.text.contains(script, "\n# 1: 1970-01-01T00:00:00Z, user\ncd /atlas\ngtx vector.clip@1 countries.fgb ")
+        assert std.text.split(script, "\ncd ").len() == 2
+        // A replay from elsewhere finds the files where they were, and names them as it finds them.
+        let check = ran(["replay", "atlas.jsonl", "--check"])?
+        let said: str = "checked 1: gtx clip /atlas/countries.fgb /atlas/out/europe.geojson --bbox -25,34,45,72\n"
+        said.push("checked 2: gtx filter /atlas/places.csv --where 'pop_max > 5e6'\n")
+        said.push("checked 3: gtx reproject - /atlas/out/big.geojson --to EPSG:8857\n")
+        said.push("checked 4: gtx info /atlas/out/europe.geojson\n")
+        said.push("checked 4 operations of atlas.jsonl: each still reads what it read, and makes what it made\n")
+        assert check == Ran { code: 0, out: "", err: said }
+        assert !std.sys.Fs.exists("/atlas/out")?
+        assert ran(["replay", "atlas.jsonl", "--quiet"])? == Ran { code: 0, out: "", err: "" }
+        assert std.sys.Fs.read("/atlas/out/europe.geojson")? == europe && std.sys.Fs.read("/atlas/out/big.geojson")? == big
+        std.sys.Fs.write("/atlas/places.csv", europe)?
+        assert ran(["replay", "atlas.jsonl", "--check", "--quiet"])?.err.starts_with("error[replay-input]: entry 2: `/atlas/places.csv` has changed since it was read: ")
+        std.sys.Fs.write("/atlas/places.csv", places)?
+        // An absolute path is the file a relative one names, in a check.
+        std.sys.Fs.remove_tree("/atlas/out")?
+        let info = std.text.replace(moved[3].clone(), "\"out/europe.geojson\"", "\"/atlas/out/europe.geojson\"")
+        put_log("mixed.jsonl", [moved[0].clone(), std.text.replace(info, "\"cwd\":\"/atlas\"", "\"cwd\":\"/elsewhere\"")])?
+        assert ran(["replay", "mixed.jsonl", "--check", "--quiet"])?.err == ""
+        // An operation piped to from another directory goes there itself, in a script.
+        put_log("split.jsonl", [moved[1].clone(), ran_in(lines[2].clone(), "/my atlas")])?
+        assert std.text.contains(ran(["log", "split.jsonl", "--script"])?.out, "\ncd /atlas\ngtx table.filter@1 places.csv --where 'pop_max > 5e6' \\\n  | (cd '/my atlas' && gtx crs.reproject@1 - out/big.geojson --to EPSG:8857)\n")
+    }
+}
+
+test "an operation on this computer logs the directory it ran in" {
+    provide { std.sys.Host } {
+        let here = std.sys.Fs.resolve(".")?
+        let text = std.r#test.with_temp_dir("gtx-log", |dir: str| {
+            let log = std.path.join(dir, "ops.jsonl")
+            provide { std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+                assert ran(["info", "tests/fixtures/ne/places.csv", "--log", log.clone()])?.code == 0
+                assert ran(["replay", log.clone(), "--check", "--quiet"])? == Ran { code: 0, out: "", err: "" }
+            }
+            log_text(log)?
+        })?
+        assert gtx.ops.is_absolute(here) && gtx.ops.read_log(text)?[0].cwd == here
+    }
+}
+
+test "a replay of what was fetched says how it is fetched" {
+    let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
+    let url = "https://example.com/data/countries.fgb"
+    let served: Vec<(str, Vec<u8>)> = [(url.clone(), fgb)]
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Memory(served, true) } {
+        assert ran(["clip", url.clone(), "europe.fgb", "--bbox", "-25,34,45,72", "--quiet", "--log", "ops.jsonl"])?.code == 0
+        let e = gtx.ops.read_log(log_text("ops.jsonl")?)?[0]
+        assert e.read.len() == 1 && e.read[0].path == url && e.read[0].read < e.read[0].size
+        let check = ran(["replay", "ops.jsonl", "--check"])?
+        assert check.code == 0 && check.err.starts_with("$NET_NOTE\nchecked 1: gtx clip $url europe.fgb ")
+    }
+}
