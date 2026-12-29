@@ -200,24 +200,49 @@ priv fn layer_anchors(v: Val, single: str) -> Vec<str> {
     out
 }
 
-/// Places the labels of a symbol layer, given the features that pass its filters and their
-/// geometries in pixels. Labels that collide with `taken` boxes or leave the canvas are
-/// dropped; the boxes of those placed are added to `taken`.
+/// A feature's label text, or "" when it has none, where its labels may go, and the area of the
+/// polygon they are in (0 for points and lines).
+priv struct Anchored {
+    text: str
+    points: Vec<gtx.geom.Coord>
+    area: f64
+}
+
+/// What symbol layer `sl` labels feature `r` of `l` with, and where, given the feature's
+/// geometry in pixels.
+priv fn anchored(sl: StyleLayer, l: gtx.table.Layer, r: u64, px: gtx.geom.Geometry, zoom: f64) -> Anchored {
+    let text = sl.text("text-field", l, r, zoom, "")
+    let transform = sl.text("text-transform", l, r, zoom, "none")
+    let t = if transform == "uppercase" { std.text.upper(text) } else if transform == "lowercase" { std.text.lower(text) } else { text }
+    let points: Vec<gtx.geom.Coord> = []
+    if std.text.trim(t) == "" { return Anchored { text: "", points, area: 0.0 } }
+    let area = anchors_of(px, mut points)
+    Anchored { text: t, points, area }
+}
+
+/// Places the labels of a symbol layer, given the features that pass its filters (`rows`) and
+/// their geometries in pixels (`px`, one for each of `rows`). Labels that collide with `taken`
+/// boxes or leave the canvas are dropped; the boxes of those placed are added to `taken`.
 priv fn place_layer(sl: StyleLayer, l: gtx.table.Layer, px: [gtx.geom.Geometry], rows: [u64], zoom: f64, width: f64, height: f64, mut taken: Vec<Taken>) -> Vec<Label> {
+    let found: Vec<Anchored> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { found.push(anchored(sl, l, rows[i], px[i], zoom)) }
+    place_anchored(sl, l, found, rows, zoom, width, height, mut taken)
+}
+
+/// Places the labels of a symbol layer as `place_layer` does, given what each of `rows` is
+/// labelled with and where (`found`, one for each).
+priv fn place_anchored(sl: StyleLayer, l: gtx.table.Layer, found: [Anchored], rows: [u64], zoom: f64, width: f64, height: f64, mut taken: Vec<Taken>) -> Vec<Label> {
     let cands: Vec<Candidate> = []
     let has_key = sl.sets("symbol-sort-key")
     let polygons = false
-    for r in rows {
-        let text = sl.text("text-field", l, r, zoom, "")
-        let transform = sl.text("text-transform", l, r, zoom, "none")
-        let t = if transform == "uppercase" { std.text.upper(text) } else if transform == "lowercase" { std.text.lower(text) } else { text }
-        if std.text.trim(t) == "" { continue }
-        let points: Vec<gtx.geom.Coord> = []
-        let area = anchors_of(px[r], mut points)
-        if area > 0.0 { polygons = true }
-        if points.len() == 0 { continue }
-        let key = if has_key { sl.num("symbol-sort-key", l, r, zoom, std.f64.INFINITY) } else { -area }
-        cands.push(Candidate { row: r, text: t, points, key })
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let a = found[i]
+        if a.text == "" { continue }
+        if a.area > 0.0 { polygons = true }
+        if a.points.len() == 0 { continue }
+        let key = if has_key { sl.num("symbol-sort-key", l, r, zoom, std.f64.INFINITY) } else { -a.area }
+        cands.push(Candidate { row: r, text: a.text.clone(), points: a.points.clone(), key })
     }
     if has_key || polygons { cands.sort_by { a, b => a.key.cmp(b.key) } }
     let out: Vec<Label> = []

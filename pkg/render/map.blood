@@ -453,6 +453,68 @@ priv fn lone_layer(name: str, crs: gtx.crs.Crs) -> gtx.table.Layer {
     b.finish()
 }
 
+/// Where the data for `spec`, a GeoJSON source bound by name, is among `sources`.
+priv fn source_index(spec: SourceSpec, sources: [Source]) -> u64 fails { Error } {
+    for k in 0..sources.len() {
+        if sources[k].name == spec.name { return k }
+    }
+    fail Error { code: "render-source", message: "source `${spec.name}` has no data (its `data` is `${spec.data}`)" }
+}
+
+/// The CRS a map is drawn in: the one `given`, then the style's `gtx:crs`, then `first`, the
+/// CRS of the first source drawn, then WGS84.
+priv fn map_crs(style: Style, given: Option<gtx.crs.Crs>, first: Option<gtx.crs.Crs>) -> gtx.crs.Crs fails { Error } {
+    if given is .Some(c) { return c.clone() }
+    if style.crs is .Some(text) {
+        return try { gtx.crs.Crs.parse(text)? } catch { e => fail Error { code: "render-crs", message: "the style's `gtx:crs`: ${e.message}" } }
+    }
+    if first is .Some(c) { return c.clone() }
+    gtx.crs.Crs.wgs84()
+}
+
+/// The frame of a map of data whose projected extent is `extent`: the whole map when there is
+/// none, limited to the CRS's area of use when that is regional.
+priv fn data_frame(extent: gtx.geom.Bbox, crs: gtx.crs.Crs, pr: Projector) -> gtx.geom.Bbox fails { Error } {
+    let frame = if extent.is_empty() { pr.sphere().bbox() } else { extent }
+    let area = crs.area
+    if !area.is_empty() && (area.width() < 359.0 || area.height() < 179.0) {
+        let t = try { gtx.crs.Transformer.new(pr.geographic, crs)? } catch { e => fail crs_error(e) }
+        let shown = t.apply_bbox(area)
+        if !shown.is_empty() {
+            let both = overlap(frame, shown)
+            frame = if both.is_empty() { shown } else { both }
+        }
+    }
+    frame
+}
+
+/// The web map zoom with the same scale, `s` pixels to a projected unit, at the equator. Zoom 0
+/// is the least there is, so maps smaller than that are drawn as zoom 0.
+priv fn zoom_of(crs: gtx.crs.Crs, s: f64) -> f64 {
+    std.f64.max(0.0, if crs.is_geographic() {
+        std.f64.log2(360.0 * s / 512.0)
+    } else {
+        std.f64.log2(std.f64.TAU * 6378137.0 * s / (crs.params.to_meter * 512.0))
+    })
+}
+
+/// The `gtx:where` condition of layer `sl`, for `l`, the data of source `name`; noting the
+/// properties the layer reads that `l` does not have.
+priv fn layer_condition(sl: StyleLayer, name: str, l: gtx.table.Layer, mut warnings: Vec<str>) -> Option<gtx.expr.Expr> fails { Error } {
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    for f in sl.fields() {
+        if l.field_index(f) == .None {
+            let hint = if gtx.table.closest(f, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
+            note(mut warnings, "layer `${sl.id}`: source `$name` has no property `$f`, so it reads as null$hint")
+        }
+    }
+    let src = sl.condition ?? (return .None)
+    .Some(try { gtx.expr.Expr.condition(src, l)? } catch {
+        e => fail Error { code: "style-where", message: "layer `${sl.id}`: `gtx:where`: ${e.show(src)}" }
+    })
+}
+
 /// Draws a map as SVG.
 pub fn render_svg(style: Style, sources: [Source], options: MapOptions) -> Rendered fails { Error } {
     render(style, sources, options, false)?
@@ -485,23 +547,10 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
             loaded.push((i, read_inline(spec)?))
             continue
         }
-        let bound = for s in sources {
-            if s.name == spec.name { break Option<gtx.table.Layer>.Some(s.layer.clone()) }
-        } else {
-            Option<gtx.table.Layer>.None
-        }
-        let l = bound ?? (fail Error { code: "render-source", message: "source `${spec.name}` has no data (its `data` is `${spec.data}`)" })
-        loaded.push((i, l))
+        loaded.push((i, sources[source_index(spec, sources)?].layer.clone()))
     }
-    let crs = if options.crs is .Some(c) {
-        c.clone()
-    } else if style.crs is .Some(text) {
-        try { gtx.crs.Crs.parse(text)? } catch { e => fail Error { code: "render-crs", message: "the style's `gtx:crs`: ${e.message}" } }
-    } else if loaded.len() > 0 {
-        loaded[0].1.crs.clone()
-    } else {
-        gtx.crs.Crs.wgs84()
-    }
+    let first: Option<gtx.crs.Crs> = if loaded.len() > 0 { .Some(loaded[0].1.crs.clone()) } else { .None }
+    let crs = map_crs(style, options.crs, first)?
     let pr = Projector.new(crs)?
     let drawn: Vec<Drawn> = []
     let source_notes: Vec<(str, Vec<str>)> = []
@@ -544,31 +593,15 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
             if d.kind == .Graticule { continue }
             for g in d.geoms { frame = frame.union(g.bbox()) }
         }
-        if frame.is_empty() { frame = pr.sphere().bbox() }
-        let area = crs.area
-        if !area.is_empty() && (area.width() < 359.0 || area.height() < 179.0) {
-            let t = try { gtx.crs.Transformer.new(pr.geographic, crs)? } catch { e => fail crs_error(e) }
-            let shown = t.apply_bbox(area)
-            if !shown.is_empty() {
-                let both = overlap(frame, shown)
-                frame = if both.is_empty() { shown } else { both }
-            }
-        }
+        frame = data_frame(frame, crs, pr)?
     }
     let c = canvas(widened(frame, crs), options)?
     let width = c.width
     let height = c.height
     let aff = c.aff
-    let s = aff.s
     let wf = width.to_f64()
     let hf = height.to_f64()
-    // The web map zoom with the same scale at the equator. Zoom 0 is the least there is, so
-    // maps smaller than that are drawn as zoom 0.
-    let zoom = std.f64.max(0.0, if crs.is_geographic() {
-        std.f64.log2(360.0 * s / 512.0)
-    } else {
-        std.f64.log2(std.f64.TAU * 6378137.0 * s / (crs.params.to_meter * 512.0))
-    })
+    let zoom = zoom_of(crs, aff.s)
     let clip = gtx.geom.Bbox.of(-MARGIN, -MARGIN, wf + MARGIN, hf + MARGIN)
     // Each source's geometries and outlines in pixels, by source.
     let pxs: Vec<Vec<gtx.geom.Geometry>> = []
@@ -601,21 +634,7 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
         if at is .Some(j) {
             let d = drawn[j]
             let l = d.layer
-            let names: Vec<str> = []
-            for f in l.fields { names.push(f.name.clone()) }
-            for f in sl.fields() {
-                if l.field_index(f) == .None {
-                    let hint = if gtx.table.closest(f, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
-                    note(mut warnings, "layer `${sl.id}`: source `${d.name}` has no property `$f`, so it reads as null$hint")
-                }
-            }
-            let cond: Option<gtx.expr.Expr> = if sl.condition is .Some(src) {
-                .Some(try { gtx.expr.Expr.condition(src, l)? } catch {
-                    e => fail Error { code: "style-where", message: "layer `${sl.id}`: `gtx:where`: ${e.show(src)}" }
-                })
-            } else {
-                .None
-            }
+            let cond = layer_condition(sl, d.name, l, mut warnings)?
             for r in 0..l.len() {
                 if pxs[j][r] is .Empty { continue }
                 if cond is .Some(c) {
@@ -637,7 +656,9 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
         let sl = style.layers[li]
         if sl.kind != .Symbol { continue }
         if source_of[li] is .Some(j) {
-            labels[li] = place_layer(sl, drawn[j].layer, pxs[j], rows_of[li], zoom, wf, hf, mut taken)
+            let px: Vec<gtx.geom.Geometry> = Vec.with_capacity(rows_of[li].len())
+            for r in rows_of[li] { px.push(pxs[j][r].clone()) }
+            labels[li] = place_layer(sl, drawn[j].layer, px, rows_of[li], zoom, wf, hf, mut taken)
         }
     }
     // The document.

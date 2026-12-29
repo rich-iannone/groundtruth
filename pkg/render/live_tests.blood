@@ -1,0 +1,348 @@
+namespace gtx.render
+
+/// How far apart two pictures of the same size are: the mean difference of their channels, and
+/// the share of pixels with a channel more than `by` apart.
+priv fn picture_gap(a: [u8], b: [u8], by: u64) -> (f64, f64) {
+    let total: u64 = 0
+    let far: u64 = 0
+    let n = a.len() / 4
+    for i in 0..n {
+        let worst: u64 = 0
+        for c in 0..4 {
+            let x = a[4 * i + c].to_u64()
+            let y = b[4 * i + c].to_u64()
+            let d = if x > y { x - y } else { y - x }
+            total += d
+            if d > worst { worst = d }
+        }
+        if worst > by { far += 1 }
+    }
+    (total.to_f64() / a.len().to_f64(), far.to_f64() / n.to_f64())
+}
+
+/// The picture `render_png` draws, before it is encoded.
+priv fn png_pixels(style: Style, sources: [Source], options: MapOptions) -> svg.Surface fails { Error } {
+    let o = options.clone()
+    o.text = .Paths
+    let r = render(style, sources, o, true)?
+    let doc: [u8] = r.svg
+    try { svg.render(doc, r.width, r.height)? } catch { e => fail Error { code: "render-raster", message: svg.error_message(e) } }
+}
+
+priv fn layer_at(st: Style, id: str) -> u64 {
+    for i in 0..st.layers.len() {
+        if st.layers[i].id == id { return i }
+    }
+    st.layers.len()
+}
+
+/// Pixel (`x`, `y`) of a picture, as straight RGBA.
+priv fn pixel_at(p: Painter, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * p.width + x) * 4
+    (p.rgba[o], p.rgba[o + 1], p.rgba[o + 2], p.rgba[o + 3])
+}
+
+/// The towns as red circles of radius `radius` over white, named below.
+priv fn town_map(radius: str) -> LiveMap fails { Error } {
+    let st = style_of(std.text.replace(r##"{"version":8,"sources":{"towns":{"type":"geojson","data":"towns"}},"layers":[
+        {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+        {"id":"dots","type":"circle","source":"towns","paint":{"circle-radius":RADIUS,"circle-color":"#ff0000"}},
+        {"id":"names","type":"symbol","source":"towns","layout":{"text-field":["get","name"],"text-size":10,"text-anchor":"top","text-offset":[0,2]}}
+    ]}"##, "RADIUS", radius))?
+    LiveMap.open(st, [Source { name: "towns", layer: towns() }], .None)?
+}
+
+/// 200 pixels by 100 at 4 pixels a degree, centred on (20, 0): Ava, Bo and Cy are at pixel
+/// (20, 50) and Di at (180, 50).
+priv fn town_view() -> Viewport { Viewport { width: 200, height: 100, x: 20.0, y: 0.0, scale: 4.0, ratio: 1.0 } }
+
+test "a live map draws what render_png draws" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let st = Style.default_for(world, .None)
+        let surf = png_pixels(st, world, MapOptions { width: 640, ..MapOptions.defaults() })?
+        let m = LiveMap.open(st, ne_world()?, .None)?
+        assert m.crs.code == "OGC:CRS84"
+        let v = m.fit(surf.width, surf.height, 16.0, 1.0)?
+        let p = Painter.new()
+        let d = m.draw(v, mut p)?
+        assert p.width == surf.width && p.height == surf.height
+        assert d.labels > 20 && d.crowded == 0
+        // Thinning to a quarter pixel rather than one shades the odd pixel differently.
+        let (mean, far) = picture_gap(surf.pixels, p.rgba, 32)
+        assert mean < 1.0 && far < 0.002
+        // And a view of part of the map, as a bounding box frames it.
+        let europe = gtx.geom.Bbox.of(-10.0, 35.0, 30.0, 60.0)
+        let part = png_pixels(st, world, MapOptions { width: 640, bbox: .Some(europe), ..MapOptions.defaults() })?
+        let pv = m.fit_box(europe, part.width, part.height, 16.0, 1.0)?
+        let _ = m.draw(pv, mut p)?
+        assert p.width == part.width && p.height == part.height
+        let (pmean, pfar) = picture_gap(part.pixels, p.rgba, 32)
+        assert pmean < 1.0 && pfar < 0.002
+    }
+}
+
+test "a live map draws the same picture of a view each time" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(400, 300, 16.0, 2.0)?
+        let p = Painter.new()
+        let _ = m.draw(v, mut p)?
+        let first = p.rgba.clone()
+        // Another view in between, which makes circles of other sizes.
+        let _ = m.draw(v.zoomed(3.0, 100.0, 120.0), mut p)?
+        let _ = m.draw(v, mut p)?
+        assert p.rgba == first
+        let fresh = Painter.new()
+        let _ = m.draw(v, mut fresh)?
+        assert fresh.rgba == first
+    }
+}
+
+test "a view is drawn at its ratio of pixels to points" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let one = m.fit(320, 200, 16.0, 1.0)?
+        let two = one.resized(640, 400, 2.0)
+        assert two.scale == 2.0 * one.scale && two.x == one.x && two.y == one.y
+        // The same map, so the same zoom for the style.
+        assert m.zoom(two) == m.zoom(one)
+        let p = Painter.new()
+        let a = m.draw(one, mut p)?
+        let b = m.draw(two, mut p)?
+        assert p.width == 640 && p.height == 400
+        assert a.features == b.features && a.labels == b.labels
+    }
+}
+
+test "views zoom about the pointer and pan with it" {
+    let v = town_view()
+    let at = v.to_map(30.0, 70.0)
+    let z = v.zoomed(2.5, 30.0, 70.0)
+    assert z.scale == 10.0
+    let still = z.to_pixel(at)
+    assert std.f64.abs(still.x - 30.0) < 1e-9 && std.f64.abs(still.y - 70.0) < 1e-9
+    let moved = v.panned(12.0, -5.0).to_pixel(at)
+    assert std.f64.abs(moved.x - 42.0) < 1e-9 && std.f64.abs(moved.y - 65.0) < 1e-9
+    let b = v.bounds(0.0)
+    assert b == gtx.geom.Bbox.of(-5.0, -12.5, 45.0, 12.5)
+    let c = v.to_pixel(gtx.geom.xy(0.0, 0.0))
+    assert c.x == 20.0 && c.y == 50.0
+}
+
+test "identify finds the feature drawn on top under the pointer" {
+    let m = town_map("5")?
+    let v = town_view()
+    let p = Painter.new()
+    let d = m.draw(v, mut p)?
+    assert d.features == 4
+    let (r, g, b, _) = pixel_at(p, 20, 50)
+    assert (r, g, b) == (255, 0, 0)
+    assert pixel_at(p, 100, 50) == (255, 255, 255, 255)
+    // Three towns at one place: the last drawn is on top.
+    let dots = layer_at(m.style, "dots")
+    assert m.identify(v, 20.0, 50.0) == .Some(Hit { layer: dots, source: 0, row: 2 })
+    assert m.identify(v, 183.0, 52.0) == .Some(Hit { layer: dots, source: 0, row: 3 })
+    // Within the radius and a pixel, but no further.
+    assert m.identify(v, 180.0, 56.0) != .None
+    assert m.identify(v, 180.0, 58.0) == .None
+    assert m.identify(v, 100.0, 50.0) == .None
+    // A hidden layer is neither drawn nor found.
+    m.style.layers[dots].visible = false
+    assert m.identify(v, 20.0, 50.0) == .None
+    let _ = m.draw(v, mut p)?
+    assert pixel_at(p, 20, 50) == (255, 255, 255, 255)
+}
+
+test "identify reaches as far as paint that varies by feature" {
+    // Ava, with the most people, is drawn biggest.
+    let m = town_map(r##"["case",[">",["get","pop"],1000],10,3]"##)?
+    let v = town_view()
+    let dots = layer_at(m.style, "dots")
+    assert m.identify(v, 28.0, 50.0) == .Some(Hit { layer: dots, source: 0, row: 0 })
+    assert m.identify(v, 21.0, 50.0) == .Some(Hit { layer: dots, source: 0, row: 2 })
+    assert m.identify(v, 32.0, 50.0) == .None
+    let p = Painter.new()
+    let _ = m.draw(v, mut p)?
+    let (r, _, _, _) = pixel_at(p, 28, 50)
+    assert r == 255 && pixel_at(p, 28, 50) != (255, 255, 255, 255)
+}
+
+test "identify finds areas, and a highlight covers the feature it shows" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 1.0)?
+        let at = v.to_pixel(gtx.geom.xy(125.0, -27.0))
+        let hit = m.identify(v, at.x, at.y) ?? (fail Error { code: "test", message: "nothing found in Australia" })
+        assert hit.layer == layer_at(m.style, "countries-fill")
+        assert m.sources[hit.source].name == "countries"
+        assert m.sources[hit.source].layer.value(hit.row, "NAME").to_text() == "Australia"
+        // The ocean is the sphere's fill.
+        let sea = v.to_pixel(gtx.geom.xy(-15.0, -45.0))
+        let wet = m.identify(v, sea.x, sea.y) ?? (fail Error { code: "test", message: "nothing found at sea" })
+        assert wet.layer == layer_at(m.style, "gtx-sphere")
+        let p = Painter.new()
+        let h = m.highlight(v, hit, Color.rgb(255, 0, 0), mut p)? ?? (fail Error { code: "test", message: "no highlight" })
+        assert p.width > 0 && p.width < 200 && p.height < 200
+        assert h.left.to_f64() < at.x && at.x < (h.left + p.width).to_f64()
+        assert h.top.to_f64() < at.y && at.y < (h.top + p.height).to_f64()
+        let (_, _, _, a) = pixel_at(p, (at.x - h.left.to_f64()).to_u64(), (at.y - h.top.to_f64()).to_u64())
+        assert a > 0
+        // Nothing to show of a feature out of view.
+        let away = v.zoomed(8.0, 100.0, 100.0)
+        assert m.highlight(away, hit, Color.rgb(255, 0, 0), mut p)? == .None
+    }
+}
+
+test "a crowded symbol layer places no labels until the view holds fewer" {
+    let b = gtx.table.Builder.new("dots", gtx.crs.Crs.wgs84())
+    for i in 0..LABEL_LIMIT + 1 {
+        b.push(.Point(gtx.geom.xy((i % 200).to_f64() * 0.1, (i / 200).to_f64() * 0.1)), .Null, [gtx.table.Prop { key: "name", value: .Str("d$i") }])
+    }
+    let st = style_of(r##"{"version":8,"sources":{"dots":{"type":"geojson","data":"dots"}},"layers":[
+        {"id":"c","type":"circle","source":"dots","paint":{"circle-radius":1}},
+        {"id":"s","type":"symbol","source":"dots","layout":{"text-field":["get","name"],"text-size":10}}
+    ]}"##)?
+    let m = LiveMap.open(st, [Source { name: "dots", layer: b.finish() }], .None)?
+    let v = m.fit(400, 300, 16.0, 1.0)?
+    let p = Painter.new()
+    let all = m.draw(v, mut p)?
+    assert all.crowded == 1 && all.labels == 0 && all.positions == LABEL_LIMIT + 1
+    let near = m.draw(v.zoomed(40.0, 200.0, 150.0), mut p)?
+    assert near.crowded == 0 && near.labels > 0
+}
+
+test "a view drawn in strips at once is the view drawn whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 2.0)?
+        let p = Painter.new()
+        let whole = m.draw(v, mut p)?
+        let st = Strips.new()
+        // Strips that do not divide the rows evenly, and more than there are workers.
+        for n in [1u64, 7, 40] {
+            let d = m.draw_strips(v, mut st, n)?
+            assert st.width == p.width && st.height == p.height && st.rgba.len() == p.rgba.len()
+            let (mean, far) = picture_gap(p.rgba, st.rgba, 2)
+            assert mean < 0.01 && far < 0.0005
+            assert d.features == whole.features && d.labels == whole.labels && d.crowded == whole.crowded
+        }
+        // Zoomed in, with labels drawn across the strips' edges.
+        let near = v.zoomed(4.0, 340.0, 110.0)
+        let a = m.draw(near, mut p)?
+        let b = m.draw_strips(near, mut st, 9)?
+        let (mean, far) = picture_gap(p.rgba, st.rgba, 2)
+        assert mean < 0.01 && far < 0.0005
+        assert a.labels == b.labels && a.labels > 0
+        // A view of no rows cannot be drawn.
+        let none = try { m.draw_strips(Viewport { height: 0, ..v }, mut st, 4)? } catch { e => { assert e.code == "render-size"; Drawing { features: 0, positions: 0, labels: 0, crowded: 0 } } }
+        assert none.features == 0
+    }
+}
+
+/// `n` features scattered over the world, by a linear congruential generator: points, or
+/// pairs of points when `pairs`.
+priv fn scattered(name: str, n: u64, pairs: bool) -> gtx.table.Layer {
+    let st: u64 = 20261229
+    let b = gtx.table.Builder.new(name.clone(), gtx.crs.Crs.wgs84())
+    let k: u64 = if pairs { 2 } else { 1 }
+    for i in 0..n {
+        let pts: Vec<gtx.geom.Coord> = []
+        for _ in 0..k {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let x = (st >> 11).to_f64() / 9007199254740992.0 * 360.0 - 180.0
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let y = (st >> 11).to_f64() / 9007199254740992.0 * 170.0 - 85.0
+            pts.push(gtx.geom.xy(x, y))
+        }
+        let g: gtx.geom.Geometry = if pairs { .MultiPoint(pts) } else { .Point(pts[0]) }
+        b.push(g, .Int(i.to_i64()), [])
+    }
+    b.finish()
+}
+
+test "many circles copied the last first are the circles copied in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sources: Vec<Source> = [Source { name: "dots", layer: scattered("dots", 30000, false) }, Source { name: "pairs", layer: scattered("pairs", 25000, true) }]
+        let m = LiveMap.open(Style.default_for(sources, .None), sources, .None)?
+        let v = m.fit(640, 337, 16.0, 2.0)?
+        // Fewer than `DENSE_DOTS`, so that a view zoomed in and each strip copies them so too.
+        let p = Painter.new()
+        p.dense = 1000
+        let q = Painter.new()
+        q.dense = std.u64.MAX
+        let st = Strips.new()
+        let _ = m.draw_strips(v, mut st, 5)?
+        for i in 0..st.parts.len() { st.parts[i].painter.dense = 1000 }
+        for near in [v, v.zoomed(4.0, 200.0, 120.0)] {
+            let a = m.draw(near, mut p)?
+            let b = m.draw(near, mut q)?
+            assert a.features == b.features && a.positions == b.positions && a.positions > 0
+            let (mean, far) = picture_gap(p.rgba, q.rgba, 2)
+            assert mean < 0.01 && far < 0.0005
+            // And in strips, each strip copying its own circles, the last first.
+            let c = m.draw_strips(near, mut st, 5)?
+            assert c.features == a.features
+            let (mean2, far2) = picture_gap(q.rgba, st.rgba, 2)
+            assert mean2 < 0.01 && far2 < 0.0005
+        }
+    }
+}
+
+/// `n` squares scattered over the world, small but for every 500th, which spans half of it.
+priv fn squares(n: u64) -> gtx.table.Layer {
+    let st: u64 = 7
+    let b = gtx.table.Builder.new("squares", gtx.crs.Crs.wgs84())
+    for i in 0..n {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let x = (st >> 11).to_f64() / 9007199254740992.0 * 340.0 - 170.0
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let y = (st >> 11).to_f64() / 9007199254740992.0 * 150.0 - 75.0
+        let d = if i % 500 == 0 { 90.0 } else { 0.3 }
+        let x0 = std.f64.max(x - d, -179.0)
+        let x1 = std.f64.min(x + d, 179.0)
+        let y0 = std.f64.max(y - d / 2.0, -80.0)
+        let y1 = std.f64.min(y + d / 2.0, 80.0)
+        let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(x0, y0), gtx.geom.xy(x1, y0), gtx.geom.xy(x1, y1), gtx.geom.xy(x0, y1), gtx.geom.xy(x0, y0)]
+        b.push(.Polygon([ring]), .Int(i.to_i64()), [])
+    }
+    b.finish()
+}
+
+priv fn grid_map() -> LiveMap fails { Error } {
+    let sources: Vec<Source> = [Source { name: "squares", layer: squares(6000) }, Source { name: "dots", layer: scattered("dots", 9000, false) }]
+    LiveMap.open(Style.default_for(sources, .None), sources, .None)?
+}
+
+test "features found by a grid are those found by looking at each" {
+    provide { std.sys.Host } {
+        let m = grid_map()?
+        let plain = grid_map()?
+        for j in 0..plain.shapes.len() { plain.shapes[j].grid = Grid { box: gtx.geom.Bbox.empty(), across: 0, down: 0, cell_at: [], items: [], wide: [] } }
+        assert m.shapes[0].grid.across > 0 || m.shapes[1].grid.across > 0
+        let v = m.fit(640, 337, 16.0, 2.0)?
+        let p = Painter.new()
+        let q = Painter.new()
+        let hits: u64 = 0
+        for near in [v, v.zoomed(6.0, 300.0, 150.0), v.zoomed(40.0, 500.0, 90.0)] {
+            let a = m.draw(near, mut p)?
+            let b = plain.draw(near, mut q)?
+            assert a.features == b.features && a.positions == b.positions
+            assert p.rgba == q.rgba
+            for gy in 0..17 {
+                for gx in 0..32 {
+                    let px = gx.to_f64() * 20.0 + 3.0
+                    let py = gy.to_f64() * 20.0 + 5.0
+                    let h = m.identify(near, px, py)
+                    assert h == plain.identify(near, px, py)
+                    if h != .None { hits += 1 }
+                }
+            }
+        }
+        assert hits > 100
+    }
+}
