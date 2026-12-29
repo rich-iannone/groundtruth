@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Builds GroundTruth as a Mac app: build/GroundTruth.app, with its icon, ready to drag to
+# /Applications or to open with `open build/GroundTruth.app`.
+#
+# The app is the binary `blood build gtx.app.main` makes, in a bundle with assets/app's icon and
+# an Info.plist. It is signed ad hoc, which is enough to run it on the Mac that built it; to give it
+# to others it needs a Developer ID signature and notarizing.
+#
+# Files given with `open build/GroundTruth.app --args FILE...` open with it. Finder's Open With
+# and dropping files on the icon send them by Apple Event, which the app does not read yet.
+#
+# Usage: app/bundle.sh [--no-build] [--open]
+#   --no-build  bundle build/GroundTruth as it is, without building it first
+#   --open      open the app when it is built
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+app="$root/build/GroundTruth.app"
+build=1
+open_it=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-build) build=0 ;;
+    --open) open_it=1 ;;
+    *) echo "usage: app/bundle.sh [--no-build] [--open]" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo "error: a Mac app is built on a Mac" >&2
+  exit 1
+fi
+
+cd "$root"
+if [[ $build == 1 ]]; then
+  blood build gtx.app.main -o build/GroundTruth
+fi
+if [[ ! -x build/GroundTruth ]]; then
+  echo "error: build/GroundTruth is missing; build it with \`blood build gtx.app.main -o build/GroundTruth\`" >&2
+  exit 1
+fi
+
+version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' app/main.blood)"
+# The oldest macOS the binary runs on, as its linker recorded it.
+minimum="$(otool -l build/GroundTruth | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')"
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp build/GroundTruth "$app/Contents/MacOS/GroundTruth"
+cp assets/app/GroundTruth.icns "$app/Contents/Resources/GroundTruth.icns"
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>GroundTruth</string>
+  <key>CFBundleExecutable</key>
+  <string>GroundTruth</string>
+  <key>CFBundleIconFile</key>
+  <string>GroundTruth</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.rich-iannone.groundtruth</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>GroundTruth</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$version</string>
+  <key>CFBundleVersion</key>
+  <string>$version</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>${minimum:-15.0}</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>© 2026 Richard Iannone. MIT License.</string>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+</dict>
+</plist>
+EOF
+plutil -lint -s "$app/Contents/Info.plist"
+codesign --force --sign - "$app" 2> /dev/null
+# Finder caches icons by path; touching the bundle has it look again.
+touch "$app"
+echo "built $app (GroundTruth $version, macOS ${minimum:-15.0} or later)"
+
+if [[ $open_it == 1 ]]; then
+  open "$app"
+fi
