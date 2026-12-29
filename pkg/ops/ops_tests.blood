@@ -182,6 +182,30 @@ test "clip keeps what is inside the box" {
     assert s.layer.value(0, "name") == .Str("square")
 }
 
+test "clip has a window, which a reader can read alone" {
+    let w = window("clip", [("bbox", "-200000,-200000,200000,200000"), ("crs", "EPSG:3857")])? ?? (fail Error { code: "test", message: "no window" })
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    assert w == Window { bbox: gtx.geom.Bbox.of(-200000.0, -200000.0, 200000.0, 200000.0), crs: .Some(merc.clone()) }
+    assert w.in_crs(merc)? == w.bbox
+    let deg = w.in_crs(gtx.crs.Crs.wgs84())?
+    assert deg.maxx > 1.79 && deg.maxx < 1.8 && deg.minx == -deg.maxx
+    // Without a CRS, the box is in the layer's.
+    let plain = window("vector.clip", [("bbox", "0,0,1,1")])? ?? (fail Error { code: "test", message: "no window" })
+    assert plain.in_crs(merc)? == gtx.geom.Bbox.of(0.0, 0.0, 1.0, 1.0)
+    assert window("filter", [("where", "pop > 1")])? == .None
+    let none: Vec<(str, str)> = []
+    assert (try { window("clip", none)? }).is_err()
+    // Reading the window alone, then clipping, gives what clipping the whole layer does.
+    let t = towns()
+    let whole = run("clip", t, [("bbox", "-1,-1,1,1")])?.layer
+    let b = gtx.geom.Bbox.of(-1.0, -1.0, 1.0, 1.0)
+    let meets: Vec<u64> = []
+    for i in 0..t.len() {
+        if t.geoms[i].bbox().intersects(b) { meets.push(i) }
+    }
+    assert run("clip", t.take(meets), [("bbox", "-1,-1,1,1")])?.layer == whole
+}
+
 test "reproject transforms coordinates and warns where it should" {
     let t = towns()
     let m = run("reproject", t, [("to", "EPSG:3857")])?
