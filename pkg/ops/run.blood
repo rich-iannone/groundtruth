@@ -253,7 +253,7 @@ priv fn info(o: Op, l: gtx.table.Layer) -> Outcome {
         gtx.table.push_json_str(mut r, kinds[i].kind.name())
         r.push(":${kinds[i].count}")
     }
-    r.push("},\"fields\":[")
+    r.push("},\"dims\":\"${l.dims.name()}\",\"fields\":[")
     for i in 0..l.fields.len() {
         if i > 0 { r.push(",") }
         r.push("{\"name\":")
@@ -267,6 +267,7 @@ priv fn info(o: Op, l: gtx.table.Layer) -> Outcome {
     let ks: Vec<str> = []
     for k in kinds { ks.push("${k.kind.name()} ${k.count}") }
     t.push("  geometry  ${if ks.len() == 0 { "none" } else { std.text.join(ks, ", ") }}\n")
+    if l.dims != .XY { t.push("  ordinates ${l.dims.name()}\n") }
     t.push("  crs       ${l.crs.label()}, in ${l.crs.unit_name()}s\n")
     if !b.is_empty() {
         t.push("  extent    ${shown(b.minx, digits)}, ${shown(b.miny, digits)}, ${shown(b.maxx, digits)}, ${shown(b.maxy, digits)}\n")
@@ -429,12 +430,13 @@ priv fn clip(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
 priv fn simplify(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
     let tol = if arg(a, "tolerance") is .Number(x) { x } else { 0.0 }
     if tol < 0.0 { fail bad("`simplify` `tolerance` cannot be negative") }
+    let by: gtx.geom.Simplifier = if text_arg(a, "method") == "visvalingam" { .Visvalingam } else { .DouglasPeucker }
     let out = l.clone()
     let before: u64 = 0
     let after: u64 = 0
     for i in 0..out.geoms.len() {
         before += out.geoms[i].num_coords()
-        out.geoms[i] = l.geoms[i].simplify(tol)
+        out.geoms[i] = l.geoms[i].simplify_by(by, tol)
         after += out.geoms[i].num_coords()
     }
     let warnings: Vec<str> = []
@@ -555,9 +557,11 @@ priv fn centroid(o: Op, l: gtx.table.Layer, a: Args) -> Outcome {
         let b = g.bbox()
         let precision = if b.is_empty() { 1.0 } else { std.f64.max(std.f64.max(b.width(), b.height()) / 1000.0, 1e-9) }
         let c = if inside { g.label_point(precision) } else { g.centroid() }
-        out.geoms[i] = if c is .Some(p) { .Point(p) } else { .Empty }
+        out.geoms[i] = if c is .Some(p) { .Point(p.keep(.XY)) } else { .Empty }
         if c == .None { none += 1 }
     }
+    // A centroid is found in the plane, so it has no Z or M.
+    out.dims = .XY
     let warnings: Vec<str> = []
     if none > 0 { warnings.push("${plural(none, "feature has", "features have")} no geometry, so no centroid") }
     if !inside && l.crs.is_geographic() {
