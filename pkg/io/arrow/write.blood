@@ -99,7 +99,7 @@ priv fn geometry_out(l: gtx.table.Layer, start: u64, end: u64) -> arrow.Array fa
     let b = arrow.BinaryBuilder.with_capacity(end - start, 0)
     for r in start..end {
         let g = l.geoms[r]
-        if g.is_empty() { b.append_null() } else { b.append(g.to_wkb())? }
+        if g.is_empty() { b.append_null() } else { b.append(g.to_wkb_as(l.dims))? }
     }
     b.finish()
 }
@@ -114,7 +114,9 @@ priv fn batches_out(l: gtx.table.Layer, name: str) -> (arrow.Schema, Vec<arrow.R
     let g = arrow.Field.new(name, .Binary, true)
     g.metadata = [meta(EXT_NAME, "geoarrow.wkb"), meta(EXT_META, ext)]
     fields.push(g)
-    let schema = arrow.Schema.with_metadata(fields, [meta("geo", gtx.io.geoparquet.geo_json(l, name, "1.1.0"))])
+    // The CRS is in the `geo` metadata too, even OGC:CRS84: GDAL 3.13 reads it from there once it
+    // has opened a Parquet file, and takes a file without it there to have no CRS.
+    let schema = arrow.Schema.with_metadata(fields, [meta("geo", gtx.io.geoparquet.geo_json_with(l, name, "1.1.0", true))])
     let batches: Vec<arrow.RecordBatch> = []
     let n = l.len()
     let start: u64 = 0
