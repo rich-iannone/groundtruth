@@ -316,12 +316,68 @@ when its files are in the same directories. In `--check`, an operation that read
 earlier one would have made finds it however its path is written: `out/a.geojson`,
 `./out/a.geojson` and the absolute path they name are one file.
 
+## The Same Log Again
+
+Each line says when its operation ran and how long it took, so running the same operations again
+makes a log that differs in `at` and `ms`, and in nothing else. In deterministic mode, with
+`GTX_DETERMINISTIC=1`, each line says that its operation ran at 1970-01-01T00:00:00Z, in 0 ms, so
+the same operations, on the same files and in the same directory, make the same log, byte for
+byte:
+
+```{.bash filename="Terminal"}
+export GTX_DETERMINISTIC=1
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --log a.jsonl --quiet
+gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --log b.jsonl --quiet
+cmp a.jsonl b.jsonl && echo same
+```
+
+```text
+same
+```
+
+A log can then be kept with what it made, and checked by making it again, as a build checks its
+output. `GTX_DETERMINISTIC=0`, or leaving it unset, is the usual mode; anything else is the
+`env-invalid` error, before the operation reads anything.
+
+`SOURCE_DATE_EPOCH` gives the time a line says instead, as a whole number of seconds since
+1970-01-01T00:00:00Z, which is what `date +%s` prints. It is the variable that
+[reproducible builds](https://reproducible-builds.org/specs/source-date-epoch/) use for the same
+thing, and is used whether deterministic mode is on or not. A pipeline can say that its log is
+of the commit it ran on:
+
+```{.bash filename="Terminal"}
+export GTX_DETERMINISTIC=1
+export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+gtx area europe.geojson europe-areas.geojson --unit km2 --log ops.jsonl --quiet
+tail -1 ops.jsonl | jq -c '{at, ms}'
+```
+
+```text
+{"at":"2026-12-29T05:44:04Z","ms":0}
+```
+
+A time to the second has no milliseconds. A `SOURCE_DATE_EPOCH` that is not a whole number of
+seconds, or is after the end of the year 9999, is the `env-invalid` error when there is a log to
+write:
+
+```text
+error[env-invalid]: `SOURCE_DATE_EPOCH`: `yesterday` is not a time; it is a whole number of seconds since 1970-01-01T00:00:00Z, as `date +%s` prints, up to the end of the year 9999
+```
+
+The times in the log are all that deterministic mode changes, since they are all that would
+differ. What `gtx` writes is the same each time it runs on the same files: the layers, the maps
+and the reports. The [Playground](../playground/index.html) has no clock, so its log is always as
+deterministic mode writes it, without `cwd`; the same commands make the same files there, byte for
+byte, as on the command line. Reading over https still uses the real time, to check the server's
+certificate.
+
 ## Errors
 
 | Code | What is wrong |
 |------|---------------|
 | `log-invalid` | a line of a log is not an entry, or the log is not UTF-8 text; the message gives the line |
 | `log-actor` | `GTX_ACTOR` is not `user`, `script:NAME` or `agent:NAME` |
+| `env-invalid` | `GTX_DETERMINISTIC` is not `1` or `0`, or, when there is a log to write, `SOURCE_DATE_EPOCH` is not a whole number of seconds since 1970 |
 | `replay-input` | a file an entry read has changed or is gone, or it read standard input that the log does not hold |
 | `replay-output` | an entry would make a file, or a report, that is not what it made |
 
