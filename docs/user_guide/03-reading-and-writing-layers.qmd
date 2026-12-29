@@ -37,6 +37,39 @@ gtx info world.gpkg
 error[format-unsupported]: GroundTruth cannot read .gpkg files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far
 ```
 
+## Z and M
+
+A position has an x and a y, and it may also have a Z, usually a height, and an M, a measure
+such as the distance along a route. A layer's positions all have the same ordinates: XY, XYZ,
+XYM or XYZM. When there are more than x and y, `gtx info` says which:
+
+```{.bash filename="Terminal"}
+gtx info polygons-zm.parquet
+```
+
+```text
+polygons-zm
+  features  2
+  geometry  Polygon 2
+  ordinates XYZM
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    0, 0, 21, 10
+  fields    name  string
+```
+
+Shapefiles, FlatGeobuf, GeoParquet and Arrow IPC keep Z and M both ways, and so does CSV, in a `z`
+column or in WKT. GeoJSON keeps Z but has no M, so writing a layer with M to GeoJSON leaves the M
+out, with a warning:
+
+```text
+warning: `polygons-zm.geojson` leaves out the layer's M values, which GeoJSON has no place for
+```
+
+The operations keep Z and M too. `reproject` converts x and y and leaves Z and M as they are.
+`clip` gives a position it makes where a line crosses the box's edge the Z and M between those of
+the positions on either side, and `simplify` keeps the Z and M of the positions it keeps.
+Measurements and checks are in x and y only, and a centroid has no Z or M.
+
 ## GeoJSON
 
 A GeoJSON file can hold a FeatureCollection, a single Feature or a bare geometry. A GeoJSON
@@ -47,8 +80,8 @@ Some parts of a file have no place in a layer:
 
 - **Foreign members:** members GeoJSON does not define, such as `"style"` on a feature, are
   skipped, and so is `bbox`.
-- **Z and M:** positions keep only x and y. A warning says how many had a third or fourth
-  ordinate.
+- **Z and M:** a third number is the Z. A position without one, in a layer where others have one,
+  gets a Z of 0, and numbers past the third are dropped. Each gets a warning.
 - **Nested values:** a property that holds an array or an object is kept as its JSON text.
 
 A GeoJSON file's coordinates are longitude and latitude on WGS 84, `OGC:CRS84`. The exception is a
@@ -66,6 +99,7 @@ from one of these, in this order:
 - **A coordinate pair:** columns named `longitude` and `latitude`, `lon` and `lat`, `long` and
   `lat`, or `lng` and `lat`, then `x` and `y`, `easting` and `northing`, or `point_x` and
   `point_y`. When `--input-crs` gives a projected CRS, the projected names are looked for first.
+  A column named `z` beside the pair gives the points' Z.
 
 Case does not matter in these names. `--wkt FIELD`, or `--x FIELD --y FIELD`, names the columns
 when they are called something else. Here is a file of wells in the Finnish national grid:
@@ -137,11 +171,25 @@ the extra cells; a warning says where the first such row is. A file that is not 
 Windows-1252, with a warning.
 
 A WKT column becomes the geometry and nothing else, but coordinate columns are also kept as
-fields, as `E` and `N` are above. When a layer of points is written as CSV or TSV, coordinate
-fields with the usual names for its CRS are rewritten from the geometry. A layer without them
-gets new ones at the end: `longitude` and `latitude` in a geographic CRS, and `x` and `y` in a
-projected one. Any other geometry, or a mix of kinds, goes into a `wkt` column, which comes
-first.
+fields, as `E` and `N` are above. When a layer of points is written as CSV or TSV, the points go
+in its coordinate fields with the usual names for its CRS, filling in any that are empty. A
+layer without them gets new ones at the end: `longitude` and `latitude` in a geographic CRS, and
+`x` and `y` in a projected one, with `z` when the points have a Z. Any other geometry, a mix of
+kinds, or points with an M go into a `wkt` column, which comes first, with the ordinates in its
+WKT, as in `LINESTRING M (0 5 10, 3 5 7)`.
+
+The points go into a `wkt` column too when the coordinate fields hold other positions than the
+points, so that neither is lost. The `longitude` and `latitude` fields of Natural Earth's
+populated places are not always where their points are, so their CSV has both, with a warning:
+
+```{.bash filename="Terminal"}
+gtx convert places.geojson places.csv
+```
+
+```text
+warning: `places.csv`: the layer's `longitude` and `latitude` fields hold other positions than its points for 64 features, so they are written as they are, and the points as WKT
+wrote places.csv (243 features)
+```
 
 ## Shapefiles
 
@@ -190,7 +238,9 @@ Reading a shapefile works out some things the files do not say:
   which shell. As in GDAL, clockwise rings are shells, and each counter-clockwise ring is a hole
   in the smallest shell around it. A record of one part is a Polygon or a LineString, and a
   record of more than one is a MultiPolygon or a MultiLineString.
-- **Z and M:** positions keep only x and y, with a warning.
+- **Z and M:** the Z types give the layer Z, and the M types M. The Z types may hold M values
+  too, and they give the layer M unless all of them are below -10³⁸, which the format takes for
+  "no data".
 - **Deleted records:** records the `.dbf` marks deleted are left out, with a warning.
 
 Without a `.dbf`, the features have no fields, with a warning. The `.shx` is not needed for
@@ -215,6 +265,7 @@ The format cannot hold everything a layer can. These limits apply:
   as their JSON text. A field with no values is written as text.
 - **Feature ids:** they are dropped, with a warning.
 - **Rings:** shells are written clockwise and holes counter-clockwise, as the format requires.
+- **Z and M:** a layer with Z is written with the Z types, and one with only M with the M types.
 - **Size:** a `.shp` of 2 GB at most, and a `.dbf` of at most 2046 fields and 65535 bytes in a
   record.
 
@@ -268,8 +319,8 @@ order, with no index and a warning.
 The header names the CRS by its code and as WKT. `OGC:CRS84` is written as `EPSG:4326`, as GDAL
 writes it. A file whose header has no CRS is read as `OGC:CRS84`, with a warning.
 
-Feature ids are dropped when writing, with a warning. When reading, Z and M values are dropped,
-and so are binary values, since GroundTruth has no binary type. Curved geometries, and the other
+Feature ids are dropped when writing, with a warning. Z and M values are kept. When reading,
+binary values are dropped, since GroundTruth has no binary type. Curved geometries, and the other
 types GroundTruth cannot hold, are read as empty. Each of these gets a warning.
 
 ## GeoParquet
@@ -283,7 +334,9 @@ GroundTruth writes GeoParquet 2.0, compressed with ZSTD. The geometry is WKB in 
 Parquet's own `GEOMETRY` type, which carries the CRS as PROJJSON. The `geo` metadata gives the CRS
 too, with the geometry types and the extent, so that readers of GeoParquet 1.x read the file as
 well. Integers are written as 64-bit ones, and nested values as their JSON text. Feature ids are
-dropped, with a warning, since GeoParquet has no place for them.
+dropped, with a warning, since GeoParquet has no place for them. Z and M values are kept, in the
+WKB. The geometry types have ` Z` after them for a layer with Z, but a layer with M lists none,
+since GeoParquet names no types with M.
 
 ```{.bash filename="Terminal"}
 gtx convert lakes.geojson lakes.parquet
@@ -314,7 +367,6 @@ compressed with any of Parquet's codecs but LZO. Some things in a file have no p
 - **Values:** dates, times and timestamps are read as ISO 8601 text, UUIDs as text, decimals as
   floats, and lists, maps and structs as JSON. Binary columns, and the few other types a layer
   cannot hold, are dropped, with a warning.
-- **Z and M:** positions keep only x and y, with a warning.
 - **Spherical edges:** a file whose `edges` are `spherical` is read as if its edges were straight
   in longitude and latitude, with a warning.
 
@@ -364,9 +416,9 @@ Ethiopia 112078730.0
 
 Reading takes geometry as WKB, as WKT, in any of GeoArrow's native encodings, separated or
 interleaved, or as boxes. The geometry column is the one the `geo` metadata calls primary, or
-else the first of a GeoArrow type. The rest is as for GeoParquet: other geometry columns are read
-as WKT text, Z and M values and binary columns are dropped, and edges that are not straight are
-read as if they were, each with a warning. A dictionary-encoded column is read as its values, and
+else the first of a GeoArrow type. The rest is as for GeoParquet: Z and M values are kept, other
+geometry columns are read as WKT text, binary columns are dropped, and edges that are not
+straight are read as if they were, each with a warning. A dictionary-encoded column is read as its values, and
 record batches may be compressed with LZ4 or ZSTD.
 
 The CRS is the one the `geo` metadata gives, or else the one in the geometry column's GeoArrow
