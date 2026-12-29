@@ -112,8 +112,9 @@ priv fn beside(path: str, ext: str, upper: bool) -> str {
 
 /// The file beside the shapefile `path` with the extension `ext`, if there is one: in the case
 /// of the `.shp`'s extension, or else in the other. Beside a URL it is in the same case, and one
-/// the server does not have, or will not give, is not there.
-priv fn read_part(path: str, ext: str, mut fetched: gtx.vfs.Traffic) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+/// the server does not have, or will not give, is not there. Its digest goes in `files` when
+/// `hash` is true.
+priv fn read_part(path: str, ext: str, mut fetched: gtx.vfs.Traffic, hash: bool, mut files: Vec<gtx.ops.FileDigest>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     if gtx.vfs.is_url(path) {
         let e = if upper_extension(gtx.vfs.url_path(path)) { std.text.ascii_upper_str(ext) } else { ext.clone() }
         let url = gtx.vfs.url_beside(path, e)
@@ -124,6 +125,7 @@ priv fn read_part(path: str, ext: str, mut fetched: gtx.vfs.Traffic) -> Option<V
             },
         }
         fetched = traffic_plus(fetched, t)
+        if hash { files.push(gtx.ops.FileDigest.of(url, bytes)) }
         return .Some(bytes)
     }
     let upper = upper_extension(path)
@@ -132,7 +134,11 @@ priv fn read_part(path: str, ext: str, mut fetched: gtx.vfs.Traffic) -> Option<V
         let there = try { std.sys.Fs.exists(part)? } catch {
             std.sys.IoError { kind, path: p } => fail failure("io", "cannot read `$p`: ${kind.message()}"),
         }
-        if there { return .Some(read_bytes(part)?) }
+        if there {
+            let bytes = read_bytes(part)?
+            if hash { files.push(gtx.ops.FileDigest.of(part, bytes)) }
+            return .Some(bytes)
+        }
     }
     .None
 }
@@ -275,6 +281,8 @@ priv struct LayerRead {
     size: u64
     /// Whether it was fetched over the network.
     remote: bool
+    /// Each file read, with a hash of the bytes read, when they were asked for.
+    files: Vec<gtx.ops.FileDigest>
 }
 
 /// `n` bytes, for people: `812 bytes`, `14.1 MB`.
@@ -315,7 +323,9 @@ priv fn tell_read(p: Parsed, path: str, r: LayerRead, mut noticed: bool) needs {
 
 /// A FlatGeobuf or GeoParquet layer from `gtx.vfs.Source`, read in part when `want` needs only
 /// what meets a box: through the FlatGeobuf index, or the row groups whose statistics meet it.
-priv fn read_indexed(path: str, format: Format, name: str, crs: Option<gtx.crs.Crs>, want: Want, remote: bool) -> LayerRead needs { gtx.vfs.Source } fails { Failure } {
+/// With `hash`, the bytes read are hashed, after what reading them took is noted, since hashing
+/// reads them again.
+priv fn read_indexed(path: str, format: Format, name: str, crs: Option<gtx.crs.Crs>, want: Want, remote: bool, hash: bool) -> LayerRead needs { gtx.vfs.Source } fails { Failure } {
     let (layer, warnings, total, part) = if format == .FlatGeobuf {
         let o = try { gtx.io.flatgeobuf.open_from(crs)? } catch {
             gtx.io.flatgeobuf.Error { code, message } => fail read_failure(path, code, message),
@@ -335,12 +345,20 @@ priv fn read_indexed(path: str, format: Format, name: str, crs: Option<gtx.crs.C
         }
         (r.layer, r.warnings, r.total, b != .None)
     }
-    LayerRead { layer, warnings, total, part, traffic: gtx.vfs.Source.traffic(), size: gtx.vfs.Source.size(), remote }
+    let traffic = gtx.vfs.Source.traffic()
+    let size = gtx.vfs.Source.size()
+    let files: Vec<gtx.ops.FileDigest> = []
+    if hash {
+        let (digest, read) = try { gtx.vfs.digest_read()? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
+        files.push(gtx.ops.FileDigest { path: path.clone(), size, read, blake3: std.enc.hex_32(digest) })
+    }
+    LayerRead { layer, warnings, total, part, traffic, size, remote, files }
 }
 
 /// A layer read from `path`, a path, `-` for standard input, or an https URL, with as much of it
 /// as `want` needs: FlatGeobuf and GeoParquet are read in part, and in place, rather than whole.
-priv fn read_layer(path: str, name: str, p: Parsed, want: Want) -> LayerRead needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+/// With `hash`, each file read is hashed, in the parts that were read.
+priv fn read_layer(path: str, name: str, p: Parsed, want: Want, hash: bool) -> LayerRead needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let place = try { gtx.vfs.place(path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
     let format = format_of(path, p, false)?
     if format == .Shapefile && path == "-" {
@@ -352,7 +370,7 @@ priv fn read_layer(path: str, name: str, p: Parsed, want: Want) -> LayerRead nee
         .Remote(url) => {
             if indexed {
                 return try {
-                    provide { gtx.vfs.Source.Remote(url.clone()) } { read_indexed(path, format, name, given_crs, want, true)? }
+                    provide { gtx.vfs.Source.Remote(url.clone()) } { read_indexed(path, format, name, given_crs, want, true, hash)? }
                 } catch {
                     gtx.vfs.Error { code, message } => fail failure(code, message),
                     _ => ?,
@@ -364,7 +382,7 @@ priv fn read_layer(path: str, name: str, p: Parsed, want: Want) -> LayerRead nee
         .Local(file) => {
             if indexed && file != "-" {
                 return try {
-                    provide { gtx.vfs.Source.File(file.clone()) } { read_indexed(path, format, name, given_crs, want, false)? }
+                    provide { gtx.vfs.Source.File(file.clone()) } { read_indexed(path, format, name, given_crs, want, false, hash)? }
                 } catch {
                     gtx.vfs.Error { code, message } => fail failure(code, message),
                     _ => ?,
@@ -385,23 +403,27 @@ priv fn read_layer(path: str, name: str, p: Parsed, want: Want) -> LayerRead nee
             format = .Arrow(gtx.io.arrow.is_arrow_stream(bytes))
         }
     }
+    // What was read whole is hashed whole: standard input too, though only part of it is read.
+    let files: Vec<gtx.ops.FileDigest> = if hash { [gtx.ops.FileDigest.of(path, bytes)] } else { [] }
     if format == .FlatGeobuf || format == .GeoParquet {
-        return provide { gtx.vfs.Source.Memory(bytes) } { read_indexed(path, format, name, given_crs, want, false)? }
+        let r = provide { gtx.vfs.Source.Memory(bytes) } { read_indexed(path, format, name, given_crs, want, false, false)? }
+        r.files = files
+        return r
     }
     let size = bytes.len()
-    let (layer, warnings) = read_whole(path, name, p, format, bytes, given_crs, mut traffic)?
+    let (layer, warnings) = read_whole(path, name, p, format, bytes, given_crs, mut traffic, hash, mut files)?
     let total = layer.len()
     // What a map does not show is left out here too, as an index would leave it out, so that
     // every source of a map is cut alike.
     if want is .Map(_, _) {
         if want_box(want, layer.crs)? is .Some(b) { layer = meeting(layer, b) }
     }
-    LayerRead { layer, warnings, total, part: false, traffic, size, remote }
+    LayerRead { layer, warnings, total, part: false, traffic, size, remote, files }
 }
 
 /// A layer read from all of its bytes, in a format other than FlatGeobuf and GeoParquet, and what
-/// was lost reading it.
-priv fn read_whole(path: str, name: str, p: Parsed, format: Format, bytes: [u8], given_crs: Option<gtx.crs.Crs>, mut fetched: gtx.vfs.Traffic) -> (gtx.table.Layer, Vec<str>) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+/// was lost reading it. The other files of a shapefile go in `files`, with `hash`.
+priv fn read_whole(path: str, name: str, p: Parsed, format: Format, bytes: [u8], given_crs: Option<gtx.crs.Crs>, mut fetched: gtx.vfs.Traffic, hash: bool, mut files: Vec<gtx.ops.FileDigest>) -> (gtx.table.Layer, Vec<str>) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     match format {
         .GeoJson | .GeoJsonSeq => {
             let r = try { gtx.io.geojson.read(bytes, name.clone(), given_crs)? } catch {
@@ -432,14 +454,14 @@ priv fn read_whole(path: str, name: str, p: Parsed, format: Format, bytes: [u8],
             (r.layer, r.warnings)
         },
         .Shapefile => {
-            let files = gtx.io.shapefile.Files {
+            let parts = gtx.io.shapefile.Files {
                 shp: bytes.to_vec()
-                shx: read_part(path, "shx", mut fetched)?
-                dbf: read_part(path, "dbf", mut fetched)?
-                prj: read_part(path, "prj", mut fetched)?
-                cpg: read_part(path, "cpg", mut fetched)?
+                shx: read_part(path, "shx", mut fetched, hash, mut files)?
+                dbf: read_part(path, "dbf", mut fetched, hash, mut files)?
+                prj: read_part(path, "prj", mut fetched, hash, mut files)?
+                cpg: read_part(path, "cpg", mut fetched, hash, mut files)?
             }
-            let r = try { gtx.io.shapefile.read(files, name.clone(), gtx.io.shapefile.ReadOptions { crs: given_crs.clone() })? } catch {
+            let r = try { gtx.io.shapefile.read(parts, name.clone(), gtx.io.shapefile.ReadOptions { crs: given_crs.clone() })? } catch {
                 gtx.io.shapefile.Error { code, message } => fail read_failure(path, code, message),
             }
             (r.layer, r.warnings)
@@ -580,13 +602,35 @@ priv fn remove_indexes(path: str, mut warnings: Vec<str>) needs { std.sys.Fs } f
     }
 }
 
-/// Writes `l` to `path`, or to standard output for `-` or none, and gives what was lost and what
-/// a reader might not know about it.
-priv fn write_layer(l: gtx.table.Layer, path: str, p: Parsed) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+/// A layer made into the files it is written as, before they are written.
+priv struct LayerOut {
+    format: Format
+    /// Each file's path, which is empty for standard output, and bytes.
+    files: Vec<(str, Vec<u8>)>
+    /// What was lost making them.
+    warnings: Vec<str>
+}
+
+/// `l` made into the files it is written as to `path`, or to standard output for `-` or none.
+priv fn layer_out(l: gtx.table.Layer, path: str, p: Parsed) -> LayerOut needs { std.sys.Stdio } fails { Failure } {
     let format = output_format(path, p)?
     let (files, warnings) = layer_files(l, path, format, p)?
-    for (file, bytes) in files { write_bytes(file, bytes.clone())? }
-    if format == .Shapefile { remove_indexes(path, mut warnings)? }
-    for n in crs_notes(l, path, format) { warnings.push(n.clone()) }
+    LayerOut { format, files, warnings }
+}
+
+/// The digest of each of `files`, with `-` for standard output.
+priv fn digests_of(files: [(str, Vec<u8>)]) -> Vec<gtx.ops.FileDigest> {
+    let out: Vec<gtx.ops.FileDigest> = []
+    for (path, bytes) in files { out.push(gtx.ops.FileDigest.of(if path == "" { "-" } else { path }, bytes)) }
+    out
+}
+
+/// Writes the files of `out`, made from `l` for `path`, and gives what was lost and what a reader
+/// might not know about it.
+priv fn write_out(l: gtx.table.Layer, path: str, out: LayerOut) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    for (file, bytes) in out.files { write_bytes(file, bytes.clone())? }
+    let warnings = out.warnings.clone()
+    if out.format == .Shapefile { remove_indexes(path, mut warnings)? }
+    for n in crs_notes(l, path, out.format) { warnings.push(n.clone()) }
     warnings
 }
