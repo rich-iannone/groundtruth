@@ -439,3 +439,47 @@ test "a replay of what was fetched says how it is fetched" {
         assert check.code == 0 && check.err.starts_with("$NET_NOTE\nchecked 1: gtx clip $url europe.fgb ")
     }
 }
+
+test "a GeoPackage says when it was made, and replays to the same bytes" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        let clip: Vec<str> = ["clip", "countries.geojson", "europe.gpkg", "--bbox", "-25,34,45,72", "--quiet"]
+        let live: Vec<(str, str)> = [("GTX_LOG", "gpkg.jsonl")]
+        assert ran_ticking(clip, live)?.code == 0
+        let e = gtx.ops.Entry.parse(log_lines("gpkg.jsonl")?[0])?
+        assert e.at.starts_with("2026-12-29T12:00:00")
+        let made = std.sys.Fs.read("europe.gpkg")?
+        assert std.text.contains(text_of(made), e.at[..19])
+        assert open_layer("europe.gpkg")?.layer.len() == 53
+        // The replay writes the time the entry gives, not the time it runs at, so the bytes are
+        // the same.
+        assert ran(["replay", "gpkg.jsonl", "--check", "--quiet"])? == Ran { code: 0, out: "", err: "" }
+        // Not logged, it says the time `SOURCE_DATE_EPOCH` gives, and fails when that is not one.
+        let dated: Vec<(str, str)> = [("SOURCE_DATE_EPOCH", "1798502400")]
+        assert ran_ticking(["convert", "countries.geojson", "dated.gpkg"], dated)?.code == 0
+        assert std.text.contains(text_of(std.sys.Fs.read("dated.gpkg")?), "2026-12-29T00:00:00.000Z")
+        let undated: Vec<(str, str)> = [("SOURCE_DATE_EPOCH", "yesterday")]
+        assert ran_ticking(["convert", "countries.geojson", "undated.gpkg"], undated)?.err.starts_with("error[env-invalid]: `SOURCE_DATE_EPOCH`")
+        assert ran_ticking(["convert", "countries.geojson", "undated.fgb"], undated)?.code == 0
+        // In deterministic mode, two runs make the same bytes.
+        let fixed: Vec<(str, str)> = [("GTX_DETERMINISTIC", "1")]
+        assert ran_ticking(["convert", "countries.geojson", "a.gpkg"], fixed)?.code == 0
+        assert ran_ticking(["convert", "countries.geojson", "b.gpkg"], fixed)?.code == 0
+        assert std.sys.Fs.read("a.gpkg")? == std.sys.Fs.read("b.gpkg")?
+        // What SQLite kept beside the file written over goes, as it would be played back into it.
+        std.sys.Fs.write("a.gpkg-wal", [1u8, 2u8])?
+        let over = ran(["convert", "countries.geojson", "a.gpkg"])?
+        assert over.code == 0 && std.text.contains(over.err, "warning: removed `a.gpkg-wal`, which SQLite kept for the GeoPackage that `a.gpkg` replaced")
+        assert !std.sys.Fs.exists("a.gpkg-wal")?
+        // Read while another program has it open, it says what may be missing.
+        std.sys.Fs.write("a.gpkg-wal", [1u8, 2u8])?
+        let open = ran(["info", "a.gpkg"])?
+        assert open.code == 0 && std.text.contains(open.err, "warning: a.gpkg: `a.gpkg-wal` is beside it, so another program has it open")
+        std.sys.Fs.remove("a.gpkg-wal")?
+        // On standard input, a GeoPackage is known by its first bytes.
+        std.sys.Stdio.Capture.feed(made)
+        assert ran(["convert", "-", "back.geojson", "--quiet"])?.code == 0
+        assert open_layer("back.geojson")?.layer.len() == 53
+    }
+}
