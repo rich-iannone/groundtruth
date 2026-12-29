@@ -387,6 +387,117 @@ The error for views names the column:
 error[arrow-unsupported]: names.arrow: column `name` holds string views, an Arrow type GroundTruth does not read; Polars writes them unless given `compat_level=pl.CompatLevel.oldest()`
 ```
 
+## Reading Part of a File
+
+A FlatGeobuf or GeoParquet file says where its features are, so a command that needs only the
+features in a box can read only those. `clip` reads the features that meet its `--bbox`, and
+`render --bbox` the features that meet what the map shows. A line says how much of the file was
+read:
+
+```{.bash filename="Terminal"}
+gtx convert countries.geojson countries.fgb --quiet
+gtx clip countries.fgb europe.fgb --bbox -25,34,45,72
+```
+
+```text
+read countries.fgb: the 53 of 177 features that meet the box, 65.5 kB of its 238.2 kB
+kept 53 of 53 features; cut 14 features at the box's edge
+wrote europe.fgb (53 features)
+```
+
+The features left out have nothing inside the box, so the result is the same as when the whole
+file is read. Each format says where its features are in its own way:
+
+- **FlatGeobuf:** the spatial index gives the box of each feature and where in the file it is.
+  A file without an index is read whole.
+- **GeoParquet:** the rows are stored in row groups, and the file's footer can give the box of
+  each group. That box comes from Parquet's statistics for a `GEOMETRY` column, which
+  GroundTruth writes, or else from the statistics of a GeoParquet 1.1 `bbox` covering column,
+  or of the `x` and `y` of a GeoArrow encoding. The row groups whose boxes meet the box are
+  read, and the features in them that meet it are kept.
+
+GroundTruth writes 65,536 features to a row group, so a smaller GeoParquet file it writes is one
+row group, and is read whole:
+
+```text
+read countries.parquet: the 53 of 177 features that meet the box, all 124.9 kB of it
+```
+
+Other formats are read whole, and so is any file given to a command other than `clip` and
+`render`. The line is printed only when part of a file was read, or when the file was fetched,
+as the next section shows. `--quiet` leaves it out.
+
+## Reading over HTTPS
+
+An INPUT can be the https URL of a file on the web, in any format GroundTruth reads. FlatGeobuf
+and GeoParquet are fetched in part, with HTTP range requests for the parts of the file that are
+read. [FlatGeobuf's](https://flatgeobuf.org) test data includes a file of the 3,221 counties of
+the United States, which is 14.1 MB:
+
+```{.bash filename="Terminal"}
+gtx clip https://flatgeobuf.org/test/data/UScounties.fgb ny.fgb --bbox -80,40,-72,45
+```
+
+```text
+note: GroundTruth fetches https URLs with Blood's own TLS, which has not been audited; it reads only public data that way, and sends no credentials
+read https://flatgeobuf.org/test/data/UScounties.fgb: the 173 of 3221 features that meet the box, fetching 1.5 MB of 14.1 MB in 6 requests
+kept 172 of 173 features; cut 37 features at the box's edge
+wrote ny.fgb (172 features)
+```
+
+The index gives each county's box, and one county's box meets the box though the county does
+not, so it is fetched and then dropped. A map of the same box fetches the counties that meet what
+the map shows:
+
+```{.bash filename="Terminal"}
+gtx render https://flatgeobuf.org/test/data/UScounties.fgb -o counties.svg --bbox -80,40,-72,45 --width 800
+```
+
+```text
+note: GroundTruth fetches https URLs with Blood's own TLS, which has not been audited; it reads only public data that way, and sends no credentials
+read https://flatgeobuf.org/test/data/UScounties.fgb: the 272 of 3221 features that meet the box, fetching 2.0 MB of 14.1 MB in 6 requests
+wrote counties.svg: 800 × 512 px, in EPSG:4269 (NAD83)
+```
+
+![Counties of New York and its neighbours, fetched from flatgeobuf.org](images/counties.svg){fig-alt="A map of the counties of New York, northern Pennsylvania, northern New Jersey and western New England, each outlined in grey and labelled with its name. Long Island runs east from New York City at the bottom right."}
+
+Other formats, and a FlatGeobuf or GeoParquet file that is read whole, are fetched whole. The
+files beside a shapefile's `.shp` are fetched from beside its URL, and any that the server does
+not have are treated as missing, as they would be on disk. Redirects are followed, but never
+from https to http, and a request that fails on the way is tried up to three times.
+
+### Public Data Only
+
+GroundTruth fetches over https with the TLS of [Blood](https://github.com/anomalyco/blood),
+the language it is written in, and that TLS has not yet been audited. So GroundTruth fetches only
+public data, and sends no credentials. The note says so the first time a command fetches a file,
+and `--quiet` leaves it out. A URL that could carry a credential is refused before anything is
+sent:
+
+- **A user name or password,** as in `https://name:secret@example.com/roads.fgb`.
+- **A key, token or signature in the query,** such as `token`, `api_key` or the
+  `X-Amz-Signature` of a signed URL.
+
+Other kinds of URL are refused too. A plain `http` URL is refused because what it fetches could
+be changed on the way. `s3://`, `gs://` and `az://` URLs are refused because object stores are
+not read directly yet. The error says why:
+
+```{.bash filename="Terminal"}
+gtx info s3://bucket/roads.parquet
+```
+
+```text
+error[vfs-url]: GroundTruth cannot read `s3://` URLs; give the file's https URL, if it is public
+```
+
+A file in a public bucket has an https URL, and that can be given instead. A server that asks for
+credentials gets none, so the error is `net-denied`. [Scripting](scripting.qmd#errors) lists the
+other errors of fetching. The [Playground](../playground/index.html) has no network, so a URL
+there is an error, `net-off`.
+
+A style can be at an https URL too, and its data is then fetched from beside it; see
+[Map Styles](map-styles.qmd#sources).
+
 ## Standard Input and Output
 
 An INPUT of `-` reads GeoJSON, FlatGeobuf, GeoParquet or Arrow IPC from standard input. The first
