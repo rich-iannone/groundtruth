@@ -3,10 +3,11 @@
 /// The first row names the columns. Geometry comes from a WKT column (`wkt`, `geometry`,
 /// `geom`, `the_geom`) or a pair of coordinate columns (`longitude`/`latitude`, `lon`/`lat`,
 /// `lng`/`lat`, `x`/`y`, `easting`/`northing`), matched without regard to case, unless the
-/// options name the columns. For a projected CRS the x/y names are looked for first, so that a
-/// file GroundTruth wrote in one, which keeps the original longitude and latitude as attributes,
-/// reads back from its `x` and `y`. Every other column is typed by its values: a column is int,
-/// float or bool only when every non-empty cell is one, and string otherwise.
+/// options name the columns. With a pair, a column named `z` gives the points' Z. For a projected
+/// CRS the x/y names are looked for first, so that a file GroundTruth wrote in one, which keeps
+/// the original longitude and latitude as attributes, reads back from its `x` and `y`. Every
+/// other column is typed by its values: a column is int, float or bool only when every non-empty
+/// cell is one, and string otherwise.
 namespace gtx.io.csv
 
 /// Why delimited text could not be read. `code` is `csv-syntax` (with the line),
@@ -21,14 +22,15 @@ pub struct Error {
 @derive(Eq, Show)
 pub enum Source {
     None
-    Points { x: str, y: str }
+    /// Points from two columns, and a third for their Z (empty when there is none).
+    Points { x: str, y: str, z: str }
     Wkt { column: str }
 }
 
 pub fn Source.describe(s: Source) -> str {
     match s {
         .None => "no geometry column",
-        .Points { x, y } => "points from `$x` and `$y`",
+        .Points { x, y, z } => if z == "" { "points from `$x` and `$y`" } else { "points from `$x`, `$y` and `$z`" },
         .Wkt { column } => "WKT in `$column`",
     }
 }
@@ -108,27 +110,28 @@ priv fn find_pair(names: [str], pairs: [(str, str)]) -> Option<(u64, u64)> {
 
 /// The geometry source the header suggests, as column indexes.
 priv fn detect(names: [str], options: ReadOptions) -> GeomCols fails { Error } {
-    if options.wkt is .Some(w) { return GeomCols { wkt: .Some(require_col(names, w)?), x: .None, y: .None } }
+    if options.wkt is .Some(w) { return GeomCols { wkt: .Some(require_col(names, w)?) } }
     if options.x is .Some(x) {
         let y = options.y ?? (fail Error { code: "csv-column", message: "name the y column too" })
-        return GeomCols { wkt: .None, x: .Some(require_col(names, x)?), y: .Some(require_col(names, y)?) }
+        return GeomCols { x: .Some(require_col(names, x)?), y: .Some(require_col(names, y)?), z: find_col(names, "z") }
     }
     if options.y != .None { fail Error { code: "csv-column", message: "name the x column too" } }
     for w in ["wkt", "geometry", "geom", "the_geom", "wkt_geom", "shape"] {
-        if find_col(names, w) is .Some(i) { return GeomCols { wkt: .Some(i), x: .None, y: .None } }
+        if find_col(names, w) is .Some(i) { return GeomCols { wkt: .Some(i) } }
     }
     let projected = if options.crs is .Some(c) { !c.is_geographic() } else { false }
     let first = if projected { xy_pairs() } else { lonlat_pairs() }
     let then = if projected { lonlat_pairs() } else { xy_pairs() }
-    let found = find_pair(names, first) ?? find_pair(names, then) ?? (return GeomCols { wkt: .None, x: .None, y: .None })
-    GeomCols { wkt: .None, x: .Some(found.0), y: .Some(found.1) }
+    let found = find_pair(names, first) ?? find_pair(names, then) ?? (return GeomCols {})
+    GeomCols { x: .Some(found.0), y: .Some(found.1), z: find_col(names, "z") }
 }
 
 @derive(Copy, Eq, Show)
 priv struct GeomCols {
-    wkt: Option<u64>
-    x: Option<u64>
-    y: Option<u64>
+    wkt: Option<u64> = .None
+    x: Option<u64> = .None
+    y: Option<u64> = .None
+    z: Option<u64> = .None
 }
 
 /// Reads delimited text into a layer called `name`.
@@ -193,8 +196,9 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
             let g: gtx.geom.Geometry = .Empty
             if std.text.trim(cell) != "" {
                 let bytes: [u8] = cell
-                if (try { gtx.geom.Geometry.from_wkt(bytes)? }).ok() is .Some(parsed) {
-                    g = parsed
+                if (try { gtx.geom.read_wkt(bytes)? }).ok() is .Some(parsed) {
+                    layer.dims = layer.dims.union(parsed.dims)
+                    g = parsed.geom
                 } else {
                     if bad_geom == 0 { bad_line = r + 1 }
                     bad_geom += 1
@@ -204,16 +208,20 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
         }
     } else if cols.x is .Some(xi) {
         let yi = cols.y ?? xi
-        source = .Points { x: names[xi].clone(), y: names[yi].clone() }
+        source = .Points { x: names[xi].clone(), y: names[yi].clone(), z: if cols.z is .Some(zi) { names[zi].clone() } else { "" } }
+        if cols.z != .None { layer.dims = .XYZ }
         for r in 1..rows.len() {
             let xs = std.text.trim(cell_at(rows[r], xi))
             let ys = std.text.trim(cell_at(rows[r], yi))
+            let zs = if cols.z is .Some(zi) { std.text.trim(cell_at(rows[r], zi)) } else { "" }
             let g: gtx.geom.Geometry = .Empty
             if xs != "" || ys != "" {
                 let x = (try { std.num.parse_f64(xs)? }).ok()
                 let y = (try { std.num.parse_f64(ys)? }).ok()
-                if x is .Some(xv) && y is .Some(yv) {
-                    g = .Point(gtx.geom.xy(xv, yv))
+                // A point with no z has 0 for it.
+                let z: Option<f64> = if zs == "" { .Some(0.0) } else { (try { std.num.parse_f64(zs)? }).ok() }
+                if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) {
+                    g = .Point(gtx.geom.xyz(xv, yv, zv))
                 } else {
                     if bad_geom == 0 { bad_line = r + 1 }
                     bad_geom += 1
@@ -271,9 +279,12 @@ priv fn syntax_message(e: csv.Error) -> str {
 /// How to write geometry into delimited text.
 @derive(Copy, Eq, Show)
 pub enum GeomOut {
-    /// Coordinate columns when every geometry is a point (or empty), WKT otherwise.
+    /// Coordinate columns when every geometry is a point (or empty) and they have no M, WKT
+    /// otherwise.
     Auto
-    /// Coordinate columns: `longitude` and `latitude` for geographic CRSs, `x` and `y` for others.
+    /// Coordinate columns: `longitude` and `latitude` for geographic CRSs, `x` and `y` for others,
+    /// and `z` for points with a Z. Lines, polygons and points with an M are written as WKT, and so
+    /// are points that the layer's own coordinate columns give other positions for.
     Points
     /// A `wkt` column, first.
     Wkt
@@ -298,21 +309,87 @@ priv fn coord_fields(l: gtx.table.Layer) -> Option<(u64, u64)> {
     find_pair(names, if l.crs.is_geographic() { lonlat_pairs() } else { xy_pairs() })
 }
 
-/// The layer as delimited text, with a header row and `\n` line ends.
-///
-/// Points go in coordinate columns: the layer's own when it has a pair with the usual names
-/// (as a layer read from text does), rewritten from the geometry so they match it, or else new
-/// `longitude` and `latitude` columns (`x` and `y` for a projected CRS) at the end.
-pub fn write(l: gtx.table.Layer, options: WriteOptions) -> str {
-    let all_points = true
+priv fn field_names(l: gtx.table.Layer) -> Vec<str> {
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    names
+}
+
+/// The layer's own coordinate columns, with its `z` column when it has Z values.
+priv fn own_columns(l: gtx.table.Layer) -> Vec<u64> {
+    let (xi, yi) = coord_fields(l) ?? (return [])
+    let cols: Vec<u64> = [xi, yi]
+    if l.dims.has_z() {
+        if find_col(field_names(l), "z") is .Some(zi) { cols.push(zi) }
+    }
+    cols
+}
+
+/// Whether a cell holds `x`, or nothing: a cell with no value takes the point's. A cell holds `x`
+/// to within a billionth of it, or of 1 when `x` is smaller, as a transformation there and back
+/// leaves a position, and a cell rounded to fewer places does not.
+priv fn cell_holds(v: gtx.table.Value, x: Option<f64>) -> bool {
+    if v.is_null() { return true }
+    let want = x ?? (return false)
+    let n = v.as_f64() ?? ((try { std.num.parse_f64(std.text.trim(v.to_text()))? }).ok() ?? (return false))
+    (n - want).abs() <= 1e-9 * std.f64.max(1.0, want.abs())
+}
+
+/// How many features the layer's own coordinate columns give other positions for than their
+/// points: writing the points into those columns would lose what they hold.
+priv fn mismatches(l: gtx.table.Layer, cols: [u64]) -> u64 {
+    if cols.len() == 0 { return 0 }
+    let n: u64 = 0
+    for i in 0..l.len() {
+        let at: Vec<Option<f64>> = [.None, .None, .None]
+        if l.geoms[i] is .Point(p) { at = [.Some(p.x), .Some(p.y), .Some(p.z)] }
+        let differs = false
+        for k in 0..cols.len() {
+            if !cell_holds(l.columns[cols[k]][i], at[k]) { differs = true }
+        }
+        if differs { n += 1 }
+    }
+    n
+}
+
+/// How the geometry is written: `options.geometry`, with `Auto` and `Points` made `Points` or
+/// `Wkt` for this layer.
+priv fn geom_mode(l: gtx.table.Layer, options: WriteOptions) -> GeomOut {
+    let all_points = !l.dims.has_m()
     for g in l.geoms {
         if !(g is .Point(_) || g is .Empty) { all_points = false }
     }
-    let mode = match options.geometry {
-        .Auto => if all_points { GeomOut.Points } else { GeomOut.Wkt },
-        .Points => if all_points { GeomOut.Points } else { GeomOut.Wkt },
+    match options.geometry {
+        .Auto | .Points => if all_points && mismatches(l, own_columns(l)) == 0 { GeomOut.Points } else { GeomOut.Wkt },
         m => m,
     }
+}
+
+/// What `write` does with `l` that a reader might not expect.
+pub fn write_warnings(l: gtx.table.Layer, options: WriteOptions) -> Vec<str> {
+    let warnings: Vec<str> = []
+    if options.geometry != .Auto && options.geometry != .Points { return warnings }
+    let cols = own_columns(l)
+    let n = mismatches(l, cols)
+    if n == 0 { return warnings }
+    let names: Vec<str> = []
+    for c in cols { names.push("`${l.fields[c].name}`") }
+    let fields = if names.len() == 2 { "${names[0]} and ${names[1]}" } else { "${names[0]}, ${names[1]} and ${names[2]}" }
+    let features = if n == 1 { "1 feature" } else { "$n features" }
+    warnings.push("the layer's $fields fields hold other positions than its points for $features, so they are written as they are, and the points as WKT")
+    warnings
+}
+
+/// The layer as delimited text, with a header row and `\n` line ends.
+///
+/// Points go in coordinate columns: the layer's own when it has a pair with the usual names
+/// (as a layer read from text does), filled in from the geometry where they are empty, or else
+/// new `longitude` and `latitude` columns (`x` and `y` for a projected CRS) at the end. Points
+/// with a Z have it in the layer's `z` column, or a new one. When the layer's own columns hold
+/// other positions than its points, they are written as they are and the points as WKT, which
+/// `write_warnings` says. In WKT, geometry has the ordinates the layer has.
+pub fn write(l: gtx.table.Layer, options: WriteOptions) -> str {
+    let mode = geom_mode(l, options)
     let own: Option<(u64, u64)> = if mode == .Points { coord_fields(l) } else { .None }
     let add_xy = mode == .Points && own == .None
     let xcol: u64 = std.u64.MAX
@@ -321,6 +398,10 @@ pub fn write(l: gtx.table.Layer, options: WriteOptions) -> str {
         xcol = xi
         ycol = yi
     }
+    let with_z = mode == .Points && l.dims.has_z()
+    let own_z: Option<u64> = if with_z { find_col(field_names(l), "z") } else { .None }
+    let add_z = with_z && own_z == .None
+    let zcol = own_z ?? std.u64.MAX
     let d = options.delimiter
     let out: str = ""
     let cells: Vec<str> = []
@@ -335,19 +416,20 @@ pub fn write(l: gtx.table.Layer, options: WriteOptions) -> str {
             cells.push("y")
         }
     }
+    if add_z { cells.push("z") }
     push_row(mut out, cells, d)
     for i in 0..l.len() {
         cells.clear()
         let g = l.geoms[i]
         if mode == .Wkt {
             let w: str = ""
-            if !(g is .Empty) { gtx.geom.push_wkt(mut w, g, options.digits) }
+            if !(g is .Empty) { gtx.geom.push_wkt(mut w, g, options.digits, l.dims) }
             cells.push(w)
         }
         for c in 0..l.fields.len() {
-            if c == xcol || c == ycol {
+            if c == xcol || c == ycol || c == zcol {
                 let n: str = ""
-                if g is .Point(p) { gtx.geom.push_num(mut n, if c == xcol { p.x } else { p.y }, options.digits) }
+                if g is .Point(p) { gtx.geom.push_num(mut n, if c == xcol { p.x } else if c == ycol { p.y } else { p.z }, options.digits) }
                 cells.push(n)
             } else {
                 cells.push(l.columns[c][i].to_text())
@@ -362,6 +444,11 @@ pub fn write(l: gtx.table.Layer, options: WriteOptions) -> str {
             }
             cells.push(x)
             cells.push(y)
+        }
+        if add_z {
+            let z: str = ""
+            if g is .Point(p) { gtx.geom.push_num(mut z, p.z, options.digits) }
+            cells.push(z)
         }
         push_row(mut out, cells, d)
     }
