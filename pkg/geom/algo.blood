@@ -1,13 +1,154 @@
 /// Planar algorithms: orientation, point-in-polygon, segment intersection, simplification,
 /// the pole of inaccessibility and clipping to a rectangle.
 ///
-/// TODO(robust): `orient2d` uses plain floating point. Shewchuk's adaptive predicate replaces it
-/// before topology-heavy operations (overlay, buffer) land.
+/// `orient2d` is Shewchuk's adaptive predicate, ported from his `predicates.c` (public domain),
+/// so the sign it gives is the sign of the exact determinant, however near the three points are
+/// to a line. Segment intersection and point-in-polygon decide with it.
 namespace gtx.geom
 
-/// Twice the signed area of the triangle `a b c`: positive when `c` is left of `a -> b`.
+/// Twice the signed area of the triangle `a b c`: positive when `c` is left of `a -> b`,
+/// negative when it is right, and 0 only when the three are on one line.
+///
+/// The sign is always right. The value is the plain formula's, `(b - a) x (c - a)`, unless that
+/// is too near 0 to be sure of; then it is worked out again, more exactly, only as far as it
+/// takes to be sure, as Shewchuk's predicate does.
 pub fn orient2d(a: Coord, b: Coord, c: Coord) -> f64 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    // Shewchuk's orient2d of (b, c, a): the same orientation, with its arithmetic the plain
+    // formula's.
+    let left = (b.x - a.x) * (c.y - a.y)
+    let right = (b.y - a.y) * (c.x - a.x)
+    let det = left - right
+    let sum = 0.0
+    if left > 0.0 {
+        if right <= 0.0 { return det }
+        sum = left + right
+    } else if left < 0.0 {
+        if right >= 0.0 { return det }
+        sum = -left - right
+    } else {
+        return det
+    }
+    // Past the largest f64, the exact sum overflows as well.
+    if !sum.is_finite() { return det }
+    let bound = CCW_BOUND_A * sum
+    if det >= bound || -det >= bound { return det }
+    orient2d_adapt(b, c, a, sum)
+}
+
+// Shewchuk's error bounds, from his epsilon: half the distance from 1 to the next f64.
+priv const HALF_EPSILON: f64 = 1.1102230246251565e-16
+priv const RESULT_BOUND: f64 = (3.0 + 8.0 * HALF_EPSILON) * HALF_EPSILON
+priv const CCW_BOUND_A: f64 = (3.0 + 16.0 * HALF_EPSILON) * HALF_EPSILON
+priv const CCW_BOUND_B: f64 = (2.0 + 12.0 * HALF_EPSILON) * HALF_EPSILON
+priv const CCW_BOUND_C: f64 = (9.0 + 64.0 * HALF_EPSILON) * HALF_EPSILON * HALF_EPSILON
+
+/// 2^27 + 1, which splits an f64 into two halves of 26 bits.
+priv const SPLITTER: f64 = 134217729.0
+
+/// `a + b` as the rounded sum and what rounding lost, which add up to it exactly.
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b
+    let bv = x - a
+    let av = x - bv
+    (x, (a - av) + (b - bv))
+}
+
+/// What rounding lost when `a - b` was rounded to `x`.
+priv fn two_diff_tail(a: f64, b: f64, x: f64) -> f64 {
+    let bv = a - x
+    let av = x + bv
+    (a - av) + (bv - b)
+}
+
+priv fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x = a - b
+    (x, two_diff_tail(a, b, x))
+}
+
+/// `a` as two halves of 26 bits, whose products are exact. Dekker's split, rather than a fused
+/// multiply-add, as WebAssembly may not fuse it.
+priv fn split(a: f64) -> (f64, f64) {
+    let c = SPLITTER * a
+    let big = c - a
+    let hi = c - big
+    (hi, a - hi)
+}
+
+/// `a * b` as the rounded product and what rounding lost.
+priv fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b
+    let (ahi, alo) = split(a)
+    let (bhi, blo) = split(b)
+    let err1 = x - ahi * bhi
+    let err2 = err1 - alo * bhi
+    let err3 = err2 - ahi * blo
+    (x, alo * blo - err3)
+}
+
+/// `a * b - c * d`, exactly, as an expansion of four f64s, the smallest first.
+priv fn product_diff(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
+    let (s1, s0) = two_product(a, b)
+    let (t1, t0) = two_product(c, d)
+    let (i, x0) = two_diff(s0, t0)
+    let (j, k) = two_sum(s1, i)
+    let (l, x1) = two_diff(k, t1)
+    let (x3, x2) = two_sum(j, l)
+    [x0, x1, x2, x3]
+}
+
+/// The sum of the expansions `e` and `f`, exactly, without its zeros: Shewchuk's
+/// `fast_expansion_sum_zeroelim`.
+priv fn expansion_sum(e: [f64], f: [f64]) -> Vec<f64> {
+    let h: Vec<f64> = []
+    let ei: u64 = 0
+    let fi: u64 = 0
+    let q = 0.0
+    let started = false
+    while ei < e.len() || fi < f.len() {
+        // The smaller of the next two goes first.
+        let from_e = fi == f.len() || (ei < e.len() && (f[fi] > e[ei]) == (f[fi] > -e[ei]))
+        let next = if from_e { e[ei] } else { f[fi] }
+        if from_e { ei += 1 } else { fi += 1 }
+        if !started {
+            q = next
+            started = true
+            continue
+        }
+        let (sum, tail) = two_sum(q, next)
+        q = sum
+        if tail != 0.0 { h.push(tail) }
+    }
+    if q != 0.0 || h.len() == 0 { h.push(q) }
+    h
+}
+
+/// Shewchuk's `orient2dadapt`: the determinant of `pa - pc` and `pb - pc`, more exactly at each
+/// step, until its sign is sure. `sum` is the sum of the magnitudes of its two products.
+priv fn orient2d_adapt(pa: Coord, pb: Coord, pc: Coord, sum: f64) -> f64 {
+    let acx = pa.x - pc.x
+    let bcx = pb.x - pc.x
+    let acy = pa.y - pc.y
+    let bcy = pb.y - pc.y
+    let b = product_diff(acx, bcy, acy, bcx)
+    let det = b[0] + b[1] + b[2] + b[3]
+    let bound = CCW_BOUND_B * sum
+    if det >= bound || -det >= bound { return det }
+
+    let acxtail = two_diff_tail(pa.x, pc.x, acx)
+    let bcxtail = two_diff_tail(pb.x, pc.x, bcx)
+    let acytail = two_diff_tail(pa.y, pc.y, acy)
+    let bcytail = two_diff_tail(pb.y, pc.y, bcy)
+    // The differences were exact, so `b` is the determinant.
+    if acxtail == 0.0 && acytail == 0.0 && bcxtail == 0.0 && bcytail == 0.0 { return det }
+
+    bound = CCW_BOUND_C * sum + RESULT_BOUND * std.f64.abs(det)
+    det = det + ((acx * bcytail + bcy * acxtail) - (acy * bcxtail + bcx * acytail))
+    if det >= bound || -det >= bound { return det }
+
+    let c1 = expansion_sum(b, product_diff(acxtail, bcy, acytail, bcx))
+    let c2 = expansion_sum(c1, product_diff(acx, bcytail, acy, bcxtail))
+    let d = expansion_sum(c2, product_diff(acxtail, bcytail, acytail, bcxtail))
+    d[d.len() - 1]
 }
 
 /// Where a point lies relative to an area.
@@ -159,8 +300,81 @@ priv fn dp_marks(pts: [Coord], tol: f64) -> Vec<bool> {
     keep
 }
 
-priv fn simplify_path(pts: [Coord], tol: f64) -> Vec<Coord> {
-    let keep = dp_marks(pts, tol)
+/// How a line is simplified.
+@derive(Copy, Eq, Show)
+pub enum Simplifier {
+    /// Douglas-Peucker: the vertex farthest from the line between two kept ones is kept, while it
+    /// is more than the tolerance away.
+    DouglasPeucker
+    /// Visvalingam-Whyatt: the vertex making the smallest triangle with its neighbours is
+    /// dropped, while that triangle's area is less than the tolerance squared.
+    Visvalingam
+}
+
+/// The area of the triangle `a b c`, by the plain formula, as GEOS and the geo crate find it, so
+/// that the same vertices go.
+priv fn triangle_area(a: Coord, b: Coord, c: Coord) -> f64 {
+    let area = std.f64.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2.0
+    if area.is_nan() { std.f64.INFINITY } else { area }
+}
+
+/// The Visvalingam-Whyatt keep-flags for `pts` at tolerance `tol`, keeping at least `least`
+/// positions. As in GEOS, the area a vertex is dropped under is `tol` squared, and a dropped
+/// vertex's neighbours have their triangles found again from the vertices left; of vertices
+/// with the same area, the first goes first. The ends are kept.
+priv fn vw_marks(pts: [Coord], tol: f64, least: u64) -> Vec<bool> {
+    let n = pts.len()
+    let keep = Vec.filled(n, true)
+    if n < 3 { return keep }
+    let prev: Vec<u64> = Vec.with_capacity(n)
+    let next: Vec<u64> = Vec.with_capacity(n)
+    let area: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+    let heap: std.BinaryHeap<std.Reverse<(f64, u64)>> = std.BinaryHeap.with_capacity(n)
+    for i in 0..n {
+        prev.push(if i == 0 { 0 } else { i - 1 })
+        next.push(i + 1)
+        if i > 0 && i < n - 1 {
+            area[i] = triangle_area(pts[i - 1], pts[i], pts[i + 1])
+            heap.push(std.Reverse.new((area[i], i)))
+        }
+    }
+    let limit = tol * tol
+    let left = n
+    while left > least {
+        let top = heap.pop() ?? break
+        let (a, i) = top.into_inner()
+        // A vertex dropped already, or whose triangle has changed since, is passed over.
+        if !keep[i] || a != area[i] { continue }
+        if a >= limit { break }
+        keep[i] = false
+        left -= 1
+        let p = prev[i]
+        let q = next[i]
+        next[p] = q
+        prev[q] = p
+        if p > 0 {
+            area[p] = triangle_area(pts[prev[p]], pts[p], pts[q])
+            heap.push(std.Reverse.new((area[p], p)))
+        }
+        if q < n - 1 {
+            area[q] = triangle_area(pts[p], pts[q], pts[next[q]])
+            heap.push(std.Reverse.new((area[q], q)))
+        }
+    }
+    keep
+}
+
+/// The keep-flags for `pts` simplified by `by` at tolerance `tol`, keeping at least `least`
+/// positions. Douglas-Peucker keeps at least the ends, and rings see to the rest themselves.
+priv fn marks(pts: [Coord], tol: f64, by: Simplifier, least: u64) -> Vec<bool> {
+    match by {
+        .DouglasPeucker => dp_marks(pts, tol),
+        .Visvalingam => vw_marks(pts, tol, least),
+    }
+}
+
+priv fn simplify_path(pts: [Coord], tol: f64, by: Simplifier) -> Vec<Coord> {
+    let keep = marks(pts, tol, by, 2)
     let out: Vec<Coord> = []
     for i in 0..pts.len() {
         if keep[i] { out.push(pts[i]) }
@@ -169,10 +383,19 @@ priv fn simplify_path(pts: [Coord], tol: f64) -> Vec<Coord> {
 }
 
 /// A ring simplified while staying a valid ring: closed, with at least four positions. A ring
-/// that would collapse keeps its farthest-apart vertices instead.
-priv fn simplify_ring(ring: [Coord], tol: f64) -> Vec<Coord> {
+/// that would collapse keeps its farthest-apart vertices instead. Visvalingam-Whyatt keeps the
+/// ring's first position, and stops dropping vertices at four positions.
+priv fn simplify_ring(ring: [Coord], tol: f64, by: Simplifier) -> Vec<Coord> {
     let n = ring.len()
     if n <= 4 { return ring.to_vec() }
+    if by == .Visvalingam {
+        let keep = vw_marks(ring, tol, 4)
+        let out: Vec<Coord> = []
+        for i in 0..n {
+            if keep[i] { out.push(ring[i]) }
+        }
+        return out
+    }
     // Split at the vertex farthest from the start, so a closed ring is two open paths.
     let far = 0
     let best = 0.0
@@ -186,8 +409,8 @@ priv fn simplify_ring(ring: [Coord], tol: f64) -> Vec<Coord> {
         }
     }
     if far == 0 { return ring.to_vec() }
-    let a = simplify_path(ring[0..far + 1], tol)
-    let b = simplify_path(ring[far..n], tol)
+    let a = simplify_path(ring[0..far + 1], tol, by)
+    let b = simplify_path(ring[far..n], tol, by)
     let out = a
     for i in 1..b.len() {
         out.push(b[i])
@@ -216,10 +439,10 @@ priv fn far_from_chord(pts: [Coord], first: u64, last: u64) -> u64 {
     at
 }
 
-priv fn simplify_rings(rings: Vec<Vec<Coord>>, tol: f64) -> Vec<Vec<Coord>> {
+priv fn simplify_rings(rings: Vec<Vec<Coord>>, tol: f64, by: Simplifier) -> Vec<Vec<Coord>> {
     let out: Vec<Vec<Coord>> = []
     for r in rings {
-        out.push(simplify_ring(r, tol))
+        out.push(simplify_ring(r, tol, by))
     }
     out
 }
@@ -227,28 +450,32 @@ priv fn simplify_rings(rings: Vec<Vec<Coord>>, tol: f64) -> Vec<Vec<Coord>> {
 /// Douglas-Peucker simplification at tolerance `tol` (coordinate units). Lines keep their ends;
 /// rings stay closed with at least four positions. Points are unchanged. This does not guard
 /// against new self-intersections; validate afterwards when that matters.
-pub fn Geometry.simplify(g: Geometry, tol: f64) -> Geometry {
+pub fn Geometry.simplify(g: Geometry, tol: f64) -> Geometry { g.simplify_by(.DouglasPeucker, tol) }
+
+/// Simplification by `by` at tolerance `tol` (coordinate units), as `simplify` does it. The
+/// positions kept are the input's, with their Z and M values.
+pub fn Geometry.simplify_by(g: Geometry, by: Simplifier, tol: f64) -> Geometry {
     match g {
-        .LineString(pts) => .LineString(simplify_path(pts, tol)),
+        .LineString(pts) => .LineString(simplify_path(pts, tol, by)),
         .MultiLineString(lines) => {
             let out: Vec<Vec<Coord>> = []
             for l in lines {
-                out.push(simplify_path(l, tol))
+                out.push(simplify_path(l, tol, by))
             }
             .MultiLineString(out)
         },
-        .Polygon(rings) => .Polygon(simplify_rings(rings, tol)),
+        .Polygon(rings) => .Polygon(simplify_rings(rings, tol, by)),
         .MultiPolygon(polys) => {
             let out: Vec<Vec<Vec<Coord>>> = []
             for p in polys {
-                out.push(simplify_rings(p, tol))
+                out.push(simplify_rings(p, tol, by))
             }
             .MultiPolygon(out)
         },
         .Collection(parts) => {
             let out: Vec<Geometry> = []
             for p in parts {
-                out.push(p.simplify(tol))
+                out.push(p.simplify_by(by, tol))
             }
             .Collection(out)
         },
@@ -399,20 +626,26 @@ priv fn inside_edge(p: Coord, edge: u64, b: Bbox) -> bool {
     }
 }
 
+/// Where `p q` crosses an edge of `b`, with Z and M taken the same way along it.
 priv fn cut_edge(p: Coord, q: Coord, edge: u64, b: Bbox) -> Coord {
     match edge {
-        0 => xy(b.minx, p.y + (q.y - p.y) * (b.minx - p.x) / (q.x - p.x)),
-        1 => xy(b.maxx, p.y + (q.y - p.y) * (b.maxx - p.x) / (q.x - p.x)),
-        2 => xy(p.x + (q.x - p.x) * (b.miny - p.y) / (q.y - p.y), b.miny),
-        _ => xy(p.x + (q.x - p.x) * (b.maxy - p.y) / (q.y - p.y), b.maxy),
+        0 => cut_at(p, q, b.minx, p.y + (q.y - p.y) * (b.minx - p.x) / (q.x - p.x), (b.minx - p.x) / (q.x - p.x)),
+        1 => cut_at(p, q, b.maxx, p.y + (q.y - p.y) * (b.maxx - p.x) / (q.x - p.x), (b.maxx - p.x) / (q.x - p.x)),
+        2 => cut_at(p, q, p.x + (q.x - p.x) * (b.miny - p.y) / (q.y - p.y), b.miny, (b.miny - p.y) / (q.y - p.y)),
+        _ => cut_at(p, q, p.x + (q.x - p.x) * (b.maxy - p.y) / (q.y - p.y), b.maxy, (b.maxy - p.y) / (q.y - p.y)),
     }
+}
+
+/// The position at `x y`, `t` of the way from `p` to `q`, with its Z and M from there.
+priv fn cut_at(p: Coord, q: Coord, x: f64, y: f64, t: f64) -> Coord {
+    Coord { x, y, z: p.z + (q.z - p.z) * t, m: p.m + (q.m - p.m) * t }
 }
 
 /// A closed ring clipped to `b`. The result is closed, or empty when nothing is left.
 pub fn clip_ring(ring: [Coord], b: Bbox) -> Vec<Coord> {
     let cur: Vec<Coord> = ring.to_vec()
     // Work on the open ring.
-    if cur.len() > 1 && cur[0] == cur[cur.len() - 1] { cur.truncate(cur.len() - 1) }
+    if cur.len() > 1 && cur[0].same_xy(cur[cur.len() - 1]) { cur.truncate(cur.len() - 1) }
     for edge in 0u64..4 {
         if cur.len() == 0 { break }
         let next: Vec<Coord> = Vec.with_capacity(cur.len() + 4)
@@ -465,9 +698,9 @@ pub fn clip_line(pts: [Coord], b: Bbox) -> Vec<Vec<Coord>> {
             continue
         }
         // Ends that are not cut stay exact, so that the pieces join up.
-        let a = if t0 == 0.0 { p } else { xy(p.x + t0 * dx, p.y + t0 * dy) }
-        let c = if t1 == 1.0 { q } else { xy(p.x + t1 * dx, p.y + t1 * dy) }
-        if cur.len() == 0 || cur[cur.len() - 1] != a {
+        let a = if t0 == 0.0 { p } else { cut_at(p, q, p.x + t0 * dx, p.y + t0 * dy, t0) }
+        let c = if t1 == 1.0 { q } else { cut_at(p, q, p.x + t1 * dx, p.y + t1 * dy, t1) }
+        if cur.len() == 0 || !cur[cur.len() - 1].same_xy(a) {
             if cur.len() > 1 { out.push(std.mem.take(mut cur)) } else { cur.clear() }
             cur.push(a)
         }
@@ -513,14 +746,14 @@ priv fn wrap_to(x: f64, p: f64) -> f64 {
 }
 
 priv fn push_distinct(mut out: Vec<Coord>, c: Coord) {
-    if out.len() == 0 || out[out.len() - 1] != c { out.push(c) }
+    if out.len() == 0 || !out[out.len() - 1].same_xy(c) { out.push(c) }
 }
 
 /// `ring` as a closed ring turning the given way: counter-clockwise for shells.
 priv fn turned(ring: [Coord], ccw: bool) -> Vec<Coord> {
     let out: Vec<Coord> = ring.to_vec()
     if ring_is_ccw(out) != ccw { out.reverse() }
-    if out.len() > 0 && out[0] != out[out.len() - 1] { out.push(out[0]) }
+    if out.len() > 0 && !out[0].same_xy(out[out.len() - 1]) { out.push(out[0]) }
     out
 }
 
@@ -614,12 +847,14 @@ priv fn clip_polygon(rings: [Vec<Coord>], b: Bbox, mut out: Vec<Vec<Vec<Coord>>>
                     next = k
                 }
             }
-            // The corners passed on the way, in order.
+            // The corners passed on the way, in order. Each takes its Z and M from where the
+            // ring left the box.
+            let left = ring[ring.len() - 1]
             let order: Vec<u64> = [0, 1, 2, 3]
             order.sort_by { x, y => wrap_to(corner_ts[x] - te, perimeter).cmp(wrap_to(corner_ts[y] - te, perimeter)) }
             for k in order {
                 let d = wrap_to(corner_ts[k] - te, perimeter)
-                if d > 0.0 && d < best { push_distinct(mut ring, corners[k]) }
+                if d > 0.0 && d < best { push_distinct(mut ring, Coord { x: corners[k].x, y: corners[k].y, z: left.z, m: left.m }) }
             }
             if next == first {
                 closed = true
@@ -628,7 +863,7 @@ priv fn clip_polygon(rings: [Vec<Coord>], b: Bbox, mut out: Vec<Vec<Vec<Coord>>>
             cur = next
         }
         if !closed { continue }
-        if ring[0] != ring[ring.len() - 1] { ring.push(ring[0]) }
+        if !ring[0].same_xy(ring[ring.len() - 1]) { ring.push(ring[0]) }
         if ring.len() >= 4 && ring_signed_area(ring).abs() > 0.0 { shells.push(ring) }
     }
     // Each hole goes in the smallest shell holding it.
@@ -653,7 +888,9 @@ priv fn clip_polygon(rings: [Vec<Coord>], b: Bbox, mut out: Vec<Vec<Vec<Coord>>>
 /// `g` clipped to `b`: points outside are dropped, lines are cut where they cross the border,
 /// and polygons keep only the parts inside it, as separate polygons where the box cuts one in
 /// two. Shells come out counter-clockwise and holes clockwise; what is left of a polygon is
-/// valid when the polygon was. Nothing left is `Empty`.
+/// valid when the polygon was. Nothing left is `Empty`. Where a line is cut, its Z and M are
+/// taken in proportion along it; a corner of the box that a polygon's border comes to has the
+/// Z and M of where the border left the box, or 0 when the polygon holds the whole box.
 pub fn Geometry.clip_bbox(g: Geometry, b: Bbox) -> Geometry {
     match g {
         .Empty => .Empty,
@@ -716,6 +953,39 @@ test "point in polygon with a hole" {
     assert locate_in_polygon(xy(10.0, 3.0), rings) == .Boundary
 }
 
+test "orient2d is exact near a line" {
+    // Points within a few f64s of (0.5 0.5), against the line through (12 12) and (24 24): the
+    // exact determinant is 12 (y - x), so its sign is that of y - x. The plain formula rounds
+    // y - 12 and x - 12, and gets many of these wrong (Kettner et al., "Classroom examples of
+    // robustness problems in geometric computations").
+    let q = xy(12.0, 12.0)
+    let r = xy(24.0, 24.0)
+    let ulp = 1.1102230246251565e-16
+    let plain_wrong: u64 = 0
+    for i in 0..64 {
+        for j in 0..64 {
+            let p = xy(0.5 + ulp * i.to_f64(), 0.5 + ulp * j.to_f64())
+            let want = sgn(p.y - p.x)
+            assert sgn(orient2d(q, r, p)) == want
+            assert sgn(orient2d(r, p, q)) == want
+            assert sgn(orient2d(p, q, r)) == want
+            assert sgn(orient2d(r, q, p)) == -want
+            assert sgn(orient2d(q, p, r)) == -want
+            let plain = (r.x - q.x) * (p.y - q.y) - (r.y - q.y) * (p.x - q.x)
+            if sgn(plain) != want { plain_wrong += 1 }
+        }
+    }
+    assert plain_wrong > 0
+
+    // Far from the origin, on y = x + 1: a point an f64 off the line is off it.
+    let a = xy(1.0e15, 1.0e15 + 1.0)
+    let b = xy(3.0e15, 3.0e15 + 1.0)
+    assert orient2d(a, b, xy(2.0e15, 2.0e15 + 1.0)) == 0.0
+    assert orient2d(a, b, xy(2.0e15, 2.0e15 + 1.25)) > 0.0
+    assert orient2d(a, b, xy(2.0e15, 2.0e15 + 0.75)) < 0.0
+    assert orient2d(xy(0.0, 0.0), xy(2.0, 2.0), xy(1.0, 3.0)) == 4.0
+}
+
 test "segments cross, touch, overlap or miss" {
     assert segment_crossing(xy(0.0, 0.0), xy(2.0, 2.0), xy(0.0, 2.0), xy(2.0, 0.0)) == .Proper(xy(1.0, 1.0))
     assert segment_crossing(xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0)) == .Touch(xy(1.0, 0.0))
@@ -728,6 +998,33 @@ test "douglas peucker drops near-collinear points" {
     let g = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 0.01), xy(2.0, -0.01), xy(3.0, 5.0), xy(4.0, 6.0), xy(5.0, 7.0)])
     let s = g.simplify(0.1)
     assert s == Geometry.LineString([xy(0.0, 0.0), xy(2.0, -0.01), xy(3.0, 5.0), xy(5.0, 7.0)])
+}
+
+test "visvalingam drops the vertices with the smallest triangles" {
+    // The triangles at (1 0.01), (2 -0.01), (3 5) and (4 6) have areas 0.015, 2.515, 2.005 and
+    // 0, so a tolerance of 0.5 (an area of 0.25) drops (4 6) and then (1 0.01); then the
+    // triangles at (2 -0.01) and (3 5) are 5.015 and 4.01, and both stay.
+    let g = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 0.01), xy(2.0, -0.01), xy(3.0, 5.0), xy(4.0, 6.0), xy(5.0, 7.0)])
+    assert g.simplify_by(.Visvalingam, 0.5) == Geometry.LineString([xy(0.0, 0.0), xy(2.0, -0.01), xy(3.0, 5.0), xy(5.0, 7.0)])
+    // At 0 nothing goes, however flat, and at a large tolerance only the ends are left.
+    assert g.simplify_by(.Visvalingam, 0.0) == g
+    assert g.simplify_by(.Visvalingam, 100.0) == Geometry.LineString([xy(0.0, 0.0), xy(5.0, 7.0)])
+    // A vertex whose triangle is exactly the tolerance squared is kept.
+    let corner = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 0.0)])
+    assert corner.simplify_by(.Visvalingam, 1.0) == corner
+    // Of two the same, 0.5, the first goes first, and the second's triangle is then 1.5, too big
+    // to go.
+    let twins = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 1.0), xy(3.0, 0.0)])
+    assert twins.simplify_by(.Visvalingam, 1.0) == Geometry.LineString([xy(0.0, 0.0), xy(2.0, 1.0), xy(3.0, 0.0)])
+    // Z and M come with the positions kept.
+    let zm = Geometry.LineString([xyzm(0.0, 0.0, 1.0, 2.0), xyzm(1.0, 0.0, 3.0, 4.0), xyzm(2.0, 0.0, 5.0, 6.0)])
+    assert zm.simplify_by(.Visvalingam, 0.1) == Geometry.LineString([xyzm(0.0, 0.0, 1.0, 2.0), xyzm(2.0, 0.0, 5.0, 6.0)])
+    // Rings keep their first position, and four positions at least.
+    let ring: Vec<Coord> = [xy(0.0, 0.0), xy(5.0, 0.001), xy(10.0, 0.0), xy(10.0, 10.0), xy(5.0, 10.001), xy(0.0, 10.0), xy(0.0, 0.0)]
+    assert Geometry.Polygon([ring.clone()]).simplify_by(.Visvalingam, 1.0) == Geometry.Polygon(unit_square_scaled(10.0))
+    let left = Geometry.Polygon([ring]).simplify_by(.Visvalingam, 1000.0)
+    assert left.num_coords() == 4
+    if left is .Polygon(rs) { assert rs[0][0] == xy(0.0, 0.0) && rs[0][3] == xy(0.0, 0.0) }
 }
 
 test "simplified rings stay rings" {
@@ -805,4 +1102,20 @@ test "polygons clip to a box as polygons" {
     let line = Geometry.LineString([xy(-5.0, 5.0), xy(15.0, 5.0), xy(15.0, 7.0), xy(-5.0, 7.0)]).clip_bbox(box)
     assert line.kind() == .MultiLineString && line.num_parts() == 2 && line.length() == 20.0
     assert Geometry.MultiPoint([xy(1.0, 1.0), xy(11.0, 1.0)]).clip_bbox(box) == .MultiPoint([xy(1.0, 1.0)])
+}
+
+test "clipping takes z and m along the cut" {
+    let box = Bbox.of(0.0, 0.0, 10.0, 10.0)
+    let line = Geometry.LineString([xyzm(-10.0, 5.0, 100.0, 0.0), xyzm(10.0, 5.0, 200.0, 20.0)]).clip_bbox(box)
+    assert line == .LineString([xyzm(0.0, 5.0, 150.0, 10.0), xyzm(10.0, 5.0, 200.0, 20.0)])
+    // A triangle with its tip out of the box: the cuts take z along its sides, and the corners
+    // it walks round take the z of where it left.
+    let tri: Vec<Coord> = [xyz(2.0, 2.0, 1.0), xyz(8.0, 2.0, 1.0), xyz(5.0, 20.0, 7.0), xyz(2.0, 2.0, 1.0)]
+    let .Polygon(rings) = Geometry.Polygon([tri]).clip_bbox(box) else { fail std.Malformed { at: 0 } }
+    for c in rings[0] {
+        if c.y == 10.0 { assert (c.z - (1.0 + 6.0 * 8.0 / 18.0)).abs() < 1e-12 }
+        if c.y == 2.0 { assert c.z == 1.0 }
+    }
+    let ring = clip_ring([xyz(-5.0, 5.0, 0.0), xyz(5.0, 5.0, 10.0), xyz(5.0, 8.0, 10.0), xyz(-5.0, 5.0, 0.0)], box)
+    assert ring[ring.len() - 1].same_xy(ring[0]) && ring.contains(xyz(0.0, 5.0, 5.0))
 }
