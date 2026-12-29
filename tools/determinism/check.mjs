@@ -69,13 +69,17 @@ const FIXTURES = {
 };
 for (const ext of ["shp", "shx", "dbf", "prj", "cpg"]) FIXTURES[`countries.${ext}`] = `tests/fixtures/gdal/countries.${ext}`;
 FIXTURES["countries.fgb"] = "tests/fixtures/gdal/countries.fgb";
+// Layers with Z and M.
+FIXTURES["polygons-zm.parquet"] = "tests/fixtures/gdal/polygons-zm.parquet";
+FIXTURES["points-z.arrow"] = "tests/fixtures/gdal/points-z.arrow";
+for (const ext of ["shp", "shx", "dbf", "prj", "cpg"]) FIXTURES[`lines-m.${ext}`] = `tests/fixtures/gdal/lines-m.${ext}`;
 
 const WRITES = ["geojson", "geojsonl", "csv", "shp", "fgb", "parquet", "arrow"];
 
 // One CRS for each method gtx has, and a PROJ string.
 const CRSS = [
   "EPSG:3857", "EPSG:3395", "EPSG:32633", "EPSG:3035", "EPSG:5070", "EPSG:2154", "EPSG:3413",
-  "EPSG:3031", "EPSG:8857", "ESRI:54009", "ESRI:54077", "EPSG:4087", "EPSG:6933", "EPSG:4258",
+  "EPSG:3031", "EPSG:8857", "ESRI:54009", "ESRI:54030", "ESRI:54077", "EPSG:4087", "EPSG:6933", "EPSG:4258",
   "+proj=ortho +lat_0=40 +lon_0=-100",
 ];
 
@@ -89,7 +93,8 @@ function jobs() {
     out.push({ id, name, args: args.map(a => a.replaceAll("@", `out/${id}/`)), stdin });
     return id;
   };
-  for (const src of ["countries.geojson", "countries.shp", "countries.fgb", "lakes.parquet", "lakes.arrow", "places.csv", "rivers.geojson"]) {
+  for (const src of ["countries.geojson", "countries.shp", "countries.fgb", "lakes.parquet", "lakes.arrow", "places.csv", "rivers.geojson",
+                     "polygons-zm.parquet", "points-z.arrow", "lines-m.shp"]) {
     const from = src.split(".").pop();
     for (const to of WRITES) {
       if (to !== from) add(`convert ${src} to .${to}`, ["convert", src, `@x.${to}`]);
@@ -103,6 +108,8 @@ function jobs() {
   add("clip countries.fgb to Europe, from its index", ["clip", "countries.fgb", "@x.fgb", "--bbox", "-25,34,45,72"]);
   add("simplify countries.geojson", ["simplify", "countries.geojson", "@x.geojson", "--tolerance", "0.1"]);
   add("simplify rivers.geojson", ["simplify", "rivers.geojson", "@x.geojson", "--tolerance", "0.05"]);
+  add("simplify countries.geojson by Visvalingam", ["simplify", "countries.geojson", "@x.geojson", "--tolerance", "0.1", "--method", "visvalingam"]);
+  add("reproject polygons-zm.parquet to EPSG:3035", ["reproject", "polygons-zm.parquet", "@x.parquet", "--to", "EPSG:3035"]);
   add("centroid countries.geojson", ["centroid", "countries.geojson", "@x.geojson"]);
   add("area of countries in km²", ["area", "countries.geojson", "@x.csv", "--unit", "km2"]);
   add("length of rivers in km", ["length", "rivers.geojson", "@x.csv", "--unit", "km"]);
@@ -111,6 +118,7 @@ function jobs() {
   add("validate countries.geojson, as JSON", ["validate", "countries.geojson", "--json"]);
   add("info countries.fgb, as JSON", ["info", "countries.fgb", "--json"]);
   add("info lakes.parquet", ["info", "lakes.parquet"]);
+  add("info polygons-zm.parquet", ["info", "polygons-zm.parquet"]);
   add("an error: reproject to a CRS gtx does not know", ["reproject", "countries.geojson", "@x.geojson", "--to", "EPSG:9999"]);
   add("an error: filter on a field there is not", ["filter", "places.csv", "@x.csv", "--where", "popmax > 1"]);
   const piped = add("filter places.csv to standard output", ["filter", "places.csv", "--where", "pop_max > 5e6", "--quiet"]);
