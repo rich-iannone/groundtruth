@@ -9,8 +9,9 @@
 /// The CRS is the one the `geo` metadata gives, or else the one in the geometry column's
 /// extension metadata, as PROJJSON, an authority code, an SRID or WKT. GeoArrow's lack of a CRS
 /// means an unknown one: it is read as longitude/latitude, with a warning. Z and M values are
-/// dropped, with a warning, as are binary columns. Edges that are not straight are read as if
-/// they were, with a warning.
+/// kept: the layer has the ordinates its geometries have, and a geometry without one of them has
+/// 0 for it. Binary columns are dropped, with a warning. Edges that are not straight are read as
+/// if they were, with a warning.
 namespace gtx.io.arrow
 
 /// Why Arrow IPC could not be read or written. `code` is `arrow-invalid` for a file that is not
@@ -64,17 +65,18 @@ priv fn unsupported(move message: str) -> Error { Error { code: "arrow-unsupport
 
 priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
-/// What reading the rows met that the layer cannot keep.
+/// What reading the rows met: the ordinates the geometries have, and what the layer cannot keep.
 priv struct Tally {
-    /// Whether the geometry being read has Z or M values.
-    zm_here: bool
-    zm: u64
+    /// The ordinates of the geometry just read.
+    here: gtx.geom.Dims
+    /// The ordinates of the geometries kept.
+    dims: gtx.geom.Dims
     unsupported: u64
     unsupported_first: str
     bad_json: u64
 }
 
-priv fn new_tally() -> Tally { Tally { zm_here: false, zm: 0, unsupported: 0, unsupported_first: "", bad_json: 0 } }
+priv fn new_tally() -> Tally { Tally { here: .XY, dims: .XY, unsupported: 0, unsupported_first: "", bad_json: 0 } }
 
 /// The value of `key` in `entries`, or empty.
 priv fn entry(entries: [arrow.MetadataEntry], key: str) -> str {
@@ -142,12 +144,24 @@ priv enum Encoding {
     Wkb
     Wkt
     /// One of GeoArrow's native encodings, `kind` (`point` to `multipolygon`): lists `depth`
-    /// deep around points that are structs, `x` at field `xi` and `y` at `yi`, or (interleaved)
-    /// fixed-size lists of `x`, `y` and perhaps `z` and `m`.
-    Native { kind: str, depth: u64, xi: u64, yi: u64 }
+    /// deep around points that are structs, or (interleaved) fixed-size lists of `x`, `y` and
+    /// perhaps `z` and `m`, with the ordinates where `at` says.
+    Native { kind: str, depth: u64, at: Ordinates }
     /// GeoArrow's boxes: structs with `xmin`, `ymin`, `xmax` and `ymax` at these fields.
     Box { x0: u64, y0: u64, x1: u64, y1: u64 }
 }
+
+/// Where a native encoding's points hold each ordinate: the struct field, or the place in the
+/// fixed-size list.
+@derive(Copy, Eq, Show)
+priv struct Ordinates {
+    xi: u64
+    yi: u64
+    zi: Option<u64>
+    mi: Option<u64>
+}
+
+priv fn Ordinates.dims(o: Ordinates) -> gtx.geom.Dims { gtx.geom.Dims.of(o.zi != .None, o.mi != .None) }
 
 priv fn native_depth(kind: str) -> Option<u64> {
     match kind {
@@ -205,11 +219,16 @@ priv fn encoding_of(f: arrow.Field, encoding: str) -> Encoding fails { Error } {
             for c in fields {
                 if !(c.data_type is .Float64) { fail bad }
             }
-            .Native { kind: e, depth, xi: float_field(fields, "x") ?? fail bad, yi: float_field(fields, "y") ?? fail bad }
+            let at = Ordinates { xi: float_field(fields, "x") ?? fail bad, yi: float_field(fields, "y") ?? fail bad, zi: float_field(fields, "z"), mi: float_field(fields, "m") }
+            .Native { kind: e, depth, at }
         },
         .FixedSizeList { item, list_size } => {
             if !(item.view().data_type is .Float64) || list_size < 2 || list_size > 4 { fail bad }
-            .Native { kind: e, depth, xi: 0, yi: 1 }
+            // The list's field is named for its ordinates: `xy`, `xyz`, `xym` or `xyzm`.
+            let m3 = list_size == 3 && item.view().name == "xym"
+            let zi: Option<u64> = if list_size == 4 || (list_size == 3 && !m3) { .Some(2) } else { .None }
+            let mi: Option<u64> = if list_size == 4 { .Some(3) } else if m3 { .Some(2) } else { .None }
+            .Native { kind: e, depth, at: Ordinates { xi: 0, yi: 1, zi, mi } }
         },
         _ => fail bad,
     }
@@ -225,44 +244,47 @@ priv fn f64_at(a: arrow.Array, i: u64) -> f64 {
     std.f64.NAN
 }
 
-/// The point at `j` of the points `a`, or `.None` for a null or NaN one.
-priv fn coord_at(xi: u64, yi: u64, a: arrow.Array, j: u64, mut tally: Tally) -> Option<gtx.geom.Coord> {
+/// A z or m value, or 0 for one that is null, NaN or not there.
+priv fn ordinate(v: f64) -> f64 { if v.is_nan() { 0.0 } else { v } }
+
+/// The point at `j` of the points `a`, or `.None` for a null one or one whose x or y is NaN.
+priv fn coord_at(o: Ordinates, a: arrow.Array, j: u64) -> Option<gtx.geom.Coord> {
     if j >= a.len() || !a.is_valid(j) { return .None }
     let x = std.f64.NAN
     let y = std.f64.NAN
+    let z = std.f64.NAN
+    let m = std.f64.NAN
     match a {
         .Struct(s) => {
             let n = s.num_fields()
-            if xi >= n || yi >= n { return .None }
-            x = f64_at(s.column(xi), j)
-            y = f64_at(s.column(yi), j)
-            for k in 0..n {
-                if k != xi && k != yi && !f64_at(s.column(k), j).is_nan() { tally.zm_here = true }
-            }
+            if o.xi >= n || o.yi >= n { return .None }
+            x = f64_at(s.column(o.xi), j)
+            y = f64_at(s.column(o.yi), j)
+            if o.zi is .Some(k) { if k < n { z = f64_at(s.column(k), j) } }
+            if o.mi is .Some(k) { if k < n { m = f64_at(s.column(k), j) } }
         },
         .FixedSizeList(f) => {
             let n = f.list_size()
             let at = (f.offset() + j) * n
             x = f64_at(f.values(), at)
             y = f64_at(f.values(), at + 1)
-            for k in 2..n {
-                if !f64_at(f.values(), at + k).is_nan() { tally.zm_here = true }
-            }
+            if o.zi is .Some(k) { z = f64_at(f.values(), at + k) }
+            if o.mi is .Some(k) { m = f64_at(f.values(), at + k) }
         },
         _ => {},
     }
     if x.is_nan() || y.is_nan() { return .None }
-    .Some(gtx.geom.xy(x, y))
+    .Some(gtx.geom.xyzm(x, y, ordinate(z), ordinate(m)))
 }
 
 /// The points of the list at `i` of `a`, without null and NaN ones.
-priv fn points_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> Vec<gtx.geom.Coord> {
+priv fn points_at(o: Ordinates, a: arrow.Array, i: u64) -> Vec<gtx.geom.Coord> {
     let pts: Vec<gtx.geom.Coord> = []
     if a is .List(l) {
         if i < l.len() && l.is_valid(i) {
             let r = l.value_range(i)
             for j in r.0..std.num.min<u64>(r.1, l.values().len()) {
-                if coord_at(xi, yi, l.values(), j, mut tally) is .Some(c) { pts.push(c) }
+                if coord_at(o, l.values(), j) is .Some(c) { pts.push(c) }
             }
         }
     }
@@ -270,13 +292,13 @@ priv fn points_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) ->
 }
 
 /// The lines (or rings) of the list at `i` of `a`, without empty ones.
-priv fn lines_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> Vec<Vec<gtx.geom.Coord>> {
+priv fn lines_at(o: Ordinates, a: arrow.Array, i: u64) -> Vec<Vec<gtx.geom.Coord>> {
     let lines: Vec<Vec<gtx.geom.Coord>> = []
     if a is .List(l) {
         if i < l.len() && l.is_valid(i) {
             let r = l.value_range(i)
             for j in r.0..std.num.min<u64>(r.1, l.values().len()) {
-                let pts = points_at(xi, yi, l.values(), j, mut tally)
+                let pts = points_at(o, l.values(), j)
                 if pts.len() > 0 { lines.push(pts) }
             }
         }
@@ -285,13 +307,13 @@ priv fn lines_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> 
 }
 
 /// The polygons of the list at `i` of `a`, without empty ones.
-priv fn polygons_at(xi: u64, yi: u64, a: arrow.Array, i: u64, mut tally: Tally) -> Vec<Vec<Vec<gtx.geom.Coord>>> {
+priv fn polygons_at(o: Ordinates, a: arrow.Array, i: u64) -> Vec<Vec<Vec<gtx.geom.Coord>>> {
     let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
     if a is .List(l) {
         if i < l.len() && l.is_valid(i) {
             let r = l.value_range(i)
             for j in r.0..std.num.min<u64>(r.1, l.values().len()) {
-                let rings = lines_at(xi, yi, l.values(), j, mut tally)
+                let rings = lines_at(o, l.values(), j)
                 if rings.len() > 0 { polys.push(rings) }
             }
         }
@@ -328,13 +350,13 @@ priv fn bytes_at(a: arrow.Array, i: u64) -> Option<Vec<u8>> {
 
 /// The geometry at `i` of `a`, as `enc` holds it; `row` is its row in the file.
 priv fn geometry_at(enc: Encoding, a: arrow.Array, i: u64, row: u64, mut tally: Tally) -> gtx.geom.Geometry fails { Error } {
-    tally.zm_here = false
+    tally.here = .XY
     match enc {
         .Wkb => {
             let b = bytes_at(a, i) ?? (return .Empty)
             match try { gtx.geom.read_wkb(b)? } {
                 .Ok(r) => {
-                    if r.dropped_dims { tally.zm_here = true }
+                    tally.here = r.dims
                     if r.unsupported != "" {
                         if tally.unsupported == 0 { tally.unsupported_first = r.unsupported.clone() }
                         tally.unsupported += 1
@@ -348,26 +370,29 @@ priv fn geometry_at(enc: Encoding, a: arrow.Array, i: u64, row: u64, mut tally: 
             let b = bytes_at(a, i) ?? (return .Empty)
             match try { gtx.geom.read_wkt(b)? } {
                 .Ok(r) => {
-                    if r.dropped_dims { tally.zm_here = true }
+                    tally.here = r.dims
                     r.geom
                 },
                 .Err(gtx.geom.WktError { at, message }) => fail invalid("row ${row + 1}: the geometry is not valid WKT: $message (at byte $at)"),
             }
         },
-        .Native { kind, depth: _, xi, yi } => match kind {
-            "point" => if coord_at(xi, yi, a, i, mut tally) is .Some(c) { .Point(c) } else { .Empty },
-            "linestring" | "multipoint" => {
-                let pts = points_at(xi, yi, a, i, mut tally)
-                if pts.len() == 0 { .Empty } else if kind == "linestring" { .LineString(pts) } else { .MultiPoint(pts) }
-            },
-            "polygon" | "multilinestring" => {
-                let lines = lines_at(xi, yi, a, i, mut tally)
-                if lines.len() == 0 { .Empty } else if kind == "polygon" { .Polygon(lines) } else { .MultiLineString(lines) }
-            },
-            _ => {
-                let polys = polygons_at(xi, yi, a, i, mut tally)
-                if polys.len() == 0 { .Empty } else { .MultiPolygon(polys) }
-            },
+        .Native { kind, depth: _, at } => {
+            tally.here = at.dims()
+            match kind {
+                "point" => if coord_at(at, a, i) is .Some(c) { .Point(c) } else { .Empty },
+                "linestring" | "multipoint" => {
+                    let pts = points_at(at, a, i)
+                    if pts.len() == 0 { .Empty } else if kind == "linestring" { .LineString(pts) } else { .MultiPoint(pts) }
+                },
+                "polygon" | "multilinestring" => {
+                    let lines = lines_at(at, a, i)
+                    if lines.len() == 0 { .Empty } else if kind == "polygon" { .Polygon(lines) } else { .MultiLineString(lines) }
+                },
+                _ => {
+                    let polys = polygons_at(at, a, i)
+                    if polys.len() == 0 { .Empty } else { .MultiPolygon(polys) }
+                },
+            }
         },
         .Box { x0, y0, x1, y1 } => box_at(x0, y0, x1, y1, a, i),
     }
@@ -598,7 +623,7 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
             let meets = if options.bbox is .Some(q) { geom.bbox().intersects(q) } else { true }
             keep.push(meets)
             if meets {
-                if tally.zm_here { tally.zm += 1 }
+                tally.dims = tally.dims.union(tally.here)
                 l.geoms.push(geom)
                 l.ids.push(.Null)
             }
@@ -610,7 +635,7 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
                 if !keep[r] { continue }
                 let v: gtx.table.Value = if rd.geometry is .Some(e) {
                     let g = geometry_at(e, a, r, base + r, mut scratch)?
-                    if g == .Empty && (r >= a.len() || !a.is_valid(r)) { .Null } else { .Str(g.to_wkt()) }
+                    if g == .Empty && (r >= a.len() || !a.is_valid(r)) { .Null } else { .Str(g.to_wkt_as(scratch.here)) }
                 } else {
                     column_value(a, r, rd.ext, mut tally)
                 }
@@ -619,6 +644,7 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
         }
         base += rows
     }
+    l.dims = tally.dims
     // A column of unsigned 64-bit integers holds floats where they do not fit a signed one.
     for c in 0..l.fields.len() {
         if l.fields[c].kind != .Int { continue }
@@ -633,7 +659,6 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
             }
         }
     }
-    if tally.zm > 0 { warnings.push("${plural(tally.zm, "feature has", "features have")} Z or M values; GroundTruth keeps x and y only") }
     if tally.unsupported == 1 {
         warnings.push("1 feature is a ${tally.unsupported_first}, which GroundTruth cannot hold, so it has no geometry")
     } else if tally.unsupported > 1 {
