@@ -629,3 +629,34 @@ test "open_layer reads a file as gtx does, and nothing but local files" {
         assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
+
+/// Why `save_layer` could not write `l` to `path`.
+priv fn save_error(l: gtx.table.Layer, path: str) -> OpenError needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let _ = save_layer(l, path)?
+        OpenError { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "save_layer writes a layer as gtx convert does, and only to local files" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        let o = open_layer("countries.geojson")?
+        for path in ["out/countries.fgb", "countries.parquet", "countries.csv", "shp/countries.shp"] {
+            let wrote = try { "${save_layer(o.layer, path)?.len()}" } catch { e => "${e.code}: ${e.message}" }
+            assert wrote == "0"
+            let read = try { "${open_layer(path)?.layer.len()}" } catch { e => "${e.code}: ${e.message}" }
+            assert read == "177"
+        }
+        assert std.sys.Fs.exists("shp/countries.dbf")?
+        assert save_error(o.layer, "https://example.com/a.fgb").code == "open-local"
+        assert save_error(o.layer, "-").code == "open-local" && save_error(o.layer, "").code == "open-local"
+        assert save_error(o.layer, "countries.gpkg").code == "format-unsupported"
+        save_bytes("map/picture.png", [1u8, 2u8, 3u8])?
+        assert std.sys.Fs.read("map/picture.png")?.len() == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
