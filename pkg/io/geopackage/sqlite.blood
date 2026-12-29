@@ -1,0 +1,504 @@
+/// The part of SQLite's file format a GeoPackage needs: records, and the b-trees of tables and
+/// indexes, read from a file's bytes and written as new pages.
+///
+/// A database is pages of one size, numbered from 1. The first holds the 100-byte file header
+/// and then the root of `sqlite_schema`, the table naming every other table and index. A table is
+/// a b-tree whose leaves hold each row's record under its rowid; an index is one whose cells hold
+/// the indexed values and then the rowid. What does not fit in a cell goes on in a chain of
+/// overflow pages. See <https://www.sqlite.org/fileformat2.html>.
+namespace gtx.io.geopackage
+
+/// A value as SQLite stores it.
+@derive(Eq, Show)
+priv enum Sql {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// The size of the pages written.
+priv const PAGE: u64 = 4096
+
+priv const TABLE_LEAF: u8 = 0x0D
+
+priv const TABLE_INTERIOR: u8 = 0x05
+
+priv const INDEX_LEAF: u8 = 0x0A
+
+priv fn damaged(message: str) -> Error { invalid("the file is damaged: $message") }
+
+// Varints: big-endian, seven bits a byte with the high bit set on all but the last, and a ninth
+// byte holding eight bits.
+
+priv fn varint_len(v: u64) -> u64 {
+    if v >> 56 != 0 { return 9 }
+    let n: u64 = 1
+    while n < 8 && v >> (7 * n) != 0 { n += 1 }
+    n
+}
+
+priv fn push_varint(mut w: std.bytes.Writer, v: u64) {
+    if v >> 56 != 0 {
+        for k in 0..8 { w.push_u8(((v >> (57 - 7 * k)) & 0x7F).to_u8() | 0x80) }
+        w.push_u8((v & 0xFF).to_u8())
+        return
+    }
+    let n = varint_len(v)
+    for k in 0..n {
+        let b = ((v >> (7 * (n - 1 - k))) & 0x7F).to_u8()
+        w.push_u8(if k + 1 < n { b | 0x80 } else { b })
+    }
+}
+
+/// The varint at `at` of `b`, and where it ends.
+priv fn varint_at(b: [u8], at: u64) -> (u64, u64) fails { Error } {
+    let v: u64 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i].to_u64()
+        if i - at == 8 { return ((v << 8) | c, i + 1) }
+        v = (v << 7) | (c & 0x7F)
+        i += 1
+        if c < 0x80 { return (v, i) }
+    }
+    fail damaged("a cell ends inside a number")
+}
+
+/// The `n`-byte big-endian number at `at` of `b`.
+priv fn be_at(b: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    if at > b.len() || n > b.len() - at { fail damaged("a page is cut short") }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[at + i].to_u64() }
+    v
+}
+
+// Records: a header (its own size, then each value's serial type) and the values' bytes.
+
+priv fn serial_type(v: Sql) -> u64 {
+    match v {
+        .Null => 0,
+        .Int(i) => {
+            if i == 0 { return 8 }
+            if i == 1 { return 9 }
+            if i >= -128 && i <= 127 { return 1 }
+            if i >= -32768 && i <= 32767 { return 2 }
+            if i >= -8388608 && i <= 8388607 { return 3 }
+            if i >= -2147483648 && i <= 2147483647 { return 4 }
+            if i >= -140737488355328 && i <= 140737488355327 { return 5 }
+            6
+        },
+        .Real(_) => 7,
+        .Text(t) => t.len() * 2 + 13,
+        .Blob(b) => b.len() * 2 + 12,
+    }
+}
+
+/// The bytes a value of serial type `t` takes.
+priv fn content_size(t: u64) -> u64 fails { Error } {
+    if t >= 12 { return (t - 12) / 2 }
+    if t == 10 || t == 11 { fail damaged("a record has a serial type SQLite keeps for itself") }
+    if t == 5 { return 6 }
+    if t == 6 || t == 7 { return 8 }
+    if t >= 8 { return 0 }
+    t
+}
+
+/// `values` as a record.
+priv fn record(values: [Sql]) -> Vec<u8> {
+    let types: Vec<u64> = []
+    let h: u64 = 0
+    for v in values {
+        let t = serial_type(v)
+        types.push(t)
+        h += varint_len(t)
+    }
+    let size = h + 1
+    while varint_len(size) + h != size { size = varint_len(size) + h }
+    let w = std.bytes.Writer.new()
+    push_varint(mut w, size)
+    for t in types { push_varint(mut w, t) }
+    for i in 0..values.len() {
+        match values[i] {
+            .Null => {},
+            .Int(x) => {
+                let n = (try { content_size(types[i])? }).ok() ?? 0
+                let u = x.to_u64()
+                for k in 0..n { w.push_u8((u >> (8 * (n - 1 - k))).to_u8()) }
+            },
+            .Real(x) => w.push_u64_be(std.f64.to_bits(x)),
+            .Text(t) => w.push_bytes(t),
+            .Blob(b) => w.push_bytes(b),
+        }
+    }
+    w.into_vec()
+}
+
+/// The values of the record `p`.
+priv fn values_of(p: [u8]) -> Vec<Sql> fails { Error } {
+    let (size, start) = varint_at(p, 0)?
+    if size > p.len() || size < start { fail damaged("a record's header is longer than the record") }
+    let types: Vec<u64> = []
+    let i = start
+    while i < size {
+        let (t, next) = varint_at(p, i)?
+        types.push(t)
+        i = next
+    }
+    let out: Vec<Sql> = []
+    let at = size
+    for t in types {
+        let n = content_size(t)?
+        if n > p.len() - at { fail damaged("a record is shorter than its header says") }
+        out.push(value_at(p[at..at + n], t))
+        at += n
+    }
+    out
+}
+
+priv fn value_at(b: [u8], t: u64) -> Sql {
+    if t == 0 { return .Null }
+    if t == 8 { return .Int(0) }
+    if t == 9 { return .Int(1) }
+    if t == 7 {
+        let bits: u64 = 0
+        for x in b { bits = (bits << 8) | x.to_u64() }
+        return .Real(std.f64.from_bits(bits))
+    }
+    if t >= 12 {
+        if t % 2 == 0 { return .Blob(b.to_vec()) }
+        return .Text(std.text.from_utf8_lossy(b))
+    }
+    let u: u64 = 0
+    for x in b { u = (u << 8) | x.to_u64() }
+    // Sign-extend from the bytes there are.
+    let shift = 64 - 8 * b.len()
+    if shift == 0 { return .Int(u.to_i64()) }
+    .Int((u << shift).to_i64() >> shift.to_i64())
+}
+
+/// How much of a payload of `size` bytes a cell keeps on its page when it may keep up to
+/// `max_local`, on pages with `usable` bytes; the rest goes to overflow pages.
+priv fn local_size(usable: u64, size: u64, max_local: u64) -> u64 {
+    if size <= max_local { return size }
+    let least = (usable - 12) * 32 / 255 - 23
+    let k = least + (size - least) % (usable - 4)
+    if k <= max_local { k } else { least }
+}
+
+priv fn table_max_local(usable: u64) -> u64 { usable - 35 }
+
+priv fn index_max_local(usable: u64) -> u64 { (usable - 12) * 64 / 255 - 23 }
+
+// Reading.
+
+/// The page size of a database, the bytes of each page it uses, and how many pages it has.
+@derive(Copy, Eq, Show)
+priv struct Layout {
+    page: u64
+    usable: u64
+    count: u64
+}
+
+/// Whether `src` starts as a SQLite database does, as every GeoPackage is one.
+pub fn is_geopackage(src: [u8]) -> bool { std.bytes.starts_with(src, b"SQLite format 3\x00") }
+
+/// The layout of the database `src`.
+priv fn layout(src: [u8]) -> Layout fails { Error } {
+    if !is_geopackage(src) { fail invalid("not a GeoPackage: the file does not start as a SQLite database does") }
+    if src.len() < 100 { fail invalid("the file is cut short: it ends inside the SQLite header") }
+    let given = be_at(src, 16, 2)?
+    let page = if given == 1 { 65536 } else { given }
+    if page < 512 || page > 65536 || page & (page - 1) != 0 { fail damaged("the header gives a page size of $given bytes") }
+    let usable = page - src[20].to_u64()
+    if usable < 480 { fail damaged("the header keeps too much of each page for itself") }
+    let encoding = be_at(src, 56, 4)?
+    if encoding == 2 || encoding == 3 { fail unsupported("the database's text is UTF-16; GroundTruth reads GeoPackages in UTF-8, as the standard has them") }
+    Layout { page, usable, count: src.len() / page }
+}
+
+/// Where page `n` starts in the file, and where its b-tree header does: after the file header on
+/// page 1.
+priv fn page_at(l: Layout, n: u64) -> (u64, u64) fails { Error } {
+    if n == 0 || n > l.count { fail damaged("a b-tree points at page $n, past the end of the file") }
+    let start = (n - 1) * l.page
+    (start, if n == 1 { 100 } else { start })
+}
+
+/// A row of a table: its rowid and its record.
+@derive(Eq, Show)
+priv struct Row {
+    rowid: i64
+    record: Vec<u8>
+}
+
+/// The rows of the table whose b-tree has its root at page `root`, in rowid order.
+priv fn rows_of(src: [u8], l: Layout, root: u64) -> Vec<Row> fails { Error } {
+    let out: Vec<Row> = []
+    let seen: u64 = 0
+    visit(src, l, root, 0, mut seen, mut out)?
+    out
+}
+
+priv fn visit(src: [u8], l: Layout, n: u64, depth: u64, mut seen: u64, mut out: Vec<Row>) fails { Error } {
+    seen += 1
+    if seen > l.count || depth > 64 { fail damaged("a table's b-tree loops back on itself") }
+    let (start, h) = page_at(l, n)?
+    let end = start + l.usable
+    let kind = src[h]
+    if kind != TABLE_LEAF && kind != TABLE_INTERIOR { fail damaged("page $n is in a table's b-tree and is not a page of one") }
+    let header: u64 = if kind == TABLE_INTERIOR { 12 } else { 8 }
+    let cells = be_at(src, h + 3, 2)?
+    let first = h + header + 2 * cells
+    if first > end { fail damaged("page $n has more cells than fit on it") }
+    for i in 0..cells {
+        let at = start + be_at(src, h + header + 2 * i, 2)?
+        if at < first || at >= end { fail damaged("a cell of page $n is outside it") }
+        if kind == TABLE_INTERIOR {
+            visit(src, l, be_at(src[..end], at, 4)?, depth + 1, mut seen, mut out)?
+        } else {
+            let cell = src[at..end]
+            let (size, a) = varint_at(cell, 0)?
+            let (key, b) = varint_at(cell, a)?
+            let record = payload_of(src, l, cell, b, size, table_max_local(l.usable))?
+            out.push(Row { rowid: key.to_i64(), record })
+        }
+    }
+    if kind == TABLE_INTERIOR { visit(src, l, be_at(src, h + 8, 4)?, depth + 1, mut seen, mut out)? }
+}
+
+/// The payload of `size` bytes that starts at `at` of `cell`, and goes on in overflow pages when
+/// it is longer than a cell may keep.
+priv fn payload_of(src: [u8], l: Layout, cell: [u8], at: u64, size: u64, max_local: u64) -> Vec<u8> fails { Error } {
+    let local = local_size(l.usable, size, max_local)
+    if at > cell.len() || local > cell.len() - at { fail damaged("a cell runs past the end of its page") }
+    if local == size { return cell[at..at + size].to_vec() }
+    let w = std.bytes.Writer.with_capacity(size)
+    w.push_bytes(cell[at..at + local])
+    let next = be_at(cell, at + local, 4)?
+    let hops: u64 = 0
+    while w.len() < size {
+        hops += 1
+        if next == 0 || hops > l.count { fail damaged("a chain of overflow pages ends early") }
+        let (start, _) = page_at(l, next)?
+        let take = std.num.min<u64>(l.usable - 4, size - w.len())
+        w.push_bytes(src[start + 4..start + 4 + take])
+        next = be_at(src, start, 4)?
+    }
+    w.into_vec()
+}
+
+// Writing.
+
+/// The pages of a database being written, from page 1.
+priv struct Pages {
+    list: Vec<Vec<u8>>
+}
+
+/// New pages, with page 1 kept for the file header and the schema's root.
+priv fn new_pages() -> Pages { Pages { list: [[]] } }
+
+priv fn Pages.add(mut p: Pages, move page: Vec<u8>) -> u64 {
+    p.list.push(page)
+    p.list.len()
+}
+
+/// Appends the part of `payload` a cell keeps on its page, and when that is not all of it, the
+/// number of the first of the overflow pages it adds to `pages` to hold the rest.
+priv fn spill(mut pages: Pages, payload: [u8], max_local: u64, mut w: std.bytes.Writer) {
+    let size = payload.len()
+    let local = local_size(PAGE, size, max_local)
+    w.push_bytes(payload[..local])
+    if local == size { return }
+    let chunk = PAGE - 4
+    let n = (size - local + chunk - 1) / chunk
+    let first = pages.list.len() + 1
+    w.push_u32_be(first.to_u32())
+    for i in 0..n {
+        let page = std.bytes.Writer.with_capacity(PAGE)
+        page.push_u32_be(if i + 1 < n { (first + i + 1).to_u32() } else { 0 })
+        let from = local + i * chunk
+        page.push_bytes(payload[from..std.num.min<u64>(size, from + chunk)])
+        page.resize(PAGE, 0)
+        let _ = pages.add(page.into_vec())
+    }
+}
+
+/// A cell of a table's leaf: the row `rowid` with the record `payload`.
+priv fn table_cell(mut pages: Pages, rowid: i64, payload: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_varint(mut w, payload.len())
+    push_varint(mut w, rowid.to_u64())
+    spill(mut pages, payload, table_max_local(PAGE), mut w)
+    w.into_vec()
+}
+
+/// A b-tree page of `kind` holding `cells`, with `right` its right-most child when it is an
+/// interior page, and its header after the file header when it is page 1 (`first`).
+priv fn page_of(kind: u8, cells: [Vec<u8>], right: u64, first: bool) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(PAGE)
+    w.resize(PAGE, 0)
+    let h: u64 = if first { 100 } else { 0 }
+    let header: u64 = if kind == TABLE_INTERIOR { 12 } else { 8 }
+    let pos = PAGE
+    for i in 0..cells.len() {
+        pos -= cells[i].len()
+        w.put_bytes(pos, cells[i])
+        w.put_u16_be(h + header + 2 * i, pos.to_u16())
+    }
+    w.put_u8(h, kind)
+    w.put_u16_be(h + 3, cells.len().to_u16())
+    w.put_u16_be(h + 5, pos.to_u16())
+    if kind == TABLE_INTERIOR { w.put_u32_be(h + 8, right.to_u32()) }
+    w.into_vec()
+}
+
+/// Puts `page` at page 1 when `first`, or else after the others; gives its number.
+priv fn place(mut pages: Pages, move page: Vec<u8>, first: bool) -> u64 {
+    if first {
+        pages.list[0] = page
+        return 1
+    }
+    pages.add(page)
+}
+
+/// How to cut a run of items, of `sizes` bytes, into runs that fit pages of `room` bytes, each
+/// as full as it can be. For the children of an interior page (`last_free`), the last of a run
+/// takes no room, as the page keeps it in its header. There are at least two runs, and every
+/// run of children has two or more.
+priv fn runs(sizes: [u64], room: u64, last_free: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let a: u64 = 0
+    let used: u64 = 0
+    for j in 0..sizes.len() {
+        let cost = if !last_free { sizes[j] } else if j == a { 0 } else { sizes[j - 1] }
+        if j > a && used + cost > room {
+            out.push((a, j))
+            a = j
+            used = if last_free { 0 } else { sizes[j] }
+        } else {
+            used += cost
+        }
+    }
+    out.push((a, sizes.len()))
+    if out.len() == 1 && sizes.len() >= 2 {
+        let half = sizes.len() / 2
+        return [(0, half), (half, sizes.len())]
+    }
+    let n = out.len()
+    let (l0, l1) = out[n - 1]
+    if last_free && n >= 2 && l1 - l0 == 1 {
+        let (p0, p1) = out[n - 2]
+        out[n - 2] = (p0, p1 - 1)
+        out[n - 1] = (p1 - 1, l1)
+    }
+    out
+}
+
+/// A page of a b-tree and the greatest rowid under it.
+@derive(Copy, Eq, Show)
+priv struct Child {
+    page: u64
+    key: i64
+}
+
+/// The cells of an interior page pointing at `children`, all but the last of which it keeps as
+/// cells: each child's page and the greatest rowid under it.
+priv fn links(children: [Child]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for c in children {
+        let w = std.bytes.Writer.new()
+        w.push_u32_be(c.page.to_u32())
+        push_varint(mut w, c.key.to_u64())
+        out.push(w.into_vec())
+    }
+    out
+}
+
+/// The room `cells` take on a page, with their pointers.
+priv fn room(cells: [Vec<u8>]) -> u64 {
+    let n: u64 = 0
+    for c in cells { n += c.len() + 2 }
+    n
+}
+
+/// Writes the b-tree of a table whose leaf cells, in rowid order, are `cells`, with `keys` their
+/// rowids; gives its root, which is page 1 when `first`.
+priv fn table_tree(mut pages: Pages, cells: [Vec<u8>], keys: [i64], first: bool) -> u64 {
+    let top: u64 = if first { 100 } else { 0 }
+    if room(cells) <= PAGE - top - 8 { return place(mut pages, page_of(TABLE_LEAF, cells, 0, first), first) }
+    let sizes: Vec<u64> = []
+    for c in cells { sizes.push(c.len() + 2) }
+    let children: Vec<Child> = []
+    for (a, b) in runs(sizes, PAGE - 8, false) {
+        let page = pages.add(page_of(TABLE_LEAF, cells[a..b], 0, false))
+        children.push(Child { page, key: keys[b - 1] })
+    }
+    let up = links(children)
+    while room(up[..up.len() - 1]) > PAGE - top - 12 {
+        let sizes: Vec<u64> = []
+        for c in up { sizes.push(c.len() + 2) }
+        let next: Vec<Child> = []
+        for (a, b) in runs(sizes, PAGE - 12, true) {
+            let page = pages.add(page_of(TABLE_INTERIOR, up[a..b - 1], children[b - 1].page, false))
+            next.push(Child { page, key: children[b - 1].key })
+        }
+        children = next
+        up = links(children)
+    }
+    let last = children[children.len() - 1].page
+    place(mut pages, page_of(TABLE_INTERIOR, up[..up.len() - 1], last, first), first)
+}
+
+/// Writes an index holding the one entry `payload`; gives its root.
+priv fn index_tree(mut pages: Pages, payload: [u8]) -> u64 {
+    let w = std.bytes.Writer.new()
+    push_varint(mut w, payload.len())
+    spill(mut pages, payload, index_max_local(PAGE), mut w)
+    let cells: Vec<Vec<u8>> = [w.into_vec()]
+    pages.add(page_of(INDEX_LEAF, cells, 0, false))
+}
+
+/// The 100-byte header of a GeoPackage of `count` pages.
+priv fn file_header(count: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(100)
+    w.push_bytes(b"SQLite format 3\x00")
+    w.push_u16_be(PAGE.to_u16())
+    // Rollback journal rather than WAL, for writing and reading.
+    w.push_u8(1)
+    w.push_u8(1)
+    // No bytes reserved at the end of a page, and the payload fractions SQLite requires.
+    w.push_u8(0)
+    w.push_u8(64)
+    w.push_u8(32)
+    w.push_u8(32)
+    // The file change counter, the size in pages, and an empty freelist.
+    w.push_u32_be(1)
+    w.push_u32_be(count.to_u32())
+    w.push_u32_be(0)
+    w.push_u32_be(0)
+    // The schema cookie and format, the default cache size and no auto-vacuum.
+    w.push_u32_be(1)
+    w.push_u32_be(4)
+    w.push_u32_be(0)
+    w.push_u32_be(0)
+    // UTF-8 text; `user_version` is GeoPackage 1.2's, and `application_id` is `GPKG`.
+    w.push_u32_be(1)
+    w.push_u32_be(10200)
+    w.push_u32_be(0)
+    w.push_u32_be(0x47504B47)
+    w.resize(92, 0)
+    // The change counter the version below is valid for, and the version of SQLite written for.
+    w.push_u32_be(1)
+    w.push_u32_be(3046000)
+    w.into_vec()
+}
+
+/// The database of `pages`, with its header.
+priv fn database(pages: Pages) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(pages.list.len() * PAGE)
+    for p in pages.list { w.push_bytes(p) }
+    w.put_bytes(0, file_header(pages.list.len()))
+    w.into_vec()
+}
