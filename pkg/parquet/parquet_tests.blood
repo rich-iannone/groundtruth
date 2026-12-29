@@ -294,3 +294,42 @@ test "damaged files fail with an error, not a crash" {
         at += 7
     }
 }
+
+test "statistics, the footer from the file's tail, and a field read from its own bytes" {
+    let p = gtx.geom.Geometry.Point(gtx.geom.xy(3.0, 4.0))
+    let q = gtx.geom.Geometry.Point(gtx.geom.xy(-1.0, 9.0))
+    let cols = [
+        ColumnOut { name: "x", physical: DOUBLE, logical: .Plain, values: [.Float(2.5), .Null, .Float(-7.0), .Float(1.0)], boxes: [], kinds: [] },
+        ColumnOut { name: "g", physical: BYTE_ARRAY, logical: .Geometry { crs: "" }, values: [.Bytes(p.to_wkb()), .Bytes(q.to_wkb()), .Null, .Bytes(p.to_wkb())], boxes: [p.bbox(), q.bbox(), gtx.geom.Bbox.empty(), p.bbox()], kinds: [1, 1, 0, 1] },
+        ColumnOut { name: "n", physical: INT64, logical: .Plain, values: [.Int(1), .Int(2), .Int(3), .Int(4)], boxes: [], kinds: [] },
+    ]
+    let options = WriteOptions.defaults()
+    options.rows_per_group = 2
+    let bytes = write(cols, 4, options)?
+    let f = open(bytes)?
+    let first = f.row_groups[0].chunks
+    let second = f.row_groups[1].chunks
+    assert first[0].min == .Some(2.5) && first[0].max == .Some(2.5)
+    assert second[0].min == .Some(-7.0) && second[0].max == .Some(1.0)
+    assert first[1].bbox == .Some(gtx.geom.Bbox.of(-1.0, 4.0, 3.0, 9.0))
+    assert second[1].bbox == .Some(gtx.geom.Bbox.of(3.0, 4.0, 3.0, 4.0))
+    // Integers have no float statistics, and nothing but geometry has a box.
+    assert first[2].min == .None && first[0].bbox == .None
+    for g in f.row_groups {
+        for c in g.chunks {
+            assert c.start < c.end && c.end <= f.footer
+        }
+    }
+    // The footer read from the file's last bytes is the one read from the whole.
+    let n = bytes.len()
+    let size = footer_size(bytes[n - 8..n])
+    assert open_tail(bytes[n - 8 - size - 5..n], n)? == f
+    let short = try { open_tail(bytes[n - 8 - size + 1..n], n)? }
+    if short is .Err(e) { assert e.message.starts_with("the footer is $size bytes, and only") } else { assert false }
+    // A field reads from the bytes `field_span` gives, alone.
+    let span = field_span(f, 1, 1)
+    let only = bytes[span.0..span.0 + span.1]
+    assert read_field_at(only, span.0, f, 1, 1)? == read_field(bytes, f, 1, 1)?
+    let cut = try { read_field_at(only[0..only.len() - 1], span.0, f, 1, 1)? }
+    assert cut.is_err()
+}
