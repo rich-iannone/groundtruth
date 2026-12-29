@@ -36,6 +36,8 @@ pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .
 pub struct Read {
     pub layer: gtx.table.Layer
     pub warnings: Vec<str>
+    /// How many rows the file has: all of them were read unless a box was given.
+    pub total: u64
 }
 
 /// Whether `src` starts as a Parquet file does.
@@ -69,6 +71,9 @@ pub struct GeoColumn {
     pub edges: str
     /// The column holding each geometry's bounding box, or empty.
     pub covering: str
+    /// The leaves of that column holding `xmin`, `ymin`, `xmax` and `ymax`, as paths with
+    /// their parts joined by `.`; empty unless the metadata gives all four.
+    pub covering_paths: Vec<str>
 }
 
 /// The `geo` metadata, which Feather files written by geopandas carry too.
@@ -77,6 +82,17 @@ pub struct Geo {
     pub version: str
     pub primary: str
     pub columns: Vec<GeoColumn>
+}
+
+/// The path that the JSON array `v` gives, its parts joined by `.`, or empty.
+priv fn json_path(v: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while v.at_view(i) is .Some(p) {
+        parts.push(p.as_str() ?? (return ""))
+        i += 1
+    }
+    std.text.join(parts, ".")
 }
 
 /// The string member `key` of object `v`, or empty.
@@ -109,6 +125,7 @@ pub fn geo_metadata(text: str) -> Geo fails { Error } {
             if !c.is_object() { fail invalid("the GeoParquet metadata for column `${keys[i]}` is not an object") }
             let crs = if c.get_view("crs") is .Some(x) { std.json.encode(x.to_owned()) } else { "" }
             let covering: str = ""
+            let covering_paths: Vec<str> = []
             if c.get_view("covering") is .Some(cov) {
                 if cov.get_view("bbox") is .Some(b) {
                     if b.get_view("xmin") is .Some(path) {
@@ -116,6 +133,11 @@ pub fn geo_metadata(text: str) -> Geo fails { Error } {
                             if top.as_str() is .Some(s) { covering = s.clone() }
                         }
                     }
+                    for key in ["xmin", "ymin", "xmax", "ymax"] {
+                        let p = if b.get_view(key) is .Some(path) { json_path(path) } else { "" }
+                        if p != "" { covering_paths.push(p) }
+                    }
+                    if covering_paths.len() != 4 { covering_paths = [] }
                 }
             }
             geo.columns.push(GeoColumn {
@@ -124,6 +146,7 @@ pub fn geo_metadata(text: str) -> Geo fails { Error } {
                 crs
                 edges: member_str(c, "edges")
                 covering
+                covering_paths
             })
         }
     }
@@ -149,11 +172,11 @@ priv fn is_geo_type(l: gtx.parquet.Logical) -> bool {
 }
 
 /// Whether the first value in column `field` is WKB.
-priv fn holds_wkb(src: [u8], f: gtx.parquet.File, field: u64) -> bool {
+priv fn holds_wkb(f: gtx.parquet.File, field: u64) -> bool needs { gtx.vfs.Source } {
     let n = f.schema.children[field]
     if n.is_group() || n.physical != gtx.parquet.BYTE_ARRAY || n.logical != .Plain { return false }
     for g in 0..f.row_groups.len() {
-        let items = (try { gtx.parquet.read_field(src, f, g, field)? }).ok() ?? return false
+        let items = (try { field_items(f, g, field)? }).ok() ?? return false
         for it in items {
             if it is .Bytes(b) { return (try { gtx.geom.read_wkb(b)? }).ok() != .None }
         }
@@ -162,7 +185,7 @@ priv fn holds_wkb(src: [u8], f: gtx.parquet.File, field: u64) -> bool {
 }
 
 /// The geometry column, and whether the file says nothing to mark it as one.
-priv fn geometry_field(src: [u8], f: gtx.parquet.File, geo: Option<Geo>) -> Option<(u64, bool)> fails { Error } {
+priv fn geometry_field(f: gtx.parquet.File, geo: Option<Geo>) -> Option<(u64, bool)> needs { gtx.vfs.Source } fails { Error } {
     if geo is .Some(g) {
         if g.primary == "" { fail invalid("the GeoParquet metadata names no primary column") }
         let i = f.field_index(g.primary) ?? fail invalid("the GeoParquet metadata's primary column is `${g.primary}`, and the file has no column of that name")
@@ -173,7 +196,7 @@ priv fn geometry_field(src: [u8], f: gtx.parquet.File, geo: Option<Geo>) -> Opti
     }
     for name in ["geometry", "wkb_geometry"] {
         if f.field_index(name) is .Some(i) {
-            if holds_wkb(src, f, i) { return .Some((i, true)) }
+            if holds_wkb(f, i) { return .Some((i, true)) }
         }
     }
     .None
@@ -237,6 +260,7 @@ priv fn file_crs(f: gtx.parquet.File, n: gtx.parquet.Node, col: Option<GeoColumn
 
 /// How a native encoding lays out its coordinates: lists `depth` deep, each of the standard
 /// three levels or the older two, around structs of `x`, `y` and perhaps `z` and `m`.
+@derive(Eq, Show)
 priv struct Native {
     encoding: str
     depth: u64
@@ -244,9 +268,13 @@ priv struct Native {
     xi: u64
     yi: u64
     extra: bool
+    /// The leaves that hold `x` and `y`, whose statistics bound the geometry.
+    xleaf: u64
+    yleaf: u64
 }
 
 /// How a geometry column is encoded.
+@derive(Eq, Show)
 priv enum Encoding {
     Wkb
     Native(Native)
@@ -289,7 +317,9 @@ priv fn encoding_of(n: gtx.parquet.Node, encoding: str) -> Encoding fails { Erro
         if name == "x" { xi = .Some(i) }
         if name == "y" { yi = .Some(i) }
     }
-    .Native(Native { encoding: e, depth, unwrap, xi: xi ?? fail bad, yi: yi ?? fail bad, extra: node.children.len() > 2 })
+    let x = xi ?? fail bad
+    let y = yi ?? fail bad
+    .Native(Native { encoding: e, depth, unwrap, xi: x, yi: y, extra: node.children.len() > 2, xleaf: node.children[x].leaf, yleaf: node.children[y].leaf })
 }
 
 priv fn item_f64(it: gtx.parquet.Item) -> f64 {
@@ -413,29 +443,138 @@ priv struct Reader {
 
 /// Reads GeoParquet into a layer called `name`.
 pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
-    let f = try { gtx.parquet.open(src)? } catch {
+    provide { gtx.vfs.Source.Memory(src) } { read_from(name, options)? }
+}
+
+/// Reads the GeoParquet file that `gtx.vfs.Source` holds into a layer called `name`. Given a
+/// box, the row groups whose statistics put their geometry outside it are not read: a file on a
+/// server is read in part.
+pub fn read_from(move name: str, options: ReadOptions) -> Read needs { gtx.vfs.Source } fails { Error } {
+    let o = open_from(options.crs)?
+    read_opened(o, name, options.bbox)?
+}
+
+/// What a file's footer says: how its rows are laid out, and what CRS they are in.
+@derive(Eq, Show)
+pub struct Opened {
+    f: gtx.parquet.File
+    geo: Option<Geo>
+    gfield: Option<u64>
+    enc: Encoding
+    /// The CRS of the coordinates: the one given, or the file's.
+    pub crs: gtx.crs.Crs
+    /// How many rows the file has.
+    pub count: u64
+    /// Whether the statistics say where the geometry of row groups is, so that a box can be read
+    /// in part.
+    pub indexed: bool
+    warnings: Vec<str>
+    /// Where each row group's geometry is, where the statistics say.
+    boxes: Vec<Option<gtx.geom.Bbox>>
+}
+
+priv fn span(at: u64, len: u64) -> Vec<u8> needs { gtx.vfs.Source } fails { Error } {
+    try { gtx.vfs.read_span(at, len)? } catch {
+        gtx.vfs.Error { code, message } => fail Error { code, message },
+    }
+}
+
+priv fn spans(want: [gtx.vfs.Span]) -> Vec<Vec<u8>> needs { gtx.vfs.Source } fails { Error } {
+    try { gtx.vfs.Source.read(want)? } catch {
+        gtx.vfs.Error { code, message } => fail Error { code, message },
+    }
+}
+
+/// Reads the footer of the GeoParquet file that `gtx.vfs.Source` holds, taking `crs` instead of
+/// the file's when given.
+pub fn open_from(crs: Option<gtx.crs.Crs>) -> Opened needs { gtx.vfs.Source } fails { Error } {
+    let total = gtx.vfs.Source.size()
+    if !gtx.parquet.is_parquet(span(0, std.num.min(total, 4))?) { fail invalid("not Parquet: the file does not start with `PAR1`") }
+    let k = std.num.min(total, 8)
+    let last = span(total - k, k)?
+    let size = gtx.parquet.footer_size(last)
+    let tail = if total >= 12 && size <= total - 12 { span(total - 8 - size, size + 8)? } else { last }
+    let f = try { gtx.parquet.open_tail(tail, total)? } catch {
         gtx.parquet.Error { code, message } => fail Error { code, message },
     }
     let warnings: Vec<str> = []
     let geo = geo_of(f)?
-    let found = geometry_field(src, f, geo)?
+    let found = geometry_field(f, geo)?
     let gfield: Option<u64> = if found is .Some((i, _)) { .Some(i) } else { .None }
     let enc: Encoding = .Wkb
-    let crs = gtx.crs.Crs.wgs84()
+    let used = gtx.crs.Crs.wgs84()
+    let boxes: Vec<Option<gtx.geom.Bbox>> = []
     if found is .Some((i, sniffed)) {
         let n = f.schema.children[i]
         let col = geo_column(geo, n.name)
         enc = encoding_of(n, if col is .Some(c) { c.encoding.clone() } else { "WKB" })?
-        crs = if options.crs is .Some(c) { c.clone() } else { file_crs(f, n, col, sniffed, mut warnings)? }
+        used = if crs is .Some(c) { c.clone() } else { file_crs(f, n, col, sniffed, mut warnings)? }
         if sniffed { warnings.push("the file has no GeoParquet metadata; column `${n.name}` was read as WKB geometry") }
         let spherical = if col is .Some(c) { c.edges == "spherical" } else { false }
         if spherical || n.logical is .Geography { crs: _, algorithm: _ } {
             warnings.push("the file's edges are spherical; GroundTruth reads them as straight lines in longitude and latitude")
         }
+        boxes = group_boxes(f, n, enc, col)
     } else {
         warnings.push("the file has no geometry column; its rows have no geometry")
-        if options.crs is .Some(c) { crs = c.clone() }
+        if crs is .Some(c) { used = c.clone() }
     }
+    let indexed = false
+    for b in boxes {
+        if b != .None { indexed = true }
+    }
+    let count = f.rows
+    Opened { f, geo, gfield, enc, crs: used, count, indexed, warnings, boxes }
+}
+
+/// The box that the least and greatest values of statistics give, if they give all four.
+priv fn stat_box(minx: Option<f64>, miny: Option<f64>, maxx: Option<f64>, maxy: Option<f64>) -> Option<gtx.geom.Bbox> {
+    let a = minx ?? return .None
+    let b = miny ?? return .None
+    let c = maxx ?? return .None
+    let d = maxy ?? return .None
+    if a > c || b > d { return .None }
+    .Some(gtx.geom.Bbox { minx: a, miny: b, maxx: c, maxy: d })
+}
+
+/// Where the geometry of each row group is, from its statistics: Parquet's geospatial ones for
+/// geometry column `n`, or else those of the covering column that `col` names, or else those of
+/// a native encoding's `x` and `y`.
+priv fn group_boxes(f: gtx.parquet.File, n: gtx.parquet.Node, enc: Encoding, col: Option<GeoColumn>) -> Vec<Option<gtx.geom.Bbox>> {
+    let cover: Vec<u64> = []
+    if col is .Some(c) {
+        for p in c.covering_paths {
+            for k in 0..f.leaves.len() {
+                if f.leaves[k].path == p { cover.push(k) }
+            }
+        }
+    }
+    let out: Vec<Option<gtx.geom.Bbox>> = []
+    for g in f.row_groups {
+        let ch = g.chunks
+        let b: Option<gtx.geom.Bbox> = if !n.is_group() { ch[n.leaf].bbox } else { .None }
+        if b == .None && cover.len() == 4 {
+            b = stat_box(ch[cover[0]].min, ch[cover[1]].min, ch[cover[2]].max, ch[cover[3]].max)
+        }
+        if b == .None {
+            if enc is .Native(nat) { b = stat_box(ch[nat.xleaf].min, ch[nat.yleaf].min, ch[nat.xleaf].max, ch[nat.yleaf].max) }
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// The most bytes of row groups read at once.
+priv const BATCH_BYTES: u64 = 67108864
+
+/// Reads the rows of the file `o` was opened from into a layer called `name`: those whose
+/// geometry meets `bbox`, when it is given, from the row groups whose statistics do not put
+/// their geometry outside it.
+pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Read needs { gtx.vfs.Source } fails { Error } {
+    let f = o.f
+    let geo = o.geo
+    let gfield = o.gfield
+    let warnings = o.warnings.clone()
     // The columns to read, and those to leave.
     let covering: Vec<str> = []
     if geo is .Some(g) {
@@ -443,7 +582,7 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
             if c.covering != "" { covering.push(c.covering.clone()) }
         }
     }
-    let l = gtx.table.Layer.new(name, crs)
+    let l = gtx.table.Layer.new(name, o.crs.clone())
     let readers: Vec<Reader> = []
     for i in 0..f.schema.children.len() {
         if gfield == .Some(i) { continue }
@@ -466,40 +605,89 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
         l.fields.push(gtx.table.Field { name: n.name.clone(), kind: readers[readers.len() - 1].kind })
         l.columns.push([])
     }
+    // The columns read from each row group: the geometry, then the readers'.
+    let fields: Vec<u64> = []
+    if gfield is .Some(i) { fields.push(i) }
+    for rd in readers {
+        fields.push(rd.field)
+    }
+    // The row groups to read, and the row each starts at.
+    let groups: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let first_row: u64 = 0
+    for g in 0..f.row_groups.len() {
+        starts.push(first_row)
+        first_row += f.row_groups[g].rows
+        let misses = if bbox is .Some(q) {
+            if o.boxes.len() > g && o.boxes[g] is .Some(b) { !b.intersects(q) } else { false }
+        } else {
+            false
+        }
+        if !misses { groups.push(g) }
+    }
     let tally = new_tally()
     let scratch = new_tally()
-    let base: u64 = 0
-    for g in 0..f.row_groups.len() {
-        let rows = f.row_groups[g].rows
-        let geoms: Vec<gtx.parquet.Item> = []
-        if gfield is .Some(i) { geoms = read_items(src, f, g, i)? }
-        let keep: Vec<bool> = []
-        for r in 0..rows {
-            let geom: gtx.geom.Geometry = if gfield != .None { geometry_of(enc, geoms[r], base + r, mut tally)? } else { .Empty }
-            let meets = if options.bbox is .Some(q) { geom.bbox().intersects(q) } else { true }
-            keep.push(meets)
-            if meets {
-                if tally.zm_here { tally.zm += 1 }
-                l.geoms.push(geom)
-                l.ids.push(.Null)
+    let next: u64 = 0
+    while next < groups.len() {
+        // As many row groups as fit in a batch, and always one.
+        let batch: Vec<u64> = []
+        let want: Vec<gtx.vfs.Span> = []
+        let bytes: u64 = 0
+        while next < groups.len() {
+            let g = groups[next]
+            let more: Vec<gtx.vfs.Span> = []
+            let size: u64 = 0
+            for i in fields {
+                let (at, len) = gtx.parquet.field_span(f, g, i)
+                more.push(gtx.vfs.Span { at, len })
+                size += len
             }
+            if batch.len() > 0 && bytes + size > BATCH_BYTES { break }
+            batch.push(g)
+            for m in more {
+                want.push(m)
+            }
+            bytes += size
+            next += 1
         }
-        for c in 0..readers.len() {
-            let rd = readers[c]
-            let n = f.schema.children[rd.field]
-            let items = read_items(src, f, g, rd.field)?
+        let got = spans(want)?
+        for b in 0..batch.len() {
+            let g = batch[b]
+            let rows = f.row_groups[g].rows
+            let base = starts[g]
+            let k = b * fields.len()
+            let geoms: Vec<gtx.parquet.Item> = []
+            if gfield is .Some(i) {
+                geoms = read_items(got[k], want[k].at, f, g, i)?
+                k += 1
+            }
+            let keep: Vec<bool> = []
             for r in 0..rows {
-                if !keep[r] { continue }
-                let it = items[r]
-                let v: gtx.table.Value = if rd.geometry is .Some(e) {
-                    if it == .Null { .Null } else { .Str(geometry_of(e, it, base + r, mut scratch)?.to_wkt()) }
-                } else {
-                    value_of(n, rd.kind, it, mut tally)
+                let geom: gtx.geom.Geometry = if gfield != .None { geometry_of(o.enc, geoms[r], base + r, mut tally)? } else { .Empty }
+                let meets = if bbox is .Some(q) { geom.bbox().intersects(q) } else { true }
+                keep.push(meets)
+                if meets {
+                    if tally.zm_here { tally.zm += 1 }
+                    l.geoms.push(geom)
+                    l.ids.push(.Null)
                 }
-                l.columns[c].push(v)
+            }
+            for c in 0..readers.len() {
+                let rd = readers[c]
+                let n = f.schema.children[rd.field]
+                let items = read_items(got[k + c], want[k + c].at, f, g, rd.field)?
+                for r in 0..rows {
+                    if !keep[r] { continue }
+                    let it = items[r]
+                    let v: gtx.table.Value = if rd.geometry is .Some(e) {
+                        if it == .Null { .Null } else { .Str(geometry_of(e, it, base + r, mut scratch)?.to_wkt()) }
+                    } else {
+                        value_of(n, rd.kind, it, mut tally)
+                    }
+                    l.columns[c].push(v)
+                }
             }
         }
-        base += rows
     }
     // A column of unsigned 64-bit integers holds floats where they do not fit a signed one.
     for c in 0..l.fields.len() {
@@ -526,16 +714,23 @@ pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Err
     } else if tally.bad_json > 1 {
         warnings.push("${tally.bad_json} values in JSON columns are not valid JSON; they were read as strings")
     }
-    Read { layer: l, warnings }
+    Read { layer: l, warnings, total: f.rows }
 }
 
-/// The items of top-level column `field` in row group `group`, one for each row.
-priv fn read_items(src: [u8], f: gtx.parquet.File, group: u64, field: u64) -> Vec<gtx.parquet.Item> fails { Error } {
+/// The items of top-level column `field` in row group `group`, one for each row, from `src`,
+/// the file's bytes from `base` on.
+priv fn read_items(src: [u8], base: u64, f: gtx.parquet.File, group: u64, field: u64) -> Vec<gtx.parquet.Item> fails { Error } {
     let name = f.schema.children[field].name
-    let items = try { gtx.parquet.read_field(src, f, group, field)? } catch {
+    let items = try { gtx.parquet.read_field_at(src, base, f, group, field)? } catch {
         gtx.parquet.Error { code, message } => fail Error { code, message: "column `$name`: $message" },
     }
     let rows = f.row_groups[group].rows
     if items.len() != rows { fail invalid("column `$name` has ${items.len()} values in a row group of $rows rows") }
     items
+}
+
+/// The items of top-level column `field` in row group `group`, read from `gtx.vfs.Source`.
+priv fn field_items(f: gtx.parquet.File, group: u64, field: u64) -> Vec<gtx.parquet.Item> needs { gtx.vfs.Source } fails { Error } {
+    let (at, len) = gtx.parquet.field_span(f, group, field)
+    read_items(span(at, len)?, at, f, group, field)?
 }
