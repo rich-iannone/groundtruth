@@ -298,6 +298,146 @@ priv fn overlap(a: gtx.geom.Bbox, b: gtx.geom.Bbox) -> gtx.geom.Bbox {
     gtx.geom.Bbox.of(std.f64.max(a.minx, b.minx), std.f64.max(a.miny, b.miny), std.f64.min(a.maxx, b.maxx), std.f64.min(a.maxy, b.maxy))
 }
 
+/// The frame of a map of `b`, a longitude/latitude box, in `crs`.
+priv fn box_frame(b: gtx.geom.Bbox, crs: gtx.crs.Crs) -> gtx.geom.Bbox fails { Error } {
+    let t = try { gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), crs)? } catch { e => fail crs_error(e) }
+    let frame = t.apply_bbox(b)
+    if frame.is_empty() { fail Error { code: "render-crs", message: "the bounding box is outside what ${crs.label()} can show" } }
+    frame
+}
+
+/// `frame` with room to draw: a box of one point, or of one line, is widened.
+priv fn widened(frame: gtx.geom.Bbox, crs: gtx.crs.Crs) -> gtx.geom.Bbox {
+    if frame.is_empty() { return gtx.geom.Bbox.of(-1.0, -1.0, 1.0, 1.0) }
+    if frame.width() > 0.0 && frame.height() > 0.0 { return frame }
+    let m = std.f64.max(frame.width(), frame.height())
+    let d = if m > 0.0 { m / 2.0 } else if crs.is_geographic() { 0.5 } else { 50000.0 / crs.params.to_meter }
+    gtx.geom.Bbox.of(
+        frame.minx - (if frame.width() == 0.0 { d } else { 0.0 }),
+        frame.miny - (if frame.height() == 0.0 { d } else { 0.0 }),
+        frame.maxx + (if frame.width() == 0.0 { d } else { 0.0 }),
+        frame.maxy + (if frame.height() == 0.0 { d } else { 0.0 }),
+    )
+}
+
+/// A canvas, and where the frame is on it.
+@derive(Copy)
+priv struct Canvas {
+    width: u64
+    height: u64
+    aff: Affine
+}
+
+/// The canvas `options` ask for, with `frame` fitted to it, centred inside the padding.
+priv fn canvas(frame: gtx.geom.Bbox, options: MapOptions) -> Canvas fails { Error } {
+    let width = options.width
+    if width == 0 || width > MAX_SIZE { fail Error { code: "render-size", message: "the width must be from 1 to $MAX_SIZE pixels, not $width" } }
+    if options.height > MAX_SIZE { fail Error { code: "render-size", message: "the height must be at most $MAX_SIZE pixels, not ${options.height}" } }
+    let pad = std.f64.max(options.padding, 0.0)
+    let inner_w = width.to_f64() - 2.0 * pad
+    if !(inner_w > 0.0) { fail Error { code: "render-size", message: "a padding of $pad pixels leaves no room on a $width pixel canvas" } }
+    let fw = frame.width()
+    let fh = frame.height()
+    let height: u64 = options.height
+    let s = inner_w / fw
+    if height == 0 {
+        let h = std.f64.ceil(fh * s + 2.0 * pad)
+        height = if h > MAX_SIZE.to_f64() { MAX_SIZE } else if h < 1.0 { 1 } else { h.to_u64() }
+    }
+    let inner_h = height.to_f64() - 2.0 * pad
+    if !(inner_h > 0.0) { fail Error { code: "render-size", message: "a padding of $pad pixels leaves no room on a $height pixel canvas" } }
+    s = std.f64.min(s, inner_h / fh)
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    Canvas { width, height, aff: Affine { s, ox: (wf - fw * s) / 2.0 - frame.minx * s, oy: (hf + fh * s) / 2.0 + frame.miny * s } }
+}
+
+/// How many steps the grid that `shown_in` maps back has along each side.
+priv const SHOWN_STEPS: u64 = 32
+
+/// The box, in `target`, that holds what a map drawn in `crs` with `options` can show: its
+/// canvas and the margin past it, mapped back from `crs` as a grid of points, and grown by the
+/// widest step between them. A source in `target` that holds only the features meeting this
+/// box draws as it does whole, so a reader can read the box alone.
+///
+/// `.None` when `options` frame no box, and when the box cannot be found: where part of the
+/// canvas is off what `crs` can show, or a pole is on it and `target` is projected. Across
+/// the antimeridian, or around a pole, the box in a geographic `target` takes every longitude.
+pub fn shown_in(crs: gtx.crs.Crs, options: MapOptions, target: gtx.crs.Crs) -> Option<gtx.geom.Bbox> fails { Error } {
+    let b = options.bbox ?? (return .None)
+    let c = canvas(widened(box_frame(b, crs)?, crs), options)?
+    let a = c.aff
+    let x0 = (-MARGIN - a.ox) / a.s
+    let x1 = (c.width.to_f64() + MARGIN - a.ox) / a.s
+    let y0 = (a.oy - c.height.to_f64() - MARGIN) / a.s
+    let y1 = (a.oy + MARGIN) / a.s
+    let back = try { gtx.crs.Transformer.new(crs, target)? } catch { e => fail crs_error(e) }
+    let n = SHOWN_STEPS + 1
+    let pts: Vec<gtx.geom.Coord> = Vec.with_capacity(n * n)
+    for j in 0..n {
+        for i in 0..n {
+            let fx = i.to_f64() / SHOWN_STEPS.to_f64()
+            let fy = j.to_f64() / SHOWN_STEPS.to_f64()
+            let p = back.apply(gtx.geom.xy(x0 + fx * (x1 - x0), y0 + fy * (y1 - y0)))
+            if !p.x.is_finite() || !p.y.is_finite() { return .None }
+            pts.push(p)
+        }
+    }
+    let geographic = target.is_geographic()
+    let every_lon = false
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    for j in 0..n {
+        for i in 0..n {
+            let p = pts[j * n + i]
+            let next: Vec<gtx.geom.Coord> = []
+            if i + 1 < n { next.push(pts[j * n + i + 1]) }
+            if j + 1 < n { next.push(pts[(j + 1) * n + i]) }
+            for q in next {
+                let sx = std.f64.abs(q.x - p.x)
+                if geographic && sx > 180.0 { every_lon = true } else { dx = std.f64.max(dx, sx) }
+                dy = std.f64.max(dy, std.f64.abs(q.y - p.y))
+            }
+        }
+    }
+    let got = gtx.geom.bbox_of(pts)
+    let out = gtx.geom.Bbox.of(got.minx - dx, got.miny - dy, got.maxx + dx, got.maxy + dy)
+    let ahead = try { gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), crs)? } catch { e => fail crs_error(e) }
+    let poles: Vec<f64> = [90.0, -90.0]
+    for lat in poles {
+        let p = ahead.apply(gtx.geom.xy(0.0, lat))
+        if !(p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) { continue }
+        if !geographic { return .None }
+        every_lon = true
+        if lat > 0.0 { out.maxy = std.f64.max(out.maxy, lat) } else { out.miny = std.f64.min(out.miny, lat) }
+    }
+    if every_lon {
+        out.minx = std.f64.min(out.minx, -180.0)
+        out.maxx = std.f64.max(out.maxx, 180.0)
+    }
+    .Some(out)
+}
+
+/// The GeoJSON sources `style` draws, by name, in the order of its sources: the first is the
+/// one whose CRS a map is drawn in, when neither the options nor the style's `gtx:crs` say.
+pub fn Style.drawn_sources(style: Style) -> Vec<str> {
+    let used = used_sources(style)
+    let out: Vec<str> = []
+    for spec in style.sources {
+        if spec.kind == .GeoJson && used.contains(spec.name) { out.push(spec.name.clone()) }
+    }
+    out
+}
+
+/// The sources the visible layers of `style` draw.
+priv fn used_sources(style: Style) -> Vec<str> {
+    let used: Vec<str> = []
+    for sl in style.layers {
+        if sl.visible && sl.kind != .Background && !used.contains(sl.source) { used.push(sl.source.clone()) }
+    }
+    used
+}
+
 priv fn read_inline(spec: SourceSpec) -> gtx.table.Layer fails { Error } {
     let bytes: [u8] = spec.data
     let r = try { gtx.io.geojson.read(bytes, spec.name.clone())? } catch {
@@ -335,10 +475,7 @@ pub fn render_png(style: Style, sources: [Source], options: MapOptions) -> Png f
 
 priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) -> Rendered fails { Error } {
     let warnings: Vec<str> = style.warnings.clone()
-    let used: Vec<str> = []
-    for sl in style.layers {
-        if sl.visible && sl.kind != .Background && !used.contains(sl.source) { used.push(sl.source.clone()) }
-    }
+    let used = used_sources(style)
     // Read the data first: the first source's CRS may be the map's.
     let loaded: Vec<(u64, gtx.table.Layer)> = []
     for i in 0..style.sources.len() {
@@ -401,9 +538,7 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
     // The frame, in projected units.
     let frame = gtx.geom.Bbox.empty()
     if options.bbox is .Some(b) {
-        let t = try { gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), crs)? } catch { e => fail crs_error(e) }
-        frame = t.apply_bbox(b)
-        if frame.is_empty() { fail Error { code: "render-crs", message: "the bounding box is outside what ${crs.label()} can show" } }
+        frame = box_frame(b, crs)?
     } else {
         for d in drawn {
             if d.kind == .Graticule { continue }
@@ -420,38 +555,13 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
             }
         }
     }
-    if frame.is_empty() { frame = gtx.geom.Bbox.of(-1.0, -1.0, 1.0, 1.0) }
-    if frame.width() == 0.0 || frame.height() == 0.0 {
-        let m = std.f64.max(frame.width(), frame.height())
-        let d = if m > 0.0 { m / 2.0 } else if crs.is_geographic() { 0.5 } else { 50000.0 / crs.params.to_meter }
-        frame = gtx.geom.Bbox.of(
-            frame.minx - (if frame.width() == 0.0 { d } else { 0.0 }),
-            frame.miny - (if frame.height() == 0.0 { d } else { 0.0 }),
-            frame.maxx + (if frame.width() == 0.0 { d } else { 0.0 }),
-            frame.maxy + (if frame.height() == 0.0 { d } else { 0.0 }),
-        )
-    }
-    // The canvas.
-    let width = options.width
-    if width == 0 || width > MAX_SIZE { fail Error { code: "render-size", message: "the width must be from 1 to $MAX_SIZE pixels, not $width" } }
-    if options.height > MAX_SIZE { fail Error { code: "render-size", message: "the height must be at most $MAX_SIZE pixels, not ${options.height}" } }
-    let pad = std.f64.max(options.padding, 0.0)
-    let inner_w = width.to_f64() - 2.0 * pad
-    if !(inner_w > 0.0) { fail Error { code: "render-size", message: "a padding of $pad pixels leaves no room on a $width pixel canvas" } }
-    let fw = frame.width()
-    let fh = frame.height()
-    let height: u64 = options.height
-    let s = inner_w / fw
-    if height == 0 {
-        let h = std.f64.ceil(fh * s + 2.0 * pad)
-        height = if h > MAX_SIZE.to_f64() { MAX_SIZE } else if h < 1.0 { 1 } else { h.to_u64() }
-    }
-    let inner_h = height.to_f64() - 2.0 * pad
-    if !(inner_h > 0.0) { fail Error { code: "render-size", message: "a padding of $pad pixels leaves no room on a $height pixel canvas" } }
-    s = std.f64.min(s, inner_h / fh)
+    let c = canvas(widened(frame, crs), options)?
+    let width = c.width
+    let height = c.height
+    let aff = c.aff
+    let s = aff.s
     let wf = width.to_f64()
     let hf = height.to_f64()
-    let aff = Affine { s, ox: (wf - fw * s) / 2.0 - frame.minx * s, oy: (hf + fh * s) / 2.0 + frame.miny * s }
     // The web map zoom with the same scale at the equator. Zoom 0 is the least there is, so
     // maps smaller than that are drawn as zoom 0.
     let zoom = std.f64.max(0.0, if crs.is_geographic() {
