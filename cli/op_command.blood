@@ -68,9 +68,9 @@ priv struct Done {
     report: str
 }
 
-/// Runs the operation `o` as `p` gives it, in `mode`. With `hash`, the files read and written
-/// are hashed.
-priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool) -> Done needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+/// Runs the operation `o` as `p` gives it, in `mode`, at the time `at`. With `hash`, the files
+/// read and written are hashed.
+priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Done needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let cmd = o.command
     if p.positionals.len() == 0 { fail usage("`gtx $cmd` needs an INPUT layer: a file, or `-` for GeoJSON on standard input") }
     let most: u64 = if is_report(o) { 1 } else { 2 }
@@ -121,7 +121,7 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool) -> Done needs {
     }
     if r.text != "" { tell(p, std.text.trim_end(r.text)) }
     for w in r.warnings { tell(p, "warning: $w") }
-    let out = layer_out(r.layer, output, p)?
+    let out = layer_out(r.layer, output, p, at)?
     if hash { done.wrote = digests_of(out.files) }
     if mode is .Replay(e, write) {
         same_writes(e, done.wrote)?
@@ -142,7 +142,7 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool) -> Done needs {
 priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net, std.sys.Env, std.sys.Clock } fails { Failure } {
     let fixed = deterministic()?
     let log = option(p, "log") ?? (std.sys.Env.var_non_empty("GTX_LOG") ?? "")
-    if log == "" { return op_run(o, p, .Run, false)?.status }
+    if log == "" { return op_run(o, p, .Run, false, unlogged_time(o, p, fixed)?)?.status }
     // Who is running it, when it says it ran, and the log, are checked before anything is run.
     let actor = std.sys.Env.var_non_empty("GTX_ACTOR") ?? "user"
     try { gtx.ops.check_actor(actor)? } catch { gtx.ops.Error { code, message } => fail failure(code, "`GTX_ACTOR`: $message") }
@@ -150,7 +150,7 @@ priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.S
     let made = open_log(log)?
     let cwd = working_dir()?
     let timer = std.time.Timer.start()
-    let done = try { op_run(o, p, .Run, true)? } catch {
+    let done = try { op_run(o, p, .Run, true, at)? } catch {
         // An operation that fails leaves nothing behind, not even a log it made.
         Failure { code, message, usage } => {
             unmake(made)
@@ -209,6 +209,16 @@ priv fn start_time(fixed: bool) -> str needs { std.sys.Env, std.sys.Clock } fail
     if std.sys.Env.var_non_empty("SOURCE_DATE_EPOCH") is .Some(v) { return epoch_time(v)? }
     if fixed { return "1970-01-01T00:00:00Z" }
     now_text()
+}
+
+/// When an operation that is not logged started, for what it writes that records it: a
+/// GeoPackage, or else nothing. It is found only then, so that a `SOURCE_DATE_EPOCH` that is not
+/// a time fails only what needs one.
+priv fn unlogged_time(o: gtx.ops.Op, p: Parsed, fixed: bool) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    if is_report(o) { return "" }
+    let output = option(p, "output") ?? (if p.positionals.len() > 1 { p.positionals[1].clone() } else { "" })
+    if (try { output_format(output, p)? }).ok() == .Some(.GeoPackage) { return start_time(fixed)? }
+    ""
 }
 
 /// The last second of the year 9999, the last that RFC 3339 can write.
@@ -306,7 +316,7 @@ priv fn param_usage(param: gtx.ops.Param) -> str {
 
 /// What an INPUT can be.
 priv fn input_kinds() -> str {
-    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it. A file can be an https URL of public data; FlatGeobuf and GeoParquet are fetched only in the parts that are read."
+    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .gpkg, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, a GeoPackage, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it. A file can be an https URL of public data; FlatGeobuf and GeoParquet are fetched only in the parts that are read."
 }
 
 /// The rows of help on reading INPUT, after the row for INPUT itself.
