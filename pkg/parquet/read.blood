@@ -10,9 +10,10 @@ priv const DATA_PAGE_V2: i64 = 3
 /// The most bytes a page may decompress to.
 priv const MAX_PAGE: u64 = 1073741824
 
-/// Reads leaf `leaf` of row group `group`: its levels and values, from every page.
-pub fn read_column(src: [u8], f: File, group: u64, leaf: u64) -> Column fails { Error } {
-    try { read_pages(src, f, group, leaf)? } catch {
+/// Reads leaf `leaf` of row group `group`: its levels and values, from every page. `src` holds
+/// the file's bytes from `base` on, as far as the chunk's pages run.
+pub fn read_column(src: [u8], base: u64, f: File, group: u64, leaf: u64) -> Column fails { Error } {
+    try { read_pages(src, base, f, group, leaf)? } catch {
         Error { code, message } => fail Error { code, message: "column `${f.leaves[leaf].path}`, row group $group: $message" },
     }
 }
@@ -27,14 +28,15 @@ priv fn present(defs: [u64], from: u64, max: u64, count: u64) -> u64 {
     k
 }
 
-priv fn read_pages(src: [u8], f: File, group: u64, leaf: u64) -> Column fails { Error } {
+priv fn read_pages(src: [u8], base: u64, f: File, group: u64, leaf: u64) -> Column fails { Error } {
     let n = f.leaves[leaf]
     let ch = f.row_groups[group].chunks[leaf]
     let c = Column.new()
     let dict = Column.new()
     let has_dict = false
-    let pos = ch.start
-    let end = f.footer
+    if ch.start < base || ch.end > base + src.len() { fail invalid("the bytes read do not hold the column's pages") }
+    let pos = ch.start - base
+    let end = ch.end - base
     while c.count < ch.values {
         if pos >= end { fail invalid("the pages end after ${c.count} of the ${ch.values} values") }
         let h = thrift_read(src, pos, end)?
@@ -199,6 +201,26 @@ priv fn a_instance(n: Node, cols: [Column], mut cur: Cur) -> Item fails { Error 
 
 /// Reads top-level column `field` of row group `group`: one item for each row.
 pub fn read_field(src: [u8], f: File, group: u64, field: u64) -> Vec<Item> fails { Error } {
+    read_field_at(src, 0, f, group, field)?
+}
+
+/// Where the pages of top-level column `field` of row group `group` are: the bytes that
+/// `read_field_at` needs.
+pub fn field_span(f: File, group: u64, field: u64) -> (u64, u64) {
+    let n = f.schema.children[field]
+    let chunks = f.row_groups[group].chunks
+    if n.leaves == 0 { return (0, 0) }
+    let from = chunks[n.leaf].start
+    let to = chunks[n.leaf].end
+    for i in n.leaf + 1..n.leaf + n.leaves {
+        from = std.num.min(from, chunks[i].start)
+        to = std.num.max(to, chunks[i].end)
+    }
+    (from, to - from)
+}
+
+/// `read_field`, where `src` holds the file's bytes from `base` on, as `field_span` gives them.
+pub fn read_field_at(src: [u8], base: u64, f: File, group: u64, field: u64) -> Vec<Item> fails { Error } {
     let n = f.schema.children[field]
     let rows = f.row_groups[group].rows
     let out: Vec<Item> = Vec.with_capacity(rows)
@@ -210,7 +232,7 @@ pub fn read_field(src: [u8], f: File, group: u64, field: u64) -> Vec<Item> fails
     }
     let cols: Vec<Column> = []
     for i in n.leaf..n.leaf + n.leaves {
-        cols.push(read_column(src, f, group, i)?)
+        cols.push(read_column(src, base, f, group, i)?)
     }
     if !n.is_group() && n.repetition != REPEATED {
         let c = cols[0]
