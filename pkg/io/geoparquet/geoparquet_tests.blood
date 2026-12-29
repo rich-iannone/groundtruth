@@ -330,3 +330,75 @@ test "damaged files fail with an error, not a crash" {
         at += 13
     }
 }
+
+test "statistics of each kind say where a row group's geometry is" {
+    // Parquet's geospatial statistics, a covering column's and those of GeoArrow's x and y.
+    for name in ["lakes-2.0.0", "lakes-covering", "lakes-geoarrow", "duck-2.0.0", "native-point", "lakes-1.1.0"] {
+        let src = provide { std.sys.Host } { fixture(name)? }
+        let all = read(src, "lakes", ReadOptions.defaults())?
+        assert all.total == all.layer.len()
+        provide { gtx.vfs.Source.Memory(src) } {
+            let o = open_from(.None)?
+            // geopandas's GeoParquet 1.1 has no statistics that bound the geometry.
+            if name == "lakes-1.1.0" {
+                assert !o.indexed && o.boxes == [.None]
+            } else {
+                assert o.indexed && o.boxes == [.Some(all.layer.bbox())]
+            }
+        }
+        // A box the row group misses reads nothing past the footer.
+        let n = src.len()
+        let footer = gtx.parquet.footer_size(src[n - 8..n])
+        provide { gtx.vfs.Source.Memory(src) } {
+            let options = ReadOptions.defaults()
+            options.bbox = .Some(gtx.geom.Bbox.of(170.0, -89.0, 171.0, -88.0))
+            let none = read_from("lakes", options)?
+            assert none.layer.len() == 0 && none.total == all.total
+            let read_bytes = gtx.vfs.Source.traffic().bytes
+            if name == "lakes-1.1.0" { assert read_bytes > n / 2 } else { assert read_bytes == 4 + 8 + footer + 8 }
+        }
+    }
+}
+
+/// `n` points, each `p<i>` at `x = i / 100` and a `y` from 0 to 1000 that does not compress,
+/// so that a row group of consecutive points covers its own range of x.
+priv fn points(n: u64) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new("points", gtx.crs.Crs.wgs84())
+    l.fields = [gtx.table.Field { name: "name", kind: .Str }]
+    l.columns = [[]]
+    for i in 0..n {
+        l.columns[0].push(.Str("p$i"))
+        l.geoms.push(.Point(gtx.geom.xy(i.to_f64() / 100.0, (i * 2654435761 % 1000003).to_f64() / 1000.0)))
+        l.ids.push(.Null)
+    }
+    l
+}
+
+test "a box is read in part from a server, by the row groups' statistics" {
+    let l = points(60000)
+    let bytes = write_rows(l, 6000)?.bytes
+    let url = "https://example.com/points.parquet"
+    let files: Vec<(str, Vec<u8>)> = [(url.clone(), bytes.clone())]
+    let q = gtx.geom.Bbox.of(330.0, 0.0, 331.0, 1001.0)
+    let want: Vec<u64> = []
+    for i in 0..l.len() {
+        if l.geoms[i].bbox().intersects(q) { want.push(i) }
+    }
+    assert want.len() == 101
+    provide { gtx.vfs.Net.Memory(files, true), gtx.vfs.Source.Remote(url.clone()) } {
+        let options = ReadOptions.defaults()
+        options.bbox = .Some(q)
+        let r = read_from("points", options)?
+        assert r.total == 60000
+        assert r.layer == l.take(want)
+        // The first block, which opening fetches; the last, short one, which holds the footer;
+        // and the two that hold the one row group, of ten, that meets the box.
+        assert bytes.len() / gtx.vfs.BLOCK == 6
+        assert gtx.vfs.Source.traffic() == gtx.vfs.Traffic { requests: 3, bytes: 3 * gtx.vfs.BLOCK + bytes.len() % gtx.vfs.BLOCK }
+    }
+    provide { gtx.vfs.Net.Memory(files, true), gtx.vfs.Source.Remote(url.clone()) } {
+        let r = read_from("points", ReadOptions.defaults())?
+        assert r.layer == l
+        assert gtx.vfs.Source.traffic().bytes == bytes.len()
+    }
+}
