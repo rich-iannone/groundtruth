@@ -78,9 +78,9 @@ To frame a map on a region without cutting the data, use `gtx render --bbox` ins
 
 ## Simplifying
 
-`gtx simplify` uses the Douglas-Peucker algorithm. `--tolerance` is how far a simplified line may
-stray from the original, in the layer's units: degrees for longitude and latitude, and usually
-metres for a projected CRS.
+`gtx simplify` uses the Douglas-Peucker algorithm unless `--method` says otherwise. `--tolerance`
+is how far a simplified line may stray from the original, in the layer's units: degrees for
+longitude and latitude, and usually metres for a projected CRS.
 
 ```{.bash filename="Terminal"}
 gtx simplify countries.geojson coarse.geojson --tolerance 1.5
@@ -133,3 +133,32 @@ gtx simplify countries.geojson lighter.geojson --tolerance 0.1
 positions: 10654 before, 8417 after
 wrote lighter.geojson (177 features)
 ```
+
+### Visvalingam-Whyatt
+
+`--method visvalingam` simplifies by the Visvalingam-Whyatt algorithm instead. It drops, one at a
+time, the vertex that makes the smallest triangle with its two neighbours, until every triangle
+left is at least the tolerance squared in area. Douglas-Peucker keeps the vertices farthest from
+the line, so it keeps spikes and makes sharp corners; Visvalingam-Whyatt drops small details
+first, so its outlines are smoother:
+
+```{.bash filename="Terminal"}
+gtx simplify countries.geojson smooth.geojson --tolerance 1.5 --method visvalingam
+```
+
+```text
+positions: 10654 before, 2185 after
+warning: the tolerance is in degrees, and 1.5 degrees is more than 100 km at the equator
+wrote smooth.geojson (177 features)
+```
+
+![The world's countries simplified by Visvalingam-Whyatt with a tolerance of 1.5°](images/smooth.svg){fig-alt="A world map in the Equal Earth projection whose country outlines are simplified but keep their broad shapes. Small islands are drawn as slivers."}
+
+At the same tolerance it keeps a few more positions, and here makes only one error where
+Douglas-Peucker made five: the overlap in Canada. The same rules hold as for Douglas-Peucker:
+each ring keeps at least four positions, and each line and ring is simplified on its own.
+
+Taking the area as the tolerance squared is what GEOS does, and it keeps the tolerance in the
+layer's units for both methods. The lines are tested against other libraries, and match them to
+the last bit: Douglas-Peucker against GEOS's, and Visvalingam-Whyatt against the Rust `geo`
+crate's, given the tolerance squared.
