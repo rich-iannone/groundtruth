@@ -10,12 +10,25 @@ priv struct Ran {
 
 /// Runs `gtx args`, and takes what it printed out of the capture.
 priv fn ran(args: [str]) -> Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, gtx.vfs.Net } fails { std.Malformed } {
-    let code = run(args)
+    let none: Vec<(str, str)> = []
+    ran_with(args, none)?
+}
+
+/// Runs `gtx args` with no environment variables but `vars`, on a clock stopped at 1970, and
+/// takes what it printed out of the capture.
+priv fn ran_with(args: [str], vars: [(str, str)]) -> Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, gtx.vfs.Net } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    let code = provide { std.sys.Env.Fixed(env), std.sys.Clock.Fixed } { run(args) }
     let out = std.sys.Stdio.Capture.stdout_text()?
     let err = std.sys.Stdio.Capture.stderr_text()?
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
     Ran { code, out, err }
+}
+
+/// Runs `gtx args`, leaving what it printed in the capture.
+priv fn run_bare(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    provide { std.sys.Env.Empty, std.sys.Clock.Fixed } { run(args) }
 }
 
 priv fn text_of(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes) }
@@ -56,7 +69,7 @@ test "help, the version, and unknown commands" {
         // Every help fits in the terminal, but for usage lines.
         assert lines_fit(top.out)
         for o in gtx.ops.registry() { assert lines_fit(ran(["help", o.command.clone()])?.out) }
-        assert lines_fit(ran(["help", "render"])?.out) && lines_fit(ran(["help", "crs"])?.out) && lines_fit(ran(["help", "ops"])?.out)
+        for t in ["render", "crs", "ops", "log", "replay"] { assert lines_fit(ran(["help", t.clone()])?.out) }
         assert ran(["help", "nope"])?.err.starts_with("error[command-unknown]: there is no command `nope`")
     }
 }
@@ -81,7 +94,7 @@ test "help is laid out as the docs' CLI reference reads it" {
         let none: Vec<str> = []
         let top = ran(none)?.out
         assert rows_headed(top) && std.text.contains(top, "\nOptions:\n  -h, --help  ")
-        let topics: Vec<str> = ["render", "crs", "ops"]
+        let topics: Vec<str> = ["render", "crs", "ops", "log", "replay"]
         for o in gtx.ops.registry() { topics.push(o.command.clone()) }
         // Each page begins with its summary, which the reference takes as its subject.
         for t in topics {
@@ -95,6 +108,7 @@ test "help is laid out as the docs' CLI reference reads it" {
         assert std.text.contains(ran(["help", "render"])?.out, "\nInput:\n  [INPUT]...  ")
         assert std.text.contains(ran(["help", "crs"])?.out, "\nArguments:\n  [CRS]  ")
         assert std.text.contains(ran(["help", "ops"])?.out, "\nArguments:\n  [OP]  ")
+        assert std.text.contains(ran(["help", "replay"])?.out, "\nArguments:\n  LOG  ")
     }
 }
 
@@ -310,7 +324,7 @@ test "shapefiles and FlatGeobuf are read and written" {
         assert ran(["select", "WORLD.SHP", "NAMES.SHP", "--fields", "NAME", "--quiet"])?.code == 0
         assert std.sys.Fs.exists("NAMES.DBF")? && !std.sys.Fs.exists("NAMES.dbf")?
         // FlatGeobuf goes through pipes, known by its first bytes.
-        assert run(["select", "countries.shp", "--fields", "NAME", "--format", "fgb"]) == 0
+        assert run_bare(["select", "countries.shp", "--fields", "NAME", "--format", "fgb"]) == 0
         let fgb = std.sys.Stdio.Capture.stdout_bytes()
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -369,7 +383,7 @@ test "GeoParquet and Arrow IPC are read and written" {
         assert ran(["info", "out/names.feather"])?.out.ends_with("\n  fields    NAME  string\n")
         // They go through pipes, known by their first bytes, but not to a terminal.
         for format in ["parquet", "arrow", "arrows"] {
-            assert run(["select", "countries.shp", "--fields", "NAME", "--format", format.clone()]) == 0
+            assert run_bare(["select", "countries.shp", "--fields", "NAME", "--format", format.clone()]) == 0
             let bytes = std.sys.Stdio.Capture.stdout_bytes()
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
