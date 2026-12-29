@@ -9,12 +9,26 @@ files in the wild look like. Small hand-made layers cover what Natural Earth doe
     z.shp, z.fgb lines with Z values
     cp1252.shp   names in Windows-1252, which the .cpg says
 
-Usage: uv run --with pyogrio --with pyarrow python tools/fixtures/make_gdal_fixtures.py
+and a layer of each of points with Z, points with M, multipoints with Z and M, lines with M,
+and polygons with Z and M, as both a shapefile and FlatGeobuf (points-z.shp, points-z.fgb, ...).
+
+With --gdal DIR, ogr2ogr in DIR writes those layers again as GeoParquet in WKB (points-z.parquet,
+...) and in GeoArrow's native encoding (points-z-geoarrow.parquet, ...), and as Arrow IPC in
+GeoArrow's native encoding (points-z.arrow, ...), keeping their M values. pyogrio's GDAL has
+neither the Parquet nor the Arrow driver, so these need GDAL 3.9 or later built with them.
+
+Usage: uv run --with pyogrio --with pyarrow python tools/fixtures/make_gdal_fixtures.py [--gdal DIR]
 """
 
+import argparse
 import json
+import os
 import pathlib
+import struct
+import subprocess
 import tempfile
+
+import numpy as np
 
 import pyogrio
 import pyogrio.raw as raw
@@ -95,6 +109,66 @@ Z_MULTI = [
     Z_LINES[1],
 ]
 
+# Layers with Z and M, each a name, the ordinates it has, GDAL's name for its geometry type, and
+# its features: a geometry of (kind, positions), or None, and a name.
+ZM = [
+    ("points-z", "Z", "Point Z", [
+        (("Point", [1, 2, 3]), "a"),
+        (None, "none"),
+        (("Point", [4, 5, -6.5]), "b"),
+    ]),
+    ("points-m", "M", "PointM", [
+        (("Point", [1, 2, 10]), "a"),
+        (("Point", [4, 5, 20.25]), "b"),
+    ]),
+    ("multipoints-zm", "ZM", "Measured 3D MultiPoint", [
+        (("MultiPoint", [[0, 0, 1, 2], [1, 1, 3, 4]]), "two"),
+        (("MultiPoint", [[5, 5, 6, 7]]), "one"),
+    ]),
+    ("lines-m", "M", "Measured LineString", [
+        (("LineString", [[0, 0, 0], [1, 1, 1.5], [2, 0, 3]]), "up"),
+        (("LineString", [[0, 5, 10], [3, 5, 7]]), "down"),
+    ]),
+    ("polygons-zm", "ZM", "Measured 3D Polygon", [
+        (("Polygon", [
+            [[0, 0, 1, 0], [0, 10, 2, 1], [10, 10, 3, 2], [10, 0, 4, 3], [0, 0, 1, 4]],
+            [[2, 2, 5, 0], [4, 2, 6, 1], [4, 4, 7, 2], [2, 4, 8, 3], [2, 2, 5, 4]],
+        ]), "with a hole"),
+        (("Polygon", [[[20, 0, 9, 9], [20, 1, 9, 9], [21, 1, 9, 9], [21, 0, 9, 9], [20, 0, 9, 9]]]), "square"),
+    ]),
+]
+
+WKB_CODES = {"Point": 1, "LineString": 2, "Polygon": 3, "MultiPoint": 4, "MultiLineString": 5, "MultiPolygon": 6}
+WKB_DIMS = {"": 0, "Z": 1000, "M": 2000, "ZM": 3000}
+
+
+def wkb(g, dims) -> bytes:
+    """`g`, a (kind, positions) pair, as little-endian ISO WKB with the ordinates `dims` names."""
+    kind, c = g
+    out = struct.pack("<BI", 1, WKB_CODES[kind] + WKB_DIMS[dims])
+    pos = lambda p: struct.pack(f"<{len(p)}d", *p)
+    seq = lambda ps: struct.pack("<I", len(ps)) + b"".join(pos(p) for p in ps)
+    if kind == "Point":
+        return out + pos(c)
+    if kind == "LineString":
+        return out + seq(c)
+    if kind == "Polygon":
+        return out + struct.pack("<I", len(c)) + b"".join(seq(r) for r in c)
+    return out + struct.pack("<I", len(c)) + b"".join(wkb((kind[5:], p), dims) for p in c)
+
+
+def write_zm(dst: pathlib.Path, dims: str, kind: str, features) -> None:
+    """A layer of `features` with Z or M, written by GDAL from WKB."""
+    for old in OUT.glob(dst.stem + ".*"):
+        if old.suffix == dst.suffix or (dst.suffix == ".shp" and old.suffix in {".shx", ".dbf", ".prj", ".cpg"}):
+            old.unlink()
+    geoms = np.array([None if g is None else wkb(g, dims) for g, _ in features], dtype=object)
+    names = np.array([n for _, n in features], dtype=object)
+    # GDAL indexes only features with geometry, so a layer with one it lacks has no index.
+    options = {"SPATIAL_INDEX": "NO"} if dst.suffix == ".fgb" and any(g is None for g, _ in features) else {}
+    raw.write(dst, geoms, [names], ["name"], layer=dst.stem, geometry_type=kind, crs="EPSG:4326", layer_options=options)
+
+
 CP1252 = [
     ({"type": "Point", "coordinates": [-46.63, -23.55]}, {"name": "São Paulo"}),
     ({"type": "Point", "coordinates": [8.54, 47.37]}, {"name": "Zürich"}),
@@ -102,7 +176,25 @@ CP1252 = [
 ]
 
 
+def write_arrow_zm(ogr2ogr: str, name: str) -> None:
+    """The layer `name` as GeoParquet and Arrow IPC, copied by ogr2ogr from its shapefile.
+
+    GDAL writes only x and y to Parquet and Arrow unless told to write every ordinate."""
+    env = dict(os.environ, OGR_PARQUET_ALLOW_ALL_DIMS="YES", OGR_ARROW_ALLOW_ALL_DIMS="YES")
+    src = str(OUT / f"{name}.shp")
+    for dst, options in [
+        (f"{name}.parquet", ["-lco", "GEOMETRY_ENCODING=WKB"]),
+        (f"{name}-geoarrow.parquet", ["-lco", "GEOMETRY_ENCODING=GEOARROW"]),
+        (f"{name}.arrow", ["-lco", "GEOMETRY_ENCODING=GEOARROW"]),
+    ]:
+        (OUT / dst).unlink(missing_ok=True)
+        subprocess.run([ogr2ogr, *options, "-nln", name, str(OUT / dst), src], check=True, env=env)
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--gdal", default="", help="the directory ogr2ogr is in, to write GeoParquet and Arrow")
+    args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     for name in ["countries", "lakes", "rivers", "places"]:
         src = NE / f"{name}.geojson"
@@ -116,6 +208,11 @@ def main() -> None:
     translate(z, OUT / "z.shp", geometry_type="MultiLineString Z")
     translate(geojson(Z_MULTI), OUT / "z.fgb", geometry_type="MultiLineString Z")
     translate(geojson(CP1252), OUT / "cp1252.shp", encoding="cp1252")
+    for name, dims, kind, features in ZM:
+        write_zm(OUT / f"{name}.shp", dims, kind, features)
+        write_zm(OUT / f"{name}.fgb", dims, kind, features)
+        if args.gdal:
+            write_arrow_zm(str(pathlib.Path(args.gdal) / "ogr2ogr"), name)
     for f in sorted(OUT.iterdir()):
         print(f.name, f.stat().st_size)
     print(pyogrio.read_info(OUT / "cp1252.shp")["encoding"])
