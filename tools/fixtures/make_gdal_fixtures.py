@@ -1,16 +1,20 @@
-"""Build the shapefile and FlatGeobuf fixtures in tests/fixtures/gdal/, written by GDAL.
+"""Build the shapefile, FlatGeobuf and GeoPackage fixtures in tests/fixtures/gdal/, written by GDAL.
 
 Each Natural Earth layer in tests/fixtures/ne/ is written as a shapefile (.shp, .shx, .dbf, .prj,
-.cpg) and as FlatGeobuf with GDAL's defaults, so GroundTruth's readers are tested on what most
-files in the wild look like. Small hand-made layers cover what Natural Earth does not:
+.cpg), as FlatGeobuf and as a GeoPackage with GDAL's defaults, so GroundTruth's readers are tested
+on what most files in the wild look like. Small hand-made layers cover what Natural Earth does not:
 
-    kinds.fgb    every geometry type, a feature with no geometry, and a column of each type
-    kinds.shp    polygons with holes, a multipolygon, a null shape, and every .dbf field type
-    z.shp, z.fgb lines with Z values
-    cp1252.shp   names in Windows-1252, which the .cpg says
+    kinds.fgb, kinds.gpkg  every geometry type, a feature with no geometry, a column of each type
+    kinds.shp              polygons with holes, a multipolygon, a null shape, every .dbf field type
+    z.shp, z.fgb           lines with Z values
+    cp1252.shp             names in Windows-1252, which the .cpg says
+    places-3857.gpkg       the places in Web Mercator, a CRS of the file's own besides WGS 84
+    two.gpkg               the lakes and the rivers, two tables of features in one file
 
 and a layer of each of points with Z, points with M, multipoints with Z and M, lines with M,
-and polygons with Z and M, as both a shapefile and FlatGeobuf (points-z.shp, points-z.fgb, ...).
+and polygons with Z and M, as a shapefile, FlatGeobuf and a GeoPackage (points-z.shp,
+points-z.fgb, points-z.gpkg, ...). The GeoPackages say they last changed at the start of 2026,
+so that they are the same each time they are built.
 
 With --gdal DIR, ogr2ogr in DIR writes those layers again as GeoParquet in WKB (points-z.parquet,
 ...) and in GeoArrow's native encoding (points-z-geoarrow.parquet, ...), and as Arrow IPC in
@@ -22,6 +26,7 @@ Usage: uv run --with pyogrio --with pyarrow python tools/fixtures/make_gdal_fixt
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import struct
@@ -32,6 +37,9 @@ import numpy as np
 
 import pyogrio
 import pyogrio.raw as raw
+
+# When GDAL's GeoPackages say they last changed.
+os.environ["OGR_CURRENT_DATE"] = "2026-01-01T00:00:00.000Z"
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NE = ROOT / "tests" / "fixtures" / "ne"
@@ -176,6 +184,22 @@ CP1252 = [
 ]
 
 
+def web_mercator(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """The points in `src` in Web Mercator (EPSG:3857), as a GeoPackage."""
+    dst.unlink(missing_ok=True)
+    meta, table = raw.read_arrow(src)
+    r = 6378137.0
+    geoms = []
+    for g in table.column(meta["geometry_name"] or "wkb_geometry").to_pylist():
+        lon, lat = struct.unpack_from("<2d", g, 5)
+        x = r * math.radians(lon)
+        y = r * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+        geoms.append(struct.pack("<BI2d", 1, 1, x, y))
+    fields = [n for n in table.column_names if n != (meta["geometry_name"] or "wkb_geometry")]
+    columns = [table.column(n).to_numpy(zero_copy_only=False) for n in fields]
+    raw.write(dst, np.array(geoms, dtype=object), columns, fields, layer=dst.stem, geometry_type="Point", crs="EPSG:3857")
+
+
 def write_arrow_zm(ogr2ogr: str, name: str) -> None:
     """The layer `name` as GeoParquet and Arrow IPC, copied by ogr2ogr from its shapefile.
 
@@ -200,9 +224,17 @@ def main() -> None:
         src = NE / f"{name}.geojson"
         translate(src, OUT / f"{name}.shp")
         translate(src, OUT / f"{name}.fgb")
+        translate(src, OUT / f"{name}.gpkg")
+    web_mercator(NE / "places.geojson", OUT / "places-3857.gpkg")
+    (OUT / "two.gpkg").unlink(missing_ok=True)
+    for name in ["lakes", "rivers"]:
+        meta, table = raw.read_arrow(NE / f"{name}.geojson")
+        raw.write_arrow(table, OUT / "two.gpkg", layer=name, geometry_name=meta["geometry_name"] or "wkb_geometry",
+                        geometry_type=meta["geometry_type"], crs=meta["crs"])
     kinds = geojson(KINDS)
     # GDAL indexes only features with geometry, so a layer with one it lacks has no index.
     translate(kinds, OUT / "kinds.fgb", layer_options={"SPATIAL_INDEX": "NO"})
+    translate(kinds, OUT / "kinds.gpkg")
     translate(geojson(POLYGONS), OUT / "kinds.shp", geometry_type="Polygon")
     z = geojson(Z_LINES)
     translate(z, OUT / "z.shp", geometry_type="MultiLineString Z")
@@ -211,6 +243,7 @@ def main() -> None:
     for name, dims, kind, features in ZM:
         write_zm(OUT / f"{name}.shp", dims, kind, features)
         write_zm(OUT / f"{name}.fgb", dims, kind, features)
+        write_zm(OUT / f"{name}.gpkg", dims, kind, features)
         if args.gdal:
             write_arrow_zm(str(pathlib.Path(args.gdal) / "ogr2ogr"), name)
     for f in sorted(OUT.iterdir()):
