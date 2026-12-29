@@ -1,0 +1,475 @@
+/// The window's panels: the layers at the left, with their legends; the inspector, the style and
+/// the tools at the right; and the table under the map.
+namespace gtx.app
+
+// ---- the layers
+
+priv fn layers_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("layers", ui.Box { style: k.side, w: .Fixed(LAYERS_W), h: .Fill, gap: 6.0, pad: ui.Insets.all(10.0) }) { v =>
+        v.row("head", ui.Box { align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { v =>
+            v.text("title", "LAYERS", k.head)
+            v.space()
+            v.button_styled("add", "+ Add", k.chip, Msg.Open)
+        }
+        if s.files.len() == 0 {
+            v.text_box("none", "No files open yet. Add one to start: the first sets the map's projection.", .Fill, .Hug, k.dim)
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { v =>
+            v.col("rows", ui.Box { gap: 4.0 }) { v =>
+                for i in s.order { layer_row(s, k, i, mut v) }
+            }
+        }
+        if s.files.len() > 0 {
+            v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
+            switch("globe", "Globe and graticule", s.globe, k, mut v) { on => Msg.Globe { on } }
+            switch("labels", "Labels", s.labels, k, mut v) { on => Msg.Labels { on } }
+            v.button_box("projection", "Projection: ${clipped(s.crs_title(), 22)}", .Fill, .Hug, k.name, Msg.CrsPicker { on: true })
+        }
+    }
+}
+
+/// A toggle reading as a dot and `label`, filled when `on`.
+pub fn switch(key: str, label: str, on: bool, k: Looks, mut v: ui.View<Msg>, send: |bool| -> Msg) {
+    v.toggle_on_styled(key, "${if on { "●" } else { "○" }}  $label", on, if on { k.shown } else { k.hidden }, send)
+}
+
+priv fn layer_row(s: App, k: Looks, i: u64, mut v: ui.View<Msg>) {
+    let f = s.files[i]
+    let active = i == s.active
+    v.col_ix(i, ui.Box { style: if active { k.row_on } else { k.row }, gap: 3.0, pad: ui.Insets.xy(4.0, 5.0) }) { v =>
+        v.row("top", ui.Box { gap: 0.0, align: .Center }) { v =>
+            v.toggle_on_styled("show", if f.shown { "●" } else { "○" }, f.shown, if f.shown { k.shown } else { k.hidden }) { on => Msg.Show { file: i, on } }
+            v.button_box("name", clipped(f.name, 26), .Fill, .Hug, k.name, Msg.Activate { file: i })
+        }
+        legend_lines(s, k, i, 6, 26.0, mut v)
+        if f.look.filter != "" {
+            v.text_box("filter", "only where ${clipped(f.look.filter, 60)}", .Fill, .Hug, k.dim)
+        }
+        if active {
+            v.row("acts", ui.Box { gap: 4.0, pad: ui.Insets { left: 22.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { v =>
+                v.button_styled("up", "↑", k.chip, Msg.Raise { file: i, up: true })
+                v.button_styled("down", "↓", k.chip, Msg.Raise { file: i, up: false })
+                v.button_styled("zoom", "Zoom to", k.chip, Msg.ZoomTo { file: i })
+                v.space()
+                v.button_styled("remove", "Remove", k.chip, Msg.Remove { file: i })
+            }
+        }
+    }
+    if !active { v.on_click(Msg.Activate { file: i }) }
+}
+
+/// File `i`'s legend, `indent` points in: a swatch and a label for each of its colours, no more
+/// than `most` of them.
+priv fn legend_lines(s: App, k: Looks, i: u64, most: u64, indent: f32, mut v: ui.View<Msg>) {
+    if i >= s.legends.len() { return }
+    let lg = s.legends[i]
+    if lg.entries.len() == 0 { return }
+    v.col("legend", ui.Box { gap: 2.0, pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+        if lg.title != "" { v.text_box("title", "by ${clipped(lg.title, 30)}", .Fill, .Hug, k.dim) }
+        let n = std.num.min(lg.entries.len(), most)
+        for e in 0..n {
+            v.row_ix(e, ui.Box { gap: 6.0, align: .Center }) { v =>
+                swatch_box("swatch", lg.entries[e].color, 10.0, mut v)
+                v.text_box("label", clipped(lg.entries[e].label, 34), .Fill, .Hug, k.dim)
+            }
+        }
+        if lg.entries.len() > n { v.text("more", "and ${lg.entries.len() - n} more", k.dim) }
+    }
+}
+
+// ---- the panel at the right
+
+priv fn side_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("side", ui.Box { style: k.side, w: .Fixed(SIDE_W), h: .Fill }) { v =>
+        v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0) }) { v =>
+            for (t, name) in [(Tab.Inspect, "Inspect"), (Tab.Style, "Style"), (Tab.Tools, "Tools")] {
+                v.button_styled(name, name, if s.tab == t { k.tab_on } else { k.tab }, Msg.Tab { tab: t })
+            }
+        }
+        v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
+        v.scroll("pane", ui.Box { h: .Fill }) { v =>
+            v.col("body", ui.Box { gap: 4.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 16.0 } }) { v =>
+                match s.tab {
+                    .Inspect => inspect_tab(s, k, mut v),
+                    .Style => style_tab(s, k, mut v),
+                    .Tools => tools_tab(s, k, mut v),
+                }
+            }
+        }
+    }
+}
+
+/// A line of a label, `w` points wide, and its value.
+priv fn info_line(key: str, label: str, value: str, k: Looks, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { gap: 8.0 }) { v =>
+        v.text_box("k", label, .Fixed(92.0), .Hug, k.dim)
+        v.text_box("v", value, .Fill, .Hug, k.value)
+    }
+}
+
+// ---- inspecting
+
+priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
+    if s.map is .Some(m) {
+        let hit = s.inspected()
+        if hit is .Some(h) {
+            feature_card(s, m, h, k, mut v)
+        } else {
+            v.text_box("hint", "Point at a feature to see its fields. Click it to select it; shift-click to add more, or take one out.", .Fill, .Hug, k.dim)
+        }
+        if s.sel_rows.len() > 0 { selection_card(s, k, mut v) }
+        if hit == .None { file_card(s, m, k, mut v) }
+    }
+}
+
+/// How big `g`, in `crs`, is: its area, or its length; on the globe when `crs` is in longitude
+/// and latitude, and in the plane when it is in metres.
+pub fn size_text(g: gtx.geom.Geometry, crs: gtx.crs.Crs) -> str {
+    let d = g.dimension()
+    if d < 1 { return "" }
+    if crs.is_geographic() {
+        return if d == 2 { "Area ${area_text(g.sphere_area())}, on the globe" } else { "Length ${distance_text(g.sphere_length())}, on the globe" }
+    }
+    if crs.unit_name() != "metre" { return "" }
+    if d == 2 { "Area ${area_text(g.area())}, in the plane" } else { "Length ${distance_text(g.length())}, in the plane" }
+}
+
+priv fn feature_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks, mut v: ui.View<Msg>) {
+    let src = m.sources[h.source]
+    let l = src.layer
+    let g = l.geoms[h.row]
+    let how = if s.hover == .None { "picked" } else { "under the pointer" }
+    v.text_box("name", clipped(feature_name(l, h.row), 60), .Fill, .Hug, k.strong)
+    v.text_box("kind", "${src.name} #${h.row + 1}  ·  ${g.kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+    let size = size_text(g, l.crs)
+    if size != "" { v.text_box("size", size, .Fill, .Hug, k.body) }
+    v.row("acts", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        if s.file_of(h.source) is .Some(i) { v.button_styled("zoom", "Zoom to", k.chip, Msg.Reveal { file: i, row: h.row }) }
+        if s.sel_rows.len() == 0 { v.button_styled("copy", "Copy fields", k.chip, Msg.Copy) }
+    }
+    heading("fields", "FIELDS", k, mut v)
+    v.col("list", ui.Box { gap: 3.0 }) { v =>
+        if l.ids[h.row] != .Null { info_line("id", "id", clipped(l.ids[h.row].to_text(), 80), k, mut v) }
+        for c in 0..l.fields.len() {
+            v.row_ix(c, ui.Box { gap: 8.0 }) { v =>
+                v.text_box("k", clipped(l.fields[c].name, 16), .Fixed(92.0), .Hug, k.dim)
+                v.text_box("v", clipped(cell_text(l.columns[c][h.row]), 120), .Fill, .Hug, k.value)
+            }
+        }
+    }
+}
+
+priv fn selection_card(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let n = s.sel_rows.len()
+    let name = if s.sel_file < s.files.len() { s.files[s.sel_file].name.clone() } else { "" }
+    heading("selected", "SELECTION", k, mut v)
+    v.col("selection", ui.Box { style: k.card, gap: 8.0 }) { v =>
+        v.text_box("count", "${grouped(n)} ${if n == 1 { "feature" } else { "features" }} of $name", .Fill, .Hug, k.body)
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("zoom", "Zoom to", k.chip, Msg.ZoomSelection)
+            v.button_styled("table", "In the table", k.chip, Msg.SelectedOnly { on: true })
+            v.button_styled("copy", "Copy", k.chip, Msg.Copy)
+        }
+        v.row("more", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("export", "Export…", k.chip, Msg.ExportSelection)
+            v.button_styled("tool", "Run a tool…", k.chip, Msg.Tab { tab: .Tools })
+            v.button_styled("clear", "Clear", k.chip, Msg.ClearSelection)
+        }
+    }
+}
+
+priv fn file_card(s: App, m: gtx.render.LiveMap, k: Looks, mut v: ui.View<Msg>) {
+    if s.active >= s.files.len() { return }
+    let f = s.files[s.active]
+    let j = s.src(s.active) ?? return
+    let l = m.sources[j].layer
+    heading("file", "LAYER", k, mut v)
+    v.text_box("name", f.name, .Fill, .Hug, k.strong)
+    v.text_box("path", if f.path != "" { clipped(f.path, 90) } else { "Made here and not saved: Export… saves it" }, .Fill, .Hug, k.dim)
+    v.spacer("gap", .Fill, .Fixed(4.0))
+    info_line("holds", "Features", f.summary, k, mut v)
+    info_line("crs", "CRS", f.crs, k, mut v)
+    let b = l.bbox()
+    if !b.is_empty() {
+        info_line("x", "x", "${decimals(b.minx, 5)} to ${decimals(b.maxx, 5)}", k, mut v)
+        info_line("y", "y", "${decimals(b.miny, 5)} to ${decimals(b.maxy, 5)}", k, mut v)
+    }
+    if f.look.filter != "" { info_line("filter", "Drawn where", f.look.filter, k, mut v) }
+    heading("fields", "FIELDS  ${l.fields.len()}", k, mut v)
+    v.col("list", ui.Box { gap: 3.0 }) { v =>
+        for c in 0..l.fields.len() {
+            v.row_ix(c, ui.Box { gap: 8.0 }) { v =>
+                v.text_box("k", clipped(l.fields[c].name, 26), .Fill, .Hug, k.value)
+                v.text("t", l.fields[c].kind.name(), k.dim)
+            }
+        }
+    }
+}
+
+// ---- styling
+
+priv fn style_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
+    if s.active >= s.files.len() { return }
+    let f = s.files[s.active]
+    let look = f.look
+    let l_numeric = s.field_is_numeric(s.active, look.by)
+    v.text_box("name", f.name, .Fill, .Hug, k.strong)
+    heading("color_h", "COLOUR", k, mut v)
+    let sw = swatches()
+    v.row("swatches", ui.Box { gap: 5.0 }) { v =>
+        for i in 0..sw.len() {
+            let on = look.by == "" && look.swatch == i
+            let hex = if f.kinds[0] { sw[i].fill } else { sw[i].strong }
+            let st = v.style(ui.Style { bg: .Some(color_of(hex)), radius: 4.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { ink(255, 255, 255) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.35) }) })
+            v.rect("s$i", ui.Box { style: st, w: .Fixed(20.0), h: .Fixed(20.0) })
+            v.on_click(Msg.Swatch { swatch: i })
+        }
+    }
+    v.row("by", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.text_box("label", "Colour by", .Fixed(72.0), .Hug, k.dim)
+        v.button_box("pick", if look.by == "" { "One colour  ▾" } else { "${clipped(look.by, 24)}  ▾" }, .Fill, .Hug, k.button, Msg.Picking { picking: .ColorBy })
+    }
+    if s.picking == .ColorBy { field_picker(s, k, .ColorBy, mut v) }
+    if look.by != "" && l_numeric {
+        v.row("classes", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.text_box("label", "Classes", .Fixed(72.0), .Hug, k.dim)
+            for n in 3..MOST_CLASSES + 1 {
+                v.button_styled("c$n", "$n", if look.classes == n { k.chip_on } else { k.chip }, Msg.Classes { classes: n })
+            }
+        }
+        v.row("method", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.text_box("label", "Breaks", .Fixed(72.0), .Hug, k.dim)
+            for c in [Classify.Quantile, Classify.Equal, Classify.Natural] {
+                v.button_styled(c.name(), c.name(), if look.method == c { k.chip_on } else { k.chip }, Msg.Method { method: c })
+            }
+        }
+        let rs = ramps()
+        v.col("ramps", ui.Box { gap: 2.0 }) { v =>
+            for r in 0..rs.len() {
+                v.row_ix(r, ui.Box { style: if look.ramp == r { k.item_on } else { k.item }, gap: 0.0, align: .Center, pad: ui.Insets.xy(6.0, 3.0) }) { v =>
+                    let cs = ramp_colors(rs[r], 7)
+                    for c in 0..cs.len() {
+                        let st = v.style(ui.Style { bg: .Some(color_of(cs[c])) })
+                        v.rect("c$c", ui.Box { style: st, w: .Fixed(16.0), h: .Fixed(12.0) })
+                    }
+                    v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+                    v.text("name", rs[r].name, k.value)
+                }
+                v.on_click(Msg.Ramp { ramp: r })
+            }
+        }
+    }
+    heading("legend_h", "LEGEND", k, mut v)
+    legend_lines(s, k, s.active, 12, 0.0, mut v)
+
+    heading("draw_h", "DRAWING", k, mut v)
+    v.row("opacity", ui.Box { gap: 4.0, align: .Center }) { v =>
+        v.text_box("label", "Opacity", .Fixed(72.0), .Hug, k.dim)
+        let opacities: Vec<(str, str, f64)> = [("a", "25%", 0.25), ("b", "50%", 0.5), ("c", "75%", 0.75), ("d", "100%", 1.0)]
+        for (key, name, x) in opacities {
+            v.button_styled(key, name, if std.f64.abs(look.opacity - x) < 0.01 { k.chip_on } else { k.chip }, Msg.Opacity { opacity: x })
+        }
+    }
+    if f.kinds[1] || f.kinds[2] {
+        let names = size_names()
+        v.row("size", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.text_box("label", if f.kinds[1] { "Line width" } else { "Point size" }, .Fixed(72.0), .Hug, k.dim)
+            for i in 0..names.len() {
+                v.button_styled("s$i", names[i], if look.size == i { k.chip_on } else { k.chip }, Msg.Size { size: i })
+            }
+        }
+    }
+    v.row("labels", ui.Box { gap: 8.0, align: .Center }) { v =>
+        v.text_box("label", "Labels", .Fixed(72.0), .Hug, k.dim)
+        let named = if look.label == "" { "Automatic" } else if look.label == NO_LABELS { "None" } else { clipped(look.label, 24) }
+        v.button_box("pick", "$named  ▾", .Fill, .Hug, k.button, Msg.Picking { picking: .LabelBy })
+    }
+    if s.picking == .LabelBy { field_picker(s, k, .LabelBy, mut v) }
+
+    heading("filter_h", "FILTER", k, mut v)
+    v.text_box("about", "Draw, or select, only the features meeting a condition:", .Fill, .Hug, k.dim)
+    v.field("where", "Condition", s.draft, ui.FieldSpec { h: .Fixed(30.0), style: k.field, font: .Some(ui.Font.sized(12.0, ui.FACE_MONO)) }, |move t| Msg.WhereText { text: t })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.ApplyWhere)
+    v.row("acts", ui.Box { gap: 6.0 }) { v =>
+        v.button_styled("apply", "Draw only these", k.primary, Msg.ApplyWhere)
+        v.button_styled("select", "Select them", k.button, Msg.SelectWhere)
+        if look.filter != "" || s.draft != "" { v.button_styled("clear", "Clear", k.button, Msg.ClearWhere) }
+    }
+    if s.draft_error != "" { v.text_box("error", s.draft_error, .Fill, .Hug, k.error) }
+    v.text_box("hint", "For example  POP_EST > 10000000 and CONTINENT = 'Africa'.  Also: <>, like 'A%', in ('a', 'b'), between 1 and 2, is null, not, or.", .Fill, .Hug, k.dim)
+}
+
+/// Whether file `i` has a field `name` of numbers.
+pub fn App.field_is_numeric(s: App, i: u64, name: str) -> bool {
+    let j = s.src(i) ?? return false
+    if s.map is .Some(m) {
+        let l = m.sources[j].layer
+        if l.field_index(name) is .Some(c) { return l.fields[c].kind.is_numeric() }
+    }
+    false
+}
+
+/// The active file's fields to choose from, for `picking`, those matching what is typed.
+priv fn field_picker(s: App, k: Looks, picking: Picking, mut v: ui.View<Msg>) {
+    let j = s.src(s.active) ?? return
+    if s.map is .Some(m) {
+        let l = m.sources[j].layer
+        let q = std.text.lower(std.text.trim(s.pick_text))
+        v.col("picker", ui.Box { style: k.card, gap: 2.0 }) { v =>
+            if l.fields.len() > 8 {
+                v.field("find", "Find a field", s.pick_text, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.PickText { text: t })
+            }
+            if picking == .ColorBy {
+                v.button_box("one", "One colour", .Fill, .Hug, k.name, Msg.ColorBy { field: "" })
+            } else {
+                v.button_box("auto", "Automatic: a name, when there is one", .Fill, .Hug, k.name, Msg.LabelBy { field: "" })
+                v.button_box("none", "None", .Fill, .Hug, k.name, Msg.LabelBy { field: NO_LABELS })
+            }
+            let shown: u64 = 0
+            for c in 0..l.fields.len() {
+                let name = l.fields[c].name
+                if q != "" && !std.text.contains(std.text.lower(name), q) { continue }
+                if shown == 60 { break }
+                shown += 1
+                v.row_ix(c, ui.Box { gap: 6.0, align: .Center }) { v =>
+                    v.button_box("name", clipped(name, 30), .Fill, .Hug, k.name, if picking == .ColorBy { Msg.ColorBy { field: name.clone() } } else { Msg.LabelBy { field: name.clone() } })
+                    v.text("kind", l.fields[c].kind.name(), k.dim)
+                }
+            }
+            if shown == 0 { v.text("nothing", "No field matches", k.dim) }
+        }
+    }
+}
+
+// ---- tools
+
+priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let ops = gtx.ops.registry()
+    v.text_box("about", "Run one of gtx's operations on the layer: a new layer goes on the map, or a report shows here.", .Fill, .Hug, k.dim)
+    v.col("list", ui.Box { gap: 4.0 }) { v =>
+        let at: u64 = 0
+        while at < ops.len() {
+            v.row_ix(at, ui.Box { gap: 4.0 }) { v =>
+                for t in at..std.num.min(at + 2, ops.len()) {
+                    v.button_box("t${t - at}", tool_title(ops[t]), .Fill, .Hug, if s.tool == t { k.tile_on } else { k.tile }, Msg.Tool { at: t })
+                }
+                if at + 1 >= ops.len() { v.spacer("t1", .Fill, .Fixed(0.0)) }
+            }
+            at += 2
+        }
+    }
+    if s.tool >= ops.len() { return }
+    let o = ops[s.tool]
+    heading("tool_h", std.text.upper(tool_title(o)), k, mut v)
+    v.text_box("summary", o.summary, .Fill, .Hug, k.body)
+    for p in 0..o.params.len() {
+        let param = o.params[p]
+        v.col_ix(p, ui.Box { gap: 3.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { v =>
+            v.text_box("name", "${param.name}${if param.required { "  (needed)" } else { "" }}", .Fill, .Hug, k.value)
+            let now = s.tool_arg(p)
+            match param.kind {
+                .Flag => {
+                    let on = now == "true"
+                    switch("flag", if on { "Yes" } else { "No" }, on, k, mut v) { on => Msg.ToolArg { param: p, value: if on { "true" } else { "false" } } }
+                },
+                .Choice(words) => {
+                    v.row("choices", ui.Box { gap: 4.0 }) { v =>
+                        for w in 0..words.len() {
+                            v.button_styled("w$w", words[w], if now == words[w] { k.chip_on } else { k.chip }, Msg.ToolArg { param: p, value: words[w].clone() })
+                        }
+                    }
+                },
+                _ => {
+                    v.field("value", param.name, now, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.ToolArg { param: p, value: t })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RunTool)
+                    if param.kind == .Bbox { v.button_styled("view", "Use the view", k.chip, Msg.UseView { param: p }) }
+                },
+            }
+            v.text_box("doc", param.doc, .Fill, .Hug, k.dim)
+        }
+    }
+    let picked = s.sel_file == s.active && s.sel_rows.len() > 0
+    if picked {
+        v.spacer("gap", .Fill, .Fixed(4.0))
+        switch("selected", "Only the ${grouped(s.sel_rows.len())} selected", s.tool_selected, k, mut v) { on => Msg.ToolSelected { on } }
+    }
+    v.row("run", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.button_styled("run", "Run", k.primary, Msg.RunTool)
+        v.button_styled("copy", "Copy command", k.button, Msg.CopyCommand)
+    }
+    if s.tool_error != "" { v.text_box("error", s.tool_error, .Fill, .Hug, k.error) }
+    let (line, _) = s.tool_command()
+    if line != "" {
+        heading("command_h", "THE SAME, IN A SHELL", k, mut v)
+        v.text_box("command", line, .Fill, .Hug, k.mono)
+    }
+    if s.tool_text != "" {
+        heading("result_h", "RESULT", k, mut v)
+        v.text_box("result", s.tool_text, .Fill, .Hug, k.mono)
+    }
+}
+
+// ---- the table
+
+priv fn table_drawer(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let i = s.active
+    if i >= s.files.len() { return }
+    let f = s.files[i]
+    let j = s.src(i) ?? return
+    if s.map is .Some(m) {
+        let l = m.sources[j].layer
+        let fields = l.fields.len()
+        let cols = table_cols_shown(s.pane_w)
+        let last = std.num.min(fields, s.table_left + cols)
+        v.col("table", ui.Box { style: k.side, w: .Fill, h: .Fixed(TABLE_H.to_f32()), gap: 0.0 }) { v =>
+            v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
+            v.row("bar", ui.Box { gap: 10.0, align: .Center, h: .Fixed(TABLE_BAR_H.to_f32() - 1.0), pad: ui.Insets.xy(10.0, 0.0) }) { v =>
+                v.text("name", clipped(f.name, 30), k.strong)
+                let total = s.rows_in(i)
+                let listed = s.table_rows.len()
+                let what = if s.selected_only { "${grouped(listed)} selected of ${grouped(total)}" } else if listed != total { "${grouped(listed)} drawn of ${grouped(total)}" } else { "${grouped(total)} features" }
+                v.text("count", what, k.dim)
+                switch("only", "Selected only", s.selected_only, k, mut v) { on => Msg.SelectedOnly { on } }
+                v.space()
+                if fields > 0 { v.text("cols", "fields ${s.table_left + 1}–$last of $fields", k.dim) }
+                v.button_styled("left", "‹", k.chip, Msg.TableWheel { dx: 0.0 - COL_W, dy: 0.0, precise: true })
+                v.button_styled("right", "›", k.chip, Msg.TableWheel { dx: COL_W, dy: 0.0, precise: true })
+                v.button_styled("copy", "Copy", k.chip, Msg.Copy)
+                v.button_styled("close", "✕", k.chip, Msg.Table { on: false })
+            }
+            v.row("head", ui.Box { style: k.cell_row, h: .Fixed(HEAD_H.to_f32()), align: .Center }) { v =>
+                v.text_box("num", "#", .Fixed(NUM_W.to_f32()), .Fill, k.head_cell)
+                for c in s.table_left..last {
+                    let arrow = if s.table_sort is .Some((sc, down)) { if sc == c { if down { "  ↓" } else { "  ↑" } } else { "" } } else { "" }
+                    v.button_box("f$c", "${clipped(l.fields[c].name, 15)}$arrow", .Fixed(COL_W.to_f32()), .Fill, k.head_cell, Msg.Sort { col: c })
+                }
+            }
+            v.col("rows", ui.Box { style: k.cell_row, w: .Fill, h: .Fill }) { v =>
+                let end = std.num.min(s.table_rows.len(), s.table_top + table_rows_shown())
+                for at in s.table_top..end {
+                    let r = s.table_rows[at]
+                    let style = if s.selected(i, r) { k.cell_on } else if at % 2 == 1 { k.cell_alt } else { k.cell_row }
+                    v.row_ix(at, ui.Box { style, h: .Fixed(ROW_H.to_f32()) }) { v =>
+                        v.text_box("num", "${r + 1}", .Fixed(NUM_W.to_f32()), .Fill, k.cell_num)
+                        for c in s.table_left..last {
+                            v.text_box("c$c", clipped(cell_text(l.columns[c][r]), 19), .Fixed(COL_W.to_f32()), .Fill, k.cell)
+                        }
+                    }
+                }
+                if s.table_rows.len() == 0 {
+                    v.text_box("none", if s.selected_only { "  Nothing of this layer is selected" } else { "  No features" }, .Fill, .Hug, k.dim)
+                }
+            }
+            v.on_input(|move e| table_msg(move e))
+        }
+    }
+}
+
+/// The message a pointer event over the table's rows sends.
+priv fn table_msg(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button is ui.Button.Left { .Send(Msg.TableClick { y: e.y.to_f64(), add: e.mods.shift || e.mods.cmd, double: clicks >= 2 }) } else { .Pass },
+        .Wheel { dx, dy, precise } => .Send(Msg.TableWheel { dx: dx.to_f64(), dy: dy.to_f64(), precise }),
+        _ => .Pass,
+    }
+}

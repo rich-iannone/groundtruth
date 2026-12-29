@@ -1,0 +1,269 @@
+/// The Tools tab: `gtx`'s operations run on the file, each giving a new file or a report, with
+/// the command that does the same from a shell; and the CRSs the map can be drawn in.
+namespace gtx.app
+
+/// What the Tools tab calls each operation, by its command.
+priv fn titles() -> Vec<(str, str)> {
+    [
+        ("info", "Describe the layer"),
+        ("convert", "Copy the layer"),
+        ("reproject", "Reproject"),
+        ("filter", "Filter by a condition"),
+        ("select", "Keep some fields"),
+        ("clip", "Clip to a box"),
+        ("simplify", "Simplify shapes"),
+        ("validate", "Check the geometry"),
+        ("centroid", "Centroids"),
+        ("area", "Add areas"),
+        ("length", "Add lengths"),
+    ]
+}
+
+/// What the Tools tab calls `o`.
+pub fn tool_title(o: gtx.ops.Op) -> str {
+    for (c, t) in titles() {
+        if c == o.command { return t.clone() }
+    }
+    o.command.clone()
+}
+
+/// The parameters of tool `at`, as they start: their defaults.
+pub fn tool_defaults(at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let ops = gtx.ops.registry()
+    if at < ops.len() {
+        for p in ops[at].params { out.push(p.default.clone()) }
+    }
+    out
+}
+
+/// Chooses tool `at`, its parameters as they start; a condition starts as the one written in the
+/// Style tab.
+pub fn App.choose_tool(mut s: App, at: u64) {
+    let ops = gtx.ops.registry()
+    if at >= ops.len() { return }
+    s.tool = at
+    s.tool_args = tool_defaults(at)
+    let o = ops[at]
+    for i in 0..o.params.len() {
+        if o.params[i].kind == .Expr { s.tool_args[i] = std.text.trim(s.draft) }
+    }
+    s.tool_text = ""
+    s.tool_error = ""
+}
+
+/// Tool `s.tool`'s parameter `i` as written.
+pub fn App.tool_arg(s: App, i: u64) -> str {
+    if i < s.tool_args.len() { return s.tool_args[i].clone() }
+    let d = tool_defaults(s.tool)
+    if i < d.len() { d[i].clone() } else { "" }
+}
+
+/// The parameters given to `o`: those written, but not those left as their defaults.
+priv fn App.tool_params(s: App, o: gtx.ops.Op) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..o.params.len() {
+        let p = o.params[i]
+        let v = std.text.trim(s.tool_arg(i))
+        if v == "" || v == p.default { continue }
+        out.push((p.name.clone(), v))
+    }
+    out
+}
+
+/// The `gtx` command that does what running the tool on the active file does, and what is wrong
+/// with its parameters, if anything is.
+pub fn App.tool_command(s: App) -> (str, str) {
+    let ops = gtx.ops.registry()
+    if s.tool >= ops.len() { return ("", "no such tool") }
+    if s.active >= s.files.len() { return ("", "open a file first") }
+    let o = ops[s.tool]
+    let f = s.files[s.active]
+    let input = if f.path != "" { f.path.clone() } else { "${f.name}.geojson" }
+    let output = if o.output == .Layer { "${f.name}-${o.command}.geojson" } else { "" }
+    let x = gtx.ops.Example { about: "", input, output, params: s.tool_params(o) }
+    let why = try {
+        let _ = o.example_args(x)?
+        ""
+    } catch {
+        gtx.ops.Error { message, .. } => message.clone(),
+    }
+    let missing = for i in 0..o.params.len() {
+        if o.params[i].required && std.text.trim(s.tool_arg(i)) == "" { break "`${o.params[i].name}` is needed" }
+    } else {
+        why
+    }
+    (o.example_line(x), missing)
+}
+
+/// Runs the tool on the active file, or on its features selected: a new layer is added to the
+/// map, on top, as a file not yet saved; a report is shown in the tab.
+pub fn App.run_tool(mut s: App) {
+    let (_, why) = s.tool_command()
+    if why != "" {
+        s.tool_error = why
+        return
+    }
+    let ops = gtx.ops.registry()
+    let o = ops[s.tool]
+    let j = s.src(s.active) ?? return
+    let input: Option<gtx.table.Layer> = .None
+    if s.map is .Some(m) {
+        let l = m.sources[j].layer
+        input = .Some(if s.tool_selected && s.sel_file == s.active && s.sel_rows.len() > 0 { l.take(s.sel_rows) } else { l.clone() })
+    }
+    let layer = input ?? return
+    let args = s.tool_params(o)
+    let name = s.files[s.active].name.clone()
+    let out = try { gtx.ops.run(o.command, move layer, args)? } catch {
+        gtx.ops.Error { message, .. } => {
+            s.tool_error = message.clone()
+            return
+        },
+    }
+    s.tool_error = ""
+    let said = if out.warnings.len() > 0 { "${out.text}\n${std.text.join(out.warnings, "\n")}" } else { out.text.clone() }
+    if o.output == .Report {
+        s.tool_text = said
+        return
+    }
+    let made = out.layer
+    made.name = "${name}-${o.command}"
+    let n = s.files.len()
+    s.rebuild([("", made)], false)
+    s.tool_text = said
+    if s.files.len() > n {
+        s.note = "added `${s.files[s.active].name}`"
+        s.sel_rows = []
+    }
+}
+
+/// `x` with no more decimals than it needs, up to `d`.
+pub fn decimals(x: f64, d: u64) -> str { trimmed(std.text.fmt_f64_fixed(x, d)) }
+
+/// The longitudes and latitudes the pane shows, found along its edges; empty when it shows
+/// nothing of the earth.
+pub fn App.view_lonlat(s: App) -> gtx.geom.Bbox {
+    let b = gtx.geom.Bbox.empty()
+    let n: u64 = 16
+    for k in 0..n + 1 {
+        let t = k.to_f64() / n.to_f64()
+        let edges: Vec<(f64, f64)> = [(t * s.pane_w, 0.0), (t * s.pane_w, s.pane_h), (0.0, t * s.pane_h), (s.pane_w, t * s.pane_h), (t * s.pane_w, t * s.pane_h), (t * s.pane_w, (1.0 - t) * s.pane_h)]
+        for (x, y) in edges {
+            if s.lonlat_at(x, y) is .Some(c) { b = b.add(c) }
+        }
+    }
+    b
+}
+
+/// Sets box parameter `param` to the longitudes and latitudes the pane shows, and the CRS that
+/// box is in when the file is not in longitude and latitude.
+pub fn App.use_view(mut s: App, param: u64) {
+    let ops = gtx.ops.registry()
+    if s.tool >= ops.len() || s.active >= s.files.len() { return }
+    let o = ops[s.tool]
+    let b = s.view_lonlat()
+    if b.is_empty() {
+        s.tool_error = "the view shows nothing of the earth"
+        return
+    }
+    if s.tool_args.len() < o.params.len() { s.tool_args = tool_defaults(s.tool) }
+    s.tool_args[param] = "${decimals(b.minx, 4)},${decimals(b.miny, 4)},${decimals(b.maxx, 4)},${decimals(b.maxy, 4)}"
+    let geographic = s.layer_crs(s.active) is .Some(c) && c.is_geographic()
+    for i in 0..o.params.len() {
+        if o.params[i].name == "crs" && o.params[i].kind == .Crs { s.tool_args[i] = if geographic { "" } else { "OGC:CRS84" } }
+    }
+    s.tool_error = ""
+}
+
+/// File `i`'s CRS.
+pub fn App.layer_crs(s: App, i: u64) -> Option<gtx.crs.Crs> {
+    let j = s.src(i) ?? return .None
+    if s.map is .Some(m) { return .Some(m.sources[j].layer.crs.clone()) }
+    .None
+}
+
+// ---- the map's CRS
+
+/// A CRS the picker offers.
+@derive(Eq, Show)
+pub struct CrsChoice {
+    pub title: str
+    /// What `Crs.parse` reads; empty for the files' own.
+    pub code: str
+    pub about: str
+}
+
+priv fn choice(title: str, code: str, about: str) -> CrsChoice { CrsChoice { title: title.clone(), code: code.clone(), about: about.clone() } }
+
+/// The CRSs the picker offers: the files' own, those for maps of the world, one looking down on
+/// the view's centre, and those listed that match what is written.
+pub fn App.crs_choices(s: App) -> Vec<CrsChoice> {
+    // Without a CRS chosen, the map is drawn in the first file's.
+    let first = if s.layer_crs(0) is .Some(c) { c.label() } else { "the first file's" }
+    let out: Vec<CrsChoice> = [
+        choice("As the data", "", first),
+        choice("Longitude and latitude", "OGC:CRS84", "Plate carrée: degrees as they are"),
+        choice("Web Mercator", "EPSG:3857", "As web maps: true shapes, areas swell toward the poles"),
+        choice("Equal Earth", "EPSG:8857", "True areas, for maps of the world"),
+        choice("Robinson", "ESRI:54030", "A compromise, for maps of the world"),
+        choice("Natural Earth", "ESRI:54077", "A compromise, rounder at the poles"),
+        choice("Mollweide", "ESRI:54009", "True areas, an ellipse"),
+    ]
+    if s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0) is .Some(c) {
+        out.push(choice("Globe", "+proj=ortho +lat_0=${decimals(c.y, 2)} +lon_0=${decimals(c.x, 2)}", "The earth as seen from space, over the view's centre"))
+    }
+    let q = std.text.lower(std.text.trim(s.crs_text))
+    if q != "" {
+        let found: u64 = 0
+        for c in gtx.crs.Crs.listed() {
+            if found == 8 { break }
+            if std.text.contains(std.text.lower(c.code), q) || std.text.contains(std.text.lower(c.name), q) {
+                out.push(choice(c.name, c.code, c.code))
+                found += 1
+            }
+        }
+    }
+    out
+}
+
+/// The map's CRS now, as the picker names it.
+pub fn App.crs_title(s: App) -> str {
+    if s.map is .Some(m) { return m.crs.label() }
+    "no CRS"
+}
+
+/// Draws the map in the CRS `code` names, or in the files' own when it is empty; or says why it
+/// cannot.
+pub fn App.pick_crs(mut s: App, code: str) {
+    let next: Option<gtx.crs.Crs> = if code == "" {
+        .None
+    } else {
+        let c = try { gtx.crs.Crs.parse(code)? } catch {
+            gtx.crs.Error { message, .. } => {
+                s.crs_error = message.clone()
+                return
+            },
+        }
+        .Some(c)
+    }
+    if next is .Some(c) {
+        // Every file must be drawn in it, or none is.
+        if s.map is .Some(m) {
+            for src in m.sources {
+                let fits = (try {
+                    let _ = gtx.crs.Transformer.new(src.layer.crs, c)?
+                    true
+                }).ok() ?? false
+                if !fits {
+                    s.crs_error = "cannot draw `${src.name}` in ${c.label()}"
+                    return
+                }
+            }
+        }
+    }
+    s.crs = next
+    s.crs_picker = false
+    s.crs_error = ""
+    if s.map is .Some(_) { s.rebuild([], true) }
+}

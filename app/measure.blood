@@ -1,0 +1,143 @@
+/// Measuring on the map: distances along great circles and the area they close, and the scale
+/// bar.
+namespace gtx.app
+
+priv fn rad(d: f64) -> f64 { d * std.f64.PI / 180.0 }
+
+priv fn deg(r: f64) -> f64 { r * 180.0 / std.f64.PI }
+
+/// The points along the great circle from `a` to `b`, longitudes and latitudes, `n` steps apart,
+/// both ends included.
+pub fn great_circle(a: gtx.geom.Coord, b: gtx.geom.Coord, n: u64) -> Vec<gtx.geom.Coord> {
+    let (ax, ay, az) = (std.f64.cos(rad(a.y)) * std.f64.cos(rad(a.x)), std.f64.cos(rad(a.y)) * std.f64.sin(rad(a.x)), std.f64.sin(rad(a.y)))
+    let (bx, by, bz) = (std.f64.cos(rad(b.y)) * std.f64.cos(rad(b.x)), std.f64.cos(rad(b.y)) * std.f64.sin(rad(b.x)), std.f64.sin(rad(b.y)))
+    let d = std.f64.acos(std.f64.clamp(ax * bx + ay * by + az * bz, -1.0, 1.0))
+    let out: Vec<gtx.geom.Coord> = [a]
+    if n < 2 || d < 1e-9 || std.f64.sin(d) < 1e-12 {
+        out.push(b)
+        return out
+    }
+    for k in 1..n {
+        let t = k.to_f64() / n.to_f64()
+        let p = std.f64.sin((1.0 - t) * d) / std.f64.sin(d)
+        let q = std.f64.sin(t * d) / std.f64.sin(d)
+        let x = p * ax + q * bx
+        let y = p * ay + q * by
+        let z = p * az + q * bz
+        out.push(gtx.geom.xy(deg(std.f64.atan2(y, x)), deg(std.f64.atan2(z, std.f64.hypot(x, y)))))
+    }
+    out.push(b)
+    out
+}
+
+/// The length along great circles through `pts`, in metres, and the area they enclose when they
+/// are three or more, in square metres.
+pub fn measured(pts: [gtx.geom.Coord]) -> (f64, f64) {
+    let d = 0.0
+    for i in 1..pts.len() { d += gtx.geom.haversine(pts[i - 1], pts[i]) }
+    if pts.len() < 3 { return (d, 0.0) }
+    let ring: Vec<gtx.geom.Coord> = pts.to_vec()
+    ring.push(pts[0])
+    let area = gtx.geom.Geometry.Polygon([ring]).sphere_area()
+    (d, area)
+}
+
+/// `m` metres, as a person reads it: "850 m", "12.4 km", "1,204 km".
+pub fn distance_text(m: f64) -> str {
+    if !m.is_finite() { return "–" }
+    if m < 1000.0 { return "${grouped(std.f64.round(m).to_u64())} m" }
+    let km = m / 1000.0
+    if km < 10.0 { return "${trimmed(std.text.fmt_f64_fixed(km, 2))} km" }
+    if km < 100.0 { return "${trimmed(std.text.fmt_f64_fixed(km, 1))} km" }
+    "${grouped(std.f64.round(km).to_u64())} km"
+}
+
+/// `m2` square metres, as a person reads it: "5,200 m²", "3.4 ha", "1,204 km²".
+pub fn area_text(m2: f64) -> str {
+    if !m2.is_finite() { return "–" }
+    if m2 < 10000.0 { return "${grouped(std.f64.round(m2).to_u64())} m²" }
+    if m2 < 1e6 { return "${trimmed(std.text.fmt_f64_fixed(m2 / 10000.0, 1))} ha" }
+    let km2 = m2 / 1e6
+    if km2 < 100.0 { return "${trimmed(std.text.fmt_f64_fixed(km2, 1))} km²" }
+    "${grouped(std.f64.round(km2).to_u64())} km²"
+}
+
+/// What has been measured, to show over the map.
+pub fn App.measure_text(s: App) -> str {
+    let n = s.measure.len()
+    if n == 0 { return "Click the map to measure; Delete takes the last point back" }
+    let (d, a) = measured(s.measure)
+    if n == 1 { return "Click another point" }
+    if n == 2 { return "Distance ${distance_text(d)}" }
+    let (closing, _) = measured([s.measure[n - 1], s.measure[0]])
+    "Distance ${distance_text(d)} · perimeter ${distance_text(d + closing)} · area ${area_text(a)}"
+}
+
+/// The pane's points along the measured legs, a list for each piece of them drawn unbroken; the
+/// last leg runs on to the pointer when it is over the map.
+pub fn App.measure_paths(s: App) -> Vec<Vec<gtx.geom.Coord>> {
+    let pts: Vec<gtx.geom.Coord> = s.measure.clone()
+    if s.measuring && s.press == .None {
+        if s.pointer is .Some(p) {
+            if pts.len() > 0 {
+                if s.lonlat_at(p.x, p.y) is .Some(c) { pts.push(c) }
+            }
+        }
+    }
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    if pts.len() < 2 { return out }
+    let legs = pts.len() - 1
+    let steps = std.num.max(1, std.num.min(32, 160 / legs))
+    let piece: Vec<gtx.geom.Coord> = []
+    for i in 1..pts.len() {
+        let line = great_circle(pts[i - 1], pts[i], steps)
+        for k in 0..line.len() {
+            if k == 0 && i > 1 { continue }
+            if s.pane_of(line[k]) is .Some(q) {
+                // A jump across the pane is the map's edge, not the line.
+                let near = if piece.len() > 0 { std.f64.hypot(q.x - piece[piece.len() - 1].x, q.y - piece[piece.len() - 1].y) < s.pane_w / 2.0 } else { true }
+                if !near {
+                    if piece.len() > 1 { out.push(piece.clone()) }
+                    piece = []
+                }
+                piece.push(q)
+            } else {
+                if piece.len() > 1 { out.push(piece.clone()) }
+                piece = []
+            }
+        }
+    }
+    if piece.len() > 1 { out.push(piece) }
+    out
+}
+
+/// The metres a point of the pane spans at its centre, along the ground.
+pub fn App.metres_per_point(s: App) -> Option<f64> {
+    let cx = s.pane_w / 2.0
+    let cy = s.pane_h / 2.0
+    let a = s.lonlat_at(cx - 50.0, cy) ?? return .None
+    let b = s.lonlat_at(cx + 50.0, cy) ?? return .None
+    let d = gtx.geom.haversine(a, b) / 100.0
+    if d.is_finite() && d > 0.0 { .Some(d) } else { .None }
+}
+
+/// The scale bar: its length in points, no longer than `most`, and what it spans: a round
+/// number of metres or kilometres.
+pub fn scale_bar(mpp: f64, most: f64) -> (f64, str) {
+    let reach = mpp * most
+    let step = std.f64.pow(10.0, std.f64.floor(std.f64.ln(reach) / std.f64.ln(10.0) + 1e-9))
+    let fs: Vec<f64> = [5.0, 2.0, 1.0]
+    let nice = for f in fs {
+        if f * step <= reach { break f * step }
+    } else {
+        step
+    }
+    (nice / mpp, distance_text(nice))
+}
+
+/// The map's scale, as "1:25,000,000", taking a point as a 72nd of an inch, 0.3528 mm.
+pub fn scale_text(mpp: f64) -> str {
+    let n = mpp / 0.000352778
+    let round = if n >= 1e6 { std.f64.round(n / 1e5) * 1e5 } else if n >= 1e4 { std.f64.round(n / 1e3) * 1e3 } else { std.f64.round(n / 10.0) * 10.0 }
+    "1:${grouped(round.to_u64())}"
+}

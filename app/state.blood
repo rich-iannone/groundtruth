@@ -20,15 +20,36 @@ pub const LEAST_FIT: f64 = 0.125
 pub struct File {
     /// The name of its source in the map's style: the file's, made unique.
     pub name: str
+    /// Where it was read from; empty for a layer made here, by a tool, and not saved.
     pub path: str
     /// What it holds, as "4,596 areas".
     pub summary: str
     /// Its CRS, as `gtx info` labels it.
     pub crs: str
     pub shown: bool
+    /// Which of areas, lines and points it has.
+    pub kinds: Vec<bool>
+    pub look: Look
+    /// Its features' names, in lower case, to search; empty for those without one.
+    pub names: Vec<str>
 }
 
-/// The picture of one feature shown over the map: where its top left corner goes and its size,
+/// The file read from `path` as `l`, as a source called `name`, drawn as such files start.
+pub fn File.new(name: str, path: str, l: gtx.table.Layer) -> File {
+    let kinds = kinds_of(l)
+    File { name: name.clone(), path: path.clone(), summary: summary_of(l), crs: l.crs.label(), shown: true, look: Look.for_file(name, kinds), kinds, names: names_of(l) }
+}
+
+/// The names of `l`'s features, in lower case.
+priv fn names_of(l: gtx.table.Layer) -> Vec<str> {
+    let out: Vec<str> = []
+    let f = name_field(l) ?? return out
+    let col = l.field_index(f) ?? return out
+    for v in l.columns[col] { out.push(if v.is_null() { "" } else { std.text.lower(v.to_text()) }) }
+    out
+}
+
+/// The picture of features shown over the map: where its top left corner goes and its size,
 /// in points of the map's picture.
 @derive(Copy, Eq)
 pub struct Mark {
@@ -71,12 +92,40 @@ pub fn sheet_of(shown: gtx.render.Viewport, view: gtx.render.Viewport) -> Sheet 
     }
 }
 
-/// What the window is asked to do. Pointer positions are in points from the map pane's top left
-/// corner.
+/// The panel at the window's right.
 @derive(Copy, Eq, Show)
+pub enum Tab {
+    /// The feature pointed at or picked, the selection, and the file.
+    Inspect
+    /// How the file's features are drawn.
+    Style
+    /// The operations, to run on the file.
+    Tools
+}
+
+/// Which of the file's fields the Style tab offers to pick from.
+@derive(Copy, Eq, Show)
+pub enum Picking {
+    Nothing
+    ColorBy
+    LabelBy
+}
+
+/// What is to be written to the file the save dialog is to ask for.
+@derive(Copy, Eq, Show)
+pub enum Saving {
+    Nothing
+    Layer
+    Selection
+    Map
+}
+
+/// What the window is asked to do. Pointer positions are in points from the map pane's top left
+/// corner; files are by their index in `App.files`.
+@derive(Eq, Show)
 pub enum Msg {
     Quit
-    /// Unpins the feature pinned, or else quits.
+    /// Closes what is open over the map, or stops measuring, or clears the selection.
     Escape
     Open
     Fit
@@ -90,20 +139,111 @@ pub enum Msg {
     Nudge { dx: f64, dy: f64 }
     Press { x: f64, y: f64 }
     Move { x: f64, y: f64 }
-    Release { x: f64, y: f64 }
+    /// The pointer let go: a click selects what is under it, or adds it to the selection, or
+    /// takes it out, when `add`.
+    Release { x: f64, y: f64, add: bool }
     /// A scroll by (`dx`, `dy`) points, or wheel notches when not `precise`; `zoom` when it is to
     /// zoom rather than pan.
     Wheel { x: f64, y: f64, dx: f64, dy: f64, precise: bool, zoom: bool }
     Leave
     /// The moment after gesture `gesture`: the map is drawn again if no other followed it.
     Settle { gesture: u64 }
+
+    /// Makes a file the one the panels and the table are about.
+    Activate { file: u64 }
+    /// Frames a file's features.
+    ZoomTo { file: u64 }
+    Remove { file: u64 }
+    /// Draws a file over the one above it, or under the one below.
+    Raise { file: u64, up: bool }
+    Tab { tab: Tab }
+
+    // How the file is drawn.
+    Swatch { swatch: u64 }
+    Opacity { opacity: f64 }
+    Size { size: u64 }
+    Picking { picking: Picking }
+    PickText { text: str }
+    ColorBy { field: str }
+    Classes { classes: u64 }
+    Method { method: Classify }
+    Ramp { ramp: u64 }
+    LabelBy { field: str }
+
+    // Conditions: drawing only the features meeting one, or selecting them.
+    WhereText { text: str }
+    ApplyWhere
+    ClearWhere
+    SelectWhere
+
+    // The selection.
+    SelectAll
+    ClearSelection
+    ZoomSelection
+    /// Copies the selection, or else the feature inspected, as tab-separated text.
+    Copy
+    /// Selects one feature, and frames it.
+    Reveal { file: u64, row: u64 }
+
+    // The table.
+    Table { on: bool }
+    TableWheel { dx: f64, dy: f64, precise: bool }
+    /// A click in the table's rows, `y` points from their top.
+    TableClick { y: f64, add: bool, double: bool }
+    Sort { col: u64 }
+    SelectedOnly { on: bool }
+
+    // The command palette.
+    Palette { on: bool }
+    Query { text: str }
+    PaletteMove { by: i64 }
+    PaletteRun { at: u64 }
+
+    // Measuring.
+    Measure { on: bool }
+    MeasureUndo
+
+    // Tools.
+    Tool { at: u64 }
+    ToolArg { param: u64, value: str }
+    /// Sets a box parameter to the box the pane shows.
+    UseView { param: u64 }
+    ToolSelected { on: bool }
+    RunTool
+    CopyCommand
+
+    ExportLayer
+    ExportSelection
+    ExportMap
+
+    // The map's CRS.
+    CrsPicker { on: bool }
+    CrsText { text: str }
+    PickCrs { code: str }
+    ApplyCrs
+
+    Help { on: bool }
 }
 
 /// The window's state.
 pub struct App {
     pub files: Vec<File>
+    /// The files from the top of the map down: the first is drawn over the rest.
+    pub order: Vec<u64>
+    /// The file the panels and the table are about.
+    pub active: u64
     /// The files' layers as one map, once a file is open.
     pub map: Option<gtx.render.LiveMap>
+    /// For each file, its source in the map.
+    pub srcs: Vec<Option<u64>>
+    /// Longitude and latitude to the map's CRS.
+    pub forward: Option<gtx.crs.Transformer>
+    /// Whether the files span much of the world, so that the globe is drawn under them.
+    pub world: bool
+    /// The CRS chosen to draw the map in; without one, the first file's.
+    pub crs: Option<gtx.crs.Crs>
+    /// What each file's colours mean.
+    pub legends: Vec<Legend>
     pub globe: bool
     pub labels: bool
     /// The view the pane shows. While a gesture moves it, the picture drawn at `shown` is moved
@@ -111,13 +251,21 @@ pub struct App {
     pub view: gtx.render.Viewport
     pub shown: gtx.render.Viewport
     pub picture: ui.ImageId
+    /// The mark over the feature under the pointer, and the feature and view it was drawn for.
     pub mark: Option<Mark>
-    /// The feature the mark shows, whether it showed it pinned, and the view it was drawn for.
     pub marked: Option<gtx.render.Hit>
-    pub marked_pinned: bool
     pub marked_at: gtx.render.Viewport
     pub hover: Option<gtx.render.Hit>
+    /// The feature last picked: the one the inspector shows when the pointer is on none.
     pub pinned: Option<gtx.render.Hit>
+    /// The features selected, all of one file, their rows in order; and a count of the changes.
+    pub sel_file: u64
+    pub sel_rows: Vec<u64>
+    pub sel_version: u64
+    /// The picture of the selection, and the version and view it was drawn for.
+    pub sel_mark: Option<Mark>
+    pub sel_marked: u64
+    pub sel_marked_at: gtx.render.Viewport
     /// The pointer over the pane.
     pub pointer: Option<gtx.geom.Coord>
     pub press: Option<Press>
@@ -140,11 +288,57 @@ pub struct App {
     /// What drawing the picture last drew, and how long that took.
     pub drawing: gtx.render.Drawing
     pub draw_ms: f64
-    /// What went wrong last.
+    /// What went wrong last, or was done.
     pub note: str
     /// Whether the window's title bar lies over the top of the window, with the window's buttons
     /// at its left: a window on a Mac's screen.
     pub titlebar: bool
+
+    pub tab: Tab
+    pub picking: Picking
+    pub pick_text: str
+    /// The condition being written, and what is wrong with it.
+    pub draft: str
+    pub draft_error: str
+
+    /// Whether the table is shown; the rows it lists, from the one at its top and the column at
+    /// its left; the column it is sorted by, and whether down; whether it lists only those
+    /// selected; what the rows were found for; and a scroll of less than a row.
+    pub table: bool
+    pub table_rows: Vec<u64>
+    pub table_top: u64
+    pub table_left: u64
+    pub table_sort: Option<(u64, bool)>
+    pub selected_only: bool
+    pub table_key: str
+    pub table_acc: f64
+    pub table_acc_x: f64
+
+    /// Whether the command palette is open, what it is asked, the item picked, and the items.
+    pub palette: bool
+    pub query: str
+    pub palette_at: u64
+    pub items: Vec<Item>
+
+    /// Whether clicks measure, and the longitudes and latitudes clicked.
+    pub measuring: bool
+    pub measure: Vec<gtx.geom.Coord>
+
+    /// The tool chosen, by its place in `gtx.ops.registry()`, its parameters as written, whether
+    /// it runs on the selection only, and what running it said.
+    pub tool: u64
+    pub tool_args: Vec<str>
+    pub tool_selected: bool
+    pub tool_text: str
+    pub tool_error: str
+
+    pub crs_picker: bool
+    pub crs_text: str
+    pub crs_error: str
+    pub help: bool
+    /// What the save dialog is to ask for, and text to put on the clipboard.
+    pub saving: Saving
+    pub copy: Option<str>
 }
 
 /// No view: a picture of no pixels.
@@ -153,7 +347,14 @@ pub fn no_view() -> gtx.render.Viewport { gtx.render.Viewport { width: 0, height
 pub fn App.new() -> App {
     App {
         files: []
+        order: []
+        active: 0
         map: .None
+        srcs: []
+        forward: .None
+        world: false
+        crs: .None
+        legends: []
         globe: true
         labels: true
         view: no_view()
@@ -161,10 +362,15 @@ pub fn App.new() -> App {
         picture: ui.ImageId.none()
         mark: .None
         marked: .None
-        marked_pinned: false
         marked_at: no_view()
         hover: .None
         pinned: .None
+        sel_file: 0
+        sel_rows: []
+        sel_version: 0
+        sel_mark: .None
+        sel_marked: 0
+        sel_marked_at: no_view()
         pointer: .None
         press: .None
         gestures: 0
@@ -180,6 +386,37 @@ pub fn App.new() -> App {
         draw_ms: 0.0
         note: ""
         titlebar: false
+        tab: .Inspect
+        picking: .Nothing
+        pick_text: ""
+        draft: ""
+        draft_error: ""
+        table: false
+        table_rows: []
+        table_top: 0
+        table_left: 0
+        table_sort: .None
+        selected_only: false
+        table_key: ""
+        table_acc: 0.0
+        table_acc_x: 0.0
+        palette: false
+        query: ""
+        palette_at: 0
+        items: []
+        measuring: false
+        measure: []
+        tool: 0
+        tool_args: tool_defaults(0)
+        tool_selected: false
+        tool_text: ""
+        tool_error: ""
+        crs_picker: false
+        crs_text: ""
+        crs_error: ""
+        help: false
+        saving: .Nothing
+        copy: .None
     }
 }
 
@@ -241,10 +478,33 @@ pub fn unique_name(base: str, files: [File]) -> str {
     "${b}_$k"
 }
 
-/// Adds layers to the map, each read from the file at the path beside it, and frames the map
-/// again. A layer that cannot be drawn leaves the map as it was, with `note` saying why.
+/// The longitude/latitude extent of a layer; empty when it cannot be found.
+priv fn lonlat_extent(l: gtx.table.Layer) -> gtx.geom.Bbox {
+    let b = l.bbox()
+    if b.is_empty() || l.crs.is_geographic() { return b }
+    let t = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch { gtx.crs.Error { .. } => return gtx.geom.Bbox.empty() }
+    t.apply_bbox(b)
+}
+
+/// Whether `sources` span more than a quarter of the world's longitudes, as the default style
+/// finds it, to draw the globe and a graticule under them.
+priv fn spans_world(sources: [gtx.render.Source]) -> bool {
+    let span = gtx.geom.Bbox.empty()
+    for src in sources { span = span.union(lonlat_extent(src.layer)) }
+    !span.is_empty() && span.width() > 90.0
+}
+
+/// Adds layers to the map, each read from the file at the path beside it, on top of those open,
+/// and frames the map again.
 pub fn App.add(mut s: App, move opened: Vec<(str, gtx.table.Layer)>) {
     if opened.len() == 0 { return }
+    s.rebuild(move opened, true)
+}
+
+/// Opens the map again from the files' layers and the layers `added`, each read from the path
+/// beside it, drawn as the files' looks ask in the CRS chosen; and frames it when `refit`. A
+/// layer that cannot be drawn in the map's CRS is left out, with `note` saying so.
+pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: bool) {
     let files: Vec<File> = s.files.clone()
     let sources: Vec<gtx.render.Source> = []
     // The layers already open, back out of the map.
@@ -259,27 +519,133 @@ pub fn App.add(mut s: App, move opened: Vec<(str, gtx.table.Layer)>) {
             }
         }
     }
-    for (path, layer) in move opened {
+    let notes: Vec<str> = []
+    let fresh: Vec<u64> = []
+    for (path, layer) in move added {
+        let target = if s.crs is .Some(c) { c.clone() } else if sources.len() > 0 { sources[0].layer.crs.clone() } else { layer.crs.clone() }
+        let fits = (try {
+            let _ = gtx.crs.Transformer.new(layer.crs, target)?
+            true
+        }).ok() ?? false
+        if !fits {
+            notes.push("cannot draw `${if path == "" { layer.name.clone() } else { path.clone() }}` in ${target.label()}")
+            continue
+        }
         let name = unique_name(layer.name, files)
-        files.push(File { name: name.clone(), path, summary: summary_of(layer), crs: layer.crs.label(), shown: true })
+        fresh.push(files.len())
+        files.push(File.new(name, path, layer))
         sources.push(gtx.render.Source { name, layer })
     }
-    // Every layer is drawn when the map is opened, so that each source is read; `show` hides
-    // those hidden.
-    let style = gtx.render.Style.default_for(sources, .None)
-    let opened_map = try { gtx.render.LiveMap.open(style, sources, .None)? } catch {
-        e => {
-            s.note = "cannot draw the files: ${e.message}"
-            return
-        },
+    // What is added goes on top, the last of it topmost.
+    let order: Vec<u64> = []
+    let k = fresh.len()
+    while k > 0 {
+        k -= 1
+        order.push(fresh[k])
     }
-    s.map = .Some(opened_map)
-    s.files = files
+    for i in s.order { order.push(i) }
+    let opened: Option<gtx.render.LiveMap> = .None
+    let legends: Vec<Legend> = []
+    let world = spans_world(sources)
+    if files.len() > 0 {
+        let (style, made) = style_for(files, order, sources, world)
+        legends = made
+        let crs = s.crs.clone()
+        opened = try { Option.Some(gtx.render.LiveMap.open(style, sources, crs)?) } catch {
+            e => {
+                notes.push("cannot draw the files: ${e.message}")
+                .None
+            },
+        }
+    }
+    if move opened is .Some(m) {
+        s.forward = (try { Option.Some(gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), m.crs)?) }).ok() ?? .None
+        s.map = .Some(m)
+        s.files = files
+        s.order = order
+        s.world = world
+        s.legends = legends
+        if fresh.len() > 0 { s.active = fresh[fresh.len() - 1] }
+    } else {
+        // The layers went with the map.
+        s.files = []
+        s.order = []
+        s.legends = []
+        s.forward = .None
+        s.sel_rows = []
+    }
+    if s.active >= s.files.len() { s.active = 0 }
+    s.relink()
     s.hover = .None
     s.pinned = .None
-    s.note = ""
+    s.marked = .None
+    s.sel_version += 1
+    s.table_key = ""
+    s.note = std.text.join(notes, "; ")
     s.show()
-    s.refit = true
+    if refit { s.refit = true }
+}
+
+/// Finds each file's source in the map again.
+priv fn App.relink(mut s: App) {
+    let srcs: Vec<Option<u64>> = []
+    for f in s.files {
+        let at: Option<u64> = .None
+        if s.map is .Some(m) {
+            for j in 0..m.sources.len() {
+                if m.sources[j].name == f.name {
+                    at = .Some(j)
+                    break
+                }
+            }
+        }
+        srcs.push(at)
+    }
+    s.srcs = srcs
+}
+
+/// File `i`'s source in the map.
+pub fn App.src(s: App, i: u64) -> Option<u64> { if i < s.srcs.len() { s.srcs[i] } else { .None } }
+
+/// The file whose layer is the map's source `j`.
+pub fn App.file_of(s: App, j: u64) -> Option<u64> {
+    for i in 0..s.srcs.len() {
+        if s.srcs[i] == .Some(j) { return .Some(i) }
+    }
+    .None
+}
+
+/// How many features file `i` has.
+pub fn App.rows_in(s: App, i: u64) -> u64 {
+    let j = s.src(i) ?? return 0
+    if s.map is .Some(m) { return m.sources[j].layer.len() }
+    0
+}
+
+/// Draws the files as their looks now ask, without reading them again.
+pub fn App.restyle(mut s: App) {
+    let taken = s.map.take()
+    if move taken is .Some(m) {
+        let (style, legends) = style_for(s.files, s.order, m.sources, s.world)
+        let done = try {
+            m.restyle(style)?
+            true
+        } catch {
+            e => {
+                s.note = "cannot draw the files so: ${e.message}"
+                false
+            },
+        }
+        if done { s.legends = legends }
+        // The layer that draws the feature picked may be another now.
+        if s.pinned is .Some(h) {
+            s.pinned = if m.layer_of(h.source, h.row) is .Some(l) { .Some(gtx.render.Hit { layer: l, source: h.source, row: h.row }) } else { .None }
+        }
+        s.map = .Some(m)
+    }
+    s.marked = .None
+    s.sel_version += 1
+    s.show()
 }
 
 /// Shows and hides the style's layers as the files and toggles ask.
@@ -306,6 +672,8 @@ pub fn App.show(mut s: App) {
     }
     if s.pinned is .Some(h) { if !s.drawn(h) { s.pinned = .None } }
     s.hover = .None
+    // A file hidden or shown hides or shows its selection.
+    s.sel_version += 1
     s.stale = true
 }
 
@@ -322,10 +690,29 @@ pub fn App.find(s: App, x: f64, y: f64) -> Option<gtx.render.Hit> {
     .None
 }
 
+/// The feature `row` of file `i` as the map draws it, if it does.
+pub fn App.hit_of(s: App, i: u64, row: u64) -> Option<gtx.render.Hit> {
+    let j = s.src(i) ?? return .None
+    if s.map is .Some(m) {
+        if m.layer_of(j, row) is .Some(l) { return .Some(gtx.render.Hit { layer: l, source: j, row }) }
+    }
+    .None
+}
+
 /// The longitude and latitude under (`x`, `y`) in the pane.
 pub fn App.lonlat_at(s: App, x: f64, y: f64) -> Option<gtx.geom.Coord> {
     if s.view.width == 0 { return .None }
     if s.map is .Some(m) { return m.lonlat(s.view.to_map(x * s.ratio, y * s.ratio)) }
+    .None
+}
+
+/// Where longitude and latitude `c` is in the pane, in points; `.None` off the map.
+pub fn App.pane_of(s: App, c: gtx.geom.Coord) -> Option<gtx.geom.Coord> {
+    if s.view.width == 0 { return .None }
+    if s.forward is .Some(t) {
+        let p = s.view.to_pixel(t.apply(c))
+        if p.x.is_finite() && p.y.is_finite() { return .Some(gtx.geom.xy(p.x / s.ratio, p.y / s.ratio)) }
+    }
     .None
 }
 
@@ -360,6 +747,23 @@ pub fn App.fit(mut s: App) {
     s.refit = false
 }
 
+/// Frames features `rows` of file `i`, no closer than the view may zoom. Whether it could.
+pub fn App.frame_rows(mut s: App, i: u64, rows: [u64]) -> bool {
+    let j = s.src(i) ?? return false
+    let w = std.f64.round(s.pane_w * s.ratio).to_u64()
+    let h = std.f64.round(s.pane_h * s.ratio).to_u64()
+    if w == 0 || h == 0 { return false }
+    let framed: Option<gtx.render.Viewport> = .None
+    if s.map is .Some(m) { framed = (try { m.fit_rows(j, rows, w, h, FIT_PADDING * 3.0, s.ratio)? }).ok() ?? .None }
+    let v = framed ?? return false
+    let pts = v.scale / v.ratio
+    let f: f64 = if s.most > 0.0 && pts > s.most { s.most / pts } else if s.least > 0.0 && pts < s.least { s.least / pts } else { 1.0 }
+    s.view = if f != 1.0 { v.zoomed(f, v.width.to_f64() / 2.0, v.height.to_f64() / 2.0) } else { v }
+    s.hover = .None
+    s.stale = true
+    true
+}
+
 /// Moves the view so that what is at (x, y) in the pane is at (x + `dx`, y + `dy`).
 pub fn App.pan(mut s: App, dx: f64, dy: f64) { s.view = s.view.panned(dx * s.ratio, dy * s.ratio) }
 
@@ -385,10 +789,211 @@ pub fn wheel_factor(dy: f64, precise: bool) -> f64 {
     std.f64.exp2(-points / 120.0)
 }
 
+// ---- the selection
+
+/// Where `row` is, or would go, in `rows`, which are in order; and whether it is there.
+priv fn place_of(rows: [u64], row: u64) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid] < row { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < rows.len() && rows[lo] == row)
+}
+
+/// Whether feature `row` of file `i` is selected.
+pub fn App.selected(s: App, i: u64, row: u64) -> bool {
+    if s.sel_file != i || s.sel_rows.len() == 0 { return false }
+    let (_, found) = place_of(s.sel_rows, row)
+    found
+}
+
+/// Selects features `rows` of file `i`, and them only.
+pub fn App.select(mut s: App, i: u64, move rows: Vec<u64>) {
+    rows.sort()
+    rows.dedup()
+    s.sel_file = i
+    s.sel_rows = rows
+    s.sel_version += 1
+    if s.pinned is .Some(h) {
+        if s.file_of(h.source) is .Some(f) { if !s.selected(f, h.row) { s.pinned = .None } }
+    }
+    if s.selected_only { s.table_key = "" }
+}
+
+/// Adds feature `row` of file `i` to the selection, or takes it out. Whether it is selected now.
+pub fn App.toggle(mut s: App, i: u64, row: u64) -> bool {
+    if s.sel_file != i || s.sel_rows.len() == 0 {
+        s.select(i, [row])
+        return true
+    }
+    let (at, found) = place_of(s.sel_rows, row)
+    let rows: Vec<u64> = []
+    for k in 0..s.sel_rows.len() {
+        if k == at && !found { rows.push(row) }
+        if !(found && k == at) { rows.push(s.sel_rows[k]) }
+    }
+    if at == s.sel_rows.len() && !found { rows.push(row) }
+    s.select(i, rows)
+    !found
+}
+
+pub fn App.clear_selection(mut s: App) {
+    if s.sel_rows.len() > 0 { s.select(s.sel_file, []) }
+    s.pinned = .None
+}
+
+/// The rows of file `i` meeting condition `cond`, or what is wrong with it.
+pub fn App.rows_where(s: App, i: u64, cond: str) -> (Vec<u64>, str) {
+    let out: Vec<u64> = []
+    let j = s.src(i) ?? return (out, "no file is open")
+    if s.map is .Some(m) {
+        let l = m.sources[j].layer
+        let e = try { gtx.expr.Expr.condition(cond, l)? } catch { gtx.expr.Error { message, .. } => return (out, message.clone()) }
+        for r in 0..l.len() {
+            if e.holds(l, r) { out.push(r) }
+        }
+    }
+    (out, "")
+}
+
+/// Makes file `i` the one the panels are about.
+priv fn App.activate(mut s: App, i: u64) {
+    if i >= s.files.len() || i == s.active { return }
+    s.active = i
+    s.draft = s.files[i].look.filter.clone()
+    s.draft_error = ""
+    s.picking = .Nothing
+    s.pick_text = ""
+    s.table_top = 0
+    s.table_left = 0
+    s.table_sort = .None
+    s.table_key = ""
+}
+
+/// Takes file `i` out of the window.
+priv fn App.remove(mut s: App, i: u64) {
+    if i >= s.files.len() { return }
+    let files: Vec<File> = []
+    for k in 0..s.files.len() {
+        if k != i { files.push(s.files[k].clone()) }
+    }
+    let order: Vec<u64> = []
+    for k in s.order {
+        if k != i { order.push(if k > i { k - 1 } else { k }) }
+    }
+    if s.sel_file == i {
+        s.sel_rows = []
+    } else if s.sel_file > i {
+        s.sel_file -= 1
+    }
+    let active = if s.active == i { if order.len() > 0 { order[0] } else { 0 } } else if s.active > i { s.active - 1 } else { s.active }
+    s.files = files
+    s.order = order
+    s.rebuild([], false)
+    s.active = active
+    s.draft = if active < s.files.len() { s.files[active].look.filter.clone() } else { "" }
+    s.draft_error = ""
+}
+
+/// Moves file `i` up the map, over the file above it, or down under the one below.
+priv fn App.raise(mut s: App, i: u64, up: bool) {
+    let at = for k in 0..s.order.len() {
+        if s.order[k] == i { break k }
+    } else {
+        return
+    }
+    let other = if up { if at == 0 { return } else { at - 1 } } else { if at + 1 >= s.order.len() { return } else { at + 1 } }
+    let k = s.order[other]
+    s.order[other] = i
+    s.order[at] = k
+    s.restyle()
+}
+
+/// Changes the active file's look by `change`, and draws it so.
+priv fn App.relook(mut s: App, change: |mut Look| -> ()) {
+    if s.active >= s.files.len() { return }
+    change(mut s.files[s.active].look)
+    s.restyle()
+}
+
+/// Draws only those of the active file's features that meet the condition written, or says
+/// what is wrong with it.
+priv fn App.apply_where(mut s: App) {
+    if s.active >= s.files.len() { return }
+    let cond = std.text.trim(s.draft)
+    if cond != "" {
+        let (_, why) = s.rows_where(s.active, cond)
+        if why != "" {
+            s.draft_error = why
+            return
+        }
+    }
+    s.draft_error = ""
+    s.files[s.active].look.filter = cond.clone()
+    s.table_key = ""
+    s.restyle()
+}
+
+/// Selects the active file's features that meet the condition written.
+priv fn App.select_where(mut s: App) {
+    let cond = std.text.trim(s.draft)
+    if cond == "" || s.active >= s.files.len() { return }
+    let (rows, why) = s.rows_where(s.active, cond)
+    if why != "" {
+        s.draft_error = why
+        return
+    }
+    s.draft_error = ""
+    s.select(s.active, rows)
+}
+
+/// Picks (and selects) what was clicked at (`x`, `y`): or, with `add`, adds it to the
+/// selection or takes it out.
+priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
+    if s.measuring {
+        if s.lonlat_at(x, y) is .Some(c) { s.measure.push(c) }
+        return
+    }
+    let hit = s.find(x, y)
+    if hit is .Some(h) {
+        if s.file_of(h.source) is .Some(i) {
+            if add {
+                let now = s.toggle(i, h.row)
+                s.pinned = if now { hit } else { .None }
+            } else {
+                s.select(i, [h.row])
+                s.pinned = hit
+            }
+            s.activate(i)
+            return
+        }
+    }
+    if !add { s.clear_selection() }
+}
+
+/// Closes what is open over the map, or else stops measuring, or else clears the selection.
+priv fn App.escape(mut s: App) {
+    if s.help {
+        s.help = false
+    } else if s.crs_picker {
+        s.crs_picker = false
+    } else if s.palette {
+        s.palette = false
+    } else if s.picking != .Nothing {
+        s.picking = .Nothing
+    } else if s.measuring {
+        if s.measure.len() > 0 { s.measure = [] } else { s.measuring = false }
+    } else {
+        s.clear_selection()
+    }
+}
+
 priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
+    match move msg {
         .Quit => cmds.quit(),
-        .Escape => if s.pinned != .None { s.pinned = .None } else { cmds.quit() },
+        .Escape => s.escape(),
         .Open => s.asking = true,
         .Fit => s.refit = true,
         .Show { file, on } => {
@@ -428,21 +1033,18 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                     s.pan(x - p.x, y - p.y)
                     s.gesture(mut cmds)
                 }
-            } else {
+            } else if !s.measuring {
                 s.hover = s.find(x, y)
             }
             s.pointer = .Some(gtx.geom.xy(x, y))
         },
-        .Release { x, y } => {
+        .Release { x, y, add } => {
             if s.press is .Some(p) {
-                if !p.dragged {
-                    // A click pins what is under it, or unpins.
-                    s.pinned = s.find(x, y)
-                }
+                if !p.dragged { s.click(x, y, add) }
             }
             s.press = .None
             s.pointer = .Some(gtx.geom.xy(x, y))
-            s.hover = s.find(x, y)
+            s.hover = if s.measuring { .None } else { s.find(x, y) }
         },
         .Wheel { x, y, dx, dy, precise, zoom } => {
             if zoom || !precise {
@@ -460,7 +1062,196 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             }
         },
         .Settle { gesture } => if gesture == s.gestures && s.view != s.shown { s.stale = true },
+
+        .Activate { file } => s.activate(file),
+        .ZoomTo { file } => {
+            s.activate(file)
+            let rows: Vec<u64> = []
+            for r in 0..s.rows_in(file) { rows.push(r) }
+            let _ = s.frame_rows(file, rows)
+        },
+        .Remove { file } => s.remove(file),
+        .Raise { file, up } => s.raise(file, up),
+        .Tab { tab } => {
+            s.tab = tab
+            s.picking = .Nothing
+        },
+
+        .Swatch { swatch } => s.relook(|mut l| {
+            l.swatch = swatch
+            l.by = ""
+        }),
+        .Opacity { opacity } => s.relook(|mut l| l.opacity = opacity),
+        .Size { size } => s.relook(|mut l| l.size = size),
+        .Picking { picking } => {
+            s.picking = if s.picking == picking { .Nothing } else { picking }
+            s.pick_text = ""
+        },
+        .PickText { text } => s.pick_text = text,
+        .ColorBy { field } => {
+            s.picking = .Nothing
+            s.relook(|mut l| l.by = field.clone())
+        },
+        .Classes { classes } => s.relook(|mut l| l.classes = classes),
+        .Method { method } => s.relook(|mut l| l.method = method),
+        .Ramp { ramp } => s.relook(|mut l| l.ramp = ramp),
+        .LabelBy { field } => {
+            s.picking = .Nothing
+            s.relook(|mut l| l.label = field.clone())
+        },
+
+        .WhereText { text } => {
+            s.draft = text
+            s.draft_error = ""
+        },
+        .ApplyWhere => s.apply_where(),
+        .ClearWhere => {
+            s.draft = ""
+            s.apply_where()
+        },
+        .SelectWhere => s.select_where(),
+
+        .SelectAll => {
+            if s.active < s.files.len() {
+                let rows: Vec<u64> = []
+                let filter = s.files[s.active].look.filter.clone()
+                if filter == "" {
+                    for r in 0..s.rows_in(s.active) { rows.push(r) }
+                } else {
+                    let (kept, _) = s.rows_where(s.active, filter)
+                    rows = kept
+                }
+                s.select(s.active, rows)
+            }
+        },
+        .ClearSelection => s.clear_selection(),
+        .ZoomSelection => {
+            let rows = s.sel_rows.clone()
+            let _ = s.frame_rows(s.sel_file, rows)
+        },
+        .Copy => s.copy = s.copied(),
+        .Reveal { file, row } => {
+            if file < s.files.len() && row < s.rows_in(file) {
+                s.activate(file)
+                s.select(file, [row])
+                s.pinned = s.hit_of(file, row)
+                let _ = s.frame_rows(file, [row])
+            }
+        },
+
+        .Table { on } => {
+            s.table = on
+            s.table_key = ""
+        },
+        .TableWheel { dx, dy, precise } => s.table_scroll(dx, dy, precise),
+        .TableClick { y, add, double } => table_click(mut s, y, add, double),
+        .Sort { col } => {
+            s.table_sort = match s.table_sort {
+                .Some((c, down)) => if c != col { .Some((col, false)) } else if !down { .Some((col, true)) } else { .None },
+                .None => .Some((col, false)),
+            }
+            s.table_key = ""
+        },
+        .SelectedOnly { on } => {
+            // Listing the selection shows it, of the file it is in.
+            if on && s.sel_rows.len() > 0 {
+                s.activate(s.sel_file)
+                s.table = true
+            }
+            s.selected_only = on
+            s.table_top = 0
+            s.table_key = ""
+        },
+
+        .Palette { on } => {
+            s.palette = on
+            if on {
+                s.help = false
+                s.crs_picker = false
+                s.query = ""
+                s.items = s.palette_items()
+                s.palette_at = 0
+                cmds.focus(palette_field_id())
+            }
+        },
+        .Query { text } => {
+            s.query = text
+            s.items = s.palette_items()
+            s.palette_at = 0
+        },
+        .PaletteMove { by } => {
+            let n = s.items.len()
+            if n > 0 {
+                let at = s.palette_at.to_i64() + by
+                s.palette_at = if at < 0 { 0 } else if at.to_u64() >= n { n - 1 } else { at.to_u64() }
+            }
+        },
+        .PaletteRun { at } => {
+            if at < s.items.len() {
+                let next = s.items[at].msg.clone()
+                s.palette = false
+                return on(mut s, move next, move cmds)
+            }
+        },
+
+        .Measure { on } => {
+            s.measuring = on
+            s.measure = []
+            s.hover = .None
+        },
+        .MeasureUndo => {
+            if s.measure.len() > 0 { s.measure.truncate(s.measure.len() - 1) }
+        },
+
+        .Tool { at } => {
+            s.choose_tool(at)
+            s.tab = .Tools
+        },
+        .ToolArg { param, value } => {
+            if param < s.tool_args.len() { s.tool_args[param] = value }
+            s.tool_error = ""
+        },
+        .UseView { param } => s.use_view(param),
+        .ToolSelected { on } => s.tool_selected = on,
+        .RunTool => s.run_tool(),
+        .CopyCommand => {
+            let (line, why) = s.tool_command()
+            if why == "" { s.copy = .Some(line) } else { s.tool_error = why }
+        },
+
+        .ExportLayer => if s.active < s.files.len() { s.saving = .Layer },
+        .ExportSelection => if s.sel_rows.len() > 0 { s.saving = .Selection },
+        .ExportMap => if s.map is .Some(_) { s.saving = .Map },
+
+        .CrsPicker { on } => {
+            s.crs_picker = on
+            s.crs_text = ""
+            s.crs_error = ""
+            if on {
+                s.palette = false
+                s.help = false
+                cmds.focus(crs_field_id())
+            }
+        },
+        .CrsText { text } => {
+            s.crs_text = text
+            s.crs_error = ""
+        },
+        .PickCrs { code } => s.pick_crs(code),
+        .ApplyCrs => {
+            let text = std.text.trim(s.crs_text)
+            if text != "" { s.pick_crs(text) }
+        },
+
+        .Help { on } => {
+            s.help = on
+            if on {
+                s.palette = false
+                s.crs_picker = false
+            }
+        },
     }
+    s.retable()
     cmds
 }
 
@@ -471,7 +1262,7 @@ priv fn pointer_msg(move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
         .Down { button, clicks: _ } => if button is ui.Button.Left { .Send(Msg.Press { x, y }) } else { .Pass },
         .Move => .Send(Msg.Move { x, y }),
-        .Up { button } => if button is ui.Button.Left { .Send(Msg.Release { x, y }) } else { .Pass },
+        .Up { button } => if button is ui.Button.Left { .Send(Msg.Release { x, y, add: e.mods.shift || e.mods.cmd }) } else { .Pass },
         .Leave => .Send(Msg.Leave),
         .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x, y, dx: dx.to_f64(), dy: dy.to_f64(), precise, zoom: e.mods.cmd || e.mods.ctrl }),
         _ => .Pass,

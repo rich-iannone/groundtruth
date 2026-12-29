@@ -30,7 +30,7 @@ test "a source is named after its file, made unique" {
     // The map's own sources keep their names.
     assert unique_name("background", none) == "background_2" && unique_name("gtx-sphere", none) == "gtx_sphere"
     let files: Vec<File> = []
-    for n in ["roads", "roads_2", "places"] { files.push(File { name: n.clone(), path: "", summary: "", crs: "", shown: true }) }
+    for n in ["roads", "roads_2", "places"] { files.push(File { name: n.clone(), path: "", summary: "", crs: "", shown: true, kinds: [false, false, true], look: Look.for_file(n, [false, false, true]), names: [] }) }
     assert unique_name("roads", files) == "roads_3" && unique_name("places", files) == "places_2" && unique_name("lakes", files) == "lakes"
 }
 
@@ -114,7 +114,7 @@ priv fn pane_point(s: App, lon: f64, lat: f64) -> gtx.geom.Coord {
 }
 
 /// Sends `msg` as the window would, and what it asked for.
-priv fn sent(mut s: App, msg: Msg) -> u64 { on(mut s, msg, ui.Cmds.new<Msg>()).len() }
+priv fn sent(mut s: App, move msg: Msg) -> u64 { on(mut s, msg, ui.Cmds.new<Msg>()).len() }
 
 test "the wheel zooms about the pointer, within reach of the framed map" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
@@ -234,7 +234,7 @@ test "the window sizes the view to its pane, and draws it" {
 
 test "under a Mac's title bar, the bar is as tall and clears the window's buttons" {
     provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
-        let bar = ui.key("root").child("bar")
+        let bar = ui.key("root").child("main").child("bar")
         for under in [false, true] {
             let sh = ui.Window.headless(.Dark)
             let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
@@ -300,17 +300,21 @@ test "dragging the map pans it, and a click pins what is under it" {
         pointer(mut w, mut s, 1, brazil.x, brazil.y)
         assert s.hover is .Some(h) && h.source == 0 && s.inspected() == s.hover
         settle(mut s, mut sh, mut w, mut pics)
-        assert s.marked == s.hover && !s.marked_pinned && s.marked_at == s.shown
+        assert s.marked == s.hover && s.marked_at == s.shown && s.mark != .None
         pointer(mut w, mut s, 0, brazil.x, brazil.y)
         pointer(mut w, mut s, 2, brazil.x, brazil.y)
         assert s.pinned == s.hover && s.pinned != .None
+        // A click selects too, and the selection is drawn over the map, in a picture of its own.
+        assert s.sel_file == 0 && s.sel_rows.len() == 1
         let _ = sent(mut s, Msg.Leave)
         assert s.hover == .None && s.pointer == .None && s.inspected() == s.pinned
         settle(mut s, mut sh, mut w, mut pics)
-        assert s.marked == s.pinned && s.marked_pinned
-        // Escape unpins, and with nothing pinned quits.
-        assert sent(mut s, Msg.Escape) == 0 && s.pinned == .None
-        assert sent(mut s, Msg.Escape) == 1
+        assert s.marked == .None && s.mark == .None && s.sel_mark != .None && s.sel_marked == s.sel_version
+        // Escape unpins and clears the selection, and does not quit.
+        assert sent(mut s, Msg.Escape) == 0 && s.pinned == .None && s.sel_rows.len() == 0
+        assert sent(mut s, Msg.Escape) == 0
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.sel_mark == .None
         // A click on nothing unpins.
         pointer(mut w, mut s, 0, brazil.x, brazil.y)
         pointer(mut w, mut s, 2, brazil.x, brazil.y)
@@ -386,6 +390,430 @@ test "files that cannot be read, and addresses, are named in the note" {
             assert s.files.len() == 2 && s.files[1].name == "lakes_2" && s.note == ""
             let err = (try { std.sys.Stdio.Capture.stderr_text()? }).ok() ?? ""
             assert std.text.contains(err, "error[open-local]: only files on this computer can be opened, not `-`")
+        }
+    }
+}
+
+test "numbers are split into classes, coloured along ramps and shown short" {
+    let tens: Vec<f64> = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]
+    assert breaks(tens, 3, .Equal) == [30.0, 60.0] && breaks(tens, 3, .Quantile) == [30.0, 60.0]
+    assert breaks(tens, 5, .Quantile) == [20.0, 40.0, 60.0, 80.0]
+    let clusters: Vec<f64> = [1.0, 2.0, 3.0, 50.0, 51.0, 52.0, 100.0, 101.0, 102.0]
+    assert breaks(clusters, 3, .Natural) == [50.0, 100.0]
+    // Fewer classes when the numbers are too few, or too alike, to split so.
+    let one: Vec<f64> = [1.0]
+    let alike: Vec<f64> = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+    assert breaks(one, 3, .Equal).len() == 0 && breaks(tens, 1, .Equal).len() == 0 && breaks(alike, 3, .Quantile) == [2.0]
+    let r = ramps()[0]
+    assert ramp_colors(r, 5) == r.stops && ramp_colors(r, 0).len() == 0 && ramp_colors(r, 1) == [r.stops[2].clone()]
+    assert ramp_colors(r, 3) == [r.stops[0].clone(), r.stops[2].clone(), r.stops[4].clone()]
+    assert ramp_colors(ramp("grey", ["#000000", "#ffffff"]), 3) == ["#000000", "#808080", "#ffffff"]
+    assert rgb_of("#ff8000") == (255u8, 128u8, 0u8) && rgb_of("red") == (0u8, 0u8, 0u8)
+    assert short_number(12500000.0) == "12.5M" && short_number(3e9) == "3B" && short_number(-1500000.0) == "-1.5M"
+    assert short_number(1250.0) == "1,250" && short_number(150.7) == "151" && short_number(12.345) == "12.3"
+    assert short_number(0.25) == "0.25" && short_number(std.f64.NAN) == "–"
+    assert trimmed("1.500") == "1.5" && trimmed("2.000") == "2" && trimmed("100") == "100"
+}
+
+test "a layer coloured by a field has a legend of its classes, or of its categories" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        assert s.legends.len() == 1 && s.legends[0].title == "" && s.legends[0].entries == [Entry { color: "#e6e2d3", label: "177 areas" }]
+        let _ = sent(mut s, Msg.ColorBy { field: "POP_EST" })
+        assert s.files[0].look.by == "POP_EST" && s.legends[0].title == "POP_EST" && s.legends[0].entries.len() == 5
+        assert s.legends[0].entries[0].color == "#440154" && s.legends[0].entries[4].color == "#fde725"
+        assert s.legends[0].entries[0].label.starts_with("140 – ") && s.legends[0].entries[4].label.ends_with(" – 1.4B")
+        let _ = sent(mut s, Msg.Classes { classes: 3 })
+        let _ = sent(mut s, Msg.Ramp { ramp: 1 })
+        assert s.legends[0].entries.len() == 3 && s.legends[0].entries[0].color == "#deebf7" && s.legends[0].entries[2].color == "#08519c"
+        let _ = sent(mut s, Msg.Method { method: .Natural })
+        assert s.files[0].look.method == .Natural && s.legends[0].entries.len() == 3
+        // Text is coloured by category, the commonest first, and the rest as other values.
+        let _ = sent(mut s, Msg.ColorBy { field: "CONTINENT" })
+        assert s.legends[0].title == "CONTINENT" && s.legends[0].entries.len() == 7
+        assert s.legends[0].entries[0] == Entry { color: "#0072b2", label: "Africa" } && s.legends[0].entries[6] == Entry { color: OTHER, label: "2 other values" }
+        // A colour of its own again.
+        let _ = sent(mut s, Msg.Swatch { swatch: 2 })
+        assert s.files[0].look.by == "" && s.legends[0].entries == [Entry { color: "#efc1bb", label: "177 areas" }]
+    }
+}
+
+test "features are selected by a click, by a condition or all at once, and the selection cleared" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        s.select(0, [5, 3, 5, 1])
+        assert s.sel_rows == [1, 3, 5] && s.selected(0, 3) && !s.selected(0, 2) && !s.selected(1, 3)
+        // Toggling puts a row in its place, or takes it out.
+        assert s.toggle(0, 2) && s.sel_rows == [1, 2, 3, 5]
+        assert !s.toggle(0, 3) && s.sel_rows == [1, 2, 5]
+        assert s.toggle(0, 9) && s.toggle(0, 0) && s.sel_rows == [0, 1, 2, 5, 9]
+        let v = s.sel_version
+        s.clear_selection()
+        assert s.sel_rows.len() == 0 && s.sel_version == v + 1 && s.pinned == .None
+        // A click on a feature selects it; with shift, adds it, and again takes it out.
+        let brazil = pane_point(s, -52.0, -8.0)
+        let peru = pane_point(s, -75.0, -10.0)
+        let _ = sent(mut s, Msg.Press { x: brazil.x, y: brazil.y })
+        let _ = sent(mut s, Msg.Release { x: brazil.x, y: brazil.y, add: false })
+        assert s.sel_rows.len() == 1 && s.pinned != .None
+        let _ = sent(mut s, Msg.Press { x: peru.x, y: peru.y })
+        let _ = sent(mut s, Msg.Release { x: peru.x, y: peru.y, add: true })
+        assert s.sel_rows.len() == 2 && s.pinned != .None
+        let _ = sent(mut s, Msg.Press { x: peru.x, y: peru.y })
+        let _ = sent(mut s, Msg.Release { x: peru.x, y: peru.y, add: true })
+        assert s.sel_rows.len() == 1 && s.pinned == .None
+        // A condition selects the features meeting it; one that cannot be read says why.
+        let _ = sent(mut s, Msg.WhereText { text: "CONTINENT = 'South America'" })
+        let _ = sent(mut s, Msg.SelectWhere)
+        assert s.draft_error == "" && s.sel_file == 0 && s.sel_rows.len() == 13 && s.note == ""
+        let _ = sent(mut s, Msg.WhereText { text: "NOPE > 1" })
+        let _ = sent(mut s, Msg.SelectWhere)
+        assert s.draft_error != "" && s.sel_rows.len() == 13
+        // Applied, a condition draws only the features meeting it, and Select all selects those.
+        let _ = sent(mut s, Msg.WhereText { text: "POP_EST > 100000000" })
+        let _ = sent(mut s, Msg.ApplyWhere)
+        assert s.files[0].look.filter == "POP_EST > 100000000" && s.draft_error == ""
+        let _ = sent(mut s, Msg.SelectAll)
+        assert s.sel_rows.len() == 14
+        let _ = sent(mut s, Msg.ClearWhere)
+        let _ = sent(mut s, Msg.SelectAll)
+        assert s.files[0].look.filter == "" && s.sel_rows.len() == 177
+        let _ = sent(mut s, Msg.ClearSelection)
+        assert s.sel_rows.len() == 0
+    }
+}
+
+test "Escape closes what is open, then stops measuring, then clears the selection" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        s.select(0, [4])
+        let _ = sent(mut s, Msg.Measure { on: true })
+        // Measuring, a click adds a point, and selects nothing.
+        let equator = pane_point(s, 0.0, 0.0)
+        let _ = sent(mut s, Msg.Press { x: equator.x, y: equator.y })
+        let _ = sent(mut s, Msg.Release { x: equator.x, y: equator.y, add: false })
+        assert s.measure.len() == 1 && near(.Some(s.measure[0]), .Some(gtx.geom.xy(0.0, 0.0)), 1e-6) && s.sel_rows == [4]
+        let _ = sent(mut s, Msg.Picking { picking: .ColorBy })
+        assert sent(mut s, Msg.Palette { on: true }) == 1 && s.palette && s.picking == .ColorBy
+        let _ = sent(mut s, Msg.Help { on: true })
+        assert s.help && !s.palette
+        let _ = sent(mut s, Msg.Escape)
+        assert !s.help && s.picking == .ColorBy
+        let _ = sent(mut s, Msg.Escape)
+        assert s.picking == .Nothing && s.measuring && s.measure.len() == 1
+        let _ = sent(mut s, Msg.Escape)
+        assert s.measuring && s.measure.len() == 0
+        let _ = sent(mut s, Msg.Escape)
+        assert !s.measuring && s.sel_rows == [4]
+        let _ = sent(mut s, Msg.Escape)
+        assert s.sel_rows.len() == 0
+    }
+}
+
+test "the table lists the features drawn, sorted, or those selected, and copies them" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let _ = sent(mut s, Msg.Table { on: true })
+        assert s.table && s.table_rows.len() == 177 && s.table_rows[0] == 0 && s.table_rows[176] == 176
+        let pop: u64 = 0
+        let names: u64 = 0
+        if s.map is .Some(m) {
+            pop = m.sources[0].layer.field_index("POP_EST") ?? 0
+            names = m.sources[0].layer.field_index("NAME") ?? 0
+        }
+        // Sorted up by a field, then down, then not.
+        let _ = sent(mut s, Msg.Sort { col: pop })
+        assert s.table_sort == .Some((pop, false))
+        if s.map is .Some(m) {
+            let l = m.sources[0].layer
+            assert l.columns[pop][s.table_rows[0]].as_f64() == .Some(140.0)
+            for k in 1..s.table_rows.len() { assert (l.columns[pop][s.table_rows[k - 1]].as_f64() ?? 0.0) <= (l.columns[pop][s.table_rows[k]].as_f64() ?? 0.0) }
+        }
+        let _ = sent(mut s, Msg.Sort { col: pop })
+        assert s.table_sort == .Some((pop, true))
+        if s.map is .Some(m) { assert m.sources[0].layer.columns[names][s.table_rows[0]].to_text() == "China" }
+        let _ = sent(mut s, Msg.Sort { col: pop })
+        assert s.table_sort == .None && s.table_rows[0] == 0
+        // Only the features drawn are listed.
+        let _ = sent(mut s, Msg.WhereText { text: "POP_EST > 100000000" })
+        let _ = sent(mut s, Msg.ApplyWhere)
+        assert s.table_rows.len() == 14
+        let _ = sent(mut s, Msg.ClearWhere)
+        assert s.table_rows.len() == 177
+        // A click on a row selects its feature; with shift, adds it.
+        let _ = sent(mut s, Msg.TableClick { y: ROW_H * 2.5, add: false, double: false })
+        assert s.sel_rows == [2] && s.pinned != .None
+        let _ = sent(mut s, Msg.TableClick { y: ROW_H * 0.5, add: true, double: false })
+        assert s.sel_rows == [0, 2]
+        let _ = sent(mut s, Msg.TableClick { y: ROW_H * 900.0, add: false, double: false })
+        assert s.sel_rows == [0, 2]
+        let _ = sent(mut s, Msg.SelectedOnly { on: true })
+        assert s.table_rows == [0, 2]
+        // Copy puts the selection on the clipboard, as tab-separated text.
+        let _ = sent(mut s, Msg.Copy)
+        assert s.note == "copied 2 features"
+        if s.copy is .Some(t) {
+            let lines = std.text.split(t, "\n")
+            assert lines.len() == 4 && lines[0].starts_with("NAME\tNAME_LONG\t") && lines[1].starts_with("Fiji\t") && lines[2].starts_with("W. Sahara\t") && lines[3] == ""
+        } else {
+            assert false
+        }
+        // The wheel scrolls it by rows, and across by columns.
+        let _ = sent(mut s, Msg.SelectedOnly { on: false })
+        let _ = sent(mut s, Msg.TableWheel { dx: 0.0, dy: 1.0, precise: false })
+        let _ = sent(mut s, Msg.TableWheel { dx: COL_W * 2.0, dy: 0.0, precise: true })
+        assert s.table_rows.len() == 177 && s.table_top == 3 && s.table_left == 2
+        let _ = sent(mut s, Msg.TableWheel { dx: 0.0, dy: -100.0, precise: false })
+        assert s.table_top == 0
+        assert cell_text(gtx.table.Value.Float(1234.56789)) == "1234.5679" && cell_text(gtx.table.Value.Str("a\nb")) == "a b" && cell_text(gtx.table.Value.Null) == ""
+    }
+}
+
+test "the palette finds commands, layers, tools, projections and features by what is typed" {
+    assert match_rank("robinson", "robinson") == .Some(0) && match_rank("robinson", "rob") == .Some(1)
+    assert match_rank("draw in robinson", "rob") == .Some(2) && match_rank("draw in robinson", "bins") == .Some(3)
+    assert match_rank("export the layer", "layer export") == .Some(4) && match_rank("export the layer", "map") == .None
+    assert match_rank("anything", "") == .Some(0)
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        assert sent(mut s, Msg.Palette { on: true }) == 1 && s.palette && s.items.len() > 10 && s.items[0].title == "Open files…"
+        let _ = sent(mut s, Msg.Query { text: "robin" })
+        assert s.items.len() > 0 && s.items[0].title == "Draw in Robinson" && s.items[0].kind == .Projection
+        let _ = sent(mut s, Msg.Query { text: "braz" })
+        assert s.items.len() > 0 && s.items[0].title == "Brazil" && s.items[0].kind == .Feature && s.items[0].detail == "countries"
+        // Running an item does what it says, and closes the palette.
+        let _ = sent(mut s, Msg.PaletteRun { at: 0 })
+        assert !s.palette && s.sel_rows.len() == 1 && s.pinned != .None
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "robin" })
+        let _ = sent(mut s, Msg.PaletteMove { by: -1 })
+        assert s.palette_at == 0
+        let _ = sent(mut s, Msg.PaletteMove { by: 1000 })
+        assert s.palette_at == s.items.len() - 1
+        let _ = sent(mut s, Msg.PaletteRun { at: 0 })
+        assert s.crs is .Some(c) && c.code == "ESRI:54030" && !s.palette
+        let _ = sent(mut s, Msg.Query { text: "zzqqxx" })
+        assert s.items.len() == 0
+        // A tool, by its command.
+        let _ = sent(mut s, Msg.Query { text: "centroid" })
+        assert s.items.len() > 0 && s.items[0].kind == .Tool && s.items[0].title == "Centroids"
+    }
+}
+
+/// Where `command` is in `gtx.ops.registry()`.
+priv fn tool_at(command: str) -> u64 {
+    let ops = gtx.ops.registry()
+    for k in 0..ops.len() {
+        if ops[k].command == command { return k }
+    }
+    ops.len()
+}
+
+test "a tool runs on the layer, or its selection, and says the command that does the same" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let _ = sent(mut s, Msg.Tool { at: tool_at("centroid") })
+        assert s.tab == .Tools && s.tool == tool_at("centroid") && s.tool_args == ["false"]
+        assert s.tool_command() == ("gtx centroid tests/fixtures/ne/countries.geojson countries-centroid.geojson", "")
+        // On the selection: a new layer of three points, on top.
+        s.select(0, [1, 2, 3])
+        let _ = sent(mut s, Msg.ToolSelected { on: true })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 2 && s.files[1].name == "countries-centroid" && s.active == 1
+        assert s.rows_in(1) == 3 && s.files[1].summary == "3 points" && s.files[1].path == "" && s.order[0] == 1
+        assert s.note == "added `countries-centroid`" && s.sel_rows.len() == 0
+        // A condition starts as the one written in the Style tab; without one, it is needed.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("filter") })
+        assert s.tool_command().1 == "`where` is needed"
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "`where` is needed" && s.files.len() == 2
+        let _ = sent(mut s, Msg.WhereText { text: "CONTINENT = 'Asia'" })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("filter") })
+        assert s.tool_args == ["CONTINENT = 'Asia'"]
+        assert s.tool_command() == ("gtx filter tests/fixtures/ne/countries.geojson countries-filter.geojson --where \"CONTINENT = 'Asia'\"", "")
+        let _ = sent(mut s, Msg.ToolSelected { on: false })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.files.len() == 3 && s.rows_in(2) == 47
+        // A parameter that cannot be read says so; one left as its default is not given.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("area") })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "acres" })
+        assert s.tool_command().1 != ""
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "km2" })
+        assert s.tool_command() == ("gtx area tests/fixtures/ne/countries.geojson countries-area.geojson --unit km2", "")
+        // A report is shown in the tab, and adds no file.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("info") })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.tool_text != "" && s.files.len() == 3
+        // The command is copied.
+        let _ = sent(mut s, Msg.CopyCommand)
+        assert s.copy == .Some("gtx info tests/fixtures/ne/countries.geojson")
+        // A box parameter takes the box the view shows.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("clip") })
+        let _ = sent(mut s, Msg.UseView { param: 0 })
+        assert s.tool_error == "" && std.text.split(s.tool_args[0], ",").len() == 4
+    }
+}
+
+test "the map is drawn in the CRS picked, or says why it cannot be" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let choices = s.crs_choices()
+        assert choices.len() == 8 && choices[0].code == "" && choices[3].code == "EPSG:8857" && choices[7].title == "Globe"
+        assert sent(mut s, Msg.CrsPicker { on: true }) == 1 && s.crs_picker
+        let _ = sent(mut s, Msg.CrsText { text: "nonsense" })
+        let _ = sent(mut s, Msg.ApplyCrs)
+        assert s.crs_error != "" && s.crs_picker && !(s.crs is .Some(_))
+        let _ = sent(mut s, Msg.CrsText { text: "3857" })
+        assert s.crs_error == ""
+        let found = for c in s.crs_choices() {
+            if c.code == "EPSG:3857" && c.title != "Web Mercator" { break true }
+        } else {
+            false
+        }
+        assert found
+        let _ = sent(mut s, Msg.CrsText { text: "EPSG:8857" })
+        let _ = sent(mut s, Msg.ApplyCrs)
+        assert s.crs_error == "" && !s.crs_picker && s.crs is .Some(c) && c.code == "EPSG:8857" && s.refit
+        if s.map is .Some(m) { assert m.crs.code == "EPSG:8857" }
+        assert s.files.len() == 1 && s.rows_in(0) == 177
+        // Back to the data's own.
+        let _ = sent(mut s, Msg.PickCrs { code: "" })
+        assert !(s.crs is .Some(_))
+        if s.map is .Some(m) { assert m.crs.is_geographic() }
+    }
+}
+
+test "distances and areas are measured along great circles, and the scale bar is round" {
+    assert distance_text(850.4) == "850 m" && distance_text(1500.0) == "1.5 km" && distance_text(12400.0) == "12.4 km"
+    assert distance_text(1204000.0) == "1,204 km" && distance_text(std.f64.INFINITY) == "–"
+    assert area_text(5200.0) == "5,200 m²" && area_text(34000.0) == "3.4 ha" && area_text(2.5e6) == "2.5 km²" && area_text(1.204e9) == "1,204 km²"
+    let (d, a) = measured([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)])
+    assert std.f64.abs(d - 111195.0) < 1.0 && a == 0.0
+    let mid = great_circle(gtx.geom.xy(0.0, 0.0), gtx.geom.xy(90.0, 0.0), 2)
+    assert mid.len() == 3 && near(.Some(mid[1]), .Some(gtx.geom.xy(45.0, 0.0)), 1e-9)
+    // Along a meridian and then the equator, the great circle is the line itself.
+    let north = great_circle(gtx.geom.xy(10.0, 0.0), gtx.geom.xy(10.0, 60.0), 3)
+    assert north.len() == 4 && near(.Some(north[1]), .Some(gtx.geom.xy(10.0, 20.0)), 1e-9)
+    assert scale_bar(1000.0, 120.0) == (100.0, "100 km") && scale_bar(0.5, 120.0) == (100.0, "50 m")
+    let (w, said) = scale_bar(30.0, 120.0)
+    assert said == "2 km" && std.f64.abs(w - 2000.0 / 30.0) < 1e-9
+    assert scale_text(1000.0) == "1:2,800,000" && scale_text(1.0) == "1:2,830"
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        assert s.measure_text() == "Click the map to measure; Delete takes the last point back"
+        s.measure = [gtx.geom.xy(0.0, 0.0)]
+        assert s.measure_text() == "Click another point"
+        s.measure = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)]
+        assert s.measure_text() == "Distance 111 km"
+        // Three points or more enclose an area, and the perimeter closes back to the first.
+        s.measure = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 1.0)]
+        assert s.measure_text() == "Distance 334 km · perimeter 445 km · area 12,364 km²"
+        s.measuring = true
+        let paths = s.measure_paths()
+        assert paths.len() == 1 && paths[0].len() > 4
+        assert s.metres_per_point() is .Some(mpp) && mpp > 1000.0
+    }
+}
+
+test "a feature's size is its area or length, on the globe or in the plane" {
+    let line = gtx.geom.Geometry.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)])
+    assert size_text(line, gtx.crs.Crs.wgs84()) == "Length 111 km, on the globe"
+    assert size_text(gtx.geom.Geometry.Point(gtx.geom.xy(0.0, 0.0)), gtx.crs.Crs.wgs84()) == ""
+    let square = gtx.geom.Geometry.Polygon([[gtx.geom.xy(0.0, 0.0), gtx.geom.xy(100.0, 0.0), gtx.geom.xy(100.0, 100.0), gtx.geom.xy(0.0, 100.0), gtx.geom.xy(0.0, 0.0)]])
+    let mercator = (try { gtx.crs.Crs.parse("EPSG:3857")? }).ok() ?? gtx.crs.Crs.wgs84()
+    assert size_text(square, mercator) == "Area 1 ha, in the plane"
+    assert size_text(line, mercator) == "Length 1 m, in the plane"
+}
+
+test "the new options are read, and mistakes in them said" {
+    let (o, why) = parsed(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--tab", "style", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin", "--shortcuts"]))
+    assert why == ""
+    if o is .Some(o) {
+        assert o.crs == .Some("EPSG:8857") && o.color_by == .Some("POP_EST") && o.condition == .Some("POP_EST > 100000000")
+        assert o.tab == .Some(Tab.Style) && o.table && o.shortcuts && o.palette == .Some("robin") && o.files == [COUNTRIES]
+        assert o.measure.len() == 3 && o.measure[1] == gtx.geom.xy(10.0, 0.0) && o.measure[2] == gtx.geom.xy(10.0, 10.0)
+    } else {
+        assert false
+    }
+    let (_, tab) = parsed(args_of(["--tab", "map"]))
+    assert tab == "`--tab` is inspect, style or tools, not `map`"
+    let (_, legs) = parsed(args_of(["--measure", "0,0/10"]))
+    assert legs == "`--measure` takes two numbers, as `1,2`, not `10`"
+    let (_, crs) = parsed(args_of(["--crs"]))
+    assert crs == "`--crs` needs a value"
+}
+
+/// The window started with `args`, framed, and what starting it said.
+priv fn started(args: [str]) -> (App, str) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let (o, why) = parsed(args)
+    if o is .Some(o) {
+        let s = framed(o.files)
+        let said = start(mut s, o)
+        return (s, said)
+    }
+    (App.new(), why)
+}
+
+test "the options start the window so, or say what is wrong with them" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let (s, said) = started(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--tab", "style", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin"]))
+        assert said == "" && s.crs is .Some(c) && c.code == "EPSG:8857" && s.files[0].look.by == "POP_EST" && s.sel_rows.len() == 14
+        assert s.tab == .Style && s.table && s.table_rows.len() == 177 && s.measuring && s.measure.len() == 3
+        assert s.palette && s.query == "robin" && s.items.len() > 0 && !s.help
+        let (help, _) = started(args_of([COUNTRIES, "--shortcuts"]))
+        assert help.help
+        let (_, field) = started(args_of([COUNTRIES, "--color-by", "NOPE"]))
+        assert field == "`--color-by`: `countries` has no field `NOPE`"
+        let (_, cond) = started(args_of([COUNTRIES, "--where", "POP_EST >"]))
+        assert cond.starts_with("`--where`: ")
+        let (_, crs) = started(args_of([COUNTRIES, "--crs", "EPSG:1"]))
+        assert crs.starts_with("`--crs`: ")
+        let (_, none) = started(args_of(["--color-by", "NAME"]))
+        assert none == "`--color-by` needs a file"
+    }
+}
+
+test "the layer, the features drawn or those selected are exported where the dialog says" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.write("countries.geojson", countries)?
+            let s = framed(args_of(["countries.geojson"]))
+            let pics = Pictures.new()
+            // The features selected.
+            s.select(0, [1, 2, 3])
+            let _ = sent(mut s, Msg.ExportSelection)
+            assert s.saving == .Selection
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("three.fgb"))
+            save(mut s, .Selection, pics)
+            assert s.note == "exported 3 features to `three.fgb`"
+            let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert calls.len() == 1 && calls[0].default_name == .Some("countries-selected.geojson") && calls[0].allowed_extensions == export_extensions()
+            // Those drawn, when a condition is applied.
+            let _ = sent(mut s, Msg.WhereText { text: "POP_EST > 100000000" })
+            let _ = sent(mut s, Msg.ApplyWhere)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("big.geojson"))
+            save(mut s, .Layer, pics)
+            assert s.note == "exported 14 features to `big.geojson`"
+            // All of them; or, turned down, nothing.
+            let _ = sent(mut s, Msg.ClearWhere)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("all.geojson"))
+            save(mut s, .Layer, pics)
+            assert s.note == "exported 177 features to `all.geojson`"
+            s.note = ""
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+            save(mut s, .Layer, pics)
+            assert s.note == "" && ui.desktop.MemoryDesktopCtrl.save_calls().len() == 4
+            // What was written reads back.
+            s.open(args_of(["three.fgb", "big.geojson", "all.geojson"]))
+            assert s.note == "" && s.files.len() == 4 && s.rows_in(1) == 3 && s.rows_in(2) == 14 && s.rows_in(3) == 177
+            // Nothing is selected, so there is nothing to export of it.
+            s.sel_rows = []
+            s.saving = .Nothing
+            let _ = sent(mut s, Msg.ExportSelection)
+            assert s.saving == .Nothing
         }
     }
 }

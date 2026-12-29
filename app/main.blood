@@ -1,21 +1,42 @@
 /// GroundTruth's desktop app: a window showing the files it is given, or opens, on a map drawn by
-/// GroundTruth's own renderer, to pan, zoom and identify features on.
+/// GroundTruth's own renderer, to explore, style, query, measure and transform.
 namespace gtx.app
 
 pub const VERSION: str = "0.1.0"
 
-priv const USAGE: str = "usage: GroundTruth [FILE...]
-       GroundTruth --screenshot PNG [--size WxH] [--pin LON,LAT] [FILE...]
+priv const USAGE: str = "usage: GroundTruth [OPTIONS] [FILE...]
+       GroundTruth --screenshot PNG [--size WxH] [OPTIONS] [FILE...]
        GroundTruth --bench [--live] [--size WxH] [--points N] [FILE...]
-       GroundTruth --version"
+       GroundTruth --version
+
+options, to start the window so:
+  --crs CODE              draw the map in this CRS (EPSG:8857, ESRI:54030, a PROJ string...)
+  --color-by FIELD        colour the top file's features by this field
+  --where COND            select the top file's features meeting this condition
+  --pin LON,LAT           pick the feature at this longitude and latitude
+  --table                 show the table
+  --tab inspect|style|tools
+                          show this tab of the panel at the right
+  --palette TEXT          open the command palette, searching for TEXT
+  --measure LON,LAT/...   measure along these points
+  --shortcuts             show the keyboard shortcuts"
 
 /// How the app is to run, from its arguments.
 priv struct Options {
     files: Vec<str>
     /// Draws the window once, offscreen, into this PNG, and quits.
     screenshot: Option<str>
-    /// The feature at this longitude and latitude is pinned in the screenshot.
+    /// The feature at this longitude and latitude is picked, once the map is drawn.
     pin: Option<gtx.geom.Coord>
+    /// What the window starts showing: see `USAGE`.
+    crs: Option<str>
+    color_by: Option<str>
+    condition: Option<str>
+    table: bool
+    tab: Option<Tab>
+    palette: Option<str>
+    measure: Vec<gtx.geom.Coord>
+    shortcuts: bool
     /// Measures the app instead (see bench.blood), in a window shown when `live`.
     bench: bool
     live: bool
@@ -44,15 +65,36 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, bench: false, live: false, points: 0, version: false, width: 1280.0, height: 800.0 }
+    let o = Options { files: [], screenshot: .None, pin: .None, crs: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], shortcuts: false, bench: false, live: false, points: 0, version: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "--screenshot" || a == "--pin" || a == "--size" || a == "--points" {
+        let takes = for w in valued {
+            if w == a { break true }
+        } else {
+            false
+        }
+        if takes {
             if i + 1 >= args.len() { fail Usage { message: "`$a` needs a value" } }
             let value = args[i + 1]
             if a == "--screenshot" {
                 o.screenshot = .Some(value.clone())
+            } else if a == "--crs" {
+                o.crs = .Some(value.clone())
+            } else if a == "--color-by" {
+                o.color_by = .Some(value.clone())
+            } else if a == "--where" {
+                o.condition = .Some(value.clone())
+            } else if a == "--palette" {
+                o.palette = .Some(value.clone())
+            } else if a == "--tab" {
+                o.tab = .Some(if value == "inspect" { Tab.Inspect } else if value == "style" { Tab.Style } else if value == "tools" { Tab.Tools } else { fail Usage { message: "`--tab` is inspect, style or tools, not `$value`" } })
+            } else if a == "--measure" {
+                for part in std.text.split(value, "/") {
+                    let (lon, lat) = pair(a, part, ",")?
+                    o.measure.push(gtx.geom.xy(lon, lat))
+                }
             } else if a == "--pin" {
                 let (lon, lat) = pair(a, value, ",")?
                 o.pin = .Some(gtx.geom.xy(lon, lat))
@@ -71,6 +113,10 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
         }
         if a == "--bench" {
             o.bench = true
+        } else if a == "--table" {
+            o.table = true
+        } else if a == "--shortcuts" {
+            o.shortcuts = true
         } else if a == "--live" {
             o.live = true
         } else if a == "--version" {
@@ -115,16 +161,23 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
 /// work better, but each finds the features in view again.
 priv fn strips_for() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() }
 
-/// The pictures drawn for the window, kept to draw the next into.
+/// The pictures drawn for the window, kept to draw the next into: the map's, the feature
+/// pointed at's and the selection's.
 priv struct Pictures {
     map: gtx.render.Strips
     mark: gtx.render.Painter
     mark_image: ui.ImageId
+    sel: gtx.render.Painter
+    sel_image: ui.ImageId
     /// When the pane last changed size, by `std.perf.now_ns`, until the map is drawn at it.
     resized_at: u64
+    /// The window's size, in points, when the pane was last sized, and the view the map was
+    /// last framed in.
+    window: ui.Size
+    framed: gtx.render.Viewport
 }
 
-fn Pictures.new() -> Pictures { Pictures { map: gtx.render.Strips.new(), mark: gtx.render.Painter.new(), mark_image: ui.ImageId.none(), resized_at: 0 } }
+fn Pictures.new() -> Pictures { Pictures { map: gtx.render.Strips.new(), mark: gtx.render.Painter.new(), mark_image: ui.ImageId.none(), sel: gtx.render.Painter.new(), sel_image: ui.ImageId.none(), resized_at: 0, window: ui.Size { w: 0.0, h: 0.0 }, framed: no_view() } }
 
 /// Pixels to a point on the window's display. An offscreen window is drawn at two.
 priv fn display_ratio(sh: ui.Window, offscreen: bool) -> f64 needs { ui.WindowHost } {
@@ -161,20 +214,21 @@ priv fn paint(mut s: App, mut sh: ui.Window, mut pics: Pictures) needs { std.tas
     }
 }
 
-/// Draws the mark again if the feature it is to show, or the picture it goes over, changed.
+/// The colours the feature pointed at, and those selected, are marked in.
+priv fn hover_color() -> gtx.render.Color { gtx.render.Color.rgb(240, 120, 0) }
+priv fn selected_color() -> gtx.render.Color { gtx.render.Color.rgb(37, 99, 235) }
+
+/// Draws the mark again if the feature under the pointer, or the picture it goes over, changed.
 /// Whether it did.
 priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs { ui.WindowHost } {
-    let want = s.inspected()
-    let pinned = s.hover == .None
-    if want == s.marked && pinned == s.marked_pinned && s.marked_at == s.shown { return false }
+    let want = s.hover
+    if want == s.marked && s.marked_at == s.shown { return false }
     s.marked = want
-    s.marked_pinned = pinned
     s.marked_at = s.shown
     let placed: Option<Mark> = .None
     if want is .Some(h) {
         if s.map is .Some(m) {
-            let color = if pinned { gtx.render.Color.rgb(37, 99, 235) } else { gtx.render.Color.rgb(240, 120, 0) }
-            let at = (try { m.highlight(s.shown, h, color, mut pics.mark)? }).ok() ?? .None
+            let at = (try { m.highlight(s.shown, h, hover_color(), mut pics.mark)? }).ok() ?? .None
             if at is .Some(hl) {
                 pics.mark_image = sh.replace_image(pics.mark_image, pics.mark.rgba.view_of(), pics.mark.width, pics.mark.height)
                 let r = s.shown.ratio
@@ -184,6 +238,91 @@ priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs 
     }
     s.mark = placed
     true
+}
+
+/// Draws the picture of the selection again if the selection, or the picture it goes over,
+/// changed. Whether it did.
+priv fn reselect(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs { ui.WindowHost } {
+    if s.sel_marked == s.sel_version && s.sel_marked_at == s.shown { return false }
+    s.sel_marked = s.sel_version
+    s.sel_marked_at = s.shown
+    let placed: Option<Mark> = .None
+    let shown = s.sel_file < s.files.len() && s.files[s.sel_file].shown
+    if s.sel_rows.len() > 0 && shown && s.shown.width > 0 {
+        if s.src(s.sel_file) is .Some(j) {
+            if s.map is .Some(m) {
+                let at = (try { m.highlight_rows(s.shown, j, s.sel_rows, selected_color(), mut pics.sel)? }).ok() ?? .None
+                if at is .Some(hl) {
+                    pics.sel_image = sh.replace_image(pics.sel_image, pics.sel.rgba.view_of(), pics.sel.width, pics.sel.height)
+                    let r = s.shown.ratio
+                    placed = .Some(Mark { image: pics.sel_image, x: hl.left.to_f64() / r, y: hl.top.to_f64() / r, w: pics.sel.width.to_f64() / r, h: pics.sel.height.to_f64() / r })
+                }
+            }
+        }
+    }
+    s.sel_mark = placed
+    true
+}
+
+/// The formats a layer can be exported in, by their extensions.
+priv fn export_extensions() -> Vec<str> { ["geojson", "geojsonl", "fgb", "parquet", "csv", "tsv", "shp", "arrow"] }
+
+/// Asks where to write what `what` is, and writes it there: the active file's features as the map
+/// draws them, those selected, or the map's picture. `note` says how that went.
+priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+    let i = if what == .Selection { s.sel_file } else { s.active }
+    if i >= s.files.len() { return }
+    let name = s.files[i].name.clone()
+    let map = what == .Map
+    let options = if map {
+        ui.desktop.SaveFileOptions { title: .Some("Save the map as a picture"), prompt: .Some("Save"), default_name: .Some("$name.png"), allowed_extensions: ["png"] }
+    } else {
+        let title = if what == .Selection { "Export the selected features" } else { "Export the layer" }
+        let file = if what == .Selection { "$name-selected.geojson" } else { "$name.geojson" }
+        ui.desktop.SaveFileOptions { title: .Some(title), prompt: .Some("Export"), default_name: .Some(file), allowed_extensions: export_extensions() }
+    }
+    let picked = try { ui.desktop.save_file(options)? } catch {
+        e => {
+            s.note = "cannot ask where to save: ${dialog_failure(e)}"
+            .None
+        },
+    }
+    let path = picked ?? return
+    if map {
+        let bytes = try { pics.map.png()? } catch {
+            e => {
+                s.note = "cannot make the picture: ${e.message}"
+                return
+            },
+        }
+        s.note = try {
+            gtx.cli.save_bytes(path, move bytes)?
+            "saved the map to `$path`"
+        } catch {
+            gtx.cli.OpenError { message, .. } => "cannot save the map: $message",
+        }
+        return
+    }
+    let j = s.src(i) ?? return
+    let filter = s.files[i].look.filter.clone()
+    let rows: Vec<u64> = if what == .Selection { s.sel_rows.clone() } else if filter != "" { s.rows_where(i, filter).0 } else { [] }
+    let whole = what == .Layer && filter == ""
+    let n = if whole { s.rows_in(i) } else { rows.len() }
+    let said = ""
+    if s.map is .Some(m) {
+        let l = m.sources[j].layer
+        said = try {
+            let lost = if whole { gtx.cli.save_layer(l, path)? } else { gtx.cli.save_layer(l.take(rows), path)? }
+            let things = if n == 1 { "feature" } else { "features" }
+            let warned = if lost.len() > 0 { "; ${std.text.join(lost, "; ")}" } else { "" }
+            "exported ${grouped(n)} $things to `$path`$warned"
+        } catch {
+            gtx.cli.OpenError { message, .. } => "cannot export: $message",
+        }
+    }
+    // A layer made here is now in a file.
+    if whole && said.starts_with("exported") && s.files[i].path == "" { s.files[i].path = path.clone() }
+    s.note = said
 }
 
 /// Why the dialog to open files could not be shown.
@@ -224,17 +363,22 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
             s.ratio = ratio
             let width = std.f64.round(pw * ratio).to_u64()
             let height = std.f64.round(ph * ratio).to_u64()
-            if s.view.width == 0 {
+            // The window resized is drawn again once it stops; the panels changing, at once.
+            let vp = w.vp()
+            let panels = vp.w == pics.window.w && vp.h == pics.window.h
+            pics.window = vp
+            if s.view.width == 0 || (panels && s.view == pics.framed) {
                 s.refit = true
             } else if width > 0 && height > 0 {
                 s.view = s.view.resized(width, height, ratio)
-                pics.resized_at = std.perf.now_ns()
+                if panels { s.stale = true } else { pics.resized_at = std.perf.now_ns() }
             }
             changed = true
         }
     }
     if s.refit && s.map is .Some(_) && s.pane_w > 0.0 {
         s.fit()
+        pics.framed = s.view
         changed = true
     }
     if pics.resized_at > 0 && std.perf.now_ns() - pics.resized_at >= SETTLE_MS.to_u64() * 1000000 {
@@ -246,10 +390,22 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         changed = true
     }
     if remark(mut s, mut sh, mut pics) { changed = true }
+    if reselect(mut s, mut sh, mut pics) { changed = true }
+    if s.saving != .Nothing {
+        let what = s.saving
+        s.saving = .Nothing
+        save(mut s, what, pics)
+        changed = true
+    }
+    let copied = s.copy.take()
+    if move copied is .Some(text) {
+        if !offscreen && !sh.clipboard_write(text) { s.note = "cannot put that on the clipboard" }
+        changed = true
+    }
     changed
 }
 
-/// Pins the feature at longitude and latitude `c`, with the pointer there.
+/// Picks, and selects, the feature at longitude and latitude `c`, with the pointer there.
 priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
     let at: Option<gtx.geom.Coord> = .None
     if s.map is .Some(m) {
@@ -261,9 +417,52 @@ priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
     if at is .Some(p) {
         let x = p.x / s.ratio
         let y = p.y / s.ratio
-        s.pinned = s.find(x, y)
+        let hit = s.find(x, y)
+        if hit is .Some(h) {
+            if s.file_of(h.source) is .Some(i) {
+                let _ = on(mut s, Msg.Activate { file: i }, ui.Cmds.new())
+                s.select(i, [h.row])
+            }
+        }
+        s.pinned = hit
         s.pointer = .Some(gtx.geom.xy(x, y))
     }
+}
+
+/// Starts the window as the options ask, or says what is wrong with them.
+priv fn start(mut s: App, o: Options) -> str {
+    if o.crs is .Some(code) {
+        s.pick_crs(code)
+        if s.crs_error != "" { return "`--crs`: ${s.crs_error}" }
+    }
+    let top = if s.order.len() > 0 { s.order[0] } else { 0 }
+    let open = s.files.len() > 0
+    if open && top != s.active { let _ = on(mut s, Msg.Activate { file: top }, ui.Cmds.new()) }
+    if o.color_by is .Some(field) {
+        if !open { return "`--color-by` needs a file" }
+        let j = s.src(top) ?? return "`--color-by` needs a file"
+        let has = if s.map is .Some(m) { m.sources[j].layer.field_index(field) != .None } else { false }
+        if !has { return "`--color-by`: `${s.files[top].name}` has no field `$field`" }
+        let _ = on(mut s, Msg.ColorBy { field: field.clone() }, ui.Cmds.new())
+    }
+    if o.condition is .Some(cond) {
+        if !open { return "`--where` needs a file" }
+        let _ = on(mut s, Msg.WhereText { text: cond.clone() }, ui.Cmds.new())
+        let _ = on(mut s, Msg.SelectWhere, ui.Cmds.new())
+        if s.draft_error != "" { return "`--where`: ${s.draft_error}" }
+    }
+    if o.tab is .Some(t) { let _ = on(mut s, Msg.Tab { tab: t }, ui.Cmds.new()) }
+    if o.table { let _ = on(mut s, Msg.Table { on: true }, ui.Cmds.new()) }
+    if o.measure.len() > 0 {
+        let _ = on(mut s, Msg.Measure { on: true }, ui.Cmds.new())
+        s.measure = o.measure.clone()
+    }
+    if o.palette is .Some(text) {
+        let _ = on(mut s, Msg.Palette { on: true }, ui.Cmds.new())
+        let _ = on(mut s, Msg.Query { text: text.clone() }, ui.Cmds.new())
+    }
+    if o.shortcuts { let _ = on(mut s, Msg.Help { on: true }, ui.Cmds.new()) }
+    ""
 }
 
 /// Writes `text` to standard output, or says on standard error why it could not. Whether it did.
@@ -306,13 +505,19 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
         std.sys.Stdio.eprintln("error: cannot open a window")
         return 2
     }
-    let w = ui.Scene.open<Msg>(256, o.width.to_f32(), o.height.to_f32())
+    let w = ui.Scene.open<Msg>(2048, o.width.to_f32(), o.height.to_f32())
     let app = App.new()
     app.titlebar = under_titlebar(offscreen)
     app.open(o.files)
+    let wrong = start(mut app, o)
+    if wrong != "" {
+        std.sys.Stdio.eprintln("error: $wrong")
+        sh.close()
+        return 2
+    }
     let pics = Pictures.new()
     if o.screenshot is .Some(path) {
-        // Lay out, then size and draw the map to the pane, then the mark.
+        // Lay out, then size and draw the map to the pane, then the marks.
         for round in 0..5 {
             let _ = turn(mut app, mut sh, w, mut pics, true)
             if round == 2 && o.pin is .Some(c) { pin_at(mut app, c) }

@@ -1,0 +1,592 @@
+/// How each file's features are drawn: the choices made in the Style tab, the map style made of
+/// them, and the legend that explains it.
+namespace gtx.app
+
+/// How a field's numbers are split into classes.
+@derive(Copy, Eq, Show)
+pub enum Classify {
+    /// The same number of features in each.
+    Quantile
+    /// Each the same width.
+    Equal
+    /// Where the numbers fall apart, by Jenks's natural breaks.
+    Natural
+}
+
+pub fn Classify.name(c: Classify) -> str {
+    match c {
+        .Quantile => "Quantile",
+        .Equal => "Equal",
+        .Natural => "Natural",
+    }
+}
+
+/// How a file's features are drawn.
+@derive(Eq, Show)
+pub struct Look {
+    /// The colour, from `swatches`, when not coloured by a field.
+    pub swatch: u64
+    pub opacity: f64
+    /// How wide lines and how big points are, from `SIZE_NAMES`.
+    pub size: u64
+    /// The field the features are coloured by; empty for one colour.
+    pub by: str
+    /// How many classes its numbers are split into, and how.
+    pub classes: u64
+    pub method: Classify
+    /// The ramp, from `ramps`, its numbers are coloured along.
+    pub ramp: u64
+    /// The field labels show: empty to find a name, `NO_LABELS` for none.
+    pub label: str
+    /// The condition the features drawn meet; empty for all.
+    pub filter: str
+}
+
+/// The label field that means no labels.
+pub const NO_LABELS: str = "-"
+
+pub fn size_names() -> Vec<str> { ["Fine", "Normal", "Bold", "Heavy"] }
+
+priv fn line_width(size: u64) -> f64 {
+    let widths: Vec<f64> = [0.5, 1.0, 2.0, 3.5]
+    widths[std.num.min(size, 3)]
+}
+
+priv fn point_radius(size: u64) -> f64 {
+    let radii: Vec<f64> = [2.0, 3.0, 4.5, 7.0]
+    radii[std.num.min(size, 3)]
+}
+
+/// A colour to draw a file in: `strong` for lines and points, `fill` and `edge` for areas.
+@derive(Eq, Show)
+pub struct Swatch {
+    pub name: str
+    pub strong: str
+    pub fill: str
+    pub edge: str
+}
+
+priv const SAND: u64 = 0
+priv const WATER: u64 = 1
+priv const RED: u64 = 2
+
+pub fn swatches() -> Vec<Swatch> {
+    [
+        Swatch { name: "Sand", strong: "#9b9481", fill: "#e6e2d3", edge: "#9b9481" },
+        Swatch { name: "Water", strong: "#4a7fb5", fill: "#d4e4f0", edge: "#7fa6c9" },
+        Swatch { name: "Red", strong: "#c0392b", fill: "#efc1bb", edge: "#a93226" },
+        Swatch { name: "Orange", strong: "#e67e22", fill: "#f6d2b0", edge: "#ba6418" },
+        Swatch { name: "Gold", strong: "#c99a06", fill: "#f2e3ad", edge: "#9c7700" },
+        Swatch { name: "Green", strong: "#2e8b57", fill: "#bfe0c8", edge: "#23704a" },
+        Swatch { name: "Teal", strong: "#138d9c", fill: "#b5e0e6", edge: "#0f6f7b" },
+        Swatch { name: "Blue", strong: "#2563eb", fill: "#c3d4f8", edge: "#1d4fbd" },
+        Swatch { name: "Purple", strong: "#8e44ad", fill: "#dbc4e6", edge: "#713790" },
+        Swatch { name: "Grey", strong: "#6b7280", fill: "#d6d9de", edge: "#4b5563" },
+        Swatch { name: "Ink", strong: "#222222", fill: "#a3a3a3", edge: "#111111" },
+    ]
+}
+
+/// Colours that numbers run along, from low to high. All but the last are sequential and read
+/// apart by people with the common kinds of colour blindness; the last diverges about its middle.
+@derive(Eq, Show)
+pub struct Ramp {
+    pub name: str
+    pub stops: Vec<str>
+}
+
+priv fn ramp(name: str, stops: [str]) -> Ramp { Ramp { name: name.clone(), stops: stops.to_vec() } }
+
+pub fn ramps() -> Vec<Ramp> {
+    [
+        ramp("Viridis", ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"]),
+        ramp("Blues", ["#deebf7", "#9ecae1", "#6baed6", "#3182bd", "#08519c"]),
+        ramp("Greens", ["#e5f5e0", "#a1d99b", "#74c476", "#31a354", "#006d2c"]),
+        ramp("Heat", ["#ffffb2", "#fecc5c", "#fd8d3c", "#f03b20", "#bd0026"]),
+        ramp("Purples", ["#f2f0f7", "#cbc9e2", "#9e9ac8", "#756bb1", "#54278f"]),
+        ramp("Cool–warm", ["#2166ac", "#67a9cf", "#f7f7f7", "#ef8a62", "#b2182b"]),
+    ]
+}
+
+/// Colours for categories, the Okabe-Ito set: told apart with any common colour blindness.
+priv fn categories() -> Vec<str> { ["#0072b2", "#e69f00", "#009e73", "#cc79a7", "#56b4e9", "#d55e00", "#f0e442"] }
+
+/// The colour of the values a classification does not cover, and of features with none.
+pub const OTHER: str = "#c8c8c8"
+pub const NO_DATA: str = "#eeeeee"
+
+/// The most classes numbers are split into.
+pub const MOST_CLASSES: u64 = 7
+
+/// The look a file starts with: water in blue, areas in sand, lines in blue and points in red.
+pub fn Look.for_file(name: str, kinds: [bool]) -> Look {
+    let s = if kinds[0] { if waterish(name) { WATER } else { SAND } } else if kinds[1] { WATER } else { RED }
+    Look { swatch: s, opacity: 1.0, size: 1, by: "", classes: 5, method: .Quantile, ramp: 0, label: "", filter: "" }
+}
+
+/// Whether a name says it is water, so its areas are drawn as water.
+pub fn waterish(name: str) -> bool {
+    let n = std.text.lower(name)
+    for w in ["lake", "water", "ocean", "sea", "river", "reservoir", "bay", "hydro"] {
+        if std.text.contains(n, w) { return true }
+    }
+    false
+}
+
+/// Which of areas (0), lines (1) and points (2) a layer has.
+pub fn kinds_of(l: gtx.table.Layer) -> Vec<bool> {
+    let has: Vec<bool> = [false, false, false]
+    for g in l.geoms { kinds_in(g, mut has) }
+    has
+}
+
+priv fn kinds_in(g: gtx.geom.Geometry, mut has: Vec<bool>) {
+    match g {
+        .Polygon(_) | .MultiPolygon(_) => has[0] = true,
+        .LineString(_) | .MultiLineString(_) => has[1] = true,
+        .Point(_) | .MultiPoint(_) => has[2] = true,
+        .Collection(parts) => {
+            for p in parts { kinds_in(p, mut has) }
+        },
+        .Empty => {},
+    }
+}
+
+/// The first field of `l` named in `wanted`, ignoring case.
+priv fn field_like(l: gtx.table.Layer, wanted: [str]) -> Option<str> {
+    for w in wanted {
+        for f in l.fields {
+            if std.text.lower(f.name) == w { return .Some(f.name.clone()) }
+        }
+    }
+    .None
+}
+
+/// The field that names a layer's features, if one does: as the default style labels them.
+pub fn name_field(l: gtx.table.Layer) -> Option<str> { field_like(l, ["name", "name_en", "label", "title"]) }
+
+// ---- colours
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_u64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_u64() }
+    0
+}
+
+/// The red, green and blue of `#rrggbb`.
+pub fn rgb_of(hex: str) -> (u8, u8, u8) {
+    let b: [u8] = hex
+    if b.len() != 7 { return (0u8, 0u8, 0u8) }
+    (hex_byte(b, 1), hex_byte(b, 3), hex_byte(b, 5))
+}
+
+/// The byte the two hex digits of `b` at `i` give.
+priv fn hex_byte(b: [u8], i: u64) -> u8 { (hex_digit(b[i]) * 16 + hex_digit(b[i + 1])).to_u8() }
+
+priv fn hex2(x: u64) -> str {
+    let d = "0123456789abcdef"
+    let hi = x / 16
+    let lo = x % 16
+    "${d[hi..hi + 1]}${d[lo..lo + 1]}"
+}
+
+/// `a` and `b` mixed, `t` of the way from `a` to `b`.
+priv fn mixed(a: str, b: str, t: f64) -> str {
+    let (ar, ag, ab) = rgb_of(a)
+    let (br, bg, bb) = rgb_of(b)
+    "#${mixed_hex(ar, br, t)}${mixed_hex(ag, bg, t)}${mixed_hex(ab, bb, t)}"
+}
+
+priv fn mixed_hex(x: u8, y: u8, t: f64) -> str { hex2(std.f64.round(x.to_f64() + (y.to_f64() - x.to_f64()) * t).to_u64()) }
+
+/// `n` colours evenly along ramp `r`.
+pub fn ramp_colors(r: Ramp, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let k = r.stops.len()
+    if n == 0 || k == 0 { return out }
+    if n == 1 { return [r.stops[k / 2].clone()] }
+    for i in 0..n {
+        let t = i.to_f64() / (n - 1).to_f64() * (k - 1).to_f64()
+        let at = std.num.min(std.f64.floor(t).to_u64(), k - 2)
+        out.push(mixed(r.stops[at], r.stops[at + 1], t - at.to_f64()))
+    }
+    out
+}
+
+// ---- classes
+
+/// The finite numbers in column `col` of `l`, sorted.
+priv fn numbers_of(l: gtx.table.Layer, col: u64) -> Vec<f64> {
+    let xs: Vec<f64> = []
+    for v in l.columns[col] {
+        if v.as_f64() is .Some(x) { if x.is_finite() { xs.push(x) } }
+    }
+    xs.sort_by { a, b => a.cmp(b) }
+    xs
+}
+
+/// Where `xs`, sorted, is split into `classes` classes by `method`: the least number of each
+/// class after the first, increasing. Fewer when the numbers are too few to split so.
+pub fn breaks(xs: [f64], classes: u64, method: Classify) -> Vec<f64> {
+    let n = xs.len()
+    let raw: Vec<f64> = []
+    if n < 2 || classes < 2 { return raw }
+    let lo = xs[0]
+    let hi = xs[n - 1]
+    match method {
+        .Equal => {
+            for k in 1..classes { raw.push(lo + (hi - lo) * k.to_f64() / classes.to_f64()) }
+        },
+        .Quantile => {
+            for k in 1..classes { raw.push(xs[k * n / classes]) }
+        },
+        .Natural => raw = jenks(xs, classes),
+    }
+    let out: Vec<f64> = []
+    for b in raw {
+        let last = if out.len() > 0 { out[out.len() - 1] } else { lo }
+        if b > last && b <= hi { out.push(b) }
+    }
+    out
+}
+
+/// Jenks's natural breaks of `xs`, sorted, into `classes` classes, found on no more than a
+/// thousand of them spread evenly through.
+priv fn jenks(xs: [f64], classes: u64) -> Vec<f64> {
+    let data: Vec<f64> = []
+    let most: u64 = 1000
+    if xs.len() > most {
+        for i in 0..most { data.push(xs[i * xs.len() / most]) }
+    } else {
+        data = xs.to_vec()
+    }
+    let n = data.len()
+    let k = classes
+    let w = k + 1
+    // starts[l * w + j]: where the last of j classes of the first l numbers starts (from 1);
+    // cost[l * w + j]: the least sum of squared deviations of those j classes.
+    let starts = Vec.filled<u64>((n + 1) * w, 0)
+    let cost = Vec.filled<f64>((n + 1) * w, std.f64.INFINITY)
+    for j in 1..w {
+        starts[w + j] = 1
+        cost[w + j] = 0.0
+    }
+    for l in 2..n + 1 {
+        let s1: f64 = 0.0
+        let s2: f64 = 0.0
+        let count: f64 = 0.0
+        let v: f64 = 0.0
+        for m in 1..l + 1 {
+            let i3 = l - m + 1
+            let x = data[i3 - 1]
+            s1 += x
+            s2 += x * x
+            count += 1.0
+            v = s2 - s1 * s1 / count
+            let i4 = i3 - 1
+            if i4 == 0 { continue }
+            for j in 2..w {
+                let c = v + cost[i4 * w + j - 1]
+                if cost[l * w + j] >= c {
+                    starts[l * w + j] = i3
+                    cost[l * w + j] = c
+                }
+            }
+        }
+        starts[l * w + 1] = 1
+        cost[l * w + 1] = v
+    }
+    let out = Vec.filled<f64>(k - 1, 0.0)
+    let at = n
+    let j = k
+    while j >= 2 {
+        let s = starts[at * w + j]
+        if s == 0 { break }
+        out[j - 2] = data[s - 1]
+        at = s - 1
+        j -= 1
+        if at == 0 { break }
+    }
+    out
+}
+
+/// `x` short, for a legend: "12.5M", "1,250", "0.25".
+pub fn short_number(x: f64) -> str {
+    if !x.is_finite() { return "–" }
+    let a = std.f64.abs(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    if a >= 1e9 { return "$sign${trimmed(std.text.fmt_f64_fixed(a / 1e9, 1))}B" }
+    if a >= 1e6 { return "$sign${trimmed(std.text.fmt_f64_fixed(a / 1e6, 1))}M" }
+    if a == std.f64.floor(a) { return "$sign${grouped(a.to_u64())}" }
+    let digits: u64 = if a >= 100.0 { 0 } else if a >= 10.0 { 1 } else if a >= 1.0 { 2 } else { 3 }
+    if digits == 0 { return "$sign${grouped(std.f64.round(a).to_u64())}" }
+    "$sign${trimmed(std.text.fmt_f64_fixed(a, digits))}"
+}
+
+/// `text`, a number with a decimal point, without the zeros it ends in.
+pub fn trimmed(text: str) -> str {
+    if !std.text.contains(text, ".") { return text.clone() }
+    let t = text.clone()
+    while t.ends_with("0") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with(".") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+// ---- legends
+
+/// One line of a legend: a colour and what it stands for.
+@derive(Eq, Show)
+pub struct Entry {
+    pub color: str
+    pub label: str
+}
+
+/// What the colours of a file's features mean.
+@derive(Eq, Show)
+pub struct Legend {
+    /// The field coloured by; empty for one colour.
+    pub title: str
+    pub entries: Vec<Entry>
+}
+
+pub fn no_legend() -> Legend { Legend { title: "", entries: [] } }
+
+/// How a file's features are coloured: an expression giving each its colour, and the legend.
+priv struct Coloring {
+    json: str
+    legend: Legend
+}
+
+/// The values of column `col` of `l`, as text, with how many features have each, most first;
+/// and how many have none.
+priv fn counted(l: gtx.table.Layer, col: u64) -> (Vec<(str, u64)>, u64) {
+    let keys: Vec<str> = []
+    let none: u64 = 0
+    for v in l.columns[col] {
+        if v.is_null() { none += 1 } else { keys.push(v.to_text()) }
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    let out: Vec<(str, u64)> = []
+    for k in keys {
+        if out.len() > 0 && out[out.len() - 1].0 == k {
+            out[out.len() - 1].1 += 1
+        } else {
+            out.push((k.clone(), 1))
+        }
+    }
+    out.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    (out, none)
+}
+
+/// The colouring of `l`'s features by field `by` as `look` asks, or `.None` when it has no such
+/// field.
+priv fn coloring(l: gtx.table.Layer, look: Look) -> Option<Coloring> {
+    let col = l.field_index(look.by) ?? return .None
+    let numeric = l.fields[col].kind.is_numeric()
+    let (values, none) = counted(l, col)
+    let get = "[\"get\",${json_text(look.by)}]"
+    let entries: Vec<Entry> = []
+    // Text, and numbers of a few values only, are categories.
+    if !numeric || values.len() <= categories().len() {
+        let palette = categories()
+        let shown = if values.len() <= palette.len() { values.len() } else { palette.len() - 1 }
+        let shown_values: Vec<(str, u64)> = []
+        for i in 0..shown { shown_values.push(values[i].clone()) }
+        if numeric {
+            shown_values.sort_by { a, b => ((try { std.num.parse_f64(a.0)? }).ok() ?? 0.0).cmp((try { std.num.parse_f64(b.0)? }).ok() ?? 0.0) }
+        }
+        let json = if numeric { "[\"match\",$get" } else { "[\"match\",[\"to-string\",$get]" }
+        for i in 0..shown_values.len() {
+            let (v, _) = shown_values[i]
+            let color = palette[i % palette.len()]
+            json.push(",")
+            if numeric { json.push(v) } else { gtx.table.push_json_str(mut json, v) }
+            json.push(",\"$color\"")
+            entries.push(Entry { color: color.clone(), label: if v == "" { "(empty)" } else { clipped(v, 28) } })
+        }
+        let rest = values.len() - shown_values.len()
+        if rest > 0 { entries.push(Entry { color: OTHER, label: "${grouped(rest)} other values" }) }
+        if none > 0 { entries.push(Entry { color: NO_DATA, label: "No value" }) }
+        json.push(",\"${if rest > 0 { OTHER } else { NO_DATA }}\"]")
+        if shown_values.len() == 0 { json = "\"$NO_DATA\"" }
+        return .Some(Coloring { json, legend: Legend { title: look.by.clone(), entries } })
+    }
+    let xs = numbers_of(l, col)
+    let bs = breaks(xs, std.num.max(2, std.num.min(look.classes, MOST_CLASSES)), look.method)
+    let rs = ramps()
+    let colors = ramp_colors(rs[std.num.min(look.ramp, rs.len() - 1)], bs.len() + 1)
+    let json = "[\"case\",[\"==\",[\"typeof\",$get],\"number\"],[\"step\",$get,\"${colors[0]}\""
+    for i in 0..bs.len() {
+        json.push(",")
+        gtx.table.push_float(mut json, bs[i])
+        json.push(",\"${colors[i + 1]}\"")
+    }
+    json.push("],\"$NO_DATA\"]")
+    let lo = xs[0]
+    let hi = xs[xs.len() - 1]
+    for i in 0..colors.len() {
+        let from = if i == 0 { lo } else { bs[i - 1] }
+        let to = if i == bs.len() { hi } else { bs[i] }
+        let label = if from == to { short_number(from) } else { "${short_number(from)} – ${short_number(to)}" }
+        entries.push(Entry { color: colors[i].clone(), label })
+    }
+    if none > 0 || xs.len() < l.len() { entries.push(Entry { color: NO_DATA, label: "No value" }) }
+    .Some(Coloring { json, legend: Legend { title: look.by.clone(), entries } })
+}
+
+// ---- the style
+
+priv fn json_text(s: str) -> str {
+    let out: str = ""
+    gtx.table.push_json_str(mut out, s)
+    out
+}
+
+priv fn number_json(x: f64) -> str {
+    let out: str = ""
+    gtx.table.push_float(mut out, x)
+    out
+}
+
+/// What a layer of the style draws.
+@derive(Copy, Eq)
+priv enum Draws {
+    Background
+    Fill
+    Line
+    Circle
+    Symbol
+}
+
+/// What the style calls `d`.
+priv fn Draws.name(d: Draws) -> str {
+    match d {
+        .Background => "background",
+        .Fill => "fill",
+        .Line => "line",
+        .Circle => "circle",
+        .Symbol => "symbol",
+    }
+}
+
+/// Starts a layer object: `{"id": ..., "type": ..., "source": ...`, with the file's filter.
+priv fn open_layer(mut out: str, id: str, kind: Draws, source: str, filter: str) {
+    if !out.ends_with("[") { out.push(",") }
+    out.push("\n{\"id\":${json_text(id)},\"type\":\"${kind.name()}\"")
+    if source != "" { out.push(",\"source\":${json_text(source)}") }
+    if filter != "" { out.push(",\"gtx:where\":${json_text(filter)}") }
+}
+
+priv fn kind_filter(kind: str) -> str { "[\"==\",[\"geometry-type\"],\"$kind\"]" }
+
+/// The source named `name` in `sources`.
+priv fn source_named(sources: [gtx.render.Source], name: str) -> Option<u64> {
+    for j in 0..sources.len() {
+        if sources[j].name == name { return .Some(j) }
+    }
+    .None
+}
+
+/// A label layer for one kind of geometry in a file, if its look labels it.
+priv fn push_label_layer(mut out: str, f: File, l: gtx.table.Layer, kind: str, suffix: str) {
+    if f.look.label == NO_LABELS { return }
+    let text = if f.look.label == "" { name_field(l) ?? return } else { if l.field_index(f.look.label) == .None { return } else { f.look.label.clone() } }
+    open_layer(mut out, "${f.name}-$suffix", .Symbol, f.name, f.look.filter)
+    out.push(",\"filter\":${kind_filter(kind)},\"layout\":{\"text-field\":[\"to-string\",[\"get\",${json_text(text)}]]")
+    if field_like(l, ["labelrank", "scalerank", "rank"]) is .Some(r) {
+        out.push(",\"symbol-sort-key\":[\"to-number\",[\"get\",${json_text(r)}],1000]")
+    } else if field_like(l, ["pop_max", "pop_est", "population", "pop"]) is .Some(p) {
+        out.push(",\"symbol-sort-key\":[\"*\",-1,[\"to-number\",[\"get\",${json_text(p)}],0]]")
+    }
+    if kind == "Point" {
+        out.push(",\"text-size\":10,\"text-max-width\":8,\"text-variable-anchor\":[\"top\",\"right\",\"bottom\",\"left\"],\"text-radial-offset\":0.6")
+    } else {
+        out.push(",\"text-size\":11,\"text-max-width\":8")
+    }
+    let color = if kind == "LineString" || (kind == "Polygon" && waterish(f.name)) { "#4a7fb5" } else { "#333333" }
+    out.push("},\"paint\":{\"text-color\":\"$color\",\"text-halo-color\":\"#ffffff\",\"text-halo-width\":1.5}}")
+}
+
+/// The map's style, with every layer shown: each file's features as its look draws them, the
+/// files drawn from the last of `order` up to the first, over the globe and a graticule when
+/// `world`; and each file's legend. `sources` holds the files' layers, by name.
+pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], world: bool) -> (gtx.render.Style, Vec<Legend>) {
+    let legends: Vec<Legend> = []
+    for _ in files { legends.push(no_legend()) }
+    let out: str = "{\"version\":8,\"name\":\"GroundTruth\",\"sources\":{"
+    let first = true
+    for f in files {
+        if !first { out.push(",") }
+        first = false
+        out.push("${json_text(f.name)}:{\"type\":\"geojson\",\"data\":${json_text(f.name)}}")
+    }
+    if world {
+        if !first { out.push(",") }
+        out.push("\"gtx-sphere\":{\"type\":\"gtx:sphere\"},\"gtx-graticule\":{\"type\":\"gtx:graticule\",\"step\":30}")
+    }
+    out.push("},\"layers\":[")
+    open_layer(mut out, "background", .Background, "", "")
+    out.push(",\"paint\":{\"background-color\":\"#ffffff\"}}")
+    if world {
+        open_layer(mut out, "gtx-sphere", .Fill, "gtx-sphere", "")
+        out.push(",\"paint\":{\"fill-color\":\"#eef4f8\"}}")
+        open_layer(mut out, "gtx-graticule", .Line, "gtx-graticule", "")
+        out.push(",\"paint\":{\"line-color\":\"#d3dee7\",\"line-width\":0.5}}")
+    }
+    let sw = swatches()
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let i = order[k]
+        let f = files[i]
+        let j = source_named(sources, f.name) ?? continue
+        let l = sources[j].layer
+        let look = f.look
+        let s = sw[std.num.min(look.swatch, sw.len() - 1)]
+        let opacity = number_json(look.opacity)
+        let by: Option<Coloring> = if look.by != "" { coloring(l, look) } else { .None }
+        let (fill, line, point) = if by is .Some(c) { (c.json.clone(), c.json.clone(), c.json.clone()) } else { ("\"${s.fill}\"", "\"${s.strong}\"", "\"${s.strong}\"") }
+        if by is .Some(c) {
+            legends[i] = c.legend.clone()
+        } else {
+            let color = if f.kinds[0] { s.fill.clone() } else { s.strong.clone() }
+            legends[i] = Legend { title: "", entries: [Entry { color, label: f.summary.clone() }] }
+        }
+        let any = f.kinds[0] || f.kinds[1] || f.kinds[2]
+        if f.kinds[0] {
+            let edge = if by is .Some(_) { "#ffffff" } else { s.edge.clone() }
+            open_layer(mut out, "${f.name}-fill", .Fill, f.name, look.filter)
+            out.push(",\"filter\":${kind_filter("Polygon")},\"paint\":{\"fill-color\":$fill,\"fill-opacity\":$opacity,\"fill-outline-color\":\"$edge\"}}")
+        }
+        if f.kinds[1] {
+            open_layer(mut out, "${f.name}-line", .Line, f.name, look.filter)
+            out.push(",\"filter\":${kind_filter("LineString")},\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"},\"paint\":{\"line-color\":$line,\"line-width\":${number_json(line_width(look.size))},\"line-opacity\":$opacity}}")
+        }
+        // A file with nothing to draw still has a layer, so that the map keeps its features.
+        if f.kinds[2] || !any {
+            let stroke = if look.size == 0 { 0.5 } else { 1.0 }
+            open_layer(mut out, "${f.name}-circle", .Circle, f.name, look.filter)
+            out.push(",\"filter\":${kind_filter("Point")},\"paint\":{\"circle-radius\":${number_json(point_radius(look.size))},\"circle-color\":$point,\"circle-opacity\":$opacity,\"circle-stroke-width\":${number_json(stroke)},\"circle-stroke-color\":\"#ffffff\",\"circle-stroke-opacity\":$opacity}}")
+        }
+    }
+    if world {
+        open_layer(mut out, "gtx-sphere-outline", .Line, "gtx-sphere", "")
+        out.push(",\"paint\":{\"line-color\":\"#9aabb8\",\"line-width\":1}}")
+    }
+    // Labels: points, then lines, then areas on top, so that areas are labelled first.
+    let kinds: Vec<(u64, str, str)> = [(2, "Point", "circle-label"), (1, "LineString", "line-label"), (0, "Polygon", "fill-label")]
+    for (at, kind, suffix) in kinds {
+        let k = order.len()
+        while k > 0 {
+            k -= 1
+            let f = files[order[k]]
+            if !f.kinds[at] { continue }
+            if source_named(sources, f.name) is .Some(j) { push_label_layer(mut out, f, sources[j].layer, kind, suffix) }
+        }
+    }
+    out.push("\n]}\n")
+    let doc: [u8] = out
+    // The style is built here, so reading it back cannot fail.
+    let style = try { gtx.render.Style.parse(doc)? } catch { gtx.render.Error { .. } => gtx.render.Style { name: "GroundTruth", crs: .None, sources: [], layers: [], warnings: [] } }
+    (style, legends)
+}

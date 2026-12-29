@@ -1,0 +1,180 @@
+/// The command palette (⌘K): every command, file, tool and projection, and the features by name,
+/// found by what is typed.
+namespace gtx.app
+
+/// What an item of the palette is.
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    Command
+    Layer
+    Tool
+    Projection
+    Feature
+}
+
+pub fn ItemKind.name(k: ItemKind) -> str {
+    match k {
+        .Command => "Command",
+        .Layer => "Layer",
+        .Tool => "Tool",
+        .Projection => "Projection",
+        .Feature => "Feature",
+    }
+}
+
+priv fn kind_rank(k: ItemKind) -> u64 {
+    match k {
+        .Command => 0,
+        .Layer => 1,
+        .Tool => 2,
+        .Projection => 3,
+        .Feature => 4,
+    }
+}
+
+/// One thing the palette offers: what it says, what it says beside that, and what choosing it
+/// does.
+@derive(Eq, Show)
+pub struct Item {
+    pub title: str
+    pub detail: str
+    pub kind: ItemKind
+    pub msg: Msg
+}
+
+/// The most items the palette lists, and the most features among them.
+pub const MOST_ITEMS: u64 = 60
+pub const MOST_FEATURES: u64 = 40
+
+/// The palette's text field, to give it the keyboard.
+pub fn palette_field_id() -> ui.Id { ui.key("root").child("palette").child("center").child("middle").child("panel").child("query") }
+
+/// The CRS picker's text field.
+pub fn crs_field_id() -> ui.Id { ui.key("root").child("crs").child("center").child("middle").child("panel").child("query") }
+
+priv fn item(title: str, detail: str, kind: ItemKind, move msg: Msg) -> Item { Item { title: title.clone(), detail: detail.clone(), kind, msg } }
+
+/// How well `text`, in lower case, matches `q`, lower case too: 0 for all of it, 1 for its
+/// start, 2 for the start of one of its words, 3 for any part of it, and 4 when each word of `q`
+/// is somewhere in it; `.None` when it does not match.
+pub fn match_rank(text: str, q: str) -> Option<u64> {
+    if q == "" { return .Some(0) }
+    if text == q { return .Some(0) }
+    if text.starts_with(q) { return .Some(1) }
+    if std.text.contains(text, " $q") || std.text.contains(text, "($q") || std.text.contains(text, "-$q") { return .Some(2) }
+    if std.text.contains(text, q) { return .Some(3) }
+    let words = std.text.split(q, " ")
+    let any = false
+    for w in words {
+        if w == "" { continue }
+        if !std.text.contains(text, w) { return .None }
+        any = true
+    }
+    if any { .Some(4) } else { .None }
+}
+
+/// The commands the palette offers, as the window is now.
+priv fn App.commands(s: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let open = s.files.len() > 0
+    out.push(item("Open files…", "⌘O", .Command, Msg.Open))
+    if open {
+        out.push(item("Fit the map to the window", "0", .Command, Msg.Fit))
+        out.push(item(if s.table { "Hide the table" } else { "Show the table" }, "T", .Command, Msg.Table { on: !s.table }))
+        out.push(item(if s.measuring { "Stop measuring" } else { "Measure distance and area" }, "M", .Command, Msg.Measure { on: !s.measuring }))
+        out.push(item("Change the map's projection…", s.crs_title(), .Command, Msg.CrsPicker { on: true }))
+        out.push(item("Export the layer…", "⌘E", .Command, Msg.ExportLayer))
+        if s.sel_rows.len() > 0 {
+            out.push(item("Export the selection…", "${grouped(s.sel_rows.len())} features", .Command, Msg.ExportSelection))
+            out.push(item("Zoom to the selection", "", .Command, Msg.ZoomSelection))
+            out.push(item("Clear the selection", "Esc", .Command, Msg.ClearSelection))
+        }
+        out.push(item("Select all", "⌘A", .Command, Msg.SelectAll))
+        out.push(item("Copy the selection", "⌘C", .Command, Msg.Copy))
+        out.push(item("Save the map as a picture…", "⌘⇧E", .Command, Msg.ExportMap))
+        out.push(item("Style the layer", "", .Command, Msg.Tab { tab: .Style }))
+        out.push(item("Inspect features", "", .Command, Msg.Tab { tab: .Inspect }))
+        out.push(item(if s.globe { "Hide the globe" } else { "Show the globe" }, "", .Command, Msg.Globe { on: !s.globe }))
+        out.push(item(if s.labels { "Hide the labels" } else { "Show the labels" }, "", .Command, Msg.Labels { on: !s.labels }))
+    }
+    out.push(item("Keyboard shortcuts", "?", .Command, Msg.Help { on: true }))
+    out.push(item("Quit GroundTruth", "⌘Q", .Command, Msg.Quit))
+    out
+}
+
+/// What the palette lists for what is asked: the best matches first, and of those as good,
+/// commands, then files, tools, projections and features.
+pub fn App.palette_items(s: App) -> Vec<Item> {
+    let q = std.text.lower(std.text.trim(s.query))
+    let found: Vec<(u64, u64, u64, Item)> = []
+    let n: u64 = 0
+    for it in s.commands() {
+        if match_rank(std.text.lower(it.title), q) is .Some(r) { push_found(mut found, it.clone(), r, n) }
+        n += 1
+    }
+    for i in s.order {
+        let f = s.files[i]
+        if match_rank(std.text.lower(f.name), q) is .Some(r) { push_found(mut found, item("Zoom to ${f.name}", f.summary, .Layer, Msg.ZoomTo { file: i }), r, n) }
+        n += 1
+        if q != "" {
+            let title = if f.shown { "Hide ${f.name}" } else { "Show ${f.name}" }
+            if match_rank(std.text.lower(title), q) is .Some(r) { push_found(mut found, item(title, f.summary, .Layer, Msg.Show { file: i, on: !f.shown }), r, n) }
+            n += 1
+        }
+    }
+    if s.files.len() > 0 {
+        let ops = gtx.ops.registry()
+        for k in 0..ops.len() {
+            let title = tool_title(ops[k])
+            let r = match_rank(std.text.lower(title), q) ?? (match_rank(std.text.lower(ops[k].command), q) ?? 99)
+            if r != 99 { push_found(mut found, item(title, ops[k].summary, .Tool, Msg.Tool { at: k }), r, n) }
+            n += 1
+        }
+        if q != "" {
+            for c in s.crs_choices() {
+                let title = "Draw in ${c.title}"
+                let r = match_rank(std.text.lower(title), q) ?? (match_rank(std.text.lower(c.code), q) ?? 99)
+                if r != 99 { push_found(mut found, item(title, if c.code == "" { c.about } else { c.code }, .Projection, Msg.PickCrs { code: c.code.clone() }), r, n) }
+                n += 1
+            }
+        }
+    }
+    // Features, by name, once two letters are typed: the best matches of them.
+    if std.text.char_count(q) >= 2 {
+        let hits: Vec<(u64, u64, u64)> = []
+        for i in s.order {
+            let f = s.files[i]
+            for r in 0..f.names.len() {
+                if f.names[r] == "" { continue }
+                if match_rank(f.names[r], q) is .Some(rank) { hits.push((rank, i, r)) }
+            }
+        }
+        hits.sort_by { a, b => a.0.cmp(b.0) }
+        if hits.len() > MOST_FEATURES { hits.truncate(MOST_FEATURES) }
+        for (rank, i, r) in hits {
+            let j = s.src(i) ?? continue
+            let title = if s.map is .Some(m) { feature_name(m.sources[j].layer, r) } else { s.files[i].names[r].clone() }
+            push_found(mut found, item(title, s.files[i].name, .Feature, Msg.Reveal { file: i, row: r }), rank, n)
+            n += 1
+        }
+    }
+    found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<Item> = []
+    for (_, _, _, it) in move found {
+        if out.len() == MOST_ITEMS { break }
+        out.push(it)
+    }
+    out
+}
+
+priv fn push_found(mut found: Vec<(u64, u64, u64, Item)>, move it: Item, rank: u64, at: u64) {
+    let k = kind_rank(it.kind)
+    found.push((rank, k, at, it))
+}
+
+/// The name of feature `r` of `l`, as its name field gives it.
+pub fn feature_name(l: gtx.table.Layer, r: u64) -> str {
+    let f = name_field(l) ?? return "feature ${r + 1}"
+    let v = l.value(r, f)
+    if v.is_null() { "feature ${r + 1}" } else { v.to_text() }
+}

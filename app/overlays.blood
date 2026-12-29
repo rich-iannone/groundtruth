@@ -1,0 +1,130 @@
+/// What opens over the window: the command palette, the CRS picker and the keyboard shortcuts.
+namespace gtx.app
+
+/// What closes the box over the window called `key`.
+priv fn close_of(key: str) -> Msg {
+    if key == "palette" { Msg.Palette { on: false } } else if key == "crs" { Msg.CrsPicker { on: false } } else { Msg.Help { on: false } }
+}
+
+/// A box `w` points wide, `top` points down the window, over the rest dimmed: a click on that
+/// or Escape closes it.
+priv fn modal(key: str, w: f32, top: f32, k: Looks, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { style: k.scrim, w: .Fill, h: .Fill }) { v =>
+        v.rect("backdrop", ui.Box { style: k.clear, w: .Fill, h: .Fill })
+        v.on_click(close_of(key))
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed(0.0), .Fixed(top))
+            v.row("middle", ui.Box { h: .Hug }) { v =>
+                v.spacer("left", .Fill, .Fixed(0.0))
+                v.col("panel", ui.Box { style: k.panel, w: .Fixed(w), h: .Hug, gap: 8.0 }) { v =>
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, close_of(key))
+                    body(mut v)
+                }
+                v.spacer("right", .Fill, .Fixed(0.0))
+            }
+            v.spacer("bottom", .Fixed(0.0), .Fill)
+        }
+    }
+}
+
+/// How many of the palette's items show at once.
+priv const PALETTE_ROWS: u64 = 12
+
+priv fn palette_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    modal("palette", 600.0, 72.0, k, mut v) { v =>
+        v.field("query", "Search", s.query, ui.FieldSpec { h: .Fixed(38.0), style: k.big_field }, |move t| Msg.Query { text: t })
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.PaletteMove { by: 1 })
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, Msg.PaletteMove { by: -1 })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.PaletteRun { at: s.palette_at })
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.Palette { on: false })
+        let n = s.items.len()
+        let first = if s.palette_at >= PALETTE_ROWS { s.palette_at + 1 - PALETTE_ROWS } else { 0 }
+        let last = std.num.min(n, first + PALETTE_ROWS)
+        v.col("items", ui.Box { gap: 1.0 }) { v =>
+            for at in first..last {
+                let it = s.items[at]
+                v.row_ix(at, ui.Box { style: if at == s.palette_at { k.item_on } else { k.item }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
+                    v.text_box("title", clipped(it.title, 64), .Fill, .Hug, k.body)
+                    if it.detail != "" { v.text("detail", clipped(it.detail, 34), k.dim) }
+                    v.text("kind", it.kind.name(), k.key_cap)
+                }
+                v.on_click(Msg.PaletteRun { at })
+            }
+            if n == 0 { v.text_box("none", "Nothing matches. Try a command, a layer, a tool, a projection or a feature's name.", .Fill, .Hug, k.dim) }
+        }
+        let more = if n > last { "  ·  ${n - last} more below" } else { "" }
+        v.text("hint", "↑ ↓ to choose  ·  Enter to run  ·  Esc to close$more", k.dim)
+    }
+}
+
+priv fn crs_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let now = if s.crs is .Some(c) { c.code.clone() } else { "" }
+    modal("crs", 560.0, 72.0, k, mut v) { v =>
+        v.text("title", "Draw the map in", k.strong)
+        v.field("query", "CRS", s.crs_text, ui.FieldSpec { h: .Fixed(34.0), style: k.big_field }, |move t| Msg.CrsText { text: t })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.ApplyCrs)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.CrsPicker { on: false })
+        if s.crs_error != "" {
+            v.text_box("error", s.crs_error, .Fill, .Hug, k.error)
+        } else {
+            v.text_box("hint", "Type to find a CRS by its code or name, or give an EPSG code (EPSG:3035) or a PROJ string and press Enter.", .Fill, .Hug, k.dim)
+        }
+        let choices = s.crs_choices()
+        v.col("choices", ui.Box { gap: 1.0 }) { v =>
+            for at in 0..choices.len() {
+                let c = choices[at]
+                v.row_ix(at, ui.Box { style: if c.code == now { k.item_on } else { k.item }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
+                    v.text_box("title", c.title, .Fixed(170.0), .Hug, k.body)
+                    v.text_box("about", clipped(c.about, 60), .Fill, .Hug, k.dim)
+                }
+                v.on_click(Msg.PickCrs { code: c.code.clone() })
+            }
+        }
+    }
+}
+
+/// The keyboard shortcuts, each with what it does.
+pub fn shortcuts() -> Vec<(str, str)> {
+    [
+        ("⌘K  or  /", "Search commands, layers, tools, projections and features"),
+        ("⌘O", "Open files"),
+        ("0", "Fit the map to the window"),
+        ("+  −", "Zoom in and out"),
+        ("← → ↑ ↓", "Pan"),
+        ("Click", "Select a feature"),
+        ("⇧-click", "Add a feature to the selection, or take it out"),
+        ("⌘A", "Select all the layer's features"),
+        ("⌘C", "Copy the selection, as text with tabs"),
+        ("Esc", "Close, stop measuring, or clear the selection"),
+        ("T", "Show or hide the table"),
+        ("M", "Measure distances and areas"),
+        ("Delete", "Take the last point measured back"),
+        ("L", "Show or hide the labels"),
+        ("P", "Change the map's projection"),
+        ("⌘E", "Export the layer"),
+        ("⌘⇧E", "Save the map as a picture"),
+        ("?", "Show these"),
+        ("⌘Q", "Quit"),
+    ]
+}
+
+priv fn help_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    modal("help", 520.0, 48.0, k, mut v) { v =>
+        v.text("title", "Keyboard shortcuts", k.strong)
+        v.col("keys", ui.Box { gap: 3.0 }) { v =>
+            let all = shortcuts()
+            for i in 0..all.len() {
+                v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { v =>
+                    v.row("cap", ui.Box { w: .Fixed(120.0) }) { v => v.text("k", all[i].0, k.key_cap) }
+                    v.text_box("what", all[i].1, .Fill, .Hug, k.body)
+                }
+            }
+        }
+        v.text_box("mouse", "Drag, or scroll with two fingers, to pan; ⌘-scroll or a mouse's wheel zooms about the pointer.", .Fill, .Hug, k.dim)
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.space()
+            v.button_styled("close", if s.files.len() > 0 { "Back to the map" } else { "Close" }, k.primary, Msg.Help { on: false })
+        }
+    }
+}
