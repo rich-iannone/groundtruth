@@ -1,0 +1,348 @@
+/// GroundTruth's desktop app: a window showing the files it is given, or opens, on a map drawn by
+/// GroundTruth's own renderer, to pan, zoom and identify features on.
+namespace gtx.app
+
+pub const VERSION: str = "0.1.0"
+
+priv const USAGE: str = "usage: GroundTruth [FILE...]
+       GroundTruth --screenshot PNG [--size WxH] [--pin LON,LAT] [FILE...]
+       GroundTruth --bench [--live] [--size WxH] [--points N] [FILE...]
+       GroundTruth --version"
+
+/// How the app is to run, from its arguments.
+priv struct Options {
+    files: Vec<str>
+    /// Draws the window once, offscreen, into this PNG, and quits.
+    screenshot: Option<str>
+    /// The feature at this longitude and latitude is pinned in the screenshot.
+    pin: Option<gtx.geom.Coord>
+    /// Measures the app instead (see bench.blood), in a window shown when `live`.
+    bench: bool
+    live: bool
+    /// Random points to measure along with the files.
+    points: u64
+    version: bool
+    /// The window's size, in points.
+    width: f64
+    height: f64
+}
+
+/// A mistake in the arguments.
+priv struct Usage {
+    message: str
+}
+
+priv fn number(flag: str, text: str) -> f64 fails { Usage } {
+    try { std.num.parse_f64(text)? } catch { _ => fail Usage { message: "`$flag` takes numbers, not `$text`" } }
+}
+
+/// Two numbers given as `AxB`, split at `sep`.
+priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
+    let parts = std.text.split(text, sep)
+    if parts.len() != 2 { fail Usage { message: "`$flag` takes two numbers, as `1${sep}2`, not `$text`" } }
+    (number(flag, parts[0])?, number(flag, parts[1])?)
+}
+
+priv fn parse(args: [str]) -> Options fails { Usage } {
+    let o = Options { files: [], screenshot: .None, pin: .None, bench: false, live: false, points: 0, version: false, width: 1280.0, height: 800.0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--screenshot" || a == "--pin" || a == "--size" || a == "--points" {
+            if i + 1 >= args.len() { fail Usage { message: "`$a` needs a value" } }
+            let value = args[i + 1]
+            if a == "--screenshot" {
+                o.screenshot = .Some(value.clone())
+            } else if a == "--pin" {
+                let (lon, lat) = pair(a, value, ",")?
+                o.pin = .Some(gtx.geom.xy(lon, lat))
+            } else if a == "--size" {
+                let (w, h) = pair(a, value, "x")?
+                if !(w >= 400.0 && h >= 300.0 && w <= 8000.0 && h <= 8000.0) { fail Usage { message: "`--size` is from 400x300 to 8000x8000 points, not `$value`" } }
+                o.width = w
+                o.height = h
+            } else {
+                let n = number(a, value)?
+                if !(n >= 0.0 && n <= 50000000.0) { fail Usage { message: "`--points` is from 0 to 50000000, not `$value`" } }
+                o.points = n.to_u64()
+            }
+            i += 2
+            continue
+        }
+        if a == "--bench" {
+            o.bench = true
+        } else if a == "--live" {
+            o.live = true
+        } else if a == "--version" {
+            o.version = true
+        } else if a.starts_with("-") && a != "-" {
+            fail Usage { message: "unknown option `$a`" }
+        } else {
+            o.files.push(a.clone())
+        }
+        i += 1
+    }
+    o
+}
+
+/// Runs the app with the command line's arguments. It reads files on this computer only: its
+/// `gtx.vfs.Net` is `Net.Off`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run(std.os.args()) }
+}
+
+/// Reads the files at `paths` and adds them to the map; those that cannot be read are named in
+/// `note`, and on standard error.
+pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let read: Vec<(str, gtx.table.Layer)> = []
+    let failed: Vec<str> = []
+    for p in paths {
+        try {
+            let r = gtx.cli.open_layer(p)?
+            read.push((p.clone(), r.layer))
+        } catch {
+            gtx.cli.OpenError { code, message } => {
+                std.sys.Stdio.eprintln("error[$code]: $message")
+                failed.push(message)
+            },
+        }
+    }
+    s.add(move read)
+    if failed.len() > 0 { s.note = std.text.join(failed, "; ") }
+}
+
+/// The strips the map's picture is drawn in at once: one for each worker. More balance the
+/// work better, but each finds the features in view again.
+priv fn strips_for() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() }
+
+/// The pictures drawn for the window, kept to draw the next into.
+priv struct Pictures {
+    map: gtx.render.Strips
+    mark: gtx.render.Painter
+    mark_image: ui.ImageId
+    /// When the pane last changed size, by `std.perf.now_ns`, until the map is drawn at it.
+    resized_at: u64
+}
+
+fn Pictures.new() -> Pictures { Pictures { map: gtx.render.Strips.new(), mark: gtx.render.Painter.new(), mark_image: ui.ImageId.none(), resized_at: 0 } }
+
+/// Pixels to a point on the window's display. An offscreen window is drawn at two.
+priv fn display_ratio(sh: ui.Window, offscreen: bool) -> f64 needs { ui.WindowHost } {
+    if offscreen { return 2.0 }
+    if sh.window_display() is .Some(d) {
+        let r = d.scale.to_f64()
+        if r >= 1.0 && r <= 4.0 { return r }
+    }
+    2.0
+}
+
+/// Draws the map's picture at the view, and uploads it.
+priv fn paint(mut s: App, mut sh: ui.Window, mut pics: Pictures) needs { std.tasks.Tasks, ui.WindowHost } {
+    s.stale = false
+    if s.view.width == 0 || s.view.height == 0 { return }
+    let t0 = std.perf.now_ns()
+    let drawn: Option<gtx.render.Drawing> = .None
+    let failed = ""
+    if s.map is .Some(m) {
+        drawn = try { Option.Some(m.draw_strips(s.view, mut pics.map, strips_for())?) } catch {
+            e => {
+                failed = e.message.clone()
+                .None
+            },
+        }
+    }
+    if drawn is .Some(d) {
+        s.drawing = d
+        s.draw_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        s.picture = sh.replace_image(s.picture, pics.map.rgba.view_of(), pics.map.width, pics.map.height)
+        s.shown = s.view
+    } else if failed != "" {
+        s.note = "cannot draw the map: $failed"
+    }
+}
+
+/// Draws the mark again if the feature it is to show, or the picture it goes over, changed.
+/// Whether it did.
+priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs { ui.WindowHost } {
+    let want = s.inspected()
+    let pinned = s.hover == .None
+    if want == s.marked && pinned == s.marked_pinned && s.marked_at == s.shown { return false }
+    s.marked = want
+    s.marked_pinned = pinned
+    s.marked_at = s.shown
+    let placed: Option<Mark> = .None
+    if want is .Some(h) {
+        if s.map is .Some(m) {
+            let color = if pinned { gtx.render.Color.rgb(37, 99, 235) } else { gtx.render.Color.rgb(240, 120, 0) }
+            let at = (try { m.highlight(s.shown, h, color, mut pics.mark)? }).ok() ?? .None
+            if at is .Some(hl) {
+                pics.mark_image = sh.replace_image(pics.mark_image, pics.mark.rgba.view_of(), pics.mark.width, pics.mark.height)
+                let r = s.shown.ratio
+                placed = .Some(Mark { image: pics.mark_image, x: hl.left.to_f64() / r, y: hl.top.to_f64() / r, w: pics.mark.width.to_f64() / r, h: pics.mark.height.to_f64() / r })
+            }
+        }
+    }
+    s.mark = placed
+    true
+}
+
+/// Why the dialog to open files could not be shown.
+priv fn dialog_failure(e: ui.desktop.Error) -> str {
+    match e {
+        .Unsupported => "this computer has no such dialog",
+        .InvalidUrl { message } => message.clone(),
+        .InvalidInput { message } => message.clone(),
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// Brings the window up to date after its messages: opens the files asked for, sizes the view to
+/// the pane and frames it, and draws the map's picture and mark again where they are out of date.
+/// Whether anything changed.
+priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures, offscreen: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    let changed = false
+    if s.asking {
+        s.asking = false
+        let picked = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open files"), prompt: .Some("Open"), allows_multiple: true })? } catch {
+            e => {
+                s.note = "cannot ask which files to open: ${dialog_failure(e)}"
+                .None
+            },
+        }
+        if picked is .Some(paths) {
+            s.open(paths)
+            changed = true
+        }
+    }
+    let ratio = display_ratio(sh, offscreen)
+    if w.rect_of(pane_id()) is .Some(r) {
+        let pw = r.w.to_f64()
+        let ph = r.h.to_f64()
+        if pw != s.pane_w || ph != s.pane_h || ratio != s.ratio {
+            s.pane_w = pw
+            s.pane_h = ph
+            s.ratio = ratio
+            let width = std.f64.round(pw * ratio).to_u64()
+            let height = std.f64.round(ph * ratio).to_u64()
+            if s.view.width == 0 {
+                s.refit = true
+            } else if width > 0 && height > 0 {
+                s.view = s.view.resized(width, height, ratio)
+                pics.resized_at = std.perf.now_ns()
+            }
+            changed = true
+        }
+    }
+    if s.refit && s.map is .Some(_) && s.pane_w > 0.0 {
+        s.fit()
+        changed = true
+    }
+    if pics.resized_at > 0 && std.perf.now_ns() - pics.resized_at >= SETTLE_MS.to_u64() * 1000000 {
+        pics.resized_at = 0
+        s.stale = true
+    }
+    if s.stale {
+        paint(mut s, mut sh, mut pics)
+        changed = true
+    }
+    if remark(mut s, mut sh, mut pics) { changed = true }
+    changed
+}
+
+/// Pins the feature at longitude and latitude `c`, with the pointer there.
+priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
+    let at: Option<gtx.geom.Coord> = .None
+    if s.map is .Some(m) {
+        at = (try {
+            let t = gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), m.crs)?
+            s.view.to_pixel(t.apply(c))
+        }).ok()
+    }
+    if at is .Some(p) {
+        let x = p.x / s.ratio
+        let y = p.y / s.ratio
+        s.pinned = s.find(x, y)
+        s.pointer = .Some(gtx.geom.xy(x, y))
+    }
+}
+
+/// Writes `text` to standard output, or says on standard error why it could not. Whether it did.
+priv fn wrote(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: cannot write to standard output: ${kind.message()}")
+            false
+        },
+    }
+}
+
+/// How to open the window: offscreen, or on the screen with the bar as its title bar.
+priv fn window_mode(offscreen: bool) -> ui.SurfaceMode {
+    if offscreen { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.Standard { unified_toolbar: true } }
+}
+
+/// Whether the window's title bar lies over the bar: on a Mac's screen, but not offscreen.
+priv fn under_titlebar(offscreen: bool) -> bool { !offscreen && std.os.target_os() == 1u8 }
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    let o = try { parse(args)? } catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        },
+    }
+    if o.version {
+        if !wrote("GroundTruth $VERSION\n") { return 1 }
+        return 0
+    }
+    if o.bench { return bench(o) }
+    let offscreen = o.screenshot != .None
+    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "GroundTruth", ui.tokens.Theme.Dark, window_mode(offscreen))
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("error: cannot open a window")
+        return 2
+    }
+    let w = ui.Scene.open<Msg>(256, o.width.to_f32(), o.height.to_f32())
+    let app = App.new()
+    app.titlebar = under_titlebar(offscreen)
+    app.open(o.files)
+    let pics = Pictures.new()
+    if o.screenshot is .Some(path) {
+        // Lay out, then size and draw the map to the pane, then the mark.
+        for round in 0..5 {
+            let _ = turn(mut app, mut sh, w, mut pics, true)
+            if round == 2 && o.pin is .Some(c) { pin_at(mut app, c) }
+            w.invalidate()
+            let kind = w.step_host_with(app, mut sh, draw)
+            if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
+        }
+        let ok = sh.screenshot(path)
+        sh.close()
+        if !ok { std.sys.Stdio.eprintln("error: cannot write `$path`") }
+        return if ok { 0 } else { 1 }
+    }
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let busy = true
+    let open = true
+    while open {
+        // Wait long for the next event when there is nothing to do, so an idle window costs
+        // next to nothing.
+        let wait: u64 = if busy || w.wants_frame() || pics.resized_at > 0 { 16 } else { 1000 }
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+            sh.poll_inputs_with(wait, mut into, mut w, mut app, text, draw, on)
+        }
+        if !open { break }
+        if turn(mut app, mut sh, w, mut pics, false) { w.invalidate() }
+        let kind = w.step_host_with(app, mut sh, draw)
+        busy = !(kind is ui.engine.FrameKind.Idle)
+        if busy { let _ = sh.present(mut w, kind, w.wants_frame()) }
+    }
+    sh.close()
+    0
+}

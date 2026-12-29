@@ -1,0 +1,454 @@
+/// `GroundTruth --bench`: how fast the app reads, draws and shows its files, for spike S1 (ADR
+/// 0001). It writes what it measured to standard output as JSON. The window it measures frames in
+/// is offscreen, unless `--live`.
+namespace gtx.app
+
+/// The picture the redraws are timed at: 1440p, as 1280 by 720 points at two pixels a point.
+priv const BENCH_W: u64 = 2560
+priv const BENCH_H: u64 = 1440
+priv const BENCH_RATIO: f64 = 2.0
+
+/// How many times each redraw is timed, and how many frames each gesture is.
+priv const DRAWS: u64 = 5
+priv const FRAMES: u64 = 120
+
+/// The most triangles drawn by `View.tris`, to compare with moving a picture.
+priv const MOST_TRIS: u64 = 1000000
+
+/// The milliseconds since `t0`, by `std.perf.now_ns`.
+priv fn ms_since(t0: u64) -> f64 { (std.perf.now_ns() - t0).to_f64() / 1000000.0 }
+
+/// The middle, the 95th percentile and the ends of some timings.
+@derive(Copy)
+priv struct Spread {
+    n: u64
+    median: f64
+    p95: f64
+    min: f64
+    max: f64
+}
+
+priv fn spread(xs: Vec<f64>) -> Spread {
+    if xs.len() == 0 { return Spread { n: 0, median: 0.0, p95: 0.0, min: 0.0, max: 0.0 } }
+    let s = xs.clone()
+    std.perf.stats.sort_f64(mut s)
+    Spread {
+        n: s.len()
+        median: std.perf.stats.median_sorted(s.view_of())
+        p95: std.perf.stats.quantile_sorted(s.view_of(), 0.95)
+        min: s[0]
+        max: s[s.len() - 1]
+    }
+}
+
+priv fn num(x: f64) -> str { std.text.fmt_f64_fixed(x, 3) }
+
+priv fn quoted(t: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\"")
+    for c in t.chars() {
+        if c == '"' || c == '\\' {
+            b.push_str("\\")
+            b.push_char(c)
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\t' || c == '\r' {
+            b.push_str(" ")
+        } else {
+            b.push_char(c)
+        }
+    }
+    b.push_str("\"")
+    b.finish()
+}
+
+priv fn object(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for (k, v) in pairs { parts.push("${quoted(k)}: $v") }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ", ")}]" }
+
+priv fn spread_json(s: Spread) -> str {
+    object([("n", "${s.n}"), ("median_ms", num(s.median)), ("p95_ms", num(s.p95)), ("min_ms", num(s.min)), ("max_ms", num(s.max))])
+}
+
+priv fn bytes_json(b: Option<u64>) -> str { if b is .Some(n) { "$n" } else { "null" } }
+
+/// SplitMix64, for points that are the same in each run.
+@derive(Copy)
+priv struct Dice {
+    state: u64
+}
+
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = d.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// A number from `lo` up to `hi`.
+priv fn Dice.between(mut d: Dice, lo: f64, hi: f64) -> f64 { lo + (d.next() >> 11).to_f64() / 9007199254740992.0 * (hi - lo) }
+
+/// `n` points scattered over the world, each with a number and a name.
+priv fn random_points(n: u64) -> gtx.table.Layer {
+    let d = Dice { state: 20261229 }
+    let b = gtx.table.Builder.new("random", gtx.crs.Crs.wgs84())
+    for i in 0..n {
+        let x = d.between(-180.0, 180.0)
+        let y = d.between(-85.0, 85.0)
+        b.push(.Point(gtx.geom.xy(x, y)), .Int(i.to_i64()), [gtx.table.Prop { key: "value", value: .Float(d.between(0.0, 100.0)) }, gtx.table.Prop { key: "name", value: .Str("p$i") }])
+    }
+    b.finish()
+}
+
+priv fn coords_of(l: gtx.table.Layer) -> u64 {
+    let n: u64 = 0
+    for g in l.geoms { n += g.num_coords() }
+    n
+}
+
+priv fn ignore(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
+
+/// Triangles drawn by the window's own GPU drawing, `View.tris`, moved across the pane.
+priv struct Tris {
+    tris: Vec<ui.engine.TriInst>
+    dx: f32
+    w: f32
+    h: f32
+}
+
+priv fn draw_tris(t: Tris, mut v: ui.View<Msg>) {
+    let paper = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), clip_children: true })
+    v.row("root", ui.Box { style: paper, w: .Fill, h: .Fill }) { v =>
+        v.spacer("dx", .Fixed(t.dx), .Fixed(0.0))
+        v.stack("tris", ui.Box { w: .Fixed(t.w), h: .Fixed(t.h) }) { v => v.tris(t.tris.view_of()) }
+    }
+}
+
+priv fn ignore_tris(mut t: Tris, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
+
+/// `n` small red triangles scattered over a `w` by `h` pane.
+priv fn random_tris(n: u64, w: f64, h: f64) -> Vec<ui.engine.TriInst> {
+    let d = Dice { state: 7 }
+    let red = ui.Color.srgb(214, 40, 40, 1.0)
+    let out: Vec<ui.engine.TriInst> = []
+    for _ in 0..n {
+        let x = d.between(0.0, w).to_f32()
+        let y = d.between(0.0, h).to_f32()
+        out.push(ui.engine.tri_solid(x, y - 2.0, x + 2.0, y + 1.5, x - 2.0, y + 1.5, red, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+    out
+}
+
+/// The window the frames are timed in, and what it needs.
+priv struct Bench {
+    sh: ui.Window
+    w: ui.Scene<Msg>
+    pics: Pictures
+    live: bool
+    ev: buf<ui.engine.HostEvent>
+}
+
+/// One frame: the window's events (so that a live window answers), then the scene stepped and
+/// presented. The milliseconds the step and present took.
+priv fn frame(mut b: Bench, mut app: App) -> f64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    if b.live {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut b.ev, 0u64, 64u64)
+        let _ = b.sh.poll_inputs_with(0, mut into, mut b.w, mut app, ui.OutlineText {}, draw, ignore)
+    }
+    let _ = turn(mut app, mut b.sh, b.w, mut b.pics, !b.live)
+    b.w.invalidate()
+    let t0 = std.perf.now_ns()
+    let kind = b.w.step_host_with(app, mut b.sh, draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = if b.live { b.sh.present(mut b.w, kind, true) } else { b.sh.present_offscreen(mut b.w, kind, true) }
+    }
+    ms_since(t0)
+}
+
+/// The frames of a gesture that moves the view by `step` each frame, without drawing the map
+/// again: how long each took, and the time from one to the next.
+priv fn gesture_frames(mut b: Bench, mut app: App, step: |mut App| -> ()) -> (Spread, Spread) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    let took: Vec<f64> = []
+    let gaps: Vec<f64> = []
+    let last = std.perf.now_ns()
+    for _ in 0..FRAMES {
+        step(mut app)
+        took.push(frame(mut b, mut app))
+        let now = std.perf.now_ns()
+        gaps.push((now - last).to_f64() / 1000000.0)
+        last = now
+    }
+    (spread(took), spread(gaps))
+}
+
+/// How long drawing view `v` of `m` in `n` strips takes, `DRAWS` times over (in one piece, by
+/// `draw`, when `n` is 0), and what the last drew.
+priv fn time_draws(m: gtx.render.LiveMap, v: gtx.render.Viewport, n: u64, mut painter: gtx.render.Painter, mut strips: gtx.render.Strips) -> (Spread, gtx.render.Drawing) needs { std.tasks.Tasks } fails { gtx.render.Error } {
+    let times: Vec<f64> = []
+    let drawn = gtx.render.Drawing { features: 0, positions: 0, labels: 0, crowded: 0 }
+    for _ in 0..DRAWS {
+        let t0 = std.perf.now_ns()
+        drawn = if n == 0 { m.draw(v, mut painter)? } else { m.draw_strips(v, mut strips, n)? }
+        times.push(ms_since(t0))
+    }
+    (spread(times), drawn)
+}
+
+/// Times redrawing all of `m` at 1440p, framed and zoomed in, in one piece and in strips at once,
+/// and identifying and highlighting what is under the pointer over a grid of places. Why it
+/// could not, or "".
+priv fn measure_map(mut m: gtx.render.LiveMap, mut redraws: Vec<str>, mut by_strips: Vec<str>, mut ids: Vec<f64>, mut lights: Vec<f64>, mut hits: u64) -> str needs { std.tasks.Tasks } {
+    // Redrawing the whole map at 1440p, framed and zoomed in, and framed without its labels.
+    let fitted = try { m.fit(BENCH_W, BENCH_H, FIT_PADDING * BENCH_RATIO, BENCH_RATIO)? } catch { e => return e.message.clone() }
+    let painter = gtx.render.Painter.new()
+    let strips = gtx.render.Strips.new()
+    let shown: Vec<bool> = []
+    for l in m.style.layers { shown.push(l.visible) }
+    for (zoom, labels) in [(1.0f64, true), (1.0, false), (4.0, true), (16.0, true)] {
+        for i in 0..m.style.layers.len() {
+            if m.style.layers[i].kind == .Symbol { m.style.layers[i].visible = shown[i] && labels }
+        }
+        let v = fitted.zoomed(zoom, BENCH_W.to_f64() / 2.0, BENCH_H.to_f64() / 2.0)
+        let (whole, drawn) = try { time_draws(m, v, 0, mut painter, mut strips)? } catch { e => return e.message.clone() }
+        let (parts, _) = try { time_draws(m, v, strips_for(), mut painter, mut strips)? } catch { e => return e.message.clone() }
+        redraws.push(object([
+            ("zoom_factor", num(zoom)),
+            ("with_labels", if labels { "true" } else { "false" }),
+            ("zoom", num(m.zoom(v))),
+            ("features_drawn", "${drawn.features}"),
+            ("labels_placed", "${drawn.labels}"),
+            ("crowded", "${drawn.crowded}"),
+            ("whole", spread_json(whole)),
+            ("strips", spread_json(parts)),
+        ]))
+    }
+    for i in 0..m.style.layers.len() { m.style.layers[i].visible = shown[i] }
+    // The framed view, with its labels, in more strips and fewer.
+    for n in [1u64, 2, 3, 6, 12, 24, 48, 96] {
+        let (t, _) = try { time_draws(m, fitted, n, mut painter, mut strips)? } catch { e => return e.message.clone() }
+        by_strips.push(object([("strips", "$n"), ("time", spread_json(t))]))
+    }
+
+    // Identifying what is under the pointer, over a grid of places, and highlighting it.
+    let mark = gtx.render.Painter.new()
+    for gy in 0..24 {
+        for gx in 0..40 {
+            let px = (gx.to_f64() + 0.5) * BENCH_W.to_f64() / 40.0
+            let py = (gy.to_f64() + 0.5) * BENCH_H.to_f64() / 24.0
+            let t0 = std.perf.now_ns()
+            let hit = m.identify(fitted, px, py)
+            ids.push(ms_since(t0))
+            if hit is .Some(h) {
+                hits += 1
+                if lights.len() < 100 {
+                    let t1 = std.perf.now_ns()
+                    let _ = try { m.highlight(fitted, h, gtx.render.Color.rgb(240, 120, 0), mut mark)? } catch { e => return e.message.clone() }
+                    lights.push(ms_since(t1))
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    let started = std.perf.now_ns()
+    // Reading.
+    let files: Vec<str> = []
+    let read: Vec<(str, gtx.table.Layer)> = []
+    for p in o.files {
+        let t0 = std.perf.now_ns()
+        let opened = try { Option.Some(gtx.cli.open_layer(p)?) } catch {
+            gtx.cli.OpenError { code, message } => {
+                std.sys.Stdio.eprintln("error[$code]: $message")
+                return 1
+            },
+        }
+        if move opened is .Some(r) {
+            let ms = ms_since(t0)
+            files.push(object([("path", quoted(p)), ("features", "${r.layer.len()}"), ("coords", "${coords_of(r.layer)}"), ("read_ms", num(ms))]))
+            read.push((p.clone(), r.layer))
+        }
+    }
+    if o.points > 0 {
+        let t0 = std.perf.now_ns()
+        let l = random_points(o.points)
+        let ms = ms_since(t0)
+        files.push(object([("path", quoted("random")), ("features", "${l.len()}"), ("coords", "${coords_of(l)}"), ("read_ms", num(ms))]))
+        read.push(("random", l))
+    }
+    if read.len() == 0 {
+        std.sys.Stdio.eprintln("error: nothing to measure: name files, or `--points N`")
+        return 2
+    }
+    let rss_read = std.perf.rss_bytes()
+    let app = App.new()
+    app.titlebar = under_titlebar(!o.live)
+    let t_open = std.perf.now_ns()
+    app.add(move read)
+    let open_ms = ms_since(t_open)
+    let rss_open = std.perf.rss_bytes()
+    if app.note != "" {
+        std.sys.Stdio.eprintln("error: ${app.note}")
+        return 1
+    }
+    let features: u64 = 0
+    let coords: u64 = 0
+    let redraws: Vec<str> = []
+    let by_strips: Vec<str> = []
+    let ids: Vec<f64> = []
+    let lights: Vec<f64> = []
+    let hits: u64 = 0
+    let rss_drawn: Option<u64> = .None
+    let taken = app.map.take()
+    if move taken is .Some(m) {
+        for src in m.sources {
+            features += src.layer.len()
+            coords += coords_of(src.layer)
+        }
+        let failed = measure_map(mut m, mut redraws, mut by_strips, mut ids, mut lights, mut hits)
+        rss_drawn = std.perf.rss_bytes()
+        app.map = .Some(m)
+        if failed != "" {
+            std.sys.Stdio.eprintln("error: $failed")
+            return 1
+        }
+    }
+
+    // The window: frames moving the picture, as panning and zooming do.
+    let t_win = std.perf.now_ns()
+    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "GroundTruth bench", ui.tokens.Theme.Dark, window_mode(!o.live))
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("error: cannot open a window")
+        return 2
+    }
+    let b = Bench {
+        sh
+        w: ui.Scene.open<Msg>(256, o.width.to_f32(), o.height.to_f32())
+        pics: Pictures.new()
+        live: o.live
+        ev: std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    }
+    for _ in 0..4 { let _ = frame(mut b, mut app) }
+    let window_ms = ms_since(t_win)
+    let pane = "${num(app.pane_w)} x ${num(app.pane_h)} points, ${app.view.width} x ${app.view.height} pixels"
+
+    // Uploading the picture again, as each redraw does.
+    let uploads: Vec<f64> = []
+    for _ in 0..10 {
+        let t0 = std.perf.now_ns()
+        app.picture = b.sh.replace_image(app.picture, b.pics.map.rgba.view_of(), b.pics.map.width, b.pics.map.height)
+        uploads.push(ms_since(t0))
+    }
+    let still = gesture_frames(mut b, mut app) { _ => {} }
+    let pan = gesture_frames(mut b, mut app) { a => a.pan(2.0, 1.0) }
+    let cx = app.pane_w / 2.0
+    let cy = app.pane_h / 2.0
+    let zoom = gesture_frames(mut b, mut app) { a => a.zoom_about(1.01, cx, cy) }
+    // Mid gesture: the picture moved and scaled, not yet drawn again.
+    let shot = ""
+    if o.screenshot is .Some(path) {
+        if b.sh.screenshot(path) { shot = path.clone() }
+    }
+    // A full redraw in the window, at the view the gesture left, uploaded and shown.
+    let t_redraw = std.perf.now_ns()
+    app.stale = true
+    let _ = frame(mut b, mut app)
+    let window_redraw_ms = ms_since(t_redraw)
+    let pane_draw_ms = app.draw_ms
+
+    // Hover: what is under the pointer found, highlighted, uploaded and shown, from one frame to
+    // the next, across the pane.
+    app.refit = true
+    let _ = frame(mut b, mut app)
+    let hovers: Vec<f64> = []
+    let hovered: u64 = 0
+    for i in 0..60 {
+        let t0 = std.perf.now_ns()
+        app.hover = app.find(app.pane_w * (0.1 + 0.8 * (i % 10).to_f64() / 9.0), app.pane_h * (0.2 + 0.6 * (i / 10).to_f64() / 5.0))
+        if app.hover != .None { hovered += 1 }
+        let _ = frame(mut b, mut app)
+        hovers.push(ms_since(t0))
+    }
+    let rss_shown = std.perf.rss_bytes()
+
+    // The same pane drawn by the GPU as triangles, moved each frame: each frame hands every
+    // triangle to the window again.
+    let tri_runs: Vec<str> = []
+    let tw = app.pane_w
+    let th = app.pane_h
+    for n in [10000u64, 100000, 333334, MOST_TRIS] {
+        let t0 = std.perf.now_ns()
+        let t = Tris { tris: random_tris(n, tw, th), dx: 0.0, w: tw.to_f32(), h: th.to_f32() }
+        let build_ms = ms_since(t0)
+        let tw_scene = ui.Scene.open<Msg>(256, o.width.to_f32(), o.height.to_f32())
+        let took: Vec<f64> = []
+        let gaps: Vec<f64> = []
+        let last = std.perf.now_ns()
+        let frames: u64 = if n >= 333334 { 20 } else { 60 }
+        for f in 0..frames {
+            t.dx = (f % 20).to_f32()
+            if b.live {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut b.ev, 0u64, 64u64)
+                let _ = b.sh.poll_inputs_with(0, mut into, mut tw_scene, mut t, ui.OutlineText {}, draw_tris, ignore_tris)
+            }
+            tw_scene.invalidate()
+            let f0 = std.perf.now_ns()
+            let kind = tw_scene.step_host_with(t, mut b.sh, draw_tris)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = if b.live { b.sh.present(mut tw_scene, kind, true) } else { b.sh.present_offscreen(mut tw_scene, kind, true) }
+            }
+            took.push(ms_since(f0))
+            let now = std.perf.now_ns()
+            gaps.push((now - last).to_f64() / 1000000.0)
+            last = now
+        }
+        if n == 333334 && o.screenshot is .Some(path) {
+            let _ = b.sh.screenshot(std.text.replace(path, ".png", "-tris.png"))
+        }
+        tri_runs.push(object([("triangles", "$n"), ("vertices", "${3 * n}"), ("build_ms", num(build_ms)), ("frame", spread_json(spread(took))), ("interval", spread_json(spread(gaps)))]))
+    }
+    let rss_tris = std.perf.rss_bytes()
+    b.sh.close()
+
+    let out = object([
+        ("app", quoted(VERSION)),
+        ("mode", quoted(if o.live { "live" } else { "offscreen" })),
+        ("files", array(files)),
+        ("features", "$features"),
+        ("coords", "$coords"),
+        ("open_ms", num(open_ms)),
+        ("redraw_size", quoted("$BENCH_W x $BENCH_H pixels")),
+        ("workers", "${std.tasks.Tasks.width()}"),
+        ("strips", "${strips_for()}"),
+        ("redraws", array(redraws)),
+        ("by_strips", array(by_strips)),
+        ("identify", object([("places", "${ids.len()}"), ("hits", "$hits"), ("time", spread_json(spread(ids)))])),
+        ("highlight", spread_json(spread(lights))),
+        ("window_ms", num(window_ms)),
+        ("pane", quoted(pane)),
+        ("upload", spread_json(spread(uploads))),
+        ("frames", object([
+            ("still", object([("frame", spread_json(still.0)), ("interval", spread_json(still.1))])),
+            ("pan", object([("frame", spread_json(pan.0)), ("interval", spread_json(pan.1))])),
+            ("zoom", object([("frame", spread_json(zoom.0)), ("interval", spread_json(zoom.1))])),
+        ])),
+        ("pane_redraw", object([("draw_ms", num(pane_draw_ms)), ("frame_ms", num(window_redraw_ms))])),
+        ("hover", object([("places", "${hovers.len()}"), ("hits", "$hovered"), ("time", spread_json(spread(hovers)))])),
+        ("tris", array(tri_runs)),
+        ("rss_read", bytes_json(rss_read)),
+        ("rss_open", bytes_json(rss_open)),
+        ("rss_drawn", bytes_json(rss_drawn)),
+        ("rss_shown", bytes_json(rss_shown)),
+        ("rss_tris", bytes_json(rss_tris)),
+        ("peak_rss", bytes_json(std.perf.peak_rss_bytes())),
+        ("screenshot", quoted(shot)),
+        ("total_ms", num(ms_since(started))),
+    ])
+    if wrote("$out\n") { 0 } else { 1 }
+}

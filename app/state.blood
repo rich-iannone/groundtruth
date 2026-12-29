@@ -1,0 +1,479 @@
+/// What GroundTruth's window shows, and how it answers the pointer and the keys.
+namespace gtx.app
+
+/// How far, in points, the pointer moves while pressed before it drags the map rather than
+/// clicking on it.
+pub const DRAG_SLOP: f64 = 3.0
+
+/// How long after the last gesture, in milliseconds, the map is drawn again.
+pub const SETTLE_MS: i64 = 120
+
+/// Points clear around everything drawn when the map is fitted to the pane.
+pub const FIT_PADDING: f64 = 16.0
+
+/// The furthest a view zooms in, as a web map zoom, and the furthest out, as a share of the view
+/// that fits the map.
+pub const MAX_ZOOM: f64 = 22.0
+pub const LEAST_FIT: f64 = 0.125
+
+/// A file open in the window, as one of the map's sources.
+pub struct File {
+    /// The name of its source in the map's style: the file's, made unique.
+    pub name: str
+    pub path: str
+    /// What it holds, as "4,596 areas".
+    pub summary: str
+    /// Its CRS, as `gtx info` labels it.
+    pub crs: str
+    pub shown: bool
+}
+
+/// The picture of one feature shown over the map: where its top left corner goes and its size,
+/// in points of the map's picture.
+@derive(Copy, Eq)
+pub struct Mark {
+    pub image: ui.ImageId
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Where the pointer was pressed on the map, and whether it has dragged since.
+@derive(Copy, Eq, Show)
+pub struct Press {
+    pub x: f64
+    pub y: f64
+    pub dragged: bool
+}
+
+/// Where the map's picture, drawn at one view, goes in the pane to show another: its top left
+/// corner, in points from the pane's, the factor it is scaled by about that corner, and its size
+/// in points before scaling.
+@derive(Copy, Eq, Show)
+pub struct Sheet {
+    pub x: f64
+    pub y: f64
+    pub scale: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Where the picture drawn at view `shown` goes to show view `view`.
+pub fn sheet_of(shown: gtx.render.Viewport, view: gtx.render.Viewport) -> Sheet {
+    let o = view.to_pixel(shown.to_map(0.0, 0.0))
+    Sheet {
+        x: o.x / view.ratio
+        y: o.y / view.ratio
+        scale: (view.scale / view.ratio) / (shown.scale / shown.ratio)
+        w: shown.width.to_f64() / shown.ratio
+        h: shown.height.to_f64() / shown.ratio
+    }
+}
+
+/// What the window is asked to do. Pointer positions are in points from the map pane's top left
+/// corner.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Quit
+    /// Unpins the feature pinned, or else quits.
+    Escape
+    Open
+    Fit
+    Show { file: u64, on: bool }
+    Globe { on: bool }
+    Labels { on: bool }
+    /// Zooms about the pane's centre, in by `factor` (out, below 1).
+    Zoom { factor: f64 }
+    /// Pans by a share of the pane: what is at its centre moves by `dx` of its width and `dy` of
+    /// its height.
+    Nudge { dx: f64, dy: f64 }
+    Press { x: f64, y: f64 }
+    Move { x: f64, y: f64 }
+    Release { x: f64, y: f64 }
+    /// A scroll by (`dx`, `dy`) points, or wheel notches when not `precise`; `zoom` when it is to
+    /// zoom rather than pan.
+    Wheel { x: f64, y: f64, dx: f64, dy: f64, precise: bool, zoom: bool }
+    Leave
+    /// The moment after gesture `gesture`: the map is drawn again if no other followed it.
+    Settle { gesture: u64 }
+}
+
+/// The window's state.
+pub struct App {
+    pub files: Vec<File>
+    /// The files' layers as one map, once a file is open.
+    pub map: Option<gtx.render.LiveMap>
+    pub globe: bool
+    pub labels: bool
+    /// The view the pane shows. While a gesture moves it, the picture drawn at `shown` is moved
+    /// and scaled to match, until the gesture ends and the picture is drawn again.
+    pub view: gtx.render.Viewport
+    pub shown: gtx.render.Viewport
+    pub picture: ui.ImageId
+    pub mark: Option<Mark>
+    /// The feature the mark shows, whether it showed it pinned, and the view it was drawn for.
+    pub marked: Option<gtx.render.Hit>
+    pub marked_pinned: bool
+    pub marked_at: gtx.render.Viewport
+    pub hover: Option<gtx.render.Hit>
+    pub pinned: Option<gtx.render.Hit>
+    /// The pointer over the pane.
+    pub pointer: Option<gtx.geom.Coord>
+    pub press: Option<Press>
+    /// Counts the gestures, so that the picture is drawn again once one has been the last for
+    /// `SETTLE_MS`.
+    pub gestures: u64
+    /// Whether the picture is to be drawn again at `view`.
+    pub stale: bool
+    /// Whether the view is to frame the map again.
+    pub refit: bool
+    /// Whether to ask which files to open.
+    pub asking: bool
+    /// The pane's size in points, and pixels to a point on its display.
+    pub pane_w: f64
+    pub pane_h: f64
+    pub ratio: f64
+    /// The least and most points to a projected unit the view zooms to.
+    pub least: f64
+    pub most: f64
+    /// What drawing the picture last drew, and how long that took.
+    pub drawing: gtx.render.Drawing
+    pub draw_ms: f64
+    /// What went wrong last.
+    pub note: str
+    /// Whether the window's title bar lies over the top of the window, with the window's buttons
+    /// at its left: a window on a Mac's screen.
+    pub titlebar: bool
+}
+
+/// No view: a picture of no pixels.
+pub fn no_view() -> gtx.render.Viewport { gtx.render.Viewport { width: 0, height: 0, x: 0.0, y: 0.0, scale: 1.0, ratio: 1.0 } }
+
+pub fn App.new() -> App {
+    App {
+        files: []
+        map: .None
+        globe: true
+        labels: true
+        view: no_view()
+        shown: no_view()
+        picture: ui.ImageId.none()
+        mark: .None
+        marked: .None
+        marked_pinned: false
+        marked_at: no_view()
+        hover: .None
+        pinned: .None
+        pointer: .None
+        press: .None
+        gestures: 0
+        stale: false
+        refit: false
+        asking: false
+        pane_w: 0.0
+        pane_h: 0.0
+        ratio: 1.0
+        least: 0.0
+        most: 0.0
+        drawing: gtx.render.Drawing { features: 0, positions: 0, labels: 0, crowded: 0 }
+        draw_ms: 0.0
+        note: ""
+        titlebar: false
+    }
+}
+
+/// `n` with its thousands apart: "1,000,000".
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let r = n % 1000
+    let tail = if r < 10 { "00$r" } else if r < 100 { "0$r" } else { "$r" }
+    "${grouped(n / 1000)},$tail"
+}
+
+/// `text`, cut to `n` characters with an ellipsis if it is longer.
+pub fn clipped(text: str, n: u64) -> str {
+    if std.text.char_count(text) <= n { return text.clone() }
+    let b = std.text.Builder.new()
+    let k: u64 = 0
+    for c in text.chars() {
+        if k == n { break }
+        b.push_char(c)
+        k += 1
+    }
+    b.push_str("…")
+    b.finish()
+}
+
+/// What a layer holds, as "4,596 areas" or "3 points, 2 lines".
+pub fn summary_of(l: gtx.table.Layer) -> str {
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    for g in l.geoms {
+        let d = g.dimension()
+        counts[if d < 0 { 3 } else { d.to_u64() }] += 1
+    }
+    let names = ["point", "line", "area", "empty"]
+    let parts: Vec<str> = []
+    for i in 0..4 {
+        if counts[i] == 0 { continue }
+        let s = if counts[i] == 1 { "" } else { "s" }
+        parts.push("${grouped(counts[i])} ${names[i]}$s")
+    }
+    if parts.len() == 0 { "no features" } else { std.text.join(parts, ", ") }
+}
+
+/// Whether a source may not be called `n`: a file's has the name, or the map's own do.
+priv fn name_taken(n: str, files: [File]) -> bool {
+    if n == "background" || n.starts_with("gtx-") { return true }
+    for f in files {
+        if f.name == n { return true }
+    }
+    false
+}
+
+/// `base`, or the first of `base_2`, `base_3` and on that no source has. The map's own names
+/// begin `gtx-`, so a file's that does begins `gtx_` instead.
+pub fn unique_name(base: str, files: [File]) -> str {
+    let b = if base == "" { "layer" } else if base.starts_with("gtx-") { "gtx_${base[4..]}" } else { base.clone() }
+    if !name_taken(b, files) { return b }
+    let k: u64 = 2
+    while name_taken("${b}_$k", files) { k += 1 }
+    "${b}_$k"
+}
+
+/// Adds layers to the map, each read from the file at the path beside it, and frames the map
+/// again. A layer that cannot be drawn leaves the map as it was, with `note` saying why.
+pub fn App.add(mut s: App, move opened: Vec<(str, gtx.table.Layer)>) {
+    if opened.len() == 0 { return }
+    let files: Vec<File> = s.files.clone()
+    let sources: Vec<gtx.render.Source> = []
+    // The layers already open, back out of the map.
+    let old = s.map.take()
+    if move old is .Some(m) {
+        for f in files {
+            for j in 0..m.sources.len() {
+                if m.sources[j].name == f.name {
+                    sources.push(gtx.render.Source { name: f.name.clone(), layer: std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())) })
+                    break
+                }
+            }
+        }
+    }
+    for (path, layer) in move opened {
+        let name = unique_name(layer.name, files)
+        files.push(File { name: name.clone(), path, summary: summary_of(layer), crs: layer.crs.label(), shown: true })
+        sources.push(gtx.render.Source { name, layer })
+    }
+    // Every layer is drawn when the map is opened, so that each source is read; `show` hides
+    // those hidden.
+    let style = gtx.render.Style.default_for(sources, .None)
+    let opened_map = try { gtx.render.LiveMap.open(style, sources, .None)? } catch {
+        e => {
+            s.note = "cannot draw the files: ${e.message}"
+            return
+        },
+    }
+    s.map = .Some(opened_map)
+    s.files = files
+    s.hover = .None
+    s.pinned = .None
+    s.note = ""
+    s.show()
+    s.refit = true
+}
+
+/// Shows and hides the style's layers as the files and toggles ask.
+pub fn App.show(mut s: App) {
+    let taken = s.map.take()
+    if move taken is .Some(m) {
+        for i in 0..m.style.layers.len() {
+            let sl = m.style.layers[i]
+            let on = if sl.source == "gtx-sphere" || sl.source == "gtx-graticule" {
+                s.globe
+            } else if sl.kind == .Background {
+                true
+            } else {
+                let shown = for f in s.files {
+                    if f.name == sl.source { break f.shown }
+                } else {
+                    true
+                }
+                shown && (sl.kind != .Symbol || s.labels)
+            }
+            m.style.layers[i].visible = on
+        }
+        s.map = .Some(m)
+    }
+    if s.pinned is .Some(h) { if !s.drawn(h) { s.pinned = .None } }
+    s.hover = .None
+    s.stale = true
+}
+
+/// Whether the layer that drew `h` is still shown.
+priv fn App.drawn(s: App, h: gtx.render.Hit) -> bool {
+    if s.map is .Some(m) { return h.layer < m.style.layers.len() && m.style.layers[h.layer].visible }
+    false
+}
+
+/// The feature drawn under (`x`, `y`) in the pane.
+pub fn App.find(s: App, x: f64, y: f64) -> Option<gtx.render.Hit> {
+    if s.view.width == 0 { return .None }
+    if s.map is .Some(m) { return m.identify(s.view, x * s.ratio, y * s.ratio) }
+    .None
+}
+
+/// The longitude and latitude under (`x`, `y`) in the pane.
+pub fn App.lonlat_at(s: App, x: f64, y: f64) -> Option<gtx.geom.Coord> {
+    if s.view.width == 0 { return .None }
+    if s.map is .Some(m) { return m.lonlat(s.view.to_map(x * s.ratio, y * s.ratio)) }
+    .None
+}
+
+/// The web map zoom the pane shows.
+pub fn App.zoom(s: App) -> f64 {
+    if s.map is .Some(m) { return m.zoom(s.view) }
+    0.0
+}
+
+/// Frames the map in the pane, and keeps the zoom within reach of that.
+pub fn App.fit(mut s: App) {
+    let w = std.f64.round(s.pane_w * s.ratio).to_u64()
+    let h = std.f64.round(s.pane_h * s.ratio).to_u64()
+    if w == 0 || h == 0 { return }
+    let framed: Option<(gtx.render.Viewport, f64)> = .None
+    if s.map is .Some(m) {
+        let fitted: Option<gtx.render.Viewport> = try { Option.Some(m.fit(w, h, FIT_PADDING, s.ratio)?) } catch {
+            e => {
+                s.note = "cannot frame the map: ${e.message}"
+                .None
+            },
+        }
+        if fitted is .Some(v) { framed = .Some((v, m.zoom(v))) }
+    }
+    if framed is .Some((v, z)) {
+        s.view = v
+        let pts = v.scale / v.ratio
+        s.least = pts * LEAST_FIT
+        s.most = pts * std.f64.exp2(MAX_ZOOM - z)
+        s.stale = true
+    }
+    s.refit = false
+}
+
+/// Moves the view so that what is at (x, y) in the pane is at (x + `dx`, y + `dy`).
+pub fn App.pan(mut s: App, dx: f64, dy: f64) { s.view = s.view.panned(dx * s.ratio, dy * s.ratio) }
+
+/// Zooms the view by `factor` about (`x`, `y`) in the pane, no further than it may.
+pub fn App.zoom_about(mut s: App, factor: f64, x: f64, y: f64) {
+    let pts = s.view.scale / s.view.ratio
+    let f = factor
+    if s.least > 0.0 && pts * f < s.least { f = s.least / pts }
+    if s.most > 0.0 && pts * f > s.most { f = s.most / pts }
+    if f > 0.0 && f != 1.0 { s.view = s.view.zoomed(f, x * s.ratio, y * s.ratio) }
+}
+
+/// Counts a gesture, and asks to be told once it has been the last for `SETTLE_MS`.
+priv fn App.gesture(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    s.gestures += 1
+    s.hover = .None
+    cmds.after(std.time.millis(SETTLE_MS), Msg.Settle { gesture: s.gestures })
+}
+
+/// The factor a scroll of `dy` zooms by: twice for each 120 points, or three notches of a wheel.
+pub fn wheel_factor(dy: f64, precise: bool) -> f64 {
+    let points = if precise { dy } else { dy * 40.0 }
+    std.f64.exp2(-points / 120.0)
+}
+
+priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => cmds.quit(),
+        .Escape => if s.pinned != .None { s.pinned = .None } else { cmds.quit() },
+        .Open => s.asking = true,
+        .Fit => s.refit = true,
+        .Show { file, on } => {
+            if file < s.files.len() {
+                s.files[file].shown = on
+                s.show()
+            }
+        },
+        .Globe { on } => {
+            s.globe = on
+            s.show()
+        },
+        .Labels { on } => {
+            s.labels = on
+            s.show()
+        },
+        .Zoom { factor } => {
+            s.zoom_about(factor, s.pane_w / 2.0, s.pane_h / 2.0)
+            s.gesture(mut cmds)
+        },
+        .Nudge { dx, dy } => {
+            s.pan(dx * s.pane_w, dy * s.pane_h)
+            s.gesture(mut cmds)
+        },
+        .Press { x, y } => {
+            s.press = .Some(Press { x, y, dragged: false })
+            s.pointer = .Some(gtx.geom.xy(x, y))
+        },
+        .Move { x, y } => {
+            if s.press is .Some(p) {
+                if p.dragged {
+                    let last = s.pointer ?? gtx.geom.xy(x, y)
+                    s.pan(x - last.x, y - last.y)
+                    s.gesture(mut cmds)
+                } else if std.f64.hypot(x - p.x, y - p.y) > DRAG_SLOP {
+                    s.press = .Some(Press { dragged: true, ..p })
+                    s.pan(x - p.x, y - p.y)
+                    s.gesture(mut cmds)
+                }
+            } else {
+                s.hover = s.find(x, y)
+            }
+            s.pointer = .Some(gtx.geom.xy(x, y))
+        },
+        .Release { x, y } => {
+            if s.press is .Some(p) {
+                if !p.dragged {
+                    // A click pins what is under it, or unpins.
+                    s.pinned = s.find(x, y)
+                }
+            }
+            s.press = .None
+            s.pointer = .Some(gtx.geom.xy(x, y))
+            s.hover = s.find(x, y)
+        },
+        .Wheel { x, y, dx, dy, precise, zoom } => {
+            if zoom || !precise {
+                s.zoom_about(wheel_factor(dy, precise), x, y)
+            } else {
+                s.pan(-dx, -dy)
+            }
+            s.pointer = .Some(gtx.geom.xy(x, y))
+            s.gesture(mut cmds)
+        },
+        .Leave => {
+            if s.press == .None {
+                s.pointer = .None
+                s.hover = .None
+            }
+        },
+        .Settle { gesture } => if gesture == s.gestures && s.view != s.shown { s.stale = true },
+    }
+    cmds
+}
+
+/// The message a pointer event over the map pane sends.
+priv fn pointer_msg(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    match e.kind {
+        .Down { button, clicks: _ } => if button is ui.Button.Left { .Send(Msg.Press { x, y }) } else { .Pass },
+        .Move => .Send(Msg.Move { x, y }),
+        .Up { button } => if button is ui.Button.Left { .Send(Msg.Release { x, y }) } else { .Pass },
+        .Leave => .Send(Msg.Leave),
+        .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x, y, dx: dx.to_f64(), dy: dy.to_f64(), precise, zoom: e.mods.cmd || e.mods.ctrl }),
+        _ => .Pass,
+    }
+}

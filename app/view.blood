@@ -1,0 +1,237 @@
+/// How GroundTruth's window is laid out: its layers on the left, the map, the feature under the
+/// pointer on the right, and a status bar below.
+namespace gtx.app
+
+/// The styles of the window's parts, made for each frame.
+@derive(Copy)
+priv struct Looks {
+    title: ui.StyleId
+    head: ui.StyleId
+    strong: ui.StyleId
+    body: ui.StyleId
+    dim: ui.StyleId
+    value: ui.StyleId
+    status: ui.StyleId
+    button: ui.StyleId
+    shown: ui.StyleId
+    hidden: ui.StyleId
+    side: ui.StyleId
+    bar: ui.StyleId
+    rule: ui.StyleId
+    paper: ui.StyleId
+    empty: ui.StyleId
+}
+
+/// Under a Mac's title bar, how tall the bar is, and how much of its left the window's buttons
+/// take: as the system's own apps have them, with a unified toolbar.
+priv const TITLEBAR_H: f32 = 52.0
+priv const BUTTONS_W: f32 = 92.0
+
+priv fn ink(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+priv fn looks(mut v: ui.View<Msg>) -> Looks {
+    let text = ink(226, 228, 232)
+    let faint = ink(146, 150, 158)
+    let panel = ink(30, 31, 34)
+    let toggle = ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 5.0, hover_bg: .Some(ink(52, 54, 60)), pressed_bg: .Some(ink(64, 67, 74)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), text_align: .Some(ui.TextAlign.Left) }
+    Looks {
+        title: v.style(ui.Style { color: .Some(text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+        head: v.style(ui.Style { color: .Some(faint), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+        strong: v.style(ui.Style { color: .Some(text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+        body: v.style(ui.Style { color: .Some(text), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        dim: v.style(ui.Style { color: .Some(faint), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+        value: v.style(ui.Style { color: .Some(text), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+        status: v.style(ui.Style { color: .Some(faint), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+        button: v.style(ui.Style { pad: ui.Insets.xy(10.0, 4.0), radius: 5.0, bg: .Some(ink(56, 58, 64)), hover_bg: .Some(ink(68, 71, 78)), pressed_bg: .Some(ink(80, 84, 92)), color: .Some(text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        shown: v.style(ui.Style { color: .Some(text), ..toggle })
+        hidden: v.style(ui.Style { color: .Some(ink(110, 114, 122)), ..toggle })
+        side: v.style(ui.Style { bg: .Some(panel) })
+        bar: v.style(ui.Style { bg: .Some(ink(38, 39, 43)) })
+        rule: v.style(ui.Style { bg: .Some(ink(56, 58, 64)) })
+        paper: v.style(ui.Style { bg: .Some(ink(233, 236, 239)), clip_children: true })
+        empty: v.style(ui.Style { bg: .Some(ink(22, 23, 25)), clip_children: true })
+    }
+}
+
+/// The id of the map pane, whose size the view is drawn at.
+pub fn pane_id() -> ui.Id { ui.key("root").child("body").child("map") }
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let k = looks(mut v)
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        keys(mut v)
+        toolbar(s, k, mut v)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { v =>
+            layers_panel(s, k, mut v)
+            map_pane(s, k, mut v)
+            inspector(s, k, mut v)
+        }
+        status_bar(s, k, mut v)
+    }
+}
+
+priv fn keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(ui.KeyIn.Escape, plain, Msg.Escape)
+    v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.Open)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.Quit)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, plain, Msg.Fit)
+    for ch in [43u32, 61u32] {
+        v.key(ui.KeyIn.Char { ch }, plain, Msg.Zoom { factor: 2.0 })
+        v.key(ui.KeyIn.Char { ch }, shift, Msg.Zoom { factor: 2.0 })
+    }
+    v.key(ui.KeyIn.Char { ch: 45u32 }, plain, Msg.Zoom { factor: 0.5 })
+    v.key(ui.KeyIn.Left, plain, Msg.Nudge { dx: 0.25, dy: 0.0 })
+    v.key(ui.KeyIn.Right, plain, Msg.Nudge { dx: -0.25, dy: 0.0 })
+    v.key(ui.KeyIn.Up, plain, Msg.Nudge { dx: 0.0, dy: 0.25 })
+    v.key(ui.KeyIn.Down, plain, Msg.Nudge { dx: 0.0, dy: -0.25 })
+}
+
+priv fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let left: f32 = if s.titlebar { BUTTONS_W } else { 12.0 }
+    let least: f32 = if s.titlebar { TITLEBAR_H } else { 0.0 }
+    v.row("bar", ui.Box { style: k.bar, gap: 8.0, align: .Center, min_h: least, pad: ui.Insets { left, top: 7.0, right: 12.0, bottom: 7.0 } }) { v =>
+        v.text("name", "GroundTruth", k.title)
+        v.spacer("gap", .Fixed(8.0), .Fixed(0.0))
+        v.button_styled("open", "Open…", k.button, Msg.Open)
+        if s.files.len() > 0 { v.button_styled("fit", "Fit", k.button, Msg.Fit) }
+        v.space()
+        v.text("hint", "Drag or scroll to pan  ·  ⌘-scroll, a wheel or + − to zoom  ·  click to pin a feature  ·  0 to fit", k.dim)
+    }
+}
+
+priv fn layers_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("layers", ui.Box { style: k.side, w: .Fixed(230.0), h: .Fill, gap: 4.0, pad: ui.Insets.all(12.0) }) { v =>
+        v.text("head", "LAYERS", k.head)
+        if s.files.len() == 0 { v.text("none", "No files open", k.dim) }
+        for i in 0..s.files.len() {
+            let f = s.files[i]
+            v.col_ix(i, ui.Box { gap: 1.0 }) { v =>
+                let label = if f.shown { "●  ${f.name}" } else { "○  ${f.name}" }
+                v.toggle_on_styled("show", label, f.shown, if f.shown { k.shown } else { k.hidden }) { on => Msg.Show { file: i, on } }
+                v.text_box("about", "${f.summary}  ·  ${f.crs}", .Fill, .Hug, k.dim)
+            }
+        }
+        if s.files.len() > 0 {
+            v.spacer("above", .Fill, .Fixed(6.0))
+            v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
+            v.spacer("below", .Fill, .Fixed(6.0))
+            let globe = if s.globe { "●  Sphere and graticule" } else { "○  Sphere and graticule" }
+            v.toggle_on_styled("globe", globe, s.globe, if s.globe { k.shown } else { k.hidden }) { on => Msg.Globe { on } }
+            let labels = if s.labels { "●  Labels" } else { "○  Labels" }
+            v.toggle_on_styled("labels", labels, s.labels, if s.labels { k.shown } else { k.hidden }) { on => Msg.Labels { on } }
+        }
+        v.space()
+    }
+}
+
+priv fn map_pane(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.stack("map", ui.Box { style: if s.files.len() > 0 { k.paper } else { k.empty }, w: .Fill, h: .Fill }) { v =>
+        if s.files.len() == 0 {
+            v.col("hint", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { v =>
+                v.text("a", "Open a file to see it on the map", k.strong)
+                v.text("b", "⌘O, or name files on the command line: GeoJSON, FlatGeobuf, GeoPackage, Shapefile, CSV and more", k.dim)
+            }
+        } else if !s.picture.is_none() {
+            sheet(s, mut v)
+        }
+    }
+    v.on_input(|move e| pointer_msg(move e))
+}
+
+/// The map's picture, moved and scaled from the view it was drawn at to the one shown, with the
+/// mark over it.
+priv fn sheet(s: App, mut v: ui.View<Msg>) {
+    let sh = sheet_of(s.shown, s.view)
+    let w = sh.w.to_f32()
+    let h = sh.h.to_f32()
+    let dx = sh.x.to_f32()
+    let dy = sh.y.to_f32()
+    let scaled = v.style(ui.Style { scale: sh.scale.to_f32(), anchor_x: 0.0, anchor_y: 0.0 })
+    // A box the picture's size, holding a spacer and the picture: the spacer before it moves it
+    // right (or down), after it with the box's end aligned, left (or up).
+    v.row("mx", ui.Box { w: .Fixed(w), h: .Fixed(h), justify: if dx >= 0.0 { .Start } else { .End } }) { v =>
+        if dx >= 0.0 { v.spacer("dx", .Fixed(dx), .Fixed(0.0)) }
+        v.col("my", ui.Box { w: .Fixed(w), h: .Fixed(h), justify: if dy >= 0.0 { .Start } else { .End } }) { v =>
+            if dy >= 0.0 { v.spacer("dy", .Fixed(0.0), .Fixed(dy)) }
+            v.stack("sheet", ui.Box { style: scaled, w: .Fixed(w), h: .Fixed(h) }) { v =>
+                v.image("picture", ui.Size { w, h }, s.picture)
+                if s.mark is .Some(m) {
+                    v.col("marked", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+                        v.spacer("top", .Fixed(0.0), .Fixed(m.y.to_f32()))
+                        v.row("line", ui.Box { w: .Fixed(w) }) { v =>
+                            v.spacer("left", .Fixed(m.x.to_f32()), .Fixed(0.0))
+                            v.image("mark", ui.Size { w: m.w.to_f32(), h: m.h.to_f32() }, m.image)
+                        }
+                    }
+                }
+            }
+            if dy < 0.0 { v.spacer("dy", .Fixed(0.0), .Fixed(-dy)) }
+        }
+        if dx < 0.0 { v.spacer("dx", .Fixed(-dx), .Fixed(0.0)) }
+    }
+}
+
+/// The feature shown in the inspector: the one under the pointer, or else the one pinned.
+pub fn App.inspected(s: App) -> Option<gtx.render.Hit> { if s.hover != .None { s.hover } else { s.pinned } }
+
+priv fn inspector(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("inspector", ui.Box { style: k.side, w: .Fixed(290.0), h: .Fill, gap: 4.0, pad: ui.Insets.all(12.0) }) { v =>
+        v.text("head", "FEATURE", k.head)
+        let found = false
+        if s.inspected() is .Some(h) {
+            if s.map is .Some(m) {
+                found = true
+                let src = m.sources[h.source]
+                let l = src.layer
+                let how = if s.hover == .None { "pinned  ·  Esc to unpin" } else if s.pinned == .Some(h) { "pinned" } else { "under the pointer" }
+                v.text_box("name", "${src.name}  #${h.row}", .Fill, .Hug, k.strong)
+                v.text_box("kind", "${l.geoms[h.row].kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+                v.spacer("gap", .Fill, .Fixed(6.0))
+                v.scroll("fields", ui.Box { h: .Fill }) { v =>
+                    v.col("list", ui.Box { gap: 3.0 }) { v =>
+                        if l.ids[h.row] != .Null {
+                            v.row("id", ui.Box { gap: 8.0 }) { v =>
+                                v.text_box("k", "id", .Fixed(96.0), .Hug, k.dim)
+                                v.text_box("v", clipped(l.ids[h.row].to_text(), 80), .Fill, .Hug, k.value)
+                            }
+                        }
+                        for i in 0..l.fields.len() {
+                            v.row_ix(i, ui.Box { gap: 8.0 }) { v =>
+                                v.text_box("k", clipped(l.fields[i].name, 16), .Fixed(96.0), .Hug, k.dim)
+                                v.text_box("v", clipped(l.columns[i][h.row].to_text(), 80), .Fill, .Hug, k.value)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            v.text_box("none", "Point at a feature to see its fields, and click to pin it here.", .Fill, .Hug, k.dim)
+            v.space()
+        }
+    }
+}
+
+priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.row("status", ui.Box { style: k.bar, gap: 18.0, align: .Center, pad: ui.Insets.xy(12.0, 5.0) }) { v =>
+        if s.map is .Some(m) {
+            let at: Option<gtx.geom.Coord> = if s.pointer is .Some(p) { s.lonlat_at(p.x, p.y) } else { .None }
+            let place = if at is .Some(c) { "${std.text.fmt_f64_fixed(c.x, 5)}, ${std.text.fmt_f64_fixed(c.y, 5)}" } else { "–" }
+            v.text("at", "lon, lat  $place", k.status)
+            v.text("zoom", "zoom ${std.text.fmt_f64_fixed(s.zoom(), 2)}", k.status)
+            v.text("crs", m.crs.code, k.status)
+            v.text("drawn", "${grouped(s.drawing.features)} features drawn in ${std.text.fmt_f64_fixed(s.draw_ms, 0)} ms", k.status)
+            if s.drawing.crowded > 0 { v.text("crowded", "labels left out: zoom in to see them", k.status) }
+            if m.warnings.len() > 0 {
+                let s2 = if m.warnings.len() == 1 { "" } else { "s" }
+                v.text("warnings", "${m.warnings.len()} warning$s2: ${clipped(m.warnings[0], 60)}", k.status)
+            }
+        } else {
+            v.text("ready", "No map", k.status)
+        }
+        v.space()
+        if s.note != "" { v.text("note", clipped(s.note, 120), k.status) }
+    }
+}
