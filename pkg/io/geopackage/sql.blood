@@ -1,0 +1,239 @@
+/// The SQL a GeoPackage holds: the `CREATE TABLE` statements of `sqlite_schema`, read for their
+/// columns, and names quoted for writing them.
+namespace gtx.io.geopackage
+
+/// A column of a table, as its `CREATE TABLE` statement declares it.
+@derive(Eq, Show)
+priv struct Column {
+    name: str
+    /// The declared type in upper case, without its size, or empty.
+    kind: str
+    /// Whether it is the table's rowid under another name, an `INTEGER PRIMARY KEY`.
+    rowid: bool
+    /// Whether records hold it, as they do unless it is a virtual generated column.
+    stored: bool
+}
+
+/// What a `CREATE TABLE` statement declares.
+@derive(Eq, Show)
+priv struct Declared {
+    columns: Vec<Column>
+    without_rowid: bool
+}
+
+@derive(Eq, Show)
+priv enum Token {
+    Word(str)
+    /// A quoted name, without its quotes.
+    Name(str)
+    /// A string, without its quotes.
+    Text(str)
+    Mark(u8)
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x24 || c >= 0x80
+}
+
+/// `name` quoted as SQL quotes a name: in double quotes, with each one inside doubled.
+priv fn quoted(name: str) -> str { "\"${std.text.replace(name, "\"", "\"\"")}\"" }
+
+/// `text` quoted as SQL quotes a string.
+priv fn quoted_text(text: str) -> str { "'${std.text.replace(text, "'", "''")}'" }
+
+/// The tokens of `sql`, without its spaces and comments.
+priv fn tokens(sql: str) -> Vec<Token> {
+    let b: [u8] = sql
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C {
+            i += 1
+        } else if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            while i < b.len() && b[i] != 0x0A { i += 1 }
+        } else if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i += 2
+        } else if c == '"' || c == '`' || c == '\'' || c == '[' {
+            let close: u8 = if c == '[' { ']' } else { c }
+            let w = std.bytes.Writer.new()
+            i += 1
+            while i < b.len() {
+                if b[i] == close {
+                    // A quote doubled inside stands for itself; brackets have no escape.
+                    if close != ']' && i + 1 < b.len() && b[i + 1] == close {
+                        w.push_u8(close)
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                w.push_u8(b[i])
+                i += 1
+            }
+            i += 1
+            let text = std.text.from_utf8_lossy(w.into_vec())
+            out.push(if c == '\'' { .Text(text) } else { .Name(text) })
+        } else if is_word_byte(c) {
+            let start = i
+            while i < b.len() && is_word_byte(b[i]) { i += 1 }
+            out.push(.Word(std.text.from_utf8_lossy(b[start..i])))
+        } else {
+            out.push(.Mark(c))
+            i += 1
+        }
+    }
+    out
+}
+
+/// Whether `t` is the keyword `k`, given in upper case.
+priv fn is_keyword(t: Token, k: str) -> bool {
+    if t is .Word(w) { return std.text.eq_ignore_ascii_case(w, k) }
+    false
+}
+
+/// The name `t` gives, quoted or not.
+priv fn name_of(t: Token) -> Option<str> {
+    match t {
+        .Word(w) => .Some(w.clone()),
+        .Name(n) => .Some(n.clone()),
+        .Text(s) => .Some(s.clone()),
+        .Mark(_) => .None,
+    }
+}
+
+/// The words that end a column's type and start its constraints.
+priv fn ends_type(t: Token) -> bool {
+    let keywords: Vec<str> = ["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS"]
+    for k in keywords {
+        if is_keyword(t, k) { return true }
+    }
+    false
+}
+
+/// The columns `sql`, a `CREATE TABLE` statement, declares.
+priv fn declared(sql: str) -> Declared fails { Error } {
+    let ts = tokens(sql)
+    let open: Option<u64> = .None
+    for i in 0..ts.len() {
+        if ts[i] == .Mark('(') {
+            open = .Some(i)
+            break
+        }
+    }
+    let start: u64 = match open {
+        .Some(at) => at,
+        .None => fail unsupported("a table is made with `CREATE TABLE … AS SELECT`, which GroundTruth does not read"),
+    }
+    // The parts between the outer parentheses, split at their commas.
+    let parts: Vec<Vec<Token>> = [[]]
+    let depth: u64 = 1
+    let i = start + 1
+    while i < ts.len() && depth > 0 {
+        let t = ts[i]
+        if t == .Mark('(') { depth += 1 }
+        if t == .Mark(')') { depth -= 1 }
+        if depth == 0 { break }
+        if depth == 1 && t == .Mark(',') {
+            parts.push([])
+        } else {
+            parts[parts.len() - 1].push(t.clone())
+        }
+        i += 1
+    }
+    if depth > 0 { fail damaged("a `CREATE TABLE` statement does not close its parentheses") }
+    let without_rowid = false
+    for j in i..ts.len() {
+        if is_keyword(ts[j], "WITHOUT") { without_rowid = true }
+    }
+    let columns: Vec<Column> = []
+    let keyed: Vec<str> = []
+    for p in parts {
+        if p.len() == 0 { continue }
+        if is_keyword(p[0], "CONSTRAINT") || is_keyword(p[0], "PRIMARY") || is_keyword(p[0], "UNIQUE") || is_keyword(p[0], "CHECK") || is_keyword(p[0], "FOREIGN") {
+            let key = table_key(p)
+            if key.len() > 0 { keyed = key }
+            continue
+        }
+        columns.push(column_of(p)?)
+    }
+    // A table's own `PRIMARY KEY (x)` makes `x` the rowid as a column's would, when it is the only
+    // column of the key.
+    if keyed.len() == 1 {
+        for c in 0..columns.len() {
+            if std.text.eq_ignore_ascii_case(columns[c].name, keyed[0]) && columns[c].kind == "INTEGER" { columns[c].rowid = true }
+        }
+    }
+    if without_rowid {
+        for c in 0..columns.len() { columns[c].rowid = false }
+    }
+    Declared { columns, without_rowid }
+}
+
+/// The columns of the primary key a table constraint `p` declares, or none when it declares
+/// another kind.
+priv fn table_key(p: [Token]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.len() {
+        if !is_keyword(p[i], "PRIMARY") { continue }
+        let j = i + 1
+        while j < p.len() && p[j] != .Mark('(') { j += 1 }
+        let depth: u64 = 0
+        let fresh = true
+        while j < p.len() {
+            if p[j] == .Mark('(') {
+                depth += 1
+            } else if p[j] == .Mark(')') {
+                depth -= 1
+                if depth == 0 { break }
+            } else if p[j] == .Mark(',') {
+                fresh = true
+            } else if fresh && depth == 1 {
+                if name_of(p[j]) is .Some(n) { out.push(n) }
+                fresh = false
+            }
+            j += 1
+        }
+        break
+    }
+    out
+}
+
+/// The column the part `p` of a `CREATE TABLE` statement declares.
+priv fn column_of(p: [Token]) -> Column fails { Error } {
+    let name: str = match name_of(p[0]) {
+        .Some(n) => n,
+        .None => fail damaged("a `CREATE TABLE` statement has a column with no name"),
+    }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while i < p.len() && !ends_type(p[i]) {
+        if p[i] == .Mark('(') {
+            // A size, as in `VARCHAR(80)`, which is not part of the type's name.
+            while i < p.len() && p[i] != .Mark(')') { i += 1 }
+        } else if p[i] is .Word(w) {
+            words.push(std.text.upper(w))
+        } else if p[i] is .Name(w) {
+            words.push(std.text.upper(w))
+        }
+        i += 1
+    }
+    let kind = std.text.join(words, " ")
+    let key = false
+    let descending = false
+    let generated = false
+    let stored = false
+    while i < p.len() {
+        if is_keyword(p[i], "PRIMARY") && i + 1 < p.len() && is_keyword(p[i + 1], "KEY") {
+            key = true
+            if i + 2 < p.len() && is_keyword(p[i + 2], "DESC") { descending = true }
+        }
+        if is_keyword(p[i], "AS") && i + 1 < p.len() && p[i + 1] == .Mark('(') { generated = true }
+        if generated && is_keyword(p[i], "STORED") { stored = true }
+        i += 1
+    }
+    // SQLite's own exception: `INTEGER PRIMARY KEY DESC` is not the rowid.
+    Column { name, kind: kind.clone(), rowid: key && !descending && kind == "INTEGER", stored: !generated || stored }
+}
