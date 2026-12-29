@@ -64,8 +64,35 @@ test "sequences read a feature per text" {
     assert nd.layer.value(1, "a") == .Null
     let rs = read_str("\u{1E}{\"type\":\"Point\",\"coordinates\":[1,1,5]}\n\u{1E}{\"type\":\"Point\",\"coordinates\":[2,2,6]}\n")?
     assert rs.layer.len() == 2
-    assert rs.warnings.len() == 1
-    assert rs.layer.geoms[1] == .Point(gtx.geom.xy(2.0, 2.0))
+    assert rs.warnings.len() == 0
+    assert rs.layer.dims == .XYZ
+    assert rs.layer.geoms[1] == .Point(gtx.geom.xyz(2.0, 2.0, 6.0))
+}
+
+test "z is read and written, and m is left out" {
+    let r = read_str(r#"{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[1,2,3],[4,5,6]]}},
+{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[7,8]}},
+{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[9,10,11,12]}}]}"#)?
+    assert r.layer.dims == .XYZ
+    assert r.layer.geoms[0] == .LineString([gtx.geom.xyz(1.0, 2.0, 3.0), gtx.geom.xyz(4.0, 5.0, 6.0)])
+    assert r.layer.geoms[1] == .Point(gtx.geom.xyz(7.0, 8.0, 0.0))
+    assert r.layer.geoms[2] == .Point(gtx.geom.xyz(9.0, 10.0, 11.0))
+    assert r.warnings.len() == 2
+    assert r.warnings[0].contains("more than three numbers")
+    assert r.warnings[1].contains("no z where others have one")
+    let text = write(r.layer, WriteOptions.defaults())
+    assert text.contains("[[1,2,3],[4,5,6]]") && text.contains("[7,8,0]")
+    let back = read_str(text)?
+    assert back.layer.dims == .XYZ && back.layer.geoms == r.layer.geoms && back.warnings.len() == 0
+    // A layer with m is written with x, y and z only.
+    let l = r.layer.clone()
+    l.dims = .XYZM
+    l.geoms[1] = .Point(gtx.geom.xyzm(7.0, 8.0, 1.0, 9.0))
+    assert write(l, WriteOptions.defaults()).contains("[7,8,1]")
+    // A flat layer is written flat.
+    let flat = read_str(r#"{"type":"Point","coordinates":[1,2]}"#)?
+    assert flat.layer.dims == .XY && write(flat.layer, WriteOptions.defaults()).contains("[1,2]")
 }
 
 test "a crs member sets the CRS" {
@@ -130,8 +157,17 @@ test "projected layers write a crs member" {
     // Whatever CRS a layer is in, the member written for it reads back as the same CRS.
     for c in gtx.crs.Crs.listed() {
         let again = read_str(write(gtx.table.Layer.new("l", c.clone()), WriteOptions.defaults()))?
-        assert again.layer.crs.code == c.code || (c.code == "EPSG:4326" && again.layer.crs.code == "OGC:CRS84")
+        assert again.layer.crs.code == c.code || (c.is_wgs84_lonlat() && again.layer.crs.code == "OGC:CRS84")
     }
+}
+
+test "wgs 84 with heights has no crs member, and reads from one" {
+    let l = gtx.table.Layer.new("h", gtx.crs.Crs.from_code("EPSG:4979")?)
+    assert write(l, WriteOptions.defaults()) == "{\"type\":\"FeatureCollection\",\"name\":\"h\",\"features\":[\n]}\n"
+    // GDAL writes one for EPSG:4979.
+    let text = "{\"type\":\"FeatureCollection\",\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:EPSG::4979\"}},\"features\":[{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[1,2,3]}}]}"
+    let r = read_str(text)?
+    assert r.layer.crs.code == "EPSG:4979" && r.layer.dims.has_z()
 }
 
 test "the Natural Earth countries read" {
