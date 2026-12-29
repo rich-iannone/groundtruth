@@ -9,7 +9,9 @@ Writes two files, both checked in:
 
 The registry and the definitions come from gen_crs.py and gen_wkt.py.
 
-Usage: python tools/oracle/gen_projjson.py   (needs pyproj; the files record its PROJ version)
+Usage: uv run --with pyproj==3.8.0 python tools/oracle/gen_projjson.py
+
+pyproj 3.8.0 has PROJ 9.8.1. The generated files record the PROJ version they come from.
 """
 
 import json

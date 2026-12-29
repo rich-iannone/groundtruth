@@ -9,7 +9,9 @@ Writes two files, both checked in:
 
 The registry itself comes from gen_crs.py, whose REGISTRY this script shares.
 
-Usage: python tools/oracle/gen_wkt.py   (needs pyproj; the files record its PROJ version)
+Usage: uv run --with pyproj==3.8.0 python tools/oracle/gen_wkt.py
+
+pyproj 3.8.0 has PROJ 9.8.1. The generated files record the PROJ version they come from.
 """
 
 import pathlib

@@ -8,7 +8,9 @@ Writes two files, both checked in:
 UTM zones (EPSG:326xx, 327xx, 258xx, 269xx) are built in Blood, not listed here, but sample
 zones get oracle vectors too.
 
-Usage: python tools/oracle/gen_crs.py   (needs pyproj; the vectors record its PROJ version)
+Usage: uv run --with pyproj==3.8.0 python tools/oracle/gen_crs.py
+
+pyproj 3.8.0 has PROJ 9.8.1. The generated files record the PROJ version they come from.
 """
 
 import math
@@ -44,6 +46,8 @@ EXTRA_VECTORS = [
     "+proj=stere +lat_0=90 +lon_0=0 +k=0.994 +x_0=2000000 +y_0=2000000 +datum=WGS84 +type=crs",
     "+proj=merc +lat_ts=45 +lon_0=0 +ellps=WGS84 +type=crs",
     "+proj=cea +lat_ts=0 +lon_0=0 +R=6371007.181 +type=crs",
+    "+proj=eqc +lat_0=30 +lat_ts=20 +lon_0=10 +x_0=100000 +y_0=200000 +ellps=GRS80 +type=crs",
+    "+proj=eqc +lat_ts=30 +R=6371000 +type=crs",
     "+proj=moll +lon_0=150 +R=6371000 +type=crs",
     "+proj=robin +lon_0=150 +R=6371000 +type=crs",
     "+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +type=crs",
@@ -54,6 +58,7 @@ DATUMS = {
     "World Geodetic System 1984 ensemble": "WGS84",
     "World Geodetic System 1984": "WGS84",
     "European Terrestrial Reference System 1989 ensemble": "ETRS89",
+    "EUREF-FIN": "ETRS89",
     "North American Datum 1983": "NAD83",
     "Reseau Geodesique Francais 1993 v1": "RGF93",
     "Geocentric Datum of Australia 1994": "GDA94",
