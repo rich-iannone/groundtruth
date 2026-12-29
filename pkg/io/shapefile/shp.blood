@@ -10,14 +10,22 @@ priv const SHAPE_POLYLINE: u32 = 3
 priv const SHAPE_POLYGON: u32 = 5
 priv const SHAPE_MULTIPOINT: u32 = 8
 
+/// What a Z type adds to its 2D type's number, and an M type.
+priv const WITH_Z: u32 = 10
+priv const WITH_M: u32 = 20
+
+/// M values below this are "no data", as the format has it.
+priv const NO_M: f64 = -1e38
+
 /// The largest `.shp` or `.shx` written, in bytes: 2 GB, which readers that take its lengths
 /// as signed 32-bit word counts can still read.
 priv const MAX_FILE: u64 = 2147483647
 
-/// The geometry of each record of a `.shp`, and what reading them met that the layer cannot keep.
+/// The geometry of each record of a `.shp`, the ordinates they have, and the multipatches,
+/// which the layer cannot keep.
 priv struct Shapes {
     geoms: Vec<gtx.geom.Geometry>
-    zm: u64
+    dims: gtx.geom.Dims
     multipatch: u64
 }
 
@@ -29,7 +37,7 @@ priv fn read_shp(src: [u8]) -> Shapes fails { Error } {
     r.seek(24)
     let declared = (r.u32_be() ?? 0).to_u64() * 2
     let end = if declared >= 100 && declared <= src.len() { declared } else { src.len() }
-    let shapes = Shapes { geoms: [], zm: 0, multipatch: 0 }
+    let shapes = Shapes { geoms: [], dims: .XY, multipatch: 0 }
     let pos: u64 = 100
     while pos < end {
         let number = shapes.geoms.len() + 1
@@ -63,24 +71,57 @@ priv fn read_points(mut r: std.bytes.Reader, n: u64) -> Vec<gtx.geom.Coord> fail
     pts
 }
 
-/// The geometry of a record's content. Z and M values, which follow the points, are skipped.
+/// The Z values, then the M values, that follow the points of a record with them, each after
+/// its range; they are 0 where the record ends first. M values that are "no data" are 0, and
+/// only M values that are not make the layer's dims have M.
+priv fn read_zm(mut r: std.bytes.Reader, mut pts: Vec<gtx.geom.Coord>, z: bool, mut shapes: Shapes) fails { Error } {
+    let n = pts.len()
+    if z && r.remaining() >= 16 + 8 * n {
+        r.skip(16) ?? fail short_shape()
+        for i in 0..n { pts[i].z = read_f64(mut r)? }
+    }
+    if r.remaining() >= 16 + 8 * n {
+        r.skip(16) ?? fail short_shape()
+        for i in 0..n {
+            let m = read_f64(mut r)?
+            if m > NO_M {
+                pts[i].m = m
+                shapes.dims = shapes.dims.union(.XYM)
+            }
+        }
+    }
+}
+
+/// The geometry of a record's content, with the Z and M values that follow its points.
 priv fn read_shape(b: [u8], mut shapes: Shapes) -> gtx.geom.Geometry fails { Error } {
     let r = std.bytes.Reader.new(b)
     let t = r.u32_le() ?? fail short_shape()
     // 11 to 18 add Z (and M) values to 1 to 8, and 21 to 28 add M values.
-    let base = if t > 20 && t < 30 { t - 20 } else if t > 10 && t < 20 { t - 10 } else { t }
-    if base != t { shapes.zm += 1 }
+    let base = if t > WITH_M && t < 30 { t - WITH_M } else if t > WITH_Z && t < WITH_M { t - WITH_Z } else { t }
+    let z = base + WITH_Z == t
+    if z { shapes.dims = shapes.dims.union(.XYZ) }
+    if base + WITH_M == t { shapes.dims = shapes.dims.union(.XYM) }
     match base {
         SHAPE_NULL => .Empty,
         SHAPE_POINT => {
             let x = read_f64(mut r)?
             let y = read_f64(mut r)?
-            .Point(gtx.geom.xy(x, y))
+            let c = gtx.geom.xy(x, y)
+            if z && r.remaining() >= 8 { c.z = read_f64(mut r)? }
+            if base != t && r.remaining() >= 8 {
+                let m = read_f64(mut r)?
+                if m > NO_M {
+                    c.m = m
+                    shapes.dims = shapes.dims.union(.XYM)
+                }
+            }
+            .Point(c)
         },
         SHAPE_MULTIPOINT => {
             r.skip(32) ?? fail short_shape()
             let n = (r.u32_le() ?? fail short_shape()).to_u64()
             let pts = read_points(mut r, n)?
+            if base != t { read_zm(mut r, mut pts, z, mut shapes)? }
             if n == 0 { .Empty } else { .MultiPoint(pts) }
         },
         SHAPE_POLYLINE | SHAPE_POLYGON => {
@@ -93,6 +134,7 @@ priv fn read_shape(b: [u8], mut shapes: Shapes) -> gtx.geom.Geometry fails { Err
                 starts.push((r.u32_le() ?? fail short_shape()).to_u64())
             }
             let pts = read_points(mut r, n)?
+            if base != t { read_zm(mut r, mut pts, z, mut shapes)? }
             let parts: Vec<Vec<gtx.geom.Coord>> = []
             for i in 0..np {
                 let from = starts[i]
@@ -100,7 +142,7 @@ priv fn read_shape(b: [u8], mut shapes: Shapes) -> gtx.geom.Geometry fails { Err
                 if from > to || to > n { fail invalid("part ${i + 1} of the record runs from point $from to $to, and it has $n") }
                 if from == to { continue }
                 let part = pts[from..to].to_vec()
-                if base == SHAPE_POLYGON && part[0] != part[part.len() - 1] { part.push(part[0]) }
+                if base == SHAPE_POLYGON && !part[0].same_xy(part[part.len() - 1]) { part.push(part[0]) }
                 parts.push(part)
             }
             if base == SHAPE_POLYGON {
@@ -216,16 +258,57 @@ priv fn push_box(mut w: std.bytes.Writer, b: gtx.geom.Bbox) {
     push_f64(mut w, if e { 0.0 } else { b.maxy })
 }
 
-/// The 100-byte header of a `.shp` or `.shx` of `bytes` bytes.
-priv fn push_header(mut w: std.bytes.Writer, bytes: u64, t: u32, b: gtx.geom.Bbox) {
+/// The least and greatest of some values, or neither.
+@derive(Copy)
+priv struct Span {
+    lo: f64
+    hi: f64
+}
+
+priv fn Span.none() -> Span { Span { lo: std.f64.INFINITY, hi: -std.f64.INFINITY } }
+
+priv fn Span.add(s: Span, v: f64) -> Span { Span { lo: std.f64.min(s.lo, v), hi: std.f64.max(s.hi, v) } }
+
+priv fn Span.union(a: Span, b: Span) -> Span { Span { lo: std.f64.min(a.lo, b.lo), hi: std.f64.max(a.hi, b.hi) } }
+
+priv fn push_span(mut w: std.bytes.Writer, s: Span) {
+    let e = !(s.lo <= s.hi)
+    push_f64(mut w, if e { 0.0 } else { s.lo })
+    push_f64(mut w, if e { 0.0 } else { s.hi })
+}
+
+/// The extent of what a record or file holds: its box, and the ranges of its Z and M values.
+@derive(Copy)
+priv struct Extent {
+    b: gtx.geom.Bbox
+    z: Span
+    m: Span
+}
+
+priv fn Extent.none() -> Extent { Extent { b: gtx.geom.Bbox.empty(), z: Span.none(), m: Span.none() } }
+
+priv fn Extent.union(a: Extent, b: Extent) -> Extent { Extent { b: a.b.union(b.b), z: a.z.union(b.z), m: a.m.union(b.m) } }
+
+priv fn extent_of(pts: [gtx.geom.Coord]) -> Extent {
+    let e = Extent { b: gtx.geom.bbox_of(pts), z: Span.none(), m: Span.none() }
+    for c in pts {
+        e.z = e.z.add(c.z)
+        e.m = e.m.add(c.m)
+    }
+    e
+}
+
+/// The 100-byte header of a `.shp` or `.shx` of `bytes` bytes. The ranges of Z and M values are
+/// 0 in a file without them, as GDAL writes them.
+priv fn push_header(mut w: std.bytes.Writer, bytes: u64, t: u32, e: Extent, dims: gtx.geom.Dims) {
     w.push_u32_be(9994)
     w.resize(24, 0)
     w.push_u32_be((bytes / 2).to_u32())
     w.push_u32_le(1000)
     w.push_u32_le(t)
-    push_box(mut w, b)
-    // The ranges of Z and M values, which GroundTruth does not keep.
-    w.resize(100, 0)
+    push_box(mut w, e.b)
+    push_span(mut w, if dims.has_z() { e.z } else { Span.none() })
+    push_span(mut w, if dims.has_m() { e.m } else { Span.none() })
 }
 
 /// The parts a line or polygon is written as. Polygon shells are made clockwise and holes
@@ -261,54 +344,66 @@ priv fn push_points(mut w: std.bytes.Writer, pts: [gtx.geom.Coord]) {
     }
 }
 
-/// A record's content: the shape of `g` as type `t`, or the null shape. Gives the box around
-/// its points.
-priv fn push_shape(mut w: std.bytes.Writer, g: gtx.geom.Geometry, t: u32) -> gtx.geom.Bbox {
-    if g.is_empty() {
-        w.push_u32_le(SHAPE_NULL)
-        return gtx.geom.Bbox.empty()
-    }
-    w.push_u32_le(t)
-    if t == SHAPE_POINT {
-        let .Point(c) = g else { return gtx.geom.Bbox.empty() }
-        push_points(mut w, [c])
-        return gtx.geom.Bbox.empty().add(c)
-    }
-    if t == SHAPE_MULTIPOINT {
-        let pts: Vec<gtx.geom.Coord> = match g {
-            .Point(c) => [c],
-            .MultiPoint(cs) => cs.clone(),
-            _ => [],
-        }
-        let b = gtx.geom.bbox_of(pts)
-        push_box(mut w, b)
-        w.push_u32_le(pts.len().to_u32())
-        push_points(mut w, pts)
-        return b
-    }
-    let parts = shape_parts(g)
-    let b = gtx.geom.Bbox.empty()
-    let n: u64 = 0
+/// The Z values of a record's points, or its M values, after their range.
+priv fn push_values(mut w: std.bytes.Writer, parts: [Vec<gtx.geom.Coord>], s: Span, z: bool) {
+    push_span(mut w, s)
     for p in parts {
-        b = b.union(gtx.geom.bbox_of(p))
-        n += p.len()
+        for c in p { push_f64(mut w, if z { c.z } else { c.m }) }
     }
-    push_box(mut w, b)
-    w.push_u32_le(parts.len().to_u32())
-    w.push_u32_le(n.to_u32())
-    let start: u64 = 0
-    for p in parts {
-        w.push_u32_le(start.to_u32())
-        start += p.len()
-    }
-    for p in parts { push_points(mut w, p) }
-    b
 }
 
-/// The `.shp` and `.shx` of `l`.
+/// A record's content: the shape of `g` as type `t` (of 2D type `base`), with Z values when
+/// `dims` has them and M values when it has those, or the null shape. Gives its extent.
+priv fn push_shape(mut w: std.bytes.Writer, g: gtx.geom.Geometry, t: u32, base: u32, dims: gtx.geom.Dims) -> Extent {
+    if g.is_empty() {
+        w.push_u32_le(SHAPE_NULL)
+        return Extent.none()
+    }
+    w.push_u32_le(t)
+    if base == SHAPE_POINT {
+        let .Point(c) = g else { return Extent.none() }
+        push_points(mut w, [c])
+        if dims.has_z() { push_f64(mut w, c.z) }
+        if dims.has_m() { push_f64(mut w, c.m) }
+        return extent_of([c])
+    }
+    let parts: Vec<Vec<gtx.geom.Coord>> = if base == SHAPE_MULTIPOINT {
+        match g {
+            .Point(c) => [[c]],
+            .MultiPoint(cs) => [cs.clone()],
+            _ => [],
+        }
+    } else {
+        shape_parts(g)
+    }
+    let e = Extent.none()
+    let n: u64 = 0
+    for p in parts {
+        e = e.union(extent_of(p))
+        n += p.len()
+    }
+    push_box(mut w, e.b)
+    if base != SHAPE_MULTIPOINT { w.push_u32_le(parts.len().to_u32()) }
+    w.push_u32_le(n.to_u32())
+    if base != SHAPE_MULTIPOINT {
+        let start: u64 = 0
+        for p in parts {
+            w.push_u32_le(start.to_u32())
+            start += p.len()
+        }
+    }
+    for p in parts { push_points(mut w, p) }
+    if dims.has_z() { push_values(mut w, parts, e.z, true) }
+    if dims.has_m() { push_values(mut w, parts, e.m, false) }
+    e
+}
+
+/// The `.shp` and `.shx` of `l`. A layer with Z is written with the Z types, and their M values
+/// when it has M too; one with M and no Z, with the M types.
 priv fn write_shp(l: gtx.table.Layer) -> (Vec<u8>, Vec<u8>) fails { Error } {
-    let t = shape_type(l)?
-    let b = gtx.geom.Bbox.empty()
+    let base = shape_type(l)?
+    let t = if base == SHAPE_NULL { base } else if l.dims.has_z() { base + WITH_Z } else if l.dims.has_m() { base + WITH_M } else { base }
+    let e = Extent.none()
     let shp = std.bytes.Writer.new()
     let shx = std.bytes.Writer.with_capacity(100 + 8 * l.len())
     shp.resize(100, 0)
@@ -317,7 +412,7 @@ priv fn write_shp(l: gtx.table.Layer) -> (Vec<u8>, Vec<u8>) fails { Error } {
         let at = shp.len()
         shp.push_u32_be((i + 1).to_u32())
         shp.push_u32_be(0)
-        b = b.union(push_shape(mut shp, l.geoms[i], t))
+        e = e.union(push_shape(mut shp, l.geoms[i], t, base, l.dims))
         let size = shp.len() - at - 8
         shp.put_u32_be(at + 4, (size / 2).to_u32())
         shx.push_u32_be((at / 2).to_u32())
@@ -328,10 +423,10 @@ priv fn write_shp(l: gtx.table.Layer) -> (Vec<u8>, Vec<u8>) fails { Error } {
     }
     let bytes = shp.len()
     let head = std.bytes.Writer.with_capacity(100)
-    push_header(mut head, bytes, t, b)
+    push_header(mut head, bytes, t, e, l.dims)
     shp.put_bytes(0, head.into_vec())
     let index = std.bytes.Writer.with_capacity(100)
-    push_header(mut index, shx.len(), t, b)
+    push_header(mut index, shx.len(), t, e, l.dims)
     shx.put_bytes(0, index.into_vec())
     (shp.into_vec(), shx.into_vec())
 }
