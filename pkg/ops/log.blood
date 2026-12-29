@@ -172,6 +172,49 @@ pub fn Entry.args(e: Entry, name: str) -> Vec<str> {
     out
 }
 
+/// The arguments that run example `x` of `o`, after `gtx`: the command, INPUT and OUTPUT, then
+/// the parameters, written as `Entry.args` writes them. Fails as `given_params` does on a
+/// parameter the operation does not take.
+pub fn Op.example_args(o: Op, x: Example) -> Vec<str> fails { Error } {
+    let out: Vec<str> = [o.command.clone(), x.input.clone()]
+    if x.output != "" { out.push(x.output.clone()) }
+    for (k, v) in given_params(o.command, x.params)? { push_option(mut out, k, v) }
+    out
+}
+
+/// Example `x` of `o` as a person would type it: `gtx`, then its arguments, each as it is when a
+/// shell reads it as one word, in double quotes when nothing in it is special inside them, and
+/// as `shell_word` quotes it otherwise.
+pub fn Op.example_line(o: Op, x: Example) -> str {
+    let args = (try { o.example_args(x)? }).ok() ?? []
+    let out: Vec<str> = ["gtx"]
+    for w in args {
+        let plain = shell_word(w)
+        let special = for c in ["\"", "$", "`", "\\", "!"] {
+            if std.text.contains(w, c) { break true }
+        } else {
+            false
+        }
+        out.push(if plain == w || special { plain } else { "\"$w\"" })
+    }
+    std.text.join(out, " ")
+}
+
+/// Example `x` of `o` as JSON: its `description`, the `command` line, its `args` after `gtx`, and
+/// its `params`, as the op log records them.
+pub fn Op.example_json(o: Op, x: Example) -> str {
+    let args = (try { o.example_args(x)? }).ok() ?? []
+    let params = (try { given_params(o.command, x.params)? }).ok() ?? []
+    let words: Vec<std.json.Value> = []
+    for a in args { words.push(str_json(a)) }
+    let j = std.json.object()
+    j.push("description", str_json(x.about))
+    j.push("command", str_json(o.example_line(x)))
+    j.push("args", list_json(words))
+    j.push("params", object_json(params))
+    j.finish().encode()
+}
+
 /// Whether `c` needs no quoting in a POSIX shell.
 priv fn shell_safe(c: u8) -> bool {
     (c >= 0x61u8 && c <= 0x7au8) || (c >= 0x41u8 && c <= 0x5au8) || (c >= 0x30u8 && c <= 0x39u8)
