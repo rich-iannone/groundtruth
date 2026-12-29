@@ -1,0 +1,471 @@
+/// The op log: `gtx log` shows one as a history, or writes it out as a script, and `gtx replay`
+/// runs it again, checking that each operation still reads what it read and makes what it made.
+namespace gtx.cli
+
+priv fn log_spec(mut s: cli.Spec) {
+    let cmd = command(mut s, "log", "Shows an op log: what each operation read and wrote, who ran it, and when.")
+    operands_arg(mut s, cmd, "LOG", .Files)
+    flag_arg(mut s, cmd, "script", "Print the log as a bash script that runs its operations again.")
+}
+
+priv fn replay_spec(mut s: cli.Spec) {
+    let cmd = command(mut s, "replay", "Runs an op log again, checking that each operation reads and makes what it did.")
+    operands_arg(mut s, cmd, "LOG", .Files)
+    flag_arg(mut s, cmd, "check", "Check every operation, without writing anything.")
+    flag_arg(mut s, cmd, "quiet", "Print nothing on standard error but errors.")
+}
+
+/// The row of help on LOG.
+priv fn log_operand() -> (str, str) {
+    ("LOG", "An op log, as `--log` or `GTX_LOG` has an operation write it: a line of JSON for each operation run, or `-` to read one from standard input.")
+}
+
+priv fn log_help() -> str {
+    let out: str = "Shows an op log: what each operation read and wrote, who ran it, and when.\n\nUsage: gtx log LOG [--script]\n"
+    let operands: Vec<(str, str)> = [log_operand()]
+    let flags: Vec<(str, str)> = [("--script", "Print the log as a bash script that runs its operations again, each in the directory it ran in and at the version of it that ran then. Operations that were piped together are piped again.")]
+    let w = wider(name_width(operands), name_width(flags))
+    out.push("\nArguments:\n")
+    out.push(rows_at(operands, w))
+    out.push("\nOptions:\n")
+    out.push(rows_at(flags, w))
+    out.push("\n${wrapped("Each operation is shown as the command that runs it again, with the directory it ran in and the files it read and wrote: each file's size, how much of it was read when an index or row-group statistics said which parts were needed, and the start of its BLAKE3 hash.", 0, COLUMNS)}\n")
+    out
+}
+
+priv fn replay_help() -> str {
+    let out: str = "Runs an op log again, checking that each operation reads and makes what it did.\n\nUsage: gtx replay LOG [--check] [--quiet]\n"
+    let operands: Vec<(str, str)> = [log_operand()]
+    let flags: Vec<(str, str)> = [
+        ("--check", "Check every operation, without writing anything: what one would write is kept in memory, for the operations after it that read it."),
+        ("--quiet", "Print nothing on standard error but errors."),
+    ]
+    let w = wider(name_width(operands), name_width(flags))
+    out.push("\nArguments:\n")
+    out.push(rows_at(operands, w))
+    out.push("\nOptions:\n")
+    out.push(rows_at(flags, w))
+    out.push("\n${wrapped("Each operation runs at the version of it that ran then, with its relative paths taken from the directory it ran in, so that a log can be replayed from any directory. The files it reads must hold what they held, by their BLAKE3 hashes, and the files it makes, and its report, must be what they were, before it writes anything. The first operation that differs stops the replay: with `replay-input` for what it read, and `replay-output` for what it made. What an operation wrote to standard output is given to the next when that one read standard input, as a pipe did, but is not printed. A replay adds nothing to an op log.", 0, COLUMNS)}\n")
+    out
+}
+
+/// The log that `p` names, as messages name it, and its entries.
+priv fn log_entries(p: Parsed) -> (str, Vec<gtx.ops.Entry>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let cmd = p.command
+    if p.positionals.len() != 1 {
+        if p.positionals.len() == 0 { fail usage("`gtx $cmd` needs a LOG: a file of the operations run, as `--log` writes it") }
+        fail usage("`gtx $cmd` takes one LOG, not ${std.text.join(p.positionals, " ")}")
+    }
+    let path = p.positionals[0]
+    let bytes = read_bytes(path)?
+    let text = (try { std.text.from_utf8(bytes)? }).ok() ?? fail failure("log-invalid", "$path: it is not UTF-8 text")
+    let entries = try { gtx.ops.read_log(text)? } catch { gtx.ops.Error { code, message } => fail failure(code, "$path: $message") }
+    (if path == "-" { "stdin" } else { path.clone() }, entries)
+}
+
+/// The name an entry is run by: its operation's command, when the operation is still at the
+/// version that ran, or else its key.
+priv fn entry_name(e: gtx.ops.Entry) -> str {
+    if (try { gtx.ops.find(e.op)? }).ok() is .Some(o) {
+        if o.key() == e.op { return o.command.clone() }
+    }
+    e.op.clone()
+}
+
+/// The digest of standard input or output among `files`.
+priv fn std_digest(files: [gtx.ops.FileDigest]) -> Option<gtx.ops.FileDigest> {
+    for f in files {
+        if f.path == "-" { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Whether `b` read from standard input what `a` wrote to standard output, as a pipe gives it.
+priv fn piped(a: gtx.ops.Entry, b: gtx.ops.Entry) -> bool {
+    if b.input != "-" { return false }
+    if std_digest(a.wrote) is .Some(w) {
+        if std_digest(b.read) is .Some(r) { return w.blake3 == r.blake3 && w.size == r.size }
+    }
+    false
+}
+
+/// A file read or written, as messages name it.
+priv fn file_shown(path: str, reading: bool) -> str {
+    if path != "-" { return "`$path`" }
+    if reading { "standard input" } else { "standard output" }
+}
+
+/// The start of a BLAKE3 hash, enough to tell files apart by.
+priv fn short_hash(h: str) -> str { if h.len() > 8 { h[..8].clone() } else { h.clone() } }
+
+/// The starts of the BLAKE3 hashes `a` and `b`, long enough to tell them apart.
+priv fn hashes_shown(a: str, b: str) -> (str, str) {
+    let n: u64 = 8
+    while n < a.len() && n < b.len() && a[..n] == b[..n] { n += 8 }
+    (a[..std.num.min(n, a.len())].clone(), b[..std.num.min(n, b.len())].clone())
+}
+
+/// A file of an entry, for the history: `read countries.fgb: 64.4 kB of 232.5 kB, blake3 6437b3ac`.
+priv fn file_line(verb: str, f: gtx.ops.FileDigest) -> str {
+    let what = if f.path == "-" { if verb == "read" { "standard input" } else { "standard output" } } else { f.path.clone() }
+    let size = if f.read < f.size { "${bytes_text(f.read)} of ${bytes_text(f.size)}" } else { bytes_text(f.size) }
+    "$verb $what: $size, blake3 ${short_hash(f.blake3)}"
+}
+
+/// What `gtx log` prints: each entry, numbered, with the command that runs it again, when it ran
+/// and who ran it, and the files it read and wrote.
+priv fn log_history(path: str, entries: [gtx.ops.Entry]) -> str {
+    let out: str = "$path: ${plural(entries.len(), "operation", "operations")}\n"
+    let w = "${entries.len()}.".len() + 1
+    let gap = padded("", w)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push("\n${padded("${i + 1}.", w)}gtx ${gtx.ops.shell_line(e.args(entry_name(e)))}\n")
+        let when = if e.at == "" { "at a time not logged" } else { e.at.clone() }
+        let version = if e.gtx == VERSION { "" } else { ", with gtx ${e.gtx}" }
+        out.push("$gap$when, by ${e.actor}, in ${e.ms} ms$version\n")
+        if e.cwd != "" { out.push("${gap}ran in ${e.cwd}\n") }
+        for f in e.read { out.push("$gap${file_line("read", f)}\n") }
+        for f in e.wrote { out.push("$gap${file_line("wrote", f)}\n") }
+    }
+    out
+}
+
+/// What `gtx log --script` prints: a bash script that runs each entry again, in its directory and
+/// at its operation's version, with the entries that were piped together piped again.
+priv fn log_script(path: str, entries: [gtx.ops.Entry]) -> str {
+    let out: str = "#!/usr/bin/env bash\n"
+    out.push("# The operations of the op log ${path}, as gtx log --script writes them. Each runs\n")
+    out.push("# in the directory it ran in, at the version of its operation that ran then, and fails\n")
+    out.push("# when gtx no longer has it.\n")
+    out.push("set -euo pipefail\n")
+    // The directory the script has gone to.
+    let dir: str = ""
+    let i: u64 = 0
+    while i < entries.len() {
+        // The entries piped together, from `i` to `last`.
+        let last = i
+        while last + 1 < entries.len() && piped(entries[last], entries[last + 1]) { last += 1 }
+        out.push("\n")
+        for k in i..last + 1 { out.push("# ${k + 1}: ${entries[k].at}, ${entries[k].actor}\n") }
+        if entries[i].input == "-" {
+            let shown = if std_digest(entries[i].read) is .Some(f) { ": ${bytes_text(f.size)}, blake3 ${short_hash(f.blake3)}" } else { "" }
+            out.push("# It read standard input, which the log does not hold$shown.\n")
+        }
+        let first = entries[i].cwd
+        if first != "" && first != dir {
+            out.push("cd ${gtx.ops.shell_word(first)}\n")
+            dir = first.clone()
+        }
+        for k in i..last + 1 {
+            let line = "gtx ${gtx.ops.shell_line(entries[k].args(entries[k].op))}"
+            // An operation piped to from another directory goes to its own.
+            let there = entries[k].cwd
+            if there != "" && there != dir { line = "(cd ${gtx.ops.shell_word(there)} && $line)" }
+            if k == i { out.push(line) } else { out.push(" \\\n  | $line") }
+        }
+        out.push("\n")
+        i = last + 1
+    }
+    out
+}
+
+/// `gtx log LOG [--script]`.
+priv fn log_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let (path, entries) = log_entries(p)?
+    say(if has_flag(p, "script") { log_script(path, entries) } else { log_history(path, entries) })?
+    0
+}
+
+// ---- Replay
+
+/// Why a replay of `e` failed, with the version that ran it when that is not this one.
+priv fn replay_failure(move code: str, e: gtx.ops.Entry, message: str) -> Failure {
+    let version = if e.gtx == VERSION { "" } else { " (it ran with gtx ${e.gtx}; this is gtx $VERSION)" }
+    failure(code, "$message$version")
+}
+
+priv fn digest_at(files: [gtx.ops.FileDigest], path: str) -> Option<gtx.ops.FileDigest> {
+    for f in files {
+        if f.path == path { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Fails unless every file `e` read from this computer is still there.
+priv fn still_there(e: gtx.ops.Entry) needs { std.sys.Fs } fails { Failure } {
+    for f in e.read {
+        if f.path == "-" || gtx.vfs.is_url(f.path) { continue }
+        let there = (try { std.sys.Fs.exists(f.path)? }).ok() ?? false
+        if !there { fail replay_failure("replay-input", e, "`${f.path}` was read then, and is not there now") }
+    }
+}
+
+/// Fails unless the files read again, `now`, hold what `e` read.
+priv fn same_reads(e: gtx.ops.Entry, now: [gtx.ops.FileDigest]) fails { Failure } {
+    for f in e.read {
+        let shown = file_shown(f.path, true)
+        let g = digest_at(now, f.path) ?? fail replay_failure("replay-input", e, "$shown was read then, and is not read now")
+        if g.size != f.size {
+            fail replay_failure("replay-input", e, "$shown has changed since it was read: it had ${plural(f.size, "byte", "bytes")}, and has ${g.size}")
+        }
+        if g.blake3 != f.blake3 {
+            let (was, is) = hashes_shown(f.blake3, g.blake3)
+            fail replay_failure("replay-input", e, "$shown has changed since it was read: its BLAKE3 hash was $was, and is $is")
+        }
+    }
+    for g in now {
+        if digest_at(e.read, g.path) == .None { fail replay_failure("replay-input", e, "${file_shown(g.path, true)} is read now, and was not then") }
+    }
+}
+
+/// Fails unless the files made again, `now`, are those `e` wrote.
+priv fn same_writes(e: gtx.ops.Entry, now: [gtx.ops.FileDigest]) fails { Failure } {
+    for f in e.wrote {
+        let shown = file_shown(f.path, false)
+        let g = digest_at(now, f.path) ?? fail replay_failure("replay-output", e, "$shown was written then, and would not be now")
+        if g.size != f.size {
+            fail replay_failure("replay-output", e, "$shown would not be what it was: it had ${plural(f.size, "byte", "bytes")}, and would have ${g.size}")
+        }
+        if g.blake3 != f.blake3 {
+            let (was, would) = hashes_shown(f.blake3, g.blake3)
+            fail replay_failure("replay-output", e, "$shown would not be what it was: its BLAKE3 hash was $was, and would be $would")
+        }
+    }
+    for g in now {
+        if digest_at(e.wrote, g.path) == .None { fail replay_failure("replay-output", e, "${file_shown(g.path, false)} would be written now, and was not then") }
+    }
+}
+
+/// The members of a JSON object.
+priv fn json_members(j: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if j is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k: str = ""
+            k.push(keys.get(i))
+            out.push((k, values.get(i).clone()))
+        }
+    }
+    out
+}
+
+/// The member `key` of `members`, as JSON text.
+priv fn member_text(members: [(str, std.json.Value)], key: str) -> Option<str> {
+    for (k, v) in members {
+        if k == key { return .Some(v.encode()) }
+    }
+    .None
+}
+
+/// How the report `now` differs from `then`: in the first member that differs.
+priv fn report_change(then: std.json.Value, now: std.json.Value) -> str {
+    let was = json_members(then)
+    let is = json_members(now)
+    if (then is .Object { .. }) && (now is .Object { .. }) {
+        for (k, v) in was {
+            let before = v.encode()
+            if member_text(is, k) is .Some(after) {
+                if after != before { return "its report's `$k` was $before, and would be $after" }
+            } else {
+                return "its report had `$k`, $before, and would not now"
+            }
+        }
+        for (k, v) in is {
+            if member_text(was, k) == .None { return "its report would have `$k`, ${v.encode()}, and did not then" }
+        }
+    }
+    "its report would not be what it was"
+}
+
+/// Fails unless the report made again, `now`, is the one `e` logged, when it logged one.
+priv fn same_report(e: gtx.ops.Entry, now: str) fails { Failure } {
+    if e.report == .Null { return }
+    let r: std.json.Value = (try { std.json.Value.parse(now)? }).ok() ?? .Null
+    if r.encode() == e.report.encode() { return }
+    fail replay_failure("replay-output", e, report_change(e.report, r))
+}
+
+/// Where a replay in the directory `here` finds `p`, a path of an entry that ran in `cwd`: as it
+/// was given, when the entry ran in `here` or its directory was not logged, and otherwise from
+/// `cwd`, relative to `here` when it is inside it, and absolute when it is not, or `here` is a root.
+priv fn located_path(p: str, cwd: str, here: str) -> str {
+    if cwd == "" || cwd == here || p == "-" || gtx.vfs.is_url(p) { return p.clone() }
+    let flavor = std.path.host_flavor()
+    let full = std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p))
+    if std.path.is_under_in(flavor, full, here) && !std.path.is_root_in(flavor, here) { std.path.relative_in(flavor, here, full) } else { full }
+}
+
+priv fn located_files(files: [gtx.ops.FileDigest], cwd: str, here: str) -> Vec<gtx.ops.FileDigest> {
+    let out: Vec<gtx.ops.FileDigest> = []
+    for f in files {
+        out.push(gtx.ops.FileDigest { path: located_path(f.path, cwd, here), size: f.size, read: f.read, blake3: f.blake3.clone() })
+    }
+    out
+}
+
+/// `e`, with its paths as a replay in the directory `here` finds them.
+priv fn located(e: gtx.ops.Entry, here: str) -> gtx.ops.Entry {
+    let out = e.clone()
+    out.input = located_path(e.input, e.cwd, here)
+    out.output = if e.output == "" { "" } else { located_path(e.output, e.cwd, here) }
+    out.read = located_files(e.read, e.cwd, here)
+    out.wrote = located_files(e.wrote, e.cwd, here)
+    out
+}
+
+/// Whether `a` and `b`, paths as a replay in the directory `here` finds them, name the same file
+/// of this computer, as far as their text tells: `out/a.geojson` and `./out/a.geojson` do, and so
+/// do a relative path and the absolute path it names from `here`.
+priv fn same_path(a: str, b: str, here: str) -> bool {
+    if a == b { return true }
+    if a == "-" || b == "-" || gtx.vfs.is_url(a) || gtx.vfs.is_url(b) { return false }
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor, std.path.join_in(flavor, here, a)) == std.path.normalize_in(flavor, std.path.join_in(flavor, here, b))
+}
+
+/// Whether `e` read any of the files in `made`.
+priv fn reads_made(e: gtx.ops.Entry, made: [(str, Vec<u8>)], here: str) -> bool {
+    for f in e.read {
+        for (path, _) in made {
+            if same_path(f.path, path, here) { return true }
+        }
+    }
+    false
+}
+
+/// Whether `e` read a file over the network.
+priv fn reads_url(e: gtx.ops.Entry) -> bool {
+    for f in e.read {
+        if gtx.vfs.is_url(f.path) { return true }
+    }
+    false
+}
+
+/// The files of this computer that `e` read, with their bytes: from `made` when an entry before
+/// it would have made them, and from the file system otherwise.
+priv fn files_read(e: gtx.ops.Entry, made: [(str, Vec<u8>)], here: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for f in e.read {
+        if f.path == "-" || gtx.vfs.is_url(f.path) { continue }
+        let from_made: Option<Vec<u8>> = .None
+        for (path, bytes) in made {
+            if same_path(path, f.path, here) { from_made = .Some(bytes.clone()) }
+        }
+        if from_made is .Some(bytes) {
+            out.push((f.path.clone(), bytes))
+        } else {
+            let there = (try { std.sys.Fs.exists(f.path)? }).ok() ?? false
+            if !there { fail replay_failure("replay-input", e, "`${f.path}` was read then, and is not there now") }
+            out.push((f.path.clone(), read_bytes(f.path)?))
+        }
+    }
+    out
+}
+
+/// Writes `files` to the file system, which is in memory.
+priv fn plant(files: [(str, Vec<u8>)]) needs { std.sys.Fs } fails { Failure } {
+    for (path, bytes) in files {
+        try {
+            let dir = (try { std.path.parent(path)? }).ok() ?? ""
+            if dir != "" && dir != "." && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Fs.write(path, bytes)?
+        } catch {
+            std.sys.IoError { kind, path: at } => fail failure("io", "in memory, `$at`: ${kind.message()}"),
+        }
+    }
+}
+
+/// Puts `bytes` in `made` as the file `path`, over what was there.
+priv fn keep(mut made: Vec<(str, Vec<u8>)>, path: str, bytes: [u8], here: str) {
+    for i in 0..made.len() {
+        if same_path(made[i].0, path, here) {
+            made[i] = (path.clone(), bytes.to_vec())
+            return
+        }
+    }
+    made.push((path.clone(), bytes.to_vec()))
+}
+
+/// Runs `e`, which `o` and `q` read, again, with `feed` on its standard input and its standard
+/// output kept.
+priv fn replay_one(o: gtx.ops.Op, q: Parsed, e: gtx.ops.Entry, feed: [u8], write: bool) -> Done needs { std.sys.Fs, gtx.vfs.Net } fails { Failure } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(feed)
+        op_run(o, q, .Replay(e.clone(), write), true)?
+    }
+}
+
+/// `gtx replay LOG [--check]`. Every entry is read before any is run, so that a log `gtx` cannot
+/// run fails before it changes anything. Each entry is run with its paths as they are found from
+/// here.
+priv fn replay_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let (path, logged) = log_entries(p)?
+    let check = has_flag(p, "check")
+    if logged.len() == 0 {
+        tell(p, "$path has no operations to replay")
+        return 0
+    }
+    let here = working_dir()?
+    let entries: Vec<gtx.ops.Entry> = []
+    for e in logged { entries.push(located(e, here)) }
+    let runs: Vec<(gtx.ops.Op, Parsed)> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let n = i + 1
+        let o = try { find_op(e.op)? } catch { Failure { code, message, .. } => fail failure(code, "entry $n: $message") }
+        // Quiet, so that only the replay says what it did.
+        let args = e.args(e.op)
+        let line: Vec<str> = [args[0].clone(), "--quiet"]
+        for a in args[1..] { line.push(a.clone()) }
+        let asked = try { read_line(line)? } catch { Failure { code, message, .. } => fail failure(code, "entry $n: $message") }
+        let q = if asked is .Command(c) { c } else { fail failure("log-invalid", "entry $n: it is not the command line of an operation") }
+        if e.input == "-" && (i == 0 || !piped(entries[i - 1], e)) {
+            let before = if i == 0 { "" } else { ", and entry $i did not write it" }
+            fail failure("replay-input", "entry $n: it read standard input, which the log does not hold$before")
+        }
+        runs.push((o, q))
+    }
+    let verb = if check { "checked" } else { "replayed" }
+    let noticed = false
+    let made: Vec<(str, Vec<u8>)> = []
+    let piped_out: Vec<u8> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let (o, q) = runs[i]
+        let n = i + 1
+        if reads_url(e) { notice_net(p, mut noticed) }
+        let feed: Vec<u8> = if e.input == "-" { piped_out.clone() } else { [] }
+        let done = try {
+            if check && reads_made(e, made, here) {
+                // What it reads is put in memory, with what the entries before it would have made.
+                let files = files_read(e, made, here)?
+                provide { std.sys.MemFs } {
+                    plant(files)?
+                    replay_one(o, q, e, feed, false)?
+                }
+            } else {
+                replay_one(o, q, e, feed, !check)?
+            }
+        } catch {
+            Failure { code, message, .. } => fail failure(code, "entry $n: $message"),
+        }
+        piped_out = []
+        for (file, bytes) in done.held {
+            if file == "-" {
+                piped_out = bytes.clone()
+            } else if check {
+                keep(mut made, file, bytes, here)
+            }
+        }
+        tell(p, "$verb $n: gtx ${gtx.ops.shell_line(e.args(entry_name(e)))}")
+    }
+    let each = if entries.len() == 1 { "it" } else { "each" }
+    let n = plural(entries.len(), "operation", "operations")
+    if check {
+        tell(p, "checked $n of $path: $each still reads what it read, and makes what it made")
+    } else {
+        tell(p, "replayed $n of $path: $each read what it read, and made what it made")
+    }
+    0
+}
