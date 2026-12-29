@@ -8,7 +8,7 @@ priv fn read_text(text: str, options: ReadOptions) -> Read fails { Error } {
 test "lon/lat columns make points" {
     let r = read_text("name,Longitude,Latitude,pop,zip\nParis,2.35,48.85,2100000,75001\nNowhere,,,,\nOslo,10.75,59.91,709000.5,0150\n", ReadOptions.defaults())?
     let l = r.layer
-    assert r.source == .Points { x: "Longitude", y: "Latitude" }
+    assert r.source == .Points { x: "Longitude", y: "Latitude", z: "" }
     assert r.warnings.len() == 0
     assert l.len() == 3
     assert l.geoms[0] == .Point(gtx.geom.xy(2.35, 48.85))
@@ -79,25 +79,71 @@ test "writing reads back" {
     assert write(p, WriteOptions.defaults()) == "k,longitude,latitude\n4,1.25,-3\n"
 }
 
+test "coordinate fields that are not the points are kept, with the points as wkt" {
+    // Natural Earth's places have `longitude` and `latitude` fields, not always their points'.
+    let l = gtx.table.Layer.new("p", gtx.crs.Crs.wgs84())
+    l.geoms.push(.Point(gtx.geom.xy(1.0, 2.0)))
+    l.geoms.push(.Point(gtx.geom.xy(3.0, 4.0)))
+    l.ids.push(.Null)
+    l.ids.push(.Null)
+    l.add_column("longitude", [.Float(1.0), .Float(3.0)])?
+    l.add_column("latitude", [.Float(2.0), .Float(4.01)])?
+    assert write(l, WriteOptions.defaults()) == "wkt,longitude,latitude\nPOINT (1 2),1.0,2.0\nPOINT (3 4),3.0,4.01\n"
+    assert write_warnings(l, WriteOptions.defaults()) == ["the layer's `longitude` and `latitude` fields hold other positions than its points for 1 feature, so they are written as they are, and the points as WKT"]
+    // A field with no value takes its point's, and one with the point's is written in place.
+    l.columns[1][1] = .Null
+    assert write(l, WriteOptions.defaults()) == "longitude,latitude\n1,2\n3,4\n"
+    assert write_warnings(l, WriteOptions.defaults()) == []
+    // So is one a transformation there and back has left a little off its point.
+    l.columns[0][1] = .Float(3.0000000000004)
+    assert write(l, WriteOptions.defaults()) == "longitude,latitude\n1,2\n3,4\n"
+    l.columns[0][1] = .Float(3.000001)
+    assert write_warnings(l, WriteOptions.defaults()).len() == 1
+    // A row whose position does not read keeps what it had.
+    let r = read_text("name,lon,lat\nA,1,2\nB,1.5,\n", ReadOptions.defaults())?
+    assert write(r.layer, WriteOptions.defaults()) == "wkt,name,lon,lat\nPOINT (1 2),A,1.0,2\n,B,1.5,\n"
+    assert write_warnings(r.layer, WriteOptions { delimiter: '\t', geometry: .Wkt, digits: .Shortest }) == []
+}
+
+test "a z column gives points a z, and m goes to wkt" {
+    let r = read_text("name,lon,lat,z\nA,1,2,30.5\nB,3,4,\n", ReadOptions.defaults())?
+    assert r.source == .Points { x: "lon", y: "lat", z: "z" }
+    assert r.layer.dims == .XYZ
+    assert r.layer.geoms[0] == .Point(gtx.geom.xyz(1.0, 2.0, 30.5))
+    assert r.layer.geoms[1] == .Point(gtx.geom.xyz(3.0, 4.0, 0.0))
+    assert write(r.layer, WriteOptions.defaults()) == "name,lon,lat,z\nA,1,2,30.5\nB,3,4,0\n"
+    let w = read_text("id,wkt\n1,POINT Z (1 2 3)\n2,\"LINESTRING M (0 0 1, 1 1 2)\"\n", ReadOptions.defaults())?
+    assert w.layer.dims == .XYZM
+    assert w.layer.geoms[1] == .LineString([gtx.geom.xym(0.0, 0.0, 1.0), gtx.geom.xym(1.0, 1.0, 2.0)])
+    assert write(w.layer, WriteOptions.defaults()) == "wkt,id\nPOINT ZM (1 2 3 0),1\n\"LINESTRING ZM (0 0 0 1, 1 1 0 2)\",2\n"
+    // Points with z and m are written as WKT, which holds both.
+    let p = gtx.table.Layer.new("p", gtx.crs.Crs.wgs84())
+    p.geoms.push(.Point(gtx.geom.xym(1.0, 2.0, 5.0)))
+    p.ids.push(.Null)
+    p.dims = .XYM
+    p.add_column("k", [.Int(4)])?
+    assert write(p, WriteOptions.defaults()) == "wkt,k\nPOINT M (1 2 5),4\n"
+}
+
 test "a projected CRS looks for x and y first" {
     // What `gtx reproject places.csv out.csv --to EPSG:3857` writes: the old columns, then x and y.
     let text = "name,longitude,latitude,x,y\nOslo,10.75,59.91,1196694.6,8379044.9\n"
     let o = ReadOptions.defaults()
     o.crs = .Some(gtx.crs.Crs.from_code("EPSG:3857")?)
     let r = read_text(text, o)?
-    assert r.source == .Points { x: "x", y: "y" }
+    assert r.source == .Points { x: "x", y: "y", z: "" }
     assert r.layer.geoms[0] == .Point(gtx.geom.xy(1196694.6, 8379044.9))
     assert write(r.layer, WriteOptions.defaults()) == text
     // Without a CRS it is longitude/latitude, and the original positions are still there.
-    assert read_text(text, ReadOptions.defaults())?.source == .Points { x: "longitude", y: "latitude" }
+    assert read_text(text, ReadOptions.defaults())?.source == .Points { x: "longitude", y: "latitude", z: "" }
     // A projected file with only longitude/latitude-style names still has points.
-    assert read_text("lon,lat\n1,2\n", o)?.source == .Points { x: "lon", y: "lat" }
+    assert read_text("lon,lat\n1,2\n", o)?.source == .Points { x: "lon", y: "lat", z: "" }
 }
 
 test "the Natural Earth places read" {
     let bytes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
     let r = read(bytes, "places", ReadOptions.defaults())?
-    assert r.source == .Points { x: "longitude", y: "latitude" }
+    assert r.source == .Points { x: "longitude", y: "latitude", z: "" }
     assert r.layer.len() == 243
     assert r.layer.field_index("pop_max") is .Some(_)
     assert r.layer.fields[3].kind == .Int
