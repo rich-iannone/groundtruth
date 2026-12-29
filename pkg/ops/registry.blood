@@ -53,6 +53,19 @@ pub struct Param {
     pub doc: str
 }
 
+/// A use of an operation, as its help and its reference page show it. The files are Natural
+/// Earth's, as `tests/fixtures/ne` has them, and a test runs every example on them.
+@derive(Eq, Show)
+pub struct Example {
+    /// What it does, as a sentence.
+    pub about: str
+    /// INPUT, and OUTPUT: empty for a report.
+    pub input: str
+    pub output: str
+    /// The parameters, written as on the command line, in the operation's order.
+    pub params: Vec<(str, str)>
+}
+
 /// What an operation gives back: a new layer, or a report on the one it was given.
 @derive(Copy, Eq, Show)
 pub enum Output {
@@ -75,6 +88,7 @@ pub struct Op {
     pub read_only: bool
     /// Running twice on the same input gives the same output.
     pub idempotent: bool
+    pub examples: Vec<Example>
 }
 
 /// `vector.clip@1`.
@@ -84,45 +98,82 @@ priv fn param(name: str, kind: Kind, required: bool, default: str, doc: str) -> 
     Param { name: name.clone(), kind: kind.clone(), required, default: default.clone(), doc: doc.clone() }
 }
 
-priv fn op(id: str, command: str, output: Output, summary: str, params: Vec<Param>) -> Op {
-    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), output, read_only: output == .Report, idempotent: true }
+priv fn op(id: str, command: str, output: Output, summary: str, params: Vec<Param>, examples: Vec<Example>) -> Op {
+    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), output, read_only: output == .Report, idempotent: true, examples: examples.clone() }
+}
+
+priv fn example(about: str, input: str, output: str, params: Vec<(str, str)>) -> Example {
+    Example { about: about.clone(), input: input.clone(), output: output.clone(), params: params.clone() }
 }
 
 /// Every operation, in the order `gtx ops` lists them.
 pub fn registry() -> Vec<Op> {
     [
-        op("layer.info", "info", .Report, "Describes a layer: its features, geometry types, extent, CRS and fields.", []),
-        op("layer.convert", "convert", .Layer, "Copies a layer unchanged, so that it can be written in another format.", []),
+        op("layer.info", "info", .Report, "Describes a layer: its features, geometry types and ordinates, extent, CRS and fields.", [], [
+            example("Describe the countries.", "countries.geojson", "", []),
+            example("Describe the cities of a CSV file, whose points are in its longitude and latitude columns.", "places.csv", "", []),
+        ]),
+        op("layer.convert", "convert", .Layer, "Copies a layer unchanged, so that it can be written in another format.", [], [
+            example("Write the countries as GeoParquet.", "countries.geojson", "countries.parquet", []),
+            example("Write the cities as a shapefile.", "places.csv", "places.shp", []),
+        ]),
         op("crs.reproject", "reproject", .Layer, "Transforms coordinates to another coordinate reference system.", [
             param("to", .Crs, true, "", "The CRS to transform to."),
             param("from", .Crs, false, "", "The CRS the coordinates are in, when the data does not say or says it wrongly."),
+        ], [
+            example("Put the countries in the Equal Earth projection.", "countries.geojson", "equal-earth.fgb", [("to", "EPSG:8857")]),
+            example("Put the rivers in an orthographic view of North America; the features it cannot show are left empty.", "rivers.geojson", "rivers-ortho.fgb", [("to", "+proj=ortho +lat_0=40 +lon_0=-100")]),
         ]),
         op("table.filter", "filter", .Layer, "Keeps the features for which a condition holds.", [
             param("where", .Expr, true, "", "The condition, such as `pop_est > 1e7 and continent = 'Asia'`."),
+        ], [
+            example("Keep the cities of more than ten million.", "places.csv", "big-cities.geojson", [("where", "pop_max > 1e7")]),
+            example("Keep the countries of Asia with more than 100 million people.", "countries.geojson", "asia.geojson", [("where", "CONTINENT = 'Asia' and POP_EST > 1e8")]),
         ]),
         op("table.select", "select", .Layer, "Keeps only the named fields, in the order given.", [
             param("fields", .Fields, true, "", "The fields to keep."),
+        ], [
+            example("Keep each country's name and population.", "countries.geojson", "names.geojson", [("fields", "NAME,POP_EST")]),
         ]),
         op("vector.clip", "clip", .Layer, "Keeps the parts of features inside a bounding box; features with nothing inside are dropped.", [
             param("bbox", .Bbox, true, "", "The box to keep."),
             param("crs", .Crs, false, "", "The CRS the box is given in, when it is not the layer's."),
+        ], [
+            example("Cut the countries to a box around Europe.", "countries.geojson", "europe.geojson", [("bbox", "-25,34,45,72")]),
+            example("Cut them to a box around the Alps, given in the metres of Web Mercator.", "countries.geojson", "alps.fgb", [("bbox", "600000,5400000,1800000,6100000"), ("crs", "EPSG:3857")]),
         ]),
-        op("vector.simplify", "simplify", .Layer, "Simplifies lines and polygons with the Douglas-Peucker algorithm.", [
-            param("tolerance", .Number, true, "", "How far a simplified line may stray from the original, in the layer's units."),
+        op("vector.simplify", "simplify", .Layer, "Simplifies lines and polygons, by Douglas-Peucker or Visvalingam-Whyatt.", [
+            param("tolerance", .Number, true, "", "How far a simplified line may stray from the original, in the layer's units; Visvalingam-Whyatt drops vertices whose triangles have less than its square for an area."),
+            param("method", .Choice(["douglas-peucker", "visvalingam"]), false, "douglas-peucker", "Keep the vertices farthest from the line (Douglas-Peucker), or drop those making the smallest triangles with their neighbours (Visvalingam-Whyatt), which keeps shapes smoother."),
+        ], [
+            example("Simplify the countries to a tenth of a degree.", "countries.geojson", "lighter.geojson", [("tolerance", "0.1")]),
+            example("Simplify them a great deal, by Visvalingam-Whyatt, which keeps outlines smoother.", "countries.geojson", "smooth.geojson", [("tolerance", "1.5"), ("method", "visvalingam")]),
         ]),
-        op("vector.validate", "validate", .Report, "Checks every geometry against the OGC Simple Features rules and for suspect coordinates.", []),
+        op("vector.validate", "validate", .Report, "Checks every geometry against the OGC Simple Features rules and for suspect coordinates.", [], [
+            example("Check the countries, two of which cross themselves, so the exit status is 1.", "countries.geojson", "", []),
+            example("Check the rivers, which are all valid.", "rivers.geojson", "", []),
+        ]),
         op("vector.centroid", "centroid", .Layer, "Replaces each geometry with its centroid.", [
             param("inside", .Flag, false, "false", "Use a point inside each polygon (its pole of inaccessibility) instead, for labels."),
+        ], [
+            example("Replace each country with its centroid.", "countries.geojson", "centroids.geojson", []),
+            example("Replace each country with a point inside it, to place a label.", "countries.geojson", "labels.geojson", [("inside", "true")]),
         ]),
         op("vector.area", "area", .Layer, "Adds a field with the area of each feature.", [
             param("field", .Text, false, "area", "The field to add."),
             param("unit", .Choice(["m2", "km2", "ha"]), false, "m2", "The unit of the area."),
             param("method", .Choice(["geodesic", "planar"]), false, "geodesic", "Measure on the globe (a sphere for now, within about 0.5% of the ellipsoid), or in the plane of the layer's projected CRS."),
+        ], [
+            example("Add each country's area in square kilometres.", "countries.geojson", "areas.csv", [("unit", "km2")]),
+            example("Add the lakes' areas in hectares, as a field called `surface`.", "lakes.geojson", "lakes-ha.geojson", [("field", "surface"), ("unit", "ha")]),
         ]),
         op("vector.length", "length", .Layer, "Adds a field with the length of each feature's lines, or the perimeter of its polygons.", [
             param("field", .Text, false, "length", "The field to add."),
             param("unit", .Choice(["m", "km"]), false, "m", "The unit of the length."),
             param("method", .Choice(["geodesic", "planar"]), false, "geodesic", "Measure on the globe (a sphere for now, within about 0.5% of the ellipsoid), or in the plane of the layer's projected CRS."),
+        ], [
+            example("Add each river's length in kilometres.", "rivers.geojson", "rivers.csv", [("unit", "km")]),
+            example("Add each country's perimeter in kilometres, as a field called `perimeter`.", "countries.geojson", "perimeters.csv", [("field", "perimeter"), ("unit", "km")]),
         ]),
     ]
 }
@@ -218,7 +269,12 @@ pub fn Op.to_json(op: Op) -> str {
     gtx.table.push_json_str(mut out, op.summary)
     let output = if op.output == .Layer { "layer" } else { "report" }
     out.push(",\"output\":\"$output\",\"hints\":{\"readOnly\":${op.read_only},\"destructive\":false,\"idempotent\":${op.idempotent},\"deterministic\":true}")
-    out.push(",\"params\":${op.schema()}}")
+    out.push(",\"params\":${op.schema()},\"examples\":[")
+    for i in 0..op.examples.len() {
+        if i > 0 { out.push(",") }
+        out.push(op.example_json(op.examples[i]))
+    }
+    out.push("]}")
     out
 }
 
