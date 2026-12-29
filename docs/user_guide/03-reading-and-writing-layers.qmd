@@ -23,6 +23,7 @@ not.
 | TSV | `.tsv` | yes | yes |
 | Shapefile | `.shp`, with the files beside it | yes | yes |
 | [FlatGeobuf](https://flatgeobuf.org) | `.fgb` | yes | yes, with a spatial index |
+| [GeoPackage](https://www.geopackage.org) | `.gpkg` | yes, its first table of features | yes, without a spatial index |
 | [GeoParquet](https://geoparquet.org) | `.parquet`, `.geoparquet` | yes, versions 0.1 to 2.0 | yes, as 2.0 |
 | Arrow IPC file, or Feather | `.arrow`, `.feather`, `.ipc` | yes | yes, with [GeoArrow](https://geoarrow.org) geometry |
 | Arrow IPC stream | `.arrows` | yes | yes, with GeoArrow geometry |
@@ -30,11 +31,11 @@ not.
 Asking for a format GroundTruth does not have yet is an error that says so:
 
 ```{.bash filename="Terminal"}
-gtx info world.gpkg
+gtx info world.kml
 ```
 
 ```text
-error[format-unsupported]: GroundTruth cannot read .gpkg files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far
+error[format-unsupported]: GroundTruth cannot read .kml files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far
 ```
 
 ## Z and M
@@ -57,8 +58,8 @@ polygons-zm
   fields    name  string
 ```
 
-Shapefiles, FlatGeobuf, GeoParquet and Arrow IPC keep Z and M both ways, and so does CSV, in a `z`
-column or in WKT. GeoJSON keeps Z but has no M, so writing a layer with M to GeoJSON leaves the M
+Shapefiles, FlatGeobuf, GeoPackages, GeoParquet and Arrow IPC keep Z and M both ways, and so does
+CSV, in a `z` column or in WKT. GeoJSON keeps Z but has no M, so writing a layer with M to GeoJSON leaves the M
 out, with a warning:
 
 ```text
@@ -323,6 +324,77 @@ Feature ids are dropped when writing, with a warning. Z and M values are kept. W
 binary values are dropped, since GroundTruth has no binary type. Curved geometries, and the other
 types GroundTruth cannot hold, are read as empty. Each of these gets a warning.
 
+## GeoPackage
+
+A [GeoPackage](https://www.geopackage.org) is a SQLite database laid out as the OGC standard
+says: a table of features, and tables that say what the file holds, what CRS it is in and which
+column holds the geometry. It is QGIS's own format, and what GDAL suggests in place of the
+shapefile. GroundTruth reads and writes the database's file itself, without SQLite:
+
+```{.bash filename="Terminal"}
+gtx convert lakes.geojson lakes.gpkg
+gtx info lakes.gpkg
+```
+
+```text
+wrote lakes.gpkg (24 features)
+lakes
+  features  24
+  geometry  Polygon 24
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    -124.953634, -16.536406, 109.929807, 66.969298
+  fields    name        string
+            scalerank   int
+            featurecla  string
+```
+
+A GeoPackage can hold many tables. GroundTruth reads the first table of features that the file
+lists, and says what else is there:
+
+```text
+warning: two.gpkg: the file has 2 tables of features (`lakes`, `rivers`); GroundTruth read the first, `lakes`
+```
+
+A file with no table of features but one of attributes, which is a table with no geometry, is
+read as features without geometry, with a warning. Tiles, which are rasters, are an error. What
+else a GeoPackage may hold, such as its spatial index, styles, metadata and extensions, is not
+read and makes no difference to what is.
+
+The CRS is read by its EPSG or ESRI code where GroundTruth knows it, and otherwise from its WKT.
+The two CRSs the standard keeps for an undefined CRS are read as `OGC:CRS84`, with a warning. A
+column takes the type its table declares, widened when its values need more, as when a column
+declared as an integer holds text. Dates and times are read as text, as they are stored. A
+column of binary data is dropped, with a warning, since GroundTruth has no binary type. Feature
+ids are read from the table's `fid` column, unless they are just 1, 2, 3 and so on in order.
+
+Writing makes a GeoPackage 1.2 with one table, named for the layer, of an integer `fid`, a `geom`
+column and the fields. A CRS with an EPSG or ESRI code is written under it, and any other by its
+WKT. Feature ids that are whole numbers in increasing order become the `fid`s; other ids are
+dropped, with a warning. Z and M values are kept.
+
+No spatial index is written, so a program that reads part of the file by area reads all of it
+instead. QGIS and GDAL add an index when asked, and `ogrinfo` does it with
+`-sql "SELECT CreateSpatialIndex('lakes', 'geom')"`.
+
+The file records when its table last changed. That is the time of the operation's line in the
+[op log](op-log.qmd) when there is one, so that a replay writes the same bytes. Without a log it
+is the time `SOURCE_DATE_EPOCH` gives, or 1970-01-01T00:00:00Z in deterministic mode, or else
+the time of writing; see [The Same Log Again](op-log.qmd#the-same-log-again).
+
+A program that has a GeoPackage open, such as QGIS, may keep its latest changes in a
+write-ahead log beside it, `lakes.gpkg-wal`, until it closes the file. GroundTruth reads only
+the file, so it warns when that log is there and not empty:
+
+```text
+warning: lakes.gpkg: `lakes.gpkg-wal` is beside it, so another program has it open, and what that program changed may be there rather than in the file, which is all GroundTruth reads; close it there, or save it, and read it again
+```
+
+Replacing a GeoPackage removes the `-wal`, `-shm` and `-journal` files SQLite kept for the old
+one, with a warning for each, since SQLite would otherwise apply them to the new file.
+
+A view, a table declared `WITHOUT ROWID`, and geometry of an extended type, such as a curve,
+are not read, and give a `geopackage-unsupported` error.
+
 ## GeoParquet
 
 [GeoParquet](https://geoparquet.org) is Parquet, the column-oriented format of data tools, with a
@@ -552,7 +624,8 @@ A style can be at an https URL too, and its data is then fetched from beside it;
 
 ## Standard Input and Output
 
-An INPUT of `-` reads GeoJSON, FlatGeobuf, GeoParquet or Arrow IPC from standard input. The first
+An INPUT of `-` reads GeoJSON, FlatGeobuf, a GeoPackage, GeoParquet or Arrow IPC from standard
+input. The first
 bytes say which it is. Without an OUTPUT, or with `-` as the OUTPUT, the layer goes to standard
 output as GeoJSON. The summary and any warnings go to standard error,
 so they never mix with the layer. That makes commands easy to pipe together:
@@ -629,14 +702,14 @@ These options are the same for every command that writes a layer:
     `.shp`, and the other files are written beside it, in the same case as its extension.
 
 `--format FORMAT`
-:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp`, `fgb`, `parquet`, `arrow` or `arrows`, when
+:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp`, `fgb`, `gpkg`, `parquet`, `arrow` or `arrows`, when
     OUTPUT's name does not say. `arrow` is an Arrow IPC file, and `arrows` a stream.
 
 `--digits N`
 :   Decimal places for coordinates in GeoJSON and CSV. Without it, each coordinate is written in
     the shortest form that reads back exactly. Field values are written as they are. Shapefiles,
-    FlatGeobuf, GeoParquet and Arrow IPC keep every coordinate as it is, and `--digits` gets a
-    warning there.
+    FlatGeobuf, GeoPackages, GeoParquet and Arrow IPC keep every coordinate as it is, and
+    `--digits` gets a warning there.
 
 `--rewind`
 :   Winds polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise. It is for
@@ -654,7 +727,8 @@ gtx convert places.csv cities.geojson
 gtx convert countries.geojson countries.geojsonl
 gtx convert countries.geojson countries.shp
 gtx convert countries.shp countries.fgb
-gtx convert countries.fgb countries.parquet
+gtx convert countries.fgb countries.gpkg
+gtx convert countries.gpkg countries.parquet
 gtx convert countries.parquet countries.arrow
 gtx convert countries.geojson rewound.geojson --rewind
 ```
