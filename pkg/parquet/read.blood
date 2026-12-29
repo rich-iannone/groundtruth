@@ -235,12 +235,17 @@ pub fn read_field_at(src: [u8], base: u64, f: File, group: u64, field: u64) -> V
         cols.push(read_column(src, base, f, group, i)?)
     }
     if !n.is_group() && n.repetition != REPEATED {
-        let c = cols[0]
+        let c = try { cols.pop()? } catch { std.NotFound { .. } => fail a_broken() }
         if c.count != rows { fail invalid("column `${n.path}`, row group $group: it has ${c.count} values for $rows rows") }
+        let bytes = n.physical == BYTE_ARRAY || n.physical == FIXED_LEN_BYTE_ARRAY
         let v: u64 = 0
         for i in 0..rows {
             if c.defs.len() > 0 && c.defs[i] < n.max_def {
                 out.push(.Null)
+            } else if bytes {
+                // The column is not needed again, so its byte arrays are moved, not copied.
+                out.push(.Bytes(std.mem.take(mut c.bytes[v])))
+                v += 1
             } else {
                 out.push(leaf_item(c, n.physical, v))
                 v += 1

@@ -199,7 +199,7 @@ priv fn write_chunk(mut w: std.bytes.Writer, c: ColumnOut, start: u64, stop: u64
 priv fn page_body(c: ColumnOut, from: u64, to: u64) -> Vec<u8> {
     let defs: Vec<u64> = Vec.with_capacity(to - from)
     for i in from..to {
-        defs.push(if c.values[i] == .Null { 0 } else { 1 })
+        defs.push(if c.values[i] is .Null { 0 } else { 1 })
     }
     let levels = rle_encode(defs, 1)
     let w = std.bytes.Writer.new()
@@ -339,12 +339,13 @@ priv fn stat_bytes(c: ColumnOut, v: Item, is_min: bool) -> Vec<u8> {
 
 priv fn statistics(c: ColumnOut, from: u64, to: u64) -> Vec<TField> {
     let nulls: u64 = 0
-    let lo: Option<Item> = .None
-    let hi: Option<Item> = .None
+    // Where the least and the greatest values are, rather than copies of them.
+    let lo: Option<u64> = .None
+    let hi: Option<u64> = .None
     let sorts = ordered(c)
     for i in from..to {
         let v = c.values[i]
-        if v == .Null {
+        if v is .Null {
             nulls += 1
             continue
         }
@@ -355,16 +356,16 @@ priv fn statistics(c: ColumnOut, from: u64, to: u64) -> Vec<TField> {
         if v is .Bytes(b) {
             if b.len() > STAT_BYTES { continue }
         }
-        let below = if lo is .Some(m) { item_less(v, m) } else { true }
-        if below { lo = .Some(v.clone()) }
-        let above = if hi is .Some(m) { item_less(m, v) } else { true }
-        if above { hi = .Some(v.clone()) }
+        let below = if lo is .Some(m) { item_less(v, c.values[m]) } else { true }
+        if below { lo = .Some(i) }
+        let above = if hi is .Some(m) { item_less(c.values[m], v) } else { true }
+        if above { hi = .Some(i) }
     }
     let out: Vec<TField> = [tf(3, .I64(nulls.to_i64()))]
     if lo is .Some(m) {
         if hi is .Some(x) {
-            out.push(tf(5, .Bin(stat_bytes(c, x, false))))
-            out.push(tf(6, .Bin(stat_bytes(c, m, true))))
+            out.push(tf(5, .Bin(stat_bytes(c, c.values[x], false))))
+            out.push(tf(6, .Bin(stat_bytes(c, c.values[m], true))))
         }
     }
     out
