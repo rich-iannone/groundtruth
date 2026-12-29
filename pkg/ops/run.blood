@@ -174,13 +174,13 @@ priv fn report_start(o: Op) -> str {
 priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
 /// Runs the operation called `name` on `input`, with parameters written as on the command line.
-pub fn run(name: str, input: gtx.table.Layer, args: [(str, str)]) -> Outcome fails { Error } {
+pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcome fails { Error } {
     let o = find(name)?
     let a = bind(o, args)?
     let c = o.command
     if c == "info" { return info(o, input) }
-    if c == "convert" { return converted(o, input) }
-    if c == "reproject" { return reproject(o, input, a)? }
+    if c == "convert" { return converted(o, move input) }
+    if c == "reproject" { return reproject(o, move input, a)? }
     if c == "filter" { return filter(o, input, a)? }
     if c == "select" { return select(o, input, a)? }
     if c == "clip" { return clip(o, input, a)? }
@@ -193,8 +193,14 @@ pub fn run(name: str, input: gtx.table.Layer, args: [(str, str)]) -> Outcome fai
 
 /// An outcome for a layer operation: how many features went in and came out.
 priv fn layer_outcome(o: Op, input: gtx.table.Layer, move layer: gtx.table.Layer, extra: str, move text: str, move warnings: Vec<str>) -> Outcome {
+    counted_outcome(o, input.len(), move layer, extra, move text, move warnings)
+}
+
+/// `layer_outcome`, for an operation that made its layer of the input's: `features_in` input
+/// features went in.
+priv fn counted_outcome(o: Op, features_in: u64, move layer: gtx.table.Layer, extra: str, move text: str, move warnings: Vec<str>) -> Outcome {
     let report = report_start(o)
-    report.push(",\"features_in\":${input.len()},\"features_out\":${layer.len()}")
+    report.push(",\"features_in\":$features_in,\"features_out\":${layer.len()}")
     report.push(extra)
     report.push("}")
     Outcome { layer, report, text, warnings, ok: true }
@@ -282,17 +288,19 @@ priv fn info(o: Op, l: gtx.table.Layer) -> Outcome {
     Outcome { layer: l.clone(), report: r, text: t, warnings: empty, ok: true }
 }
 
-priv fn converted(o: Op, l: gtx.table.Layer) -> Outcome {
-    layer_outcome(o, l, l.clone(), "", "", [])
+priv fn converted(o: Op, move l: gtx.table.Layer) -> Outcome {
+    let n = l.len()
+    counted_outcome(o, n, move l, "", "", [])
 }
 
 // ---- reproject
 
-/// The longitude/latitude extent of `l`, or empty when it cannot be found.
-priv fn lonlat_bbox(l: gtx.table.Layer) -> gtx.geom.Bbox {
+/// The longitude/latitude extent of `l`, whose positions are in `crs`, or empty when it cannot
+/// be found.
+priv fn lonlat_bbox(l: gtx.table.Layer, crs: gtx.crs.Crs) -> gtx.geom.Bbox {
     let b = l.bbox()
-    if b.is_empty() || l.crs.is_geographic() { return b }
-    let t = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch { gtx.crs.Error { .. } => return gtx.geom.Bbox.empty() }
+    if b.is_empty() || crs.is_geographic() { return b }
+    let t = try { gtx.crs.Transformer.new(crs, gtx.crs.Crs.wgs84())? } catch { gtx.crs.Error { .. } => return gtx.geom.Bbox.empty() }
     t.apply_bbox(b)
 }
 
@@ -302,16 +310,15 @@ priv fn finite_geometry(g: gtx.geom.Geometry) -> bool {
     ok
 }
 
-priv fn reproject(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+priv fn reproject(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
     let to = crs_arg(a, "to") ?? fail Error { code: "param-missing", message: "`reproject` needs `to`" }
-    let source = l.clone()
+    let from = crs_arg(a, "from") ?? l.crs.clone()
     let warnings: Vec<str> = []
-    if crs_arg(a, "from") is .Some(from) { source.crs = from }
-    let t = try { gtx.crs.Transformer.new(source.crs, to)? } catch {
-        gtx.crs.Error { message, .. } => fail Error { code: "reproject-crs", message: "cannot transform ${source.crs.label()} to ${to.label()}: $message" }
+    let t = try { gtx.crs.Transformer.new(from, to)? } catch {
+        gtx.crs.Error { message, .. } => fail Error { code: "reproject-crs", message: "cannot transform ${from.label()} to ${to.label()}: $message" }
     }
     for w in t.warnings { warnings.push(w.clone()) }
-    let ll = lonlat_bbox(source)
+    let ll = lonlat_bbox(l, from)
     let area = to.area
     if !ll.is_empty() && !area.is_empty() {
         let e = 1e-6
@@ -319,12 +326,13 @@ priv fn reproject(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error }
             warnings.push("the data reaches beyond the area ${to.label()} is meant for (longitude ${shown(area.minx, 2)} to ${shown(area.maxx, 2)}, latitude ${shown(area.miny, 2)} to ${shown(area.maxy, 2)}), where it distorts more")
         }
     }
-    let out = source.clone()
+    // The layer is the input's, with each geometry transformed where it is.
+    let out = move l
     out.crs = to.clone()
     let lost: u64 = 0
     if !t.is_identity() {
         for i in 0..out.geoms.len() {
-            let g = t.apply_geometry(source.geoms[i])
+            let g = t.apply_geometry(out.geoms[i])
             if !finite_geometry(g) {
                 g = .Empty
                 lost += 1
@@ -339,7 +347,8 @@ priv fn reproject(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error }
     let extra: str = ",\"crs\":"
     gtx.table.push_json_str(mut extra, if to.code == "" { to.proj_string() } else { to.code.clone() })
     extra.push(",\"emptied\":$lost")
-    layer_outcome(o, l, out, extra, "", warnings)
+    let n = out.len()
+    counted_outcome(o, n, move out, extra, "", warnings)
 }
 
 // ---- filter and select
