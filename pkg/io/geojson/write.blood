@@ -1,5 +1,6 @@
 /// Writing GeoJSON: a FeatureCollection with one feature per line, or a newline-delimited
-/// sequence of features.
+/// sequence of features. Positions have a Z when the layer does; GeoJSON has no M, so any is left
+/// out.
 namespace gtx.io.geojson
 
 /// How to write GeoJSON.
@@ -16,11 +17,11 @@ pub struct WriteOptions {
 
 pub fn WriteOptions.defaults() -> WriteOptions { WriteOptions { digits: .Shortest, seq: false, rewind: false } }
 
-/// The name for a `crs` member when the CRS is not OGC:CRS84: `urn:ogc:def:crs:EPSG::3857`, or
-/// the PROJ string for a CRS without a code. RFC 7946 dropped `crs`, but GDAL and QGIS still read
-/// it, and GDAL takes a PROJ string there too.
+/// The name for a `crs` member when the CRS is not longitude and latitude on WGS 84:
+/// `urn:ogc:def:crs:EPSG::3857`, or the PROJ string for a CRS without a code. RFC 7946 dropped
+/// `crs`, but GDAL and QGIS still read it, and GDAL takes a PROJ string there too.
 pub fn crs_member_name(c: gtx.crs.Crs) -> Option<str> {
-    if c.code == "OGC:CRS84" || c.code == "EPSG:4326" { return .None }
+    if c.is_wgs84_lonlat() { return .None }
     if c.code == "" { return .Some(c.proj_string()) }
     let pair = std.text.split_once(c.code, ":") ?? (return .None)
     .Some("urn:ogc:def:crs:${pair.before}::${pair.after}")
@@ -67,48 +68,50 @@ pub fn push_feature_json(mut out: str, l: gtx.table.Layer, i: u64, options: Writ
         l.columns[f][i].push_json(mut out)
     }
     out.push("},\"geometry\":")
+    let z = l.dims.has_z()
     if options.rewind {
-        push_geometry(mut out, rewound(l.geoms[i]), options.digits)
+        push_geometry(mut out, rewound(l.geoms[i]), options.digits, z)
     } else {
-        push_geometry(mut out, l.geoms[i], options.digits)
+        push_geometry(mut out, l.geoms[i], options.digits, z)
     }
     out.push("}")
 }
 
-/// Appends `g` as a GeoJSON geometry object, or `null` when it is empty.
-pub fn push_geometry(mut out: str, g: gtx.geom.Geometry, digits: gtx.geom.Digits) {
+/// Appends `g` as a GeoJSON geometry object, or `null` when it is empty; its positions have a Z
+/// when `z` is set.
+pub fn push_geometry(mut out: str, g: gtx.geom.Geometry, digits: gtx.geom.Digits, z: bool) {
     match g {
         .Empty => out.push("null"),
         .Point(c) => {
             out.push("{\"type\":\"Point\",\"coordinates\":")
-            push_position(mut out, c, digits)
+            push_position(mut out, c, digits, z)
             out.push("}")
         },
         .MultiPoint(pts) => {
             out.push("{\"type\":\"MultiPoint\",\"coordinates\":")
-            push_positions(mut out, pts, digits)
+            push_positions(mut out, pts, digits, z)
             out.push("}")
         },
         .LineString(pts) => {
             out.push("{\"type\":\"LineString\",\"coordinates\":")
-            push_positions(mut out, pts, digits)
+            push_positions(mut out, pts, digits, z)
             out.push("}")
         },
         .MultiLineString(lines) => {
             out.push("{\"type\":\"MultiLineString\",\"coordinates\":")
-            push_lists(mut out, lines, digits)
+            push_lists(mut out, lines, digits, z)
             out.push("}")
         },
         .Polygon(rings) => {
             out.push("{\"type\":\"Polygon\",\"coordinates\":")
-            push_lists(mut out, rings, digits)
+            push_lists(mut out, rings, digits, z)
             out.push("}")
         },
         .MultiPolygon(polys) => {
             out.push("{\"type\":\"MultiPolygon\",\"coordinates\":[")
             for i in 0..polys.len() {
                 if i > 0 { out.push(",") }
-                push_lists(mut out, polys[i], digits)
+                push_lists(mut out, polys[i], digits, z)
             }
             out.push("]}")
         },
@@ -117,18 +120,22 @@ pub fn push_geometry(mut out: str, g: gtx.geom.Geometry, digits: gtx.geom.Digits
             for i in 0..gs.len() {
                 if i > 0 { out.push(",") }
                 // An empty member has no null spelling inside `geometries`.
-                if gs[i] is .Empty { out.push("{\"type\":\"GeometryCollection\",\"geometries\":[]}") } else { push_geometry(mut out, gs[i], digits) }
+                if gs[i] is .Empty { out.push("{\"type\":\"GeometryCollection\",\"geometries\":[]}") } else { push_geometry(mut out, gs[i], digits, z) }
             }
             out.push("]}")
         },
     }
 }
 
-priv fn push_position(mut out: str, c: gtx.geom.Coord, digits: gtx.geom.Digits) {
+priv fn push_position(mut out: str, c: gtx.geom.Coord, digits: gtx.geom.Digits, z: bool) {
     out.push("[")
     push_coord_num(mut out, c.x, digits)
     out.push(",")
     push_coord_num(mut out, c.y, digits)
+    if z {
+        out.push(",")
+        push_coord_num(mut out, c.z, digits)
+    }
     out.push("]")
 }
 
@@ -142,20 +149,20 @@ priv fn push_coord_num(mut out: str, x: f64, digits: gtx.geom.Digits) {
     gtx.geom.push_num(mut out, x, digits)
 }
 
-priv fn push_positions(mut out: str, pts: [gtx.geom.Coord], digits: gtx.geom.Digits) {
+priv fn push_positions(mut out: str, pts: [gtx.geom.Coord], digits: gtx.geom.Digits, z: bool) {
     out.push("[")
     for i in 0..pts.len() {
         if i > 0 { out.push(",") }
-        push_position(mut out, pts[i], digits)
+        push_position(mut out, pts[i], digits, z)
     }
     out.push("]")
 }
 
-priv fn push_lists(mut out: str, lists: [Vec<gtx.geom.Coord>], digits: gtx.geom.Digits) {
+priv fn push_lists(mut out: str, lists: [Vec<gtx.geom.Coord>], digits: gtx.geom.Digits, z: bool) {
     out.push("[")
     for i in 0..lists.len() {
         if i > 0 { out.push(",") }
-        push_positions(mut out, lists[i], digits)
+        push_positions(mut out, lists[i], digits, z)
     }
     out.push("]")
 }
