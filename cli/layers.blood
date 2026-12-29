@@ -66,7 +66,8 @@ priv fn extension_of(path: str) -> str {
 /// The file name without its directory or extension: what a layer read from `path` is called.
 priv fn stem_of(path: str) -> str {
     if path == "-" { return "stdin" }
-    let name = try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() }
+    let at = if gtx.vfs.is_url(path) { gtx.vfs.url_path(path) } else { path.clone() }
+    let name = try { std.path.file_name(at)? } catch { std.NotFound { .. } => at.clone() }
     let ext = extension_of(name)
     if ext == "" { name } else { name[..name.len() - ext.len() - 1].clone() }
 }
@@ -78,7 +79,7 @@ priv fn format_of(path: str, p: Parsed, writing: bool) -> Format fails { Failure
         return format_named(f) ?? fail usage("`--$name` is ${format_names()}, not `$f`")
     }
     if path == "-" || path == "" { return .GeoJson }
-    let ext = extension_of(path)
+    let ext = extension_of(if gtx.vfs.is_url(path) { gtx.vfs.url_path(path) } else { path.clone() })
     if format_named(ext) is .Some(f) { return f }
     let lower = std.text.lower(ext)
     let parts: Vec<str> = ["shx", "dbf", "prj", "cpg", "qix", "sbn", "sbx"]
@@ -110,8 +111,21 @@ priv fn beside(path: str, ext: str, upper: bool) -> str {
 }
 
 /// The file beside the shapefile `path` with the extension `ext`, if there is one: in the case
-/// of the `.shp`'s extension, or else in the other.
-priv fn read_part(path: str, ext: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+/// of the `.shp`'s extension, or else in the other. Beside a URL it is in the same case, and one
+/// the server does not have, or will not give, is not there.
+priv fn read_part(path: str, ext: str, mut fetched: gtx.vfs.Traffic) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    if gtx.vfs.is_url(path) {
+        let e = if upper_extension(gtx.vfs.url_path(path)) { std.text.ascii_upper_str(ext) } else { ext.clone() }
+        let url = gtx.vfs.url_beside(path, e)
+        let (bytes, t) = try { fetch(url)? } catch {
+            Failure { code, message, usage } => {
+                if code == "net-not-found" || code == "net-denied" { return .None }
+                fail Failure { code, message, usage }
+            },
+        }
+        fetched = traffic_plus(fetched, t)
+        return .Some(bytes)
+    }
     let upper = upper_extension(path)
     for u in [upper, !upper] {
         let part = beside(path, ext, u)
@@ -161,6 +175,42 @@ priv fn write_bytes(path: str, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.
     }
 }
 
+/// All of the file at `url`, and what fetching it took.
+priv fn fetch(url: str) -> (Vec<u8>, gtx.vfs.Traffic) needs { gtx.vfs.Net } fails { Failure } {
+    try {
+        provide { gtx.vfs.Source.Remote(url.clone()) } { (gtx.vfs.read_all()?, gtx.vfs.Source.traffic()) }
+    } catch {
+        gtx.vfs.Error { code, message } => fail failure(code, message),
+    }
+}
+
+priv fn traffic_plus(a: gtx.vfs.Traffic, b: gtx.vfs.Traffic) -> gtx.vfs.Traffic {
+    gtx.vfs.Traffic { requests: a.requests + b.requests, bytes: a.bytes + b.bytes }
+}
+
+/// What the network notice says, once, when a command has fetched its first file.
+priv const NET_NOTE: str = "note: GroundTruth fetches https URLs with Blood's own TLS, which has not been audited; it reads only public data that way, and sends no credentials"
+
+/// Says the network notice, after the first file fetched, unless it has been said.
+priv fn notice_net(p: Parsed, mut noticed: bool) needs { std.sys.Stdio } {
+    if !noticed { tell(p, NET_NOTE) }
+    noticed = true
+}
+
+/// All of the file at `path`, a path, `-` for standard input, or an https URL.
+priv fn read_any(path: str, p: Parsed, mut noticed: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let place = try { gtx.vfs.place(path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
+    match place {
+        .Local(file) => read_bytes(file)?,
+        .Remote(url) => {
+            let (bytes, t) = fetch(url)?
+            notice_net(p, mut noticed)
+            tell(p, "read $path: fetching ${fetched_text(t)}")
+            bytes
+        },
+    }
+}
+
 priv fn crs_option(p: Parsed, name: str) -> Option<gtx.crs.Crs> fails { Failure } {
     if option(p, name) is .Some(text) {
         .Some(try { gtx.crs.Crs.parse(text)? } catch { gtx.crs.Error { code, message } => fail failure(code, "`--$name`: $message") })
@@ -175,14 +225,156 @@ priv fn read_failure(path: str, move code: str, message: str) -> Failure {
     failure(code, "$path: $message$hint")
 }
 
-/// A layer read from `path` (`-` for standard input), and what was lost reading it.
-priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+/// How much of a layer a command needs.
+priv enum Want {
+    /// All of it.
+    All
+    /// What meets an operation's window, which is all that the operation keeps.
+    Window(gtx.ops.Window)
+    /// What a map drawn with these options shows, in this CRS, or else in the layer's own.
+    Map(gtx.render.MapOptions, Option<gtx.crs.Crs>)
+}
+
+/// The box, in `crs`, that the features of a layer in `crs` must meet to be wanted, or none
+/// when all of them are.
+priv fn want_box(want: Want, crs: gtx.crs.Crs) -> Option<gtx.geom.Bbox> fails { Failure } {
+    match want {
+        .All => .None,
+        .Window(w) => .Some(try { w.in_crs(crs)? } catch { gtx.ops.Error { code, message } => fail failure(code, message) }),
+        .Map(o, map_crs) => {
+            let drawn_in = if map_crs is .Some(c) { c.clone() } else { crs.clone() }
+            try { gtx.render.shown_in(drawn_in, o, crs)? } catch {
+                gtx.render.Error { code, message } => {
+                    let in_usage = code == "render-size"
+                    fail Failure { code, message, usage: in_usage }
+                },
+            }
+        },
+    }
+}
+
+/// The features of `l` whose boxes meet `b`.
+priv fn meeting(l: gtx.table.Layer, b: gtx.geom.Bbox) -> gtx.table.Layer {
+    let rows: Vec<u64> = []
+    for i in 0..l.len() {
+        if l.geoms[i].bbox().intersects(b) { rows.push(i) }
+    }
+    l.take(rows)
+}
+
+/// A layer read, with what was lost reading it and what reading it took.
+priv struct LayerRead {
+    layer: gtx.table.Layer
+    warnings: Vec<str>
+    /// How many features the file has: more than the layer when only part of it was read.
+    total: u64
+    /// Whether only the features that meet a box were read, from an index or row-group statistics.
+    part: bool
+    /// What was read, or fetched, to read it, and how many bytes the file has.
+    traffic: gtx.vfs.Traffic
+    size: u64
+    /// Whether it was fetched over the network.
+    remote: bool
+}
+
+/// `n` bytes, for people: `812 bytes`, `14.1 MB`.
+priv fn bytes_text(n: u64) -> str {
+    if n < 1000 { return plural(n, "byte", "bytes") }
+    let units: Vec<str> = ["kB", "MB", "GB", "TB"]
+    let x = n.to_f64() / 1000.0
+    let i: u64 = 0
+    while x >= 999.95 && i + 1 < units.len() {
+        x = x / 1000.0
+        i += 1
+    }
+    "${std.text.fmt_f64_fixed(x, 1)} ${units[i]}"
+}
+
+priv fn fetched_text(t: gtx.vfs.Traffic) -> str { "${bytes_text(t.bytes)} in ${plural(t.requests, "request", "requests")}" }
+
+/// What reading `path` took, when it says something: when part of the file was read, or it was
+/// fetched.
+priv fn reading_line(path: str, r: LayerRead) -> Option<str> {
+    if !r.part && !r.remote { return .None }
+    let n = r.layer.len()
+    let meet = if n == 1 { "meets" } else { "meet" }
+    let features = if r.part { "the $n of ${plural(r.total, "feature", "features")} that $meet the box" } else { plural(r.total, "feature", "features") }
+    if r.remote {
+        let of = if r.traffic.bytes < r.size { " of ${bytes_text(r.size)}" } else { "" }
+        return .Some("read $path: $features, fetching ${bytes_text(r.traffic.bytes)}$of in ${plural(r.traffic.requests, "request", "requests")}")
+    }
+    if r.traffic.bytes >= r.size { return .Some("read $path: $features, all ${bytes_text(r.size)} of it") }
+    .Some("read $path: $features, ${bytes_text(r.traffic.bytes)} of its ${bytes_text(r.size)}")
+}
+
+/// Says what reading `path` took, after the network notice when it was fetched.
+priv fn tell_read(p: Parsed, path: str, r: LayerRead, mut noticed: bool) needs { std.sys.Stdio } {
+    if r.remote { notice_net(p, mut noticed) }
+    if reading_line(path, r) is .Some(line) { tell(p, line) }
+}
+
+/// A FlatGeobuf or GeoParquet layer from `gtx.vfs.Source`, read in part when `want` needs only
+/// what meets a box: through the FlatGeobuf index, or the row groups whose statistics meet it.
+priv fn read_indexed(path: str, format: Format, name: str, crs: Option<gtx.crs.Crs>, want: Want, remote: bool) -> LayerRead needs { gtx.vfs.Source } fails { Failure } {
+    let (layer, warnings, total, part) = if format == .FlatGeobuf {
+        let o = try { gtx.io.flatgeobuf.open_from(crs)? } catch {
+            gtx.io.flatgeobuf.Error { code, message } => fail read_failure(path, code, message),
+        }
+        let b = want_box(want, o.crs)?
+        let r = try { gtx.io.flatgeobuf.read_opened(o, name.clone(), b)? } catch {
+            gtx.io.flatgeobuf.Error { code, message } => fail read_failure(path, code, message),
+        }
+        (r.layer, r.warnings, r.total, b != .None)
+    } else {
+        let o = try { gtx.io.geoparquet.open_from(crs)? } catch {
+            gtx.io.geoparquet.Error { code, message } => fail read_failure(path, code, message),
+        }
+        let b = want_box(want, o.crs)?
+        let r = try { gtx.io.geoparquet.read_opened(o, name.clone(), b)? } catch {
+            gtx.io.geoparquet.Error { code, message } => fail read_failure(path, code, message),
+        }
+        (r.layer, r.warnings, r.total, b != .None)
+    }
+    LayerRead { layer, warnings, total, part, traffic: gtx.vfs.Source.traffic(), size: gtx.vfs.Source.size(), remote }
+}
+
+/// A layer read from `path`, a path, `-` for standard input, or an https URL, with as much of it
+/// as `want` needs: FlatGeobuf and GeoParquet are read in part, and in place, rather than whole.
+priv fn read_layer(path: str, name: str, p: Parsed, want: Want) -> LayerRead needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let place = try { gtx.vfs.place(path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
     let format = format_of(path, p, false)?
     if format == .Shapefile && path == "-" {
         fail usage("a shapefile is several files, so it cannot be read from standard input; give its .shp")
     }
     let given_crs = crs_option(p, "input-crs")?
-    let bytes = read_bytes(path)?
+    let indexed = format == .FlatGeobuf || format == .GeoParquet
+    let (bytes, traffic, remote) = match place {
+        .Remote(url) => {
+            if indexed {
+                return try {
+                    provide { gtx.vfs.Source.Remote(url.clone()) } { read_indexed(path, format, name, given_crs, want, true)? }
+                } catch {
+                    gtx.vfs.Error { code, message } => fail failure(code, message),
+                    _ => ?,
+                }
+            }
+            let (b, t) = fetch(url)?
+            (b, t, true)
+        },
+        .Local(file) => {
+            if indexed && file != "-" {
+                return try {
+                    provide { gtx.vfs.Source.File(file.clone()) } { read_indexed(path, format, name, given_crs, want, false)? }
+                } catch {
+                    gtx.vfs.Error { code, message } => fail failure(code, message),
+                    _ => ?,
+                }
+            }
+            let b = read_bytes(file)?
+            let n = b.len()
+            (b, gtx.vfs.Traffic { requests: 0, bytes: n }, false)
+        },
+    }
     // FlatGeobuf, GeoParquet and Arrow on standard input are known by their first bytes.
     if path == "-" && option(p, "input-format") == .None {
         if gtx.io.flatgeobuf.is_flatgeobuf(bytes) {
@@ -193,6 +385,23 @@ priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str
             format = .Arrow(gtx.io.arrow.is_arrow_stream(bytes))
         }
     }
+    if format == .FlatGeobuf || format == .GeoParquet {
+        return provide { gtx.vfs.Source.Memory(bytes) } { read_indexed(path, format, name, given_crs, want, false)? }
+    }
+    let size = bytes.len()
+    let (layer, warnings) = read_whole(path, name, p, format, bytes, given_crs, mut traffic)?
+    let total = layer.len()
+    // What a map does not show is left out here too, as an index would leave it out, so that
+    // every source of a map is cut alike.
+    if want is .Map(_, _) {
+        if want_box(want, layer.crs)? is .Some(b) { layer = meeting(layer, b) }
+    }
+    LayerRead { layer, warnings, total, part: false, traffic, size, remote }
+}
+
+/// A layer read from all of its bytes, in a format other than FlatGeobuf and GeoParquet, and what
+/// was lost reading it.
+priv fn read_whole(path: str, name: str, p: Parsed, format: Format, bytes: [u8], given_crs: Option<gtx.crs.Crs>, mut fetched: gtx.vfs.Traffic) -> (gtx.table.Layer, Vec<str>) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     match format {
         .GeoJson | .GeoJsonSeq => {
             let r = try { gtx.io.geojson.read(bytes, name.clone(), given_crs)? } catch {
@@ -216,7 +425,7 @@ priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str
             o.x = option(p, "x")
             o.y = option(p, "y")
             o.wkt = option(p, "wkt")
-            o.crs = given_crs
+            o.crs = given_crs.clone()
             let r = try { gtx.io.csv.read(bytes, name.clone(), o)? } catch {
                 gtx.io.csv.Error { code, message } => fail read_failure(path, code, message),
             }
@@ -224,34 +433,27 @@ priv fn read_layer(path: str, name: str, p: Parsed) -> (gtx.table.Layer, Vec<str
         },
         .Shapefile => {
             let files = gtx.io.shapefile.Files {
-                shp: bytes
-                shx: read_part(path, "shx")?
-                dbf: read_part(path, "dbf")?
-                prj: read_part(path, "prj")?
-                cpg: read_part(path, "cpg")?
+                shp: bytes.to_vec()
+                shx: read_part(path, "shx", mut fetched)?
+                dbf: read_part(path, "dbf", mut fetched)?
+                prj: read_part(path, "prj", mut fetched)?
+                cpg: read_part(path, "cpg", mut fetched)?
             }
-            let r = try { gtx.io.shapefile.read(files, name.clone(), gtx.io.shapefile.ReadOptions { crs: given_crs })? } catch {
+            let r = try { gtx.io.shapefile.read(files, name.clone(), gtx.io.shapefile.ReadOptions { crs: given_crs.clone() })? } catch {
                 gtx.io.shapefile.Error { code, message } => fail read_failure(path, code, message),
             }
             (r.layer, r.warnings)
         },
-        .FlatGeobuf => {
-            let r = try { gtx.io.flatgeobuf.read(bytes, name.clone(), gtx.io.flatgeobuf.ReadOptions { crs: given_crs, bbox: .None })? } catch {
-                gtx.io.flatgeobuf.Error { code, message } => fail read_failure(path, code, message),
-            }
-            (r.layer, r.warnings)
-        },
-        .GeoParquet => {
-            let r = try { gtx.io.geoparquet.read(bytes, name.clone(), gtx.io.geoparquet.ReadOptions { crs: given_crs, bbox: .None })? } catch {
-                gtx.io.geoparquet.Error { code, message } => fail read_failure(path, code, message),
-            }
-            (r.layer, r.warnings)
-        },
         .Arrow(_) => {
-            let r = try { gtx.io.arrow.read(bytes, name.clone(), gtx.io.arrow.ReadOptions { crs: given_crs, bbox: .None })? } catch {
+            let r = try { gtx.io.arrow.read(bytes, name.clone(), gtx.io.arrow.ReadOptions { crs: given_crs.clone(), bbox: .None })? } catch {
                 gtx.io.arrow.Error { code, message } => fail read_failure(path, code, message),
             }
             (r.layer, r.warnings)
+        },
+        // Read in part, from `gtx.vfs.Source`, instead.
+        .FlatGeobuf | .GeoParquet => {
+            let none: Vec<str> = []
+            (gtx.table.Layer.new(name.clone(), gtx.crs.Crs.wgs84()), none)
         },
     }
 }
