@@ -3,8 +3,10 @@
 /// `Proj.inverse` take and return degrees.
 ///
 /// Transverse Mercator uses Krüger's series to sixth order in n (Karney 2011), good to well
-/// under a millimetre within 4000 km of the central meridian. Inverses that PROJ computes with a
-/// truncated series (the authalic latitude) are solved exactly here, by Newton's method.
+/// under a millimetre within 4000 km of the central meridian. The ellipsoidal Equidistant
+/// Cylindrical uses the series between the geographic and the rectifying latitude, to the same
+/// order (Karney 2024), as PROJ 9.8 does. Inverses through the authalic latitude are solved by
+/// Newton's method, which agrees with the full-precision series PROJ has used since 9.7.
 namespace gtx.crs
 
 /// The projection methods GroundTruth implements, by their PROJ names.
@@ -247,9 +249,12 @@ pub struct Proj {
     cosph0: f64
     nu0: f64
     rc: f64
-    /// Transverse Mercator: the rectifying radius over `a`, the origin's xi, and the series.
-    tm_a: f64
-    xi0: f64
+    /// Transverse Mercator and the Equidistant Cylindrical: the rectifying radius over `a`, the
+    /// origin's rectifying latitude, and the series to the rectifying latitude and back (from
+    /// the conformal latitude for Transverse Mercator, the geographic for the Equidistant
+    /// Cylindrical).
+    rect_a: f64
+    mu0: f64
     alpha: Vec<f64>
     beta: Vec<f64>
 }
@@ -293,8 +298,8 @@ pub fn Proj.new(method: Method, ell: Ellipsoid, p: Params) -> Proj fails { Error
         cosph0: 0.0
         nu0: 0.0
         rc: 0.0
-        tm_a: 0.0
-        xi0: 0.0
+        rect_a: 0.0
+        mu0: 0.0
         alpha: []
         beta: []
     }
@@ -340,9 +345,16 @@ pub fn Proj.new(method: Method, ell: Ellipsoid, p: Params) -> Proj fails { Error
             q.es = 0.0
         },
         .Eqc => {
-            q.rc = std.f64.cos(rad(p.lat_ts ?? 0.0))
-            q.e = 0.0
-            q.es = 0.0
+            // EPSG method 1028, which is method 1029 on a sphere, where n is 0 and the series
+            // vanish.
+            let ts = rad(p.lat_ts ?? 0.0)
+            if ts.abs() >= std.f64.HALF_PI - EPS10 { fail bad_params("+lat_ts must be off the poles for the Equidistant Cylindrical") }
+            q.rc = msfn(std.f64.sin(ts), std.f64.cos(ts), es)
+            let n = third_flattening(ell)
+            q.rect_a = rectifying_radius(n)
+            q.alpha = mu_series(n)
+            q.beta = phi_series(n)
+            q.mu0 = q.phi0 + clenshaw(q.phi0, q.alpha)
         },
         .Cea => {
             if p.lat_ts is .Some(ts) {
@@ -366,11 +378,11 @@ priv fn same_projection(p: Proj, q: Proj) -> bool {
     if p.method != q.method || p.pole != q.pole || p.alpha.len() != q.alpha.len() || p.beta.len() != q.beta.len() { return false }
     let xs: Vec<f64> = [
         p.a, p.e, p.es, p.lam0, p.phi0, p.k0, p.x0, p.y0, p.to_meter, p.qp, p.rq, p.dd, p.xmf, p.ymf, p.sinb1, p.cosb1, p.n, p.c,
-        p.rho0, p.akm1, p.sinph0, p.cosph0, p.nu0, p.rc, p.tm_a, p.xi0,
+        p.rho0, p.akm1, p.sinph0, p.cosph0, p.nu0, p.rc, p.rect_a, p.mu0,
     ]
     let ys: Vec<f64> = [
         q.a, q.e, q.es, q.lam0, q.phi0, q.k0, q.x0, q.y0, q.to_meter, q.qp, q.rq, q.dd, q.xmf, q.ymf, q.sinb1, q.cosb1, q.n, q.c,
-        q.rho0, q.akm1, q.sinph0, q.cosph0, q.nu0, q.rc, q.tm_a, q.xi0,
+        q.rho0, q.akm1, q.sinph0, q.cosph0, q.nu0, q.rc, q.rect_a, q.mu0,
     ]
     for v in p.alpha { xs.push(v) }
     for v in p.beta { xs.push(v) }
@@ -385,16 +397,80 @@ priv fn same_projection(p: Proj, q: Proj) -> bool {
     true
 }
 
+/// The third flattening of an ellipsoid, n = (a - b) / (a + b).
+priv fn third_flattening(ell: Ellipsoid) -> f64 {
+    let f = if ell.rf == 0.0 { 0.0 } else { 1.0 / ell.rf }
+    f / (2.0 - f)
+}
+
+/// The rectifying radius over `a`: the radius of the sphere whose meridian is as long.
+priv fn rectifying_radius(n: f64) -> f64 {
+    let n2 = n * n
+    (1.0 + n2 / 4.0 + n2 * n2 / 64.0 + n2 * n2 * n2 / 256.0) / (1.0 + n)
+}
+
+/// The coefficients of sin 2phi, sin 4phi, ... in mu - phi, the rectifying latitude less the
+/// geographic, to sixth order in n (Karney 2024).
+priv fn mu_series(n: f64) -> Vec<f64> {
+    let n2 = n * n
+    [
+        n * (-3.0 / 2.0 + n2 * (9.0 / 16.0 - n2 * 3.0 / 32.0)),
+        n2 * (15.0 / 16.0 + n2 * (-15.0 / 32.0 + n2 * 135.0 / 2048.0)),
+        n2 * n * (-35.0 / 48.0 + n2 * 105.0 / 256.0),
+        n2 * n2 * (315.0 / 512.0 - n2 * 189.0 / 512.0),
+        -693.0 / 1280.0 * n2 * n2 * n,
+        1001.0 / 2048.0 * n2 * n2 * n2,
+    ]
+}
+
+/// The coefficients of sin 2mu, sin 4mu, ... in phi - mu, the geographic latitude less the
+/// rectifying, to sixth order in n (Karney 2024).
+priv fn phi_series(n: f64) -> Vec<f64> {
+    let n2 = n * n
+    [
+        n * (3.0 / 2.0 + n2 * (-27.0 / 32.0 + n2 * 269.0 / 512.0)),
+        n2 * (21.0 / 16.0 + n2 * (-55.0 / 32.0 + n2 * 6759.0 / 4096.0)),
+        n2 * n * (151.0 / 96.0 - n2 * 417.0 / 128.0),
+        n2 * n2 * (1097.0 / 512.0 - n2 * 15543.0 / 2560.0),
+        8011.0 / 2560.0 * n2 * n2 * n,
+        293393.0 / 61440.0 * n2 * n2 * n2,
+    ]
+}
+
+/// The sum of f[k] sin((2k + 2) zeta) over k, by Clenshaw summation, as PROJ sums its series.
+priv fn clenshaw(zeta: f64, f: Vec<f64>) -> f64 {
+    let s = std.f64.sin(zeta)
+    let c = std.f64.cos(zeta)
+    let x = 2.0 * (c - s) * (c + s)
+    let u0 = 0.0
+    let u1 = 0.0
+    let k = f.len()
+    while k > 0 {
+        k -= 1
+        let t = x * u0 - u1 + f[k]
+        u1 = u0
+        u0 = t
+    }
+    2.0 * s * c * u0
+}
+
+/// The length of the meridian from the equator to `lat` (degrees) on `ell`, in metres: the
+/// Equidistant Cylindrical's northing of that latitude, less the false northing.
+priv fn meridian_arc(ell: Ellipsoid, lat: f64) -> f64 {
+    let n = third_flattening(ell)
+    let phi = rad(lat)
+    ell.a * rectifying_radius(n) * (phi + clenshaw(phi, mu_series(n)))
+}
+
 /// Krüger's series coefficients to sixth order in the third flattening (Karney 2011, eqs. 35-36).
 priv fn setup_tmerc(mut q: Proj, ell: Ellipsoid) {
-    let f = if ell.rf == 0.0 { 0.0 } else { 1.0 / ell.rf }
-    let n = f / (2.0 - f)
+    let n = third_flattening(ell)
     let n2 = n * n
     let n3 = n2 * n
     let n4 = n3 * n
     let n5 = n4 * n
     let n6 = n5 * n
-    q.tm_a = (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0) / (1.0 + n)
+    q.rect_a = rectifying_radius(n)
     q.alpha = [
         n / 2.0 - 2.0 * n2 / 3.0 + 5.0 * n3 / 16.0 + 41.0 * n4 / 180.0 - 127.0 * n5 / 288.0 + 7891.0 * n6 / 37800.0,
         13.0 * n2 / 48.0 - 3.0 * n3 / 5.0 + 557.0 * n4 / 1440.0 + 281.0 * n5 / 630.0 - 1983433.0 * n6 / 1935360.0,
@@ -419,7 +495,7 @@ priv fn setup_tmerc(mut q: Proj, ell: Ellipsoid) {
         xi += a * std.f64.sin(k * xip)
         k += 2.0
     }
-    q.xi0 = xi
+    q.mu0 = xi
 }
 
 /// The two standard parallels of a conic, in radians, after checking them.
@@ -485,7 +561,7 @@ pub fn Proj.forward(p: Proj, lon: f64, lat: f64) -> gtx.geom.Coord {
         .Moll => moll_fwd(phi, lam),
         .Natearth => natearth_fwd(phi, lam),
         .Robin => robin_fwd(phi, lam),
-        .Eqc => pt(p.rc * lam, phi - p.phi0),
+        .Eqc => pt(p.rc * lam, p.rect_a * (phi + clenshaw(phi, p.alpha) - p.mu0)),
         .Cea => pt(p.k0 * lam, 0.5 * qsfn(std.f64.sin(phi), p.e, 1.0 - p.es) / p.k0),
         .Ortho => ortho_fwd(p, phi, lam),
     }
@@ -512,7 +588,10 @@ pub fn Proj.inverse(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
         .Moll => moll_inv(xn, yn),
         .Natearth => natearth_inv(xn, yn),
         .Robin => robin_inv(xn, yn),
-        .Eqc => pt(xn / p.rc, yn + p.phi0),
+        .Eqc => {
+            let mu = yn / p.rect_a + p.mu0
+            pt(xn / p.rc, mu + clenshaw(mu, p.beta))
+        },
         .Cea => pt(xn / p.k0, authlat_q(2.0 * yn * p.k0, p.e, p.es, p.qp)),
         .Ortho => ortho_inv(p, xn, yn),
     }
@@ -543,12 +622,12 @@ priv fn tmerc_fwd(p: Proj, phi: f64, lam: f64) -> gtx.geom.Coord {
         k += 2.0
     }
     if eta.abs() > TMERC_ETA_MAX { return nan_pt() }
-    pt(p.k0 * p.tm_a * eta, p.k0 * p.tm_a * (xi - p.xi0))
+    pt(p.k0 * p.rect_a * eta, p.k0 * p.rect_a * (xi - p.mu0))
 }
 
 priv fn tmerc_inv(p: Proj, x: f64, y: f64) -> gtx.geom.Coord {
-    let xi = y / (p.k0 * p.tm_a) + p.xi0
-    let eta = x / (p.k0 * p.tm_a)
+    let xi = y / (p.k0 * p.rect_a) + p.mu0
+    let eta = x / (p.k0 * p.rect_a)
     if eta.abs() > TMERC_ETA_MAX { return nan_pt() }
     let xip = xi
     let etap = eta
