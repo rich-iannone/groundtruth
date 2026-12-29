@@ -30,11 +30,6 @@ priv fn bbox_option(p: Parsed) -> Option<gtx.geom.Bbox> fails { Failure } {
     .Some(gtx.geom.Bbox.of(xs[0], xs[1], xs[2], xs[3]))
 }
 
-priv fn is_url(data: str) -> bool {
-    let d = std.text.lower(data)
-    d.starts_with("http://") || d.starts_with("https://") || d.starts_with("mapbox://") || d.starts_with("pmtiles://")
-}
-
 /// Whether a visible layer of `style` draws source `name`.
 priv fn drawn(style: gtx.render.Style, name: str) -> bool {
     for sl in style.layers {
@@ -43,59 +38,35 @@ priv fn drawn(style: gtx.render.Style, name: str) -> bool {
     false
 }
 
-priv fn bound(sources: [gtx.render.Source], name: str) -> bool {
-    for s in sources {
-        if s.name == name { return true }
+/// Where in `inputs`, each a name and a path, the one called `name` is, or past the end.
+priv fn input_named(inputs: [(str, str)], name: str) -> u64 {
+    for i in 0..inputs.len() {
+        if inputs[i].0 == name { return i }
     }
-    false
+    inputs.len()
 }
 
-priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
-    let output = option(p, "output") ?? "-"
-    let ext = std.text.lower(extension_of(output))
-    let png = output != "-" && ext == "png"
-    if output != "-" && !png && ext != "svg" { fail usage("`gtx render` draws .svg or .png files, not `$output`") }
-    let notes: Vec<str> = []
-    let sources: Vec<gtx.render.Source> = []
-    for path in p.positionals {
-        let name = stem_of(path)
-        if bound(sources, name) { fail usage("two INPUTs are both called `$name`; a map's sources need different names") }
-        let (l, w) = read_layer(path, name, p)?
-        for x in w { notes.push("$path: $x") }
-        sources.push(gtx.render.Source { name, layer: l })
-    }
-    let style = if option(p, "style") is .Some(style_path) {
-        let style_bytes = read_bytes(style_path)?
-        let s = try { gtx.render.Style.parse(style_bytes)? } catch {
-            gtx.render.Error { code, message } => fail failure(code, "$style_path: $message"),
-        }
-        // Sources not given on the command line are read from their `data`, next to the style.
-        let dir = (try { std.path.parent(style_path)? }).ok() ?? ""
-        for spec in s.sources {
-            if spec.kind != .GeoJson || spec.inline || bound(sources, spec.name) || !drawn(s, spec.name) { continue }
-            let data = spec.data
-            if data == "" { fail failure("render-source", "$style_path: source `${spec.name}` has no `data`; give a file of that name as an INPUT") }
-            if is_url(data) {
-                fail failure("render-source", "$style_path: source `${spec.name}` is at `$data`, and GroundTruth does not fetch data over the network; download it, and give it as an INPUT called `${spec.name}`")
+/// Where a style at `at` says the data of its source `name` is: `data` read relative to the
+/// style. A style fetched over the network has its data fetched too, never read from this computer.
+priv fn data_path(style_path: str, at: gtx.vfs.Place, name: str, data: str) -> str fails { Failure } {
+    match at {
+        .Remote(url) => {
+            let r = try { gtx.vfs.resolve(url, data)? } catch { gtx.vfs.Error { code, message } => fail failure(code, "$style_path: $message") }
+            if std.text.lower(r).starts_with("file:") {
+                fail failure("render-source", "$style_path: source `$name` is at `$data`, on this computer; a style fetched over the network has its data fetched too")
             }
-            let path = if dir == "" || data.starts_with("/") { data.clone() } else { std.path.join(dir, data) }
-            let (l, w) = read_layer(path, spec.name, p)?
-            for x in w { notes.push("$path: $x") }
-            sources.push(gtx.render.Source { name: spec.name.clone(), layer: l })
-        }
-        for src in sources {
-            let named = for spec in s.sources {
-                if spec.name == src.name { break true }
-            } else {
-                false
-            }
-            if !named { notes.push("the style has no source `${src.name}`, so it is not drawn") }
-        }
-        s
-    } else {
-        if sources.len() == 0 { fail usage("`gtx render` needs a layer to draw, or a `--style` whose sources say where their data is") }
-        gtx.render.Style.default_for(sources)
+            r
+        },
+        .Local(file) => {
+            if gtx.vfs.is_url(data) { return data.clone() }
+            let dir = (try { std.path.parent(file)? }).ok() ?? ""
+            if dir == "" || data.starts_with("/") { data.clone() } else { std.path.join(dir, data) }
+        },
     }
+}
+
+/// The map's size, frame and text, from the options.
+priv fn map_options(p: Parsed) -> gtx.render.MapOptions fails { Failure } {
     let o = gtx.render.MapOptions.defaults()
     o.crs = crs_option(p, "crs")?
     o.width = count_option(p, "width", o.width)?
@@ -108,6 +79,95 @@ priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
         } else if t != "text" {
             fail usage("`--text` is text or paths, not `$t`")
         }
+    }
+    o
+}
+
+priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let output = option(p, "output") ?? "-"
+    let ext = std.text.lower(extension_of(output))
+    let png = output != "-" && ext == "png"
+    if output != "-" && !png && ext != "svg" { fail usage("`gtx render` draws .svg or .png files, not `$output`") }
+    let o = map_options(p)?
+    let noticed = false
+    let notes: Vec<str> = []
+    // What to read: each INPUT, then the sources the style draws from their `data`.
+    let inputs: Vec<(str, str)> = []
+    for path in p.positionals {
+        let name = stem_of(path)
+        if input_named(inputs, name) < inputs.len() { fail usage("two INPUTs are both called `$name`; a map's sources need different names") }
+        inputs.push((name, path.clone()))
+    }
+    let given: Option<gtx.render.Style> = .None
+    if option(p, "style") is .Some(style_path) {
+        let at = try { gtx.vfs.place(style_path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
+        let style_bytes = read_any(style_path, p, mut noticed)?
+        let s = try { gtx.render.Style.parse(style_bytes)? } catch {
+            gtx.render.Error { code, message } => fail failure(code, "$style_path: $message"),
+        }
+        for spec in s.sources {
+            if spec.kind != .GeoJson || spec.inline || input_named(inputs, spec.name) < inputs.len() || !drawn(s, spec.name) { continue }
+            if spec.data == "" { fail failure("render-source", "$style_path: source `${spec.name}` has no `data`; give a file of that name as an INPUT") }
+            inputs.push((spec.name.clone(), data_path(style_path, at, spec.name, spec.data)?))
+        }
+        for (name, _) in inputs {
+            let named = for spec in s.sources {
+                if spec.name == name { break true }
+            } else {
+                false
+            }
+            if !named { notes.push("the style has no source `$name`, so it is not drawn") }
+        }
+        given = .Some(s)
+    } else if inputs.len() == 0 {
+        fail usage("`gtx render` needs a layer to draw, or a `--style` whose sources say where their data is")
+    }
+    // A map of a box needs only what the box shows, which is known once the map's CRS is:
+    // `--crs`, the style's `gtx:crs`, or else that of the first source drawn, read first.
+    let map_crs: Option<gtx.crs.Crs> = o.crs.clone()
+    let lead = inputs.len()
+    let boxed = o.bbox != .None
+    if boxed && map_crs == .None {
+        if given is .Some(s) {
+            if s.crs is .Some(text) {
+                // A `gtx:crs` that cannot be read fails the render, with all of the data read.
+                map_crs = (try { gtx.crs.Crs.parse(text)? }).ok()
+                if map_crs == .None { boxed = false }
+            } else {
+                let first = s.drawn_sources()
+                // A source in the style itself is drawn whole.
+                if first.len() > 0 { lead = input_named(inputs, first[0]) }
+                if lead == inputs.len() { boxed = false }
+            }
+        } else {
+            lead = 0
+        }
+    }
+    let read: Vec<Option<gtx.render.Source>> = Vec.filled(inputs.len(), Option<gtx.render.Source>.None)
+    let order: Vec<u64> = []
+    if lead < inputs.len() { order.push(lead) }
+    for i in 0..inputs.len() {
+        if i != lead { order.push(i) }
+    }
+    for i in order {
+        let (name, path) = inputs[i]
+        let want = if boxed { Want.Map(o.clone(), map_crs.clone()) } else { Want.All }
+        let r = read_layer(path, name, p, want)?
+        tell_read(p, path, r, mut noticed)
+        for x in r.warnings { notes.push("$path: $x") }
+        if i == lead { map_crs = .Some(r.layer.crs.clone()) }
+        read[i] = .Some(gtx.render.Source { name: name.clone(), layer: r.layer })
+    }
+    let sources: Vec<gtx.render.Source> = []
+    for s in read {
+        if s is .Some(x) { sources.push(x.clone()) }
+    }
+    let style = if given is .Some(s) {
+        s.clone()
+    } else {
+        // The map is drawn in the CRS its box was read for, even if the first layer has nothing in it.
+        if lead < inputs.len() { o.crs = map_crs }
+        gtx.render.Style.default_for(sources, o.bbox)
     }
     let (bytes, width, height, crs, warnings) = try {
         if png {
@@ -135,9 +195,9 @@ priv fn render_help() -> str {
     let out: str = "Draws layers as a map, in SVG or PNG.\n\nUsage: gtx render [INPUT]... [-o MAP.svg|MAP.png] [OPTIONS]\n"
     let items: Vec<(str, str)> = [
         ("-o, --output PATH", "The map, as .svg or .png. SVG goes to standard output when there is none."),
-        ("--style STYLE", "A MapLibre style in JSON, with GroundTruth's `gtx:` extensions. A source is the INPUT of the same name, or else is read from its `data`, relative to the style. Without a style each INPUT is drawn in plain colours, labelled from a name-like field."),
+        ("--style STYLE", "A MapLibre style in JSON, with GroundTruth's `gtx:` extensions. A source is the INPUT of the same name, or else is read from its `data`, relative to the style: a path, or an https URL. A style fetched from an https URL has its data fetched too. Without a style each INPUT is drawn in plain colours, labelled from a name-like field."),
         ("--crs CRS", "The CRS to draw in. The default is the style's `gtx:crs`, then the first layer's CRS."),
-        ("--bbox W,S,E,N", "The box to frame, in longitude and latitude, instead of the data."),
+        ("--bbox W,S,E,N", "The box to frame, in longitude and latitude, instead of the data. Only the features that meet what the map shows are drawn, and only they are read from FlatGeobuf and GeoParquet, or fetched over https."),
         ("--width N", "The width in pixels. The default is 1024."),
         ("--height N", "The height in pixels. The default fits the map."),
         ("--title TEXT", "A title for the SVG document."),
@@ -153,5 +213,6 @@ priv fn render_help() -> str {
     out.push("\nExamples:\n")
     out.push("  gtx render countries.geojson -o world.svg --crs EPSG:8857\n")
     out.push("  gtx render --style world/style.json -o globe.png --crs \"+proj=ortho +lat_0=30 +lon_0=10\"\n")
+    out.push("  gtx render https://flatgeobuf.org/test/data/UScounties.fgb -o ny.svg --bbox -80,40,-72,45\n")
     out
 }
