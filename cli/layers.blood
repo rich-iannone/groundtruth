@@ -15,10 +15,11 @@ priv enum Format {
     GeoParquet
     /// Arrow IPC: a Feather v2 file, or an IPC stream when true.
     Arrow(bool)
+    GeoPackage
 }
 
 /// The formats `--input-format` and `--format` take, by their main names.
-priv fn format_words() -> Vec<str> { ["geojson", "geojsonl", "csv", "tsv", "shp", "fgb", "parquet", "arrow", "arrows"] }
+priv fn format_words() -> Vec<str> { ["geojson", "geojsonl", "csv", "tsv", "shp", "fgb", "gpkg", "parquet", "arrow", "arrows"] }
 
 priv fn format_names() -> str {
     let w = format_words()
@@ -53,6 +54,7 @@ priv fn format_named(name: str) -> Option<Format> {
     if n == "txt" { return .Some(.Csv(0)) }
     if n == "shp" || n == "shapefile" { return .Some(.Shapefile) }
     if n == "fgb" || n == "flatgeobuf" { return .Some(.FlatGeobuf) }
+    if n == "gpkg" || n == "geopackage" { return .Some(.GeoPackage) }
     if n == "parquet" || n == "geoparquet" { return .Some(.GeoParquet) }
     if n == "arrow" || n == "feather" || n == "ipc" { return .Some(.Arrow(false)) }
     if n == "arrows" { return .Some(.Arrow(true)) }
@@ -84,10 +86,10 @@ priv fn format_of(path: str, p: Parsed, writing: bool) -> Format fails { Failure
     let lower = std.text.lower(ext)
     let parts: Vec<str> = ["shx", "dbf", "prj", "cpg", "qix", "sbn", "sbx"]
     if parts.contains(lower) { fail usage("`$path` is one of the files of a shapefile; give its .shp") }
-    let known: Vec<str> = ["gpkg", "kml", "gml", "gpx", "tif", "tiff"]
+    let known: Vec<str> = ["kml", "kmz", "gml", "gpx", "tif", "tiff"]
     let what = if writing { "write" } else { "read" }
     if known.contains(lower) {
-        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far")
+        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far")
     }
     fail usage("cannot tell the format of `$path` from its name; give `--$name` ${format_names()}")
 }
@@ -393,10 +395,13 @@ priv fn read_layer(path: str, name: str, p: Parsed, want: Want, hash: bool) -> L
             (b, gtx.vfs.Traffic { requests: 0, bytes: n }, false)
         },
     }
-    // FlatGeobuf, GeoParquet and Arrow on standard input are known by their first bytes.
+    // FlatGeobuf, GeoPackages, GeoParquet and Arrow on standard input are known by their first
+    // bytes.
     if path == "-" && option(p, "input-format") == .None {
         if gtx.io.flatgeobuf.is_flatgeobuf(bytes) {
             format = .FlatGeobuf
+        } else if gtx.io.geopackage.is_geopackage(bytes) {
+            format = .GeoPackage
         } else if gtx.io.geoparquet.is_parquet(bytes) {
             format = .GeoParquet
         } else if gtx.io.arrow.is_arrow(bytes) {
@@ -472,12 +477,27 @@ priv fn read_whole(path: str, name: str, p: Parsed, format: Format, bytes: [u8],
             }
             (r.layer, r.warnings)
         },
+        .GeoPackage => {
+            let r = try { gtx.io.geopackage.read(bytes, name.clone(), gtx.io.geopackage.ReadOptions { crs: given_crs.clone(), bbox: .None })? } catch {
+                gtx.io.geopackage.Error { code, message } => fail read_failure(path, code, message),
+            }
+            if path != "-" && !gtx.vfs.is_url(path) && pending_changes(path) {
+                r.warnings.push("`$path-wal` is beside it, so another program has it open, and what that program changed may be there rather than in the file, which is all GroundTruth reads; close it there, or save it, and read it again")
+            }
+            (r.layer, r.warnings)
+        },
         // Read in part, from `gtx.vfs.Source`, instead.
         .FlatGeobuf | .GeoParquet => {
             let none: Vec<str> = []
             (gtx.table.Layer.new(name.clone(), gtx.crs.Crs.wgs84()), none)
         },
     }
+}
+
+/// Whether SQLite's write-ahead log is beside the GeoPackage `path`, holding changes, as it is
+/// while another program has the file open.
+priv fn pending_changes(path: str) -> bool needs { std.sys.Fs } {
+    (try { std.sys.Fs.stat("$path-wal")?.len > 0 }).ok() ?? false
 }
 
 priv fn digits_option(p: Parsed) -> gtx.geom.Digits fails { Failure } {
@@ -494,6 +514,7 @@ priv fn binary_name(format: Format) -> str {
         .FlatGeobuf => "FlatGeobuf",
         .GeoParquet => "GeoParquet",
         .Arrow(_) => "Arrow IPC",
+        .GeoPackage => "a GeoPackage",
         .GeoJson | .GeoJsonSeq | .Csv(_) => "",
     }
 }
@@ -520,7 +541,8 @@ priv fn binary_notes(p: Parsed, kind: str, move warnings: Vec<str>) -> Vec<str> 
 }
 
 /// The files `l` is written as for `path`, each with its bytes, and what was lost writing it.
-priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed) -> (Vec<(str, Vec<u8>)>, Vec<str>) fails { Failure } {
+/// `when` is when the layer was made, in RFC 3339, which a GeoPackage records.
+priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed, when: str) -> (Vec<(str, Vec<u8>)>, Vec<str>) fails { Failure } {
     let digits = digits_option(p)?
     let rewind = has_flag(p, "rewind")
     let what = if path == "" || path == "-" { "the output" } else { path.clone() }
@@ -562,6 +584,14 @@ priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed) ->
             }
             return ([(path.clone(), w.bytes.clone())], binary_notes(p, "Arrow IPC", w.warnings.clone()))
         },
+        .GeoPackage => {
+            let o = gtx.io.geopackage.WriteOptions.defaults()
+            if when != "" { o.last_change = when.clone() }
+            let w = try { gtx.io.geopackage.write(l, o)? } catch {
+                gtx.io.geopackage.Error { code, message } => fail failure(code, "$what: $message"),
+            }
+            return ([(path.clone(), w.bytes.clone())], binary_notes(p, "a GeoPackage", w.warnings.clone()))
+        },
     }
     let bytes: [u8] = text
     let notes: Vec<str> = []
@@ -586,8 +616,9 @@ priv fn crs_notes(l: gtx.table.Layer, path: str, format: Format) -> Vec<str> {
         .GeoJson => notes.push("$what is in ${c.label()}, but RFC 7946 GeoJSON is always longitude/latitude on WGS 84; its `crs` member says so for GroundTruth, GDAL and QGIS, but other software may take the coordinates for degrees"),
         .GeoJsonSeq => notes.push("a GeoJSON sequence cannot say its CRS, so read $what back with `--input-crs $given`"),
         .Csv(_) => notes.push("CSV cannot say its CRS, so read $what back with `--input-crs $given`"),
-        // The .prj, the FlatGeobuf header and the GeoParquet and GeoArrow metadata say what it is.
-        .Shapefile | .FlatGeobuf | .GeoParquet | .Arrow(_) => {},
+        // The .prj, the FlatGeobuf header, the GeoPackage's table of CRSs and the GeoParquet and
+        // GeoArrow metadata say what it is.
+        .Shapefile | .FlatGeobuf | .GeoPackage | .GeoParquet | .Arrow(_) => {},
     }
     notes
 }
@@ -610,6 +641,22 @@ priv fn remove_indexes(path: str, mut warnings: Vec<str>) needs { std.sys.Fs } f
     }
 }
 
+/// Removes the files SQLite keeps beside a database while it changes it (`-wal`, `-shm` and
+/// `-journal`), which would be played back into the GeoPackage written over the one they belong to.
+priv fn remove_journals(path: str, mut warnings: Vec<str>) needs { std.sys.Fs } fails { Failure } {
+    try {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let f = "$path$suffix"
+            if std.sys.Fs.exists(f)? {
+                std.sys.Fs.remove(f)?
+                warnings.push("removed `$f`, which SQLite kept for the GeoPackage that `$path` replaced")
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail failure("io", "cannot remove `$at`: ${kind.message()}"),
+    }
+}
+
 /// A layer made into the files it is written as, before they are written.
 priv struct LayerOut {
     format: Format
@@ -619,10 +666,11 @@ priv struct LayerOut {
     warnings: Vec<str>
 }
 
-/// `l` made into the files it is written as to `path`, or to standard output for `-` or none.
-priv fn layer_out(l: gtx.table.Layer, path: str, p: Parsed) -> LayerOut needs { std.sys.Stdio } fails { Failure } {
+/// `l` made into the files it is written as to `path`, or to standard output for `-` or none, at
+/// the time `when`.
+priv fn layer_out(l: gtx.table.Layer, path: str, p: Parsed, when: str) -> LayerOut needs { std.sys.Stdio } fails { Failure } {
     let format = output_format(path, p)?
-    let (files, warnings) = layer_files(l, path, format, p)?
+    let (files, warnings) = layer_files(l, path, format, p, when)?
     LayerOut { format, files, warnings }
 }
 
@@ -639,6 +687,7 @@ priv fn write_out(l: gtx.table.Layer, path: str, out: LayerOut) -> Vec<str> need
     for (file, bytes) in out.files { write_bytes(file, bytes.clone())? }
     let warnings = out.warnings.clone()
     if out.format == .Shapefile { remove_indexes(path, mut warnings)? }
+    if out.format == .GeoPackage && path != "" && path != "-" { remove_journals(path, mut warnings)? }
     for n in crs_notes(l, path, out.format) { warnings.push(n.clone()) }
     warnings
 }
