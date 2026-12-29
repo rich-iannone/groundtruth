@@ -35,7 +35,13 @@ priv fn param_offer(kind: gtx.ops.Kind) -> Offer {
     }
 }
 
-priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+/// Why an operation failed. A bad parameter, `--where` included, is a mistake in the arguments.
+priv fn op_failure(move code: str, move message: str) -> Failure {
+    let in_usage = code.starts_with("param-") || code == "filter-where"
+    Failure { code, message, usage: in_usage }
+}
+
+priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let cmd = o.command
     if p.positionals.len() == 0 { fail usage("`gtx $cmd` needs an INPUT layer: a file, or `-` for GeoJSON on standard input") }
     let most: u64 = if is_report(o) { 1 } else { 2 }
@@ -56,20 +62,19 @@ priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.S
     }
     // A bad OUTPUT is found before INPUT is read.
     if !is_report(o) { let _ = output_format(output, p)? }
-    let (layer, read_notes) = read_layer(input, stem_of(input), p)?
     // Every value given, so that a parameter given twice is an error.
     let params: Vec<(str, str)> = []
     for param in o.params {
         for v in options(p, param.name) { params.push((param.name.clone(), v.clone())) }
     }
-    let r = try { gtx.ops.run(o.command, layer, params)? } catch {
-        gtx.ops.Error { code, message } => {
-            // A bad parameter, `--where` included, is a mistake in the arguments.
-            let in_usage = code.starts_with("param-") || code == "filter-where"
-            fail Failure { code, message, usage: in_usage }
-        },
-    }
-    for w in read_notes { tell(p, "warning: $input: $w") }
+    // An operation with a window, as `clip` has its box, needs only what meets it.
+    let window = try { gtx.ops.window(o.command, params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let want = if window is .Some(w) { Want.Window(w) } else { Want.All }
+    let noticed = false
+    let read = read_layer(input, stem_of(input), p, want)?
+    tell_read(p, input, read, mut noticed)
+    let r = try { gtx.ops.run(o.command, read.layer, params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    for w in read.warnings { tell(p, "warning: $input: $w") }
     if is_report(o) {
         say(if json { "${r.report}\n" } else { r.text.clone() })?
         for w in r.warnings { tell(p, "warning: $w") }
@@ -93,7 +98,7 @@ priv fn param_usage(param: gtx.ops.Param) -> str {
 
 /// What an INPUT can be.
 priv fn input_kinds() -> str {
-    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it."
+    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it. A file can be an https URL of public data; FlatGeobuf and GeoParquet are fetched only in the parts that are read."
 }
 
 /// The rows of help on reading INPUT, after the row for INPUT itself.
@@ -175,6 +180,9 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         out.push(rows_at(expression_rows(), w))
     }
     if cmd == "validate" { out.push("\nThe exit status is 1 when a geometry has errors; warnings alone leave it 0.\n") }
+    if cmd == "clip" {
+        out.push("\n${wrapped("From FlatGeobuf and GeoParquet, only the features whose boxes meet the box are read: through the file's spatial index, or from the row groups whose statistics meet it. Over https, only those parts of the file are fetched.", 0, COLUMNS)}\n")
+    }
     if cmd == "simplify" {
         out.push("\n${wrapped("Each ring keeps at least four positions, so no polygon vanishes, but each line and ring is simplified on its own: one can come to cross itself or its neighbours. `gtx validate` finds where.", 0, COLUMNS)}\n")
     }
