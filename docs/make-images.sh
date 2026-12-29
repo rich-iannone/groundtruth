@@ -2,7 +2,8 @@
 # Draws the maps in docs/user_guide/images with the gtx in build/ (built first when it is
 # missing). Each map is drawn by the commands the guide shows for it, run in a scratch
 # directory set up as the guide asks its readers to set theirs up: the Natural Earth layers
-# of tests/fixtures/ne, with the guide's styles beside them.
+# of tests/fixtures/ne, with the guide's styles beside them. One map is of a file on the web, so
+# the script needs a network.
 #
 # Usage: docs/make-images.sh [--open]
 set -euo pipefail
@@ -12,7 +13,7 @@ images="$root/docs/user_guide/images"
 
 if [[ ! -x "$root/build/gtx" ]]; then
   echo "building build/gtx" >&2
-  (cd "$root" && blood build gtx.cli.main -o build/gtx)
+  (cd "$root" && blood build gtx.main -o build/gtx)
 fi
 export PATH="$root/build:$PATH"
 
@@ -67,6 +68,10 @@ map income.svg "gtx render countries.geojson --style income.json -o income.svg"
 map coarse.svg \
   "gtx simplify countries.geojson coarse.geojson --tolerance 1.5" \
   "gtx render coarse.geojson -o coarse.svg --crs EPSG:8857"
+
+# Reading and writing layers: this one is fetched from flatgeobuf.org, about 2 MB of it
+map counties.svg \
+  "gtx render https://flatgeobuf.org/test/data/UScounties.fgb -o counties.svg --bbox -80,40,-72,45 --width 800"
 
 rm -f .out
 echo "wrote $images" >&2
