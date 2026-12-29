@@ -564,13 +564,21 @@ priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed) ->
         },
     }
     let bytes: [u8] = text
-    ([(path.clone(), bytes.to_vec())], [])
+    let notes: Vec<str> = []
+    let named = if path == "" || path == "-" { "the output" } else { "`$path`" }
+    if format is .Csv(d) {
+        for w in gtx.io.csv.write_warnings(l, gtx.io.csv.WriteOptions { delimiter: if d == 0 { ',' } else { d }, geometry: .Auto, digits }) { notes.push("$named: $w") }
+    }
+    if l.dims.has_m() && (format == .GeoJson || format == .GeoJsonSeq) {
+        notes.push("$named leaves out the layer's M values, which GeoJSON has no place for")
+    }
+    ([(path.clone(), bytes.to_vec())], notes)
 }
 
 /// What a reader of `l` written to `path` might not know about its CRS.
 priv fn crs_notes(l: gtx.table.Layer, path: str, format: Format) -> Vec<str> {
     let c = l.crs
-    if c.code == "OGC:CRS84" || c.code == "EPSG:4326" { return [] }
+    if c.is_wgs84_lonlat() { return [] }
     let what = if path == "" || path == "-" { "the output" } else { "`$path`" }
     let given = if c.code == "" { "\"${c.proj_string()}\"" } else { c.code.clone() }
     let notes: Vec<str> = []
