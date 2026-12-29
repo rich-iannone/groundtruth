@@ -346,3 +346,97 @@ test "features found by a grid are those found by looking at each" {
         assert hits > 100
     }
 }
+
+/// The countries filled `color`, those with `where` only, over white.
+priv fn countries_style(color: str, where: str) -> Style fails { Error } {
+    style_of(std.text.replace(std.text.replace(r##"{"version":8,"sources":{"countries":{"type":"geojson","data":"countries"},"places":{"type":"geojson","data":"places"}},"layers":[
+        {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+        {"id":"land","type":"fill","source":"countries","gtx:where":"WHERE","paint":{"fill-color":"COLOR","fill-outline-color":"#000000"}},
+        {"id":"towns","type":"circle","source":"places","paint":{"circle-radius":2,"circle-color":"#0000ff"}}
+    ]}"##, "COLOR", color), "WHERE", where))?
+}
+
+test "a live map restyled draws what one opened with its style draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let st = countries_style("#ff0000", "CONTINENT = 'Africa'")?
+        m.restyle(st)?
+        let fresh = LiveMap.open(st, ne_world()?, .None)?
+        let v = m.fit(640, 337, 16.0, 1.0)?
+        let p = Painter.new()
+        let q = Painter.new()
+        let a = m.draw(v, mut p)?
+        let b = fresh.draw(v, mut q)?
+        assert a.features == b.features && p.rgba == q.rgba
+        // Only Africa is drawn, in red, and found.
+        let land = layer_at(m.style, "land")
+        let cairo = v.to_pixel(gtx.geom.xy(25.0, 15.0))
+        let paris = v.to_pixel(gtx.geom.xy(2.5, 46.5))
+        let (r, g, _, _) = pixel_at(p, cairo.x.to_u64(), cairo.y.to_u64())
+        assert r == 255 && g == 0
+        assert m.identify(v, cairo.x, cairo.y) is .Some(h) && h.layer == land
+        assert pixel_at(p, paris.x.to_u64(), paris.y.to_u64()) == (255, 255, 255, 255)
+        // The layer that draws a feature, whether or not it keeps it.
+        if m.identify(v, cairo.x, cairo.y) is .Some(h) { assert m.layer_of(h.source, h.row) == .Some(land) }
+        let towns = layer_at(m.style, "towns")
+        assert m.layer_of(3, 0) == .Some(towns) && m.layer_of(9, 0) == .None
+        // A style may only use the sources the map was opened with, and its mistakes are said.
+        let other = style_of(r##"{"version":8,"sources":{"roads":{"type":"geojson","data":"roads"}},"layers":[{"id":"r","type":"line","source":"roads"}]}"##)?
+        let missing = try {
+            m.restyle(other)?
+            ""
+        } catch {
+            e => e.code,
+        }
+        assert missing == "render-source" && m.style.layers.len() == st.layers.len()
+        let wrong = try {
+            m.restyle(countries_style("#ff0000", "CONTINENT = ")?)?
+            ""
+        } catch {
+            e => e.code,
+        }
+        assert wrong == "style-where"
+        // Drawn in strips, the picture is a PNG.
+        let strips = Strips.new()
+        let _ = m.draw_strips(v, mut strips, 2)?
+        let png = strips.png()?
+        assert png.len() > 8 && png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    }
+}
+
+test "rows are highlighted together, and framed" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 1.0)?
+        let oz = v.to_pixel(gtx.geom.xy(134.0, -25.0))
+        let br = v.to_pixel(gtx.geom.xy(-52.0, -8.0))
+        let a = m.identify(v, oz.x, oz.y) ?? (fail Error { code: "test", message: "nothing found in Australia" })
+        let b = m.identify(v, br.x, br.y) ?? (fail Error { code: "test", message: "nothing found in Brazil" })
+        assert a.source == b.source && a.row != b.row
+        let p = Painter.new()
+        let h = m.highlight_rows(v, a.source, [a.row, b.row], Color.rgb(37, 99, 235), mut p)? ?? (fail Error { code: "test", message: "no highlight" })
+        // One picture over both, tinted where each is.
+        for at in [oz, br] {
+            assert h.left.to_f64() < at.x && at.x < (h.left + p.width).to_f64()
+            assert h.top.to_f64() < at.y && at.y < (h.top + p.height).to_f64()
+            let (_, _, _, alpha) = pixel_at(p, (at.x - h.left.to_f64()).to_u64(), (at.y - h.top.to_f64()).to_u64())
+            assert alpha > 0
+        }
+        // As one, it is what highlight draws.
+        let q = Painter.new()
+        let one = m.highlight_rows(v, a.source, [a.row], Color.rgb(37, 99, 235), mut p)?
+        let same = m.highlight(v, a, Color.rgb(37, 99, 235), mut q)?
+        assert one == same && p.rgba == q.rgba
+        // Rows out of view, or not there, are left out.
+        let away = v.zoomed(8.0, oz.x, oz.y)
+        assert m.highlight_rows(away, a.source, [b.row, 100000], Color.rgb(37, 99, 235), mut p)? == .None
+        assert m.highlight_rows(v, 99, [a.row], Color.rgb(37, 99, 235), mut p)? == .None
+        // Framed, Australia fills the view, and both together are further out.
+        let near = m.fit_rows(a.source, [a.row], 640, 337, 16.0, 1.0)? ?? (fail Error { code: "test", message: "Australia not framed" })
+        let both = m.fit_rows(a.source, [a.row, b.row], 640, 337, 16.0, 1.0)? ?? (fail Error { code: "test", message: "not framed" })
+        assert near.scale > both.scale && both.scale > v.scale
+        assert m.fit_rows(a.source, [], 640, 337, 16.0, 1.0)? == .None
+    }
+}

@@ -1079,6 +1079,10 @@ pub struct LiveMap {
     back: gtx.crs.Transformer
     /// A layer with one feature and no properties, for evaluating what belongs to no source.
     blank: gtx.table.Layer
+    /// For each source: whether its shapes have its polygons' outlines.
+    outlined: Vec<bool>
+    /// What reading and projecting the sources found, for the warnings of each style after.
+    read_notes: Vec<str>
 }
 
 /// Reads and projects the sources of `style`, given their data in `sources` by name as for
@@ -1138,8 +1142,19 @@ pub fn LiveMap.open(style: Style, move sources: Vec<Source>, crs: Option<gtx.crs
         kinds.push(spec.kind)
         shapes.push(sh)
     }
-    for (w, names) in source_notes { note(mut warnings, "${sources_text(names)}: $w") }
+    let read_notes: Vec<str> = []
+    for (w, names) in source_notes { note(mut read_notes, "${sources_text(names)}: $w") }
+    for w in read_notes { note(mut warnings, w.clone()) }
     let frame = data_frame(extent, target, pr)?
+    let outlined: Vec<bool> = []
+    for j in 0..drawn.len() { outlined.push(kinds[j] == .GeoJson && wants_outlines(style, drawn[j].name)) }
+    let (source_of, keep, zoomed) = bind(style, drawn, mut warnings)?
+    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank: lone_layer("", pr.geographic), outlined, read_notes }
+}
+
+/// For each of `style`'s layers: the source of `drawn` it draws, which features its `gtx:where`
+/// and zoomless filter keep, and whether its filter is evaluated at each zoom.
+priv fn bind(style: Style, drawn: [Source], mut warnings: Vec<str>) -> (Vec<Option<u64>>, Vec<Vec<bool>>, Vec<bool>) fails { Error } {
     // Which features each layer keeps, whatever the zoom.
     let source_of: Vec<Option<u64>> = []
     let keep: Vec<Vec<bool>> = []
@@ -1172,7 +1187,37 @@ pub fn LiveMap.open(style: Style, move sources: Vec<Source>, crs: Option<gtx.crs
         keep.push(kept)
         zoomed.push(!fixed)
     }
-    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank: lone_layer("", pr.geographic) }
+    (source_of, keep, zoomed)
+}
+
+/// Draws the map with `style` from now on: its sources as they were read and projected when the
+/// map was opened, styled anew, in the same CRS and framing the same extent. Every source the
+/// style draws must be one of the map's; those whose polygons' outlines it now strokes are
+/// projected again. The map is left as it was when the style cannot be drawn.
+pub fn LiveMap.restyle(mut m: LiveMap, style: Style) fails { Error } {
+    for name in used_sources(style) {
+        let found = for src in m.sources {
+            if src.name == name { break true }
+        } else {
+            false
+        }
+        if !found { fail Error { code: "render-source", message: "the map has no source `$name`; open the map again to draw it" } }
+    }
+    let warnings: Vec<str> = style.warnings.clone()
+    for w in m.read_notes { note(mut warnings, w.clone()) }
+    let (source_of, keep, zoomed) = bind(style, m.sources, mut warnings)?
+    for j in 0..m.sources.len() {
+        if m.kinds[j] != .GeoJson || m.outlined[j] || !wants_outlines(style, m.sources[j].name) { continue }
+        let pr = Projector.new(m.crs)?
+        let (sh, _) = project_shapes(m.sources[j].layer, pr, true)?
+        m.shapes[j] = sh
+        m.outlined[j] = true
+    }
+    m.style = style.clone()
+    m.warnings = warnings
+    m.source_of = source_of
+    m.keep = keep
+    m.zoomed = zoomed
 }
 
 /// The web map zoom a view is drawn at, as `render` finds it for zoom-dependent styles.
@@ -1200,6 +1245,19 @@ pub fn LiveMap.fit(m: LiveMap, width: u64, height: u64, padding: f64, ratio: f64
 /// `bbox`.
 pub fn LiveMap.fit_box(m: LiveMap, b: gtx.geom.Bbox, width: u64, height: u64, padding: f64, ratio: f64) -> Viewport fails { Error } {
     m.framing(box_frame(b, m.crs)?, width, height, padding, ratio)?
+}
+
+/// The view that frames features `rows` of source `j`, as `fit` frames the whole map; `.None`
+/// when none of them has a place on the map.
+pub fn LiveMap.fit_rows(m: LiveMap, j: u64, rows: [u64], width: u64, height: u64, padding: f64, ratio: f64) -> Option<Viewport> fails { Error } {
+    if j >= m.shapes.len() { return .None }
+    let s = m.shapes[j]
+    let b = gtx.geom.Bbox.empty()
+    for r in rows {
+        if r < s.len() { b = b.union(s.bbox(r)) }
+    }
+    if b.is_empty() { return .None }
+    .Some(m.framing(b, width, height, padding, ratio)?)
 }
 
 /// The longitude/latitude box around source `j`'s features, for framing them with `fit_box`;
@@ -1617,43 +1675,131 @@ pub struct Highlight {
     pub top: u64
 }
 
+/// The kind of layer that draws feature `r` of `s`: a fill for areas, a line for lines, a circle
+/// for points.
+priv fn Shapes.layer_kind(s: Shapes, r: u64) -> LayerKind {
+    if s.points { return .Circle }
+    let kind = LayerKind.Circle
+    for k in s.feature_at[r]..s.feature_at[r + 1] {
+        let rk = s.kinds[k]
+        if rk == RUN_POLYGON || rk == RUN_RING { return .Fill }
+        if rk == RUN_LINE { kind = .Line }
+    }
+    kind
+}
+
+/// The style layer that draws feature `r` of source `j`, as `identify` would find it: the
+/// topmost shown that draws its kind of geometry and keeps it, or else the topmost that draws
+/// that kind at all.
+pub fn LiveMap.layer_of(m: LiveMap, j: u64, r: u64) -> Option<u64> {
+    if j >= m.shapes.len() || r >= m.shapes[j].len() { return .None }
+    let want = m.shapes[j].layer_kind(r)
+    let fallback: Option<u64> = .None
+    let i = m.style.layers.len()
+    while i > 0 {
+        i -= 1
+        if m.source_of[i] != .Some(j) { continue }
+        let sl = m.style.layers[i]
+        if sl.kind != want { continue }
+        let kept = m.keep[i]
+        if sl.visible && (kept.len() == 0 || kept[r]) { return .Some(i) }
+        if fallback == .None { fallback = .Some(i) }
+    }
+    fallback
+}
+
+/// How feature `r` of source `j` is highlighted: the kind of layer it is drawn as, its paint,
+/// and how far the highlight reaches past its box, in pixels.
+priv fn LiveMap.highlight_paint(m: LiveMap, j: u64, r: u64, layer: Option<u64>, zoom: f64, ratio: f64) -> (LayerKind, Paint, f64) {
+    let (kind, pa) = if layer is .Some(i) {
+        let sl = m.style.layers[i]
+        (sl.kind, paint_of(sl, m.sources[j].layer, r, zoom, ratio))
+    } else {
+        let k = m.shapes[j].layer_kind(r)
+        (k, Paint { fill: 0, outline: 0, width: ratio, stroke: 0, radius: 3.0 * ratio, cap: .Round, join: .Round, miter: 4.0 })
+    }
+    (kind, pa, reach_of(kind, pa, ratio) + 4.0 * ratio)
+}
+
+/// Draws feature `r` of `s` as a highlight in `color`, at `a`: its areas tinted and outlined,
+/// its lines widened, and its points ringed, as a layer of `kind` painting it with `pa` would
+/// draw it.
+priv fn Painter.highlight_one(mut p: Painter, s: Shapes, r: u64, kind: LayerKind, pa: Paint, a: Affine, clip: gtx.geom.Bbox, color: Color, ratio: f64) {
+    let solid = packed(color)
+    let tint = packed(color.fade(0.3))
+    let ring = svg.StrokeStyle { width: 2.0 * ratio, cap: .Round, join: .Round, miter_limit: 4.0 }
+    if s.points || kind == .Circle {
+        let dot = Paint { fill: tint, outline: 0, width: 2.0 * ratio, stroke: solid, radius: pa.radius + pa.width + 2.0 * ratio, cap: .Butt, join: .Miter, miter: 4.0 }
+        let pts: Vec<gtx.geom.Coord> = []
+        points_of(s.geometry(r), mut pts)
+        for c in pts { p.circle(a.ox + c.x * a.s, a.oy - c.y * a.s, dot) }
+    } else if kind == .Fill {
+        let (_, _) = p.trace(s, r, AREAS, a, clip, REACH, s.feature_at[r], std.u64.MAX)
+        svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), .EvenOdd, tint, mut p.raster)
+        let _ = p.stroke_runs(s, r, AREAS, a, clip, REACH, ring, solid)
+    } else {
+        let wide = svg.StrokeStyle { width: pa.width + 4.0 * ratio, cap: .Round, join: .Round, miter_limit: 4.0 }
+        let _ = p.stroke_runs(s, r, LINES, a, clip, REACH, wide, solid)
+    }
+}
+
 /// Draws the feature `hit` alone into `p.rgba`, in `color`, to show over view `v`: its areas
 /// tinted and outlined, its lines widened, and its points ringed. The picture covers no more of
 /// the view than the feature does; `.None` when none of it is in view.
 pub fn LiveMap.highlight(m: LiveMap, v: Viewport, hit: Hit, color: Color, mut p: Painter) -> Option<Highlight> fails { Error } {
-    let s = m.shapes[hit.source]
-    let b = s.bbox(hit.row)
-    if b.is_empty() { return .None }
-    let sl = m.style.layers[hit.layer]
+    m.highlight_at(v, hit.source, [hit.row], .Some(hit.layer), color, mut p)?
+}
+
+/// Draws features `rows` of source `j` into `p.rgba`, in `color`, to show over view `v`, each as
+/// `highlight` draws one as the layer `layer_of` finds draws it. The picture covers no more of
+/// the view than the features do; `.None` when none of them is in view.
+pub fn LiveMap.highlight_rows(m: LiveMap, v: Viewport, j: u64, rows: [u64], color: Color, mut p: Painter) -> Option<Highlight> fails { Error } {
+    m.highlight_at(v, j, rows, .None, color, mut p)?
+}
+
+priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer: Option<u64>, color: Color, mut p: Painter) -> Option<Highlight> fails { Error } {
+    if j >= m.shapes.len() { return .None }
+    let s = m.shapes[j]
     let zoom = m.zoom(v)
-    let pa = paint_of(sl, m.sources[hit.source].layer, hit.row, zoom, v.ratio)
     let aff = v.affine()
-    let pad = reach_of(sl.kind, pa, v.ratio) + 4.0 * v.ratio
-    let x0 = std.f64.max(std.f64.floor(aff.ox + b.minx * aff.s - pad), 0.0)
-    let y0 = std.f64.max(std.f64.floor(aff.oy - b.maxy * aff.s - pad), 0.0)
-    let x1 = std.f64.min(std.f64.ceil(aff.ox + b.maxx * aff.s + pad), v.width.to_f64())
-    let y1 = std.f64.min(std.f64.ceil(aff.oy - b.miny * aff.s + pad), v.height.to_f64())
+    let seen = v.bounds(MARGIN * v.ratio)
+    // The rows in view, each with its layer, and the pixels they cover.
+    let drawn: Vec<(u64, LayerKind, Paint)> = []
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    for r in rows {
+        if r >= s.len() { continue }
+        let b = s.bbox(r)
+        if b.is_empty() || !s.meets(r, seen) { continue }
+        let at = if layer is .Some(i) { Option<u64>.Some(i) } else { m.layer_of(j, r) }
+        let (kind, pa, pad) = m.highlight_paint(j, r, at, zoom, v.ratio)
+        x0 = std.f64.min(x0, std.f64.floor(aff.ox + b.minx * aff.s - pad))
+        y0 = std.f64.min(y0, std.f64.floor(aff.oy - b.maxy * aff.s - pad))
+        x1 = std.f64.max(x1, std.f64.ceil(aff.ox + b.maxx * aff.s + pad))
+        y1 = std.f64.max(y1, std.f64.ceil(aff.oy - b.miny * aff.s + pad))
+        drawn.push((r, kind, pa))
+    }
+    if drawn.len() == 0 { return .None }
+    x0 = std.f64.max(x0, 0.0)
+    y0 = std.f64.max(y0, 0.0)
+    x1 = std.f64.min(x1, v.width.to_f64())
+    y1 = std.f64.min(y1, v.height.to_f64())
     if !(x1 > x0 && y1 > y0) { return .None }
     p.start((x1 - x0).to_u64(), (y1 - y0).to_u64())?
     let a = Affine { s: aff.s, ox: aff.ox - x0, oy: aff.oy - y0 }
     let margin = MARGIN * v.ratio
     let clip = gtx.geom.Bbox.of(-margin, -margin, x1 - x0 + margin, y1 - y0 + margin)
-    let solid = packed(color)
-    let tint = packed(color.fade(0.3))
-    let ring = svg.StrokeStyle { width: 2.0 * v.ratio, cap: .Round, join: .Round, miter_limit: 4.0 }
-    if s.points || sl.kind == .Circle {
-        let dot = Paint { fill: tint, outline: 0, width: 2.0 * v.ratio, stroke: solid, radius: pa.radius + pa.width + 2.0 * v.ratio, cap: .Butt, join: .Miter, miter: 4.0 }
-        let pts: Vec<gtx.geom.Coord> = []
-        points_of(s.geometry(hit.row), mut pts)
-        for c in pts { p.circle(a.ox + c.x * a.s, a.oy - c.y * a.s, dot) }
-    } else if sl.kind == .Fill {
-        let (_, _) = p.trace(s, hit.row, AREAS, a, clip, REACH, s.feature_at[hit.row], std.u64.MAX)
-        svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), .EvenOdd, tint, mut p.raster)
-        let _ = p.stroke_runs(s, hit.row, AREAS, a, clip, REACH, ring, solid)
-    } else {
-        let wide = svg.StrokeStyle { width: pa.width + 4.0 * v.ratio, cap: .Round, join: .Round, miter_limit: 4.0 }
-        let _ = p.stroke_runs(s, hit.row, LINES, a, clip, REACH, wide, solid)
-    }
+    for (r, kind, pa) in drawn { p.highlight_one(s, r, kind, pa, a, clip, color, v.ratio) }
     p.finish()
     .Some(Highlight { left: x0.to_u64(), top: y0.to_u64() })
+}
+
+/// The picture last drawn, as PNG.
+pub fn Strips.png(st: Strips) -> Vec<u8> fails { Error } {
+    if st.width == 0 || st.height == 0 { fail Error { code: "render-size", message: "no map has been drawn yet" } }
+    try { image.png_encode(image.Image { w: st.width.to_u32(), h: st.height.to_u32(), pixels: st.rgba.clone() })? } catch {
+        _ => fail Error { code: "render-raster", message: "the map could not be encoded as PNG" }
+    }
 }
