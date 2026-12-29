@@ -1,9 +1,9 @@
-"""Check GroundTruth's shapefiles and FlatGeobuf files against GDAL, and its GeoParquet and Arrow
-IPC against geopandas, pyarrow and DuckDB, both ways.
+"""Check GroundTruth's shapefiles, FlatGeobuf files and GeoPackages against GDAL, and its
+GeoParquet and Arrow IPC against geopandas, pyarrow and DuckDB, both ways.
 
-1. gtx converts each Natural Earth layer in tests/fixtures/ne/ to a shapefile and to
-   FlatGeobuf, and GDAL reads them back: the same features, fields, values and geometry as GDAL
-   reads from the GeoJSON, with rings and feature order aside.
+1. gtx converts each Natural Earth layer in tests/fixtures/ne/ to a shapefile, to FlatGeobuf
+   and to a GeoPackage, and GDAL reads them back: the same features, fields, values and geometry
+   as GDAL reads from the GeoJSON, with rings and feature order aside.
 2. GDAL queries the FlatGeobuf files gtx wrote by bounding box, through their spatial index,
    and finds the same features as in the GeoJSON.
 3. gtx converts each of GDAL's files in tests/fixtures/gdal/ to GeoJSON, and GDAL finds there
@@ -11,7 +11,8 @@ IPC against geopandas, pyarrow and DuckDB, both ways.
 4. gtx converts each Natural Earth layer to GeoParquet and to Arrow IPC, as a file and as a
    stream, and geopandas, pyarrow and DuckDB read them back: the same features as GDAL reads from
    the GeoJSON, in the same CRS as pyproj compares them. The countries are written in projected
-   CRSs too, and read back in them, with the coordinates gtx writes to GeoJSON.
+   CRSs too, and read back in them, with the coordinates gtx writes to GeoJSON; so are
+   GeoPackages, which GDAL reads.
 5. geopandas writes each Natural Earth layer as GeoParquet of each version, with WKB and in
    GeoArrow's native encodings, as Feather and as GeoArrow streams, in longitude/latitude and in
    EPSG:3035; gtx converts them to GeoJSON, and GDAL finds there what geopandas reads from them.
@@ -49,6 +50,11 @@ NE = ROOT / "tests" / "fixtures" / "ne"
 GDAL = ROOT / "tests" / "fixtures" / "gdal"
 
 LAYERS = ["countries", "lakes", "rivers", "places"]
+
+# GDAL gives a CRS as WKT 1 unless asked for WKT 2. WKT 1 keeps an ESRI datum name, such as the
+# `D_Unknown_based_on_GRS_1980_ellipsoid` of a .prj, and pyproj then reads the WKT as ESRI's,
+# where an orthographic projection is spherical. WKT 2 is the CRS GDAL read, unchanged.
+pyogrio.set_gdal_config_options({"OSR_WKT_FORMAT": "WKT2_2019"})
 
 # Boxes to query, as (minx, miny, maxx, maxy): Europe, the Pacific across 180, a corner of
 # Africa, one that meets nothing, and one around everything.
@@ -223,7 +229,7 @@ def main():
         for name in LAYERS:
             src = NE / f"{name}.geojson"
             want = features(src)
-            for ext in ["shp", "fgb"]:
+            for ext in ["shp", "fgb", "gpkg"]:
                 dst = out / f"{name}.{ext}"
                 gtx("convert", src, dst)
                 same(f"{name}.{ext}", features(dst), want)
@@ -239,7 +245,7 @@ def main():
                 check(ok, f"{name}.fgb in {box}: {len(got[2])} features, as in the GeoJSON {'' if ok else len(want[2])}".rstrip())
 
         print("\nWritten by GDAL, read by gtx")
-        for path in sorted(GDAL.glob("*.shp")) + sorted(GDAL.glob("*.fgb")):
+        for path in sorted(GDAL.glob("*.shp")) + sorted(GDAL.glob("*.fgb")) + sorted(GDAL.glob("*.gpkg")):
             dst = out / f"gdal-{path.stem}-{path.suffix[1:]}.geojson"
             gtx("convert", path, dst)
             want = features(path)
@@ -255,9 +261,15 @@ def main():
             written_by_gtx(out / name, features(src), CRS84)
         for crs, want_crs in PROJECTED:
             dst = out / f"countries-{crs.split()[0].strip('+').replace(':', '-').replace('=', '-')}"
-            for ext in ["geojson", "parquet", "arrow", "arrows"]:
+            for ext in ["geojson", "parquet", "arrow", "arrows", "gpkg"]:
                 gtx("reproject", NE / "countries.geojson", dst.with_suffix(f".{ext}"), "--to", crs)
-            written_by_gtx(dst, features(dst.with_suffix(".geojson")), pyproj.CRS(want_crs))
+            want = features(dst.with_suffix(".geojson"))
+            written_by_gtx(dst, want, pyproj.CRS(want_crs))
+            got = features(dst.with_suffix(".gpkg"))
+            label = f"{dst.name}.gpkg by GDAL"
+            check(got[3] == [], f"{label}: GDAL reads it without warnings {got[3] if got[3] else ''}".rstrip())
+            same_rows(label, got, want)
+            same_crs(label, got[0], pyproj.CRS(want_crs))
 
         print("\nGeoParquet and Arrow IPC written by geopandas, read by gtx")
         for name in LAYERS:
