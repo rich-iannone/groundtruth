@@ -19,16 +19,17 @@ from pyproj import CRS, Transformer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# The codes in the registry, in the order `gtx crs --list` shows them.
+# The codes in the registry, in the order `gtx crs --list` shows them. EPSG:4979 is EPSG:4326
+# with heights above the ellipsoid, which GDAL takes GeoJSON with Z to be in.
 REGISTRY = [
-    "OGC:CRS84", "EPSG:4326", "EPSG:4258", "EPSG:4269", "EPSG:4171", "EPSG:4283", "EPSG:4167",
+    "OGC:CRS84", "EPSG:4326", "EPSG:4979", "EPSG:4258", "EPSG:4269", "EPSG:4171", "EPSG:4283", "EPSG:4167",
     "EPSG:4619",
     "EPSG:3857", "EPSG:3395", "EPSG:4087", "EPSG:8857", "EPSG:6933",
     "EPSG:3035", "EPSG:3034", "EPSG:2154", "EPSG:3067", "EPSG:3006",
     "EPSG:5070", "EPSG:3338", "EPSG:3978",
     "EPSG:3577", "EPSG:3112", "EPSG:2193",
     "EPSG:3413", "EPSG:3995", "EPSG:3031", "EPSG:3976", "EPSG:6931", "EPSG:6932",
-    "ESRI:54001", "ESRI:54002", "ESRI:54009", "ESRI:54077", "ESRI:102003", "ESRI:102008",
+    "ESRI:54001", "ESRI:54002", "ESRI:54009", "ESRI:54030", "ESRI:54077", "ESRI:102003", "ESRI:102008",
     "ESRI:102100",
 ]
 
@@ -44,6 +45,7 @@ EXTRA_VECTORS = [
     "+proj=merc +lat_ts=45 +lon_0=0 +ellps=WGS84 +type=crs",
     "+proj=cea +lat_ts=0 +lon_0=0 +R=6371007.181 +type=crs",
     "+proj=moll +lon_0=150 +R=6371000 +type=crs",
+    "+proj=robin +lon_0=150 +R=6371000 +type=crs",
     "+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +type=crs",
     "+proj=aea +lat_1=-18 +lat_2=-36 +lat_0=0 +lon_0=132 +ellps=GRS80 +units=km +type=crs",
 ]
@@ -165,7 +167,7 @@ def write_tests() -> None:
         "namespace gtx.crs",
         "",
     ]
-    for spec in REGISTRY[8:] + EXTRA_VECTORS:
+    for spec in [c for c in REGISTRY if not CRS(c).is_geographic] + EXTRA_VECTORS:
         rows = vectors(spec)
         title = spec if not spec.startswith("+") else spec.replace(" +type=crs", "")
         lines.append(f"test {blood_str('matches PROJ for ' + title)} {{")
