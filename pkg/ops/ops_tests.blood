@@ -93,6 +93,27 @@ test "the registry has one entry per command, each with a JSON Schema" {
     assert all.at(5)?.get("hints")?.get("readOnly")? == .Bool(false)
 }
 
+test "every operation has examples, with parameters it takes" {
+    for o in registry() {
+        assert o.examples.len() > 0
+        for x in o.examples {
+            let args = o.example_args(x)?
+            assert args[0] == o.command && args[1] == x.input
+            assert (x.output == "") == (o.output == .Report)
+            assert o.example_line(x).starts_with("gtx ${o.command} ")
+        }
+    }
+    let filter = find("filter")?
+    assert filter.example_line(filter.examples[1]) == "gtx filter countries.geojson asia.geojson --where \"CONTINENT = 'Asia' and POP_EST > 1e8\""
+    let centroid = find("centroid")?
+    assert centroid.example_args(centroid.examples[1])? == ["centroid", "countries.geojson", "labels.geojson", "--inside"]
+    let clip = std.json.Value.parse(find("clip")?.to_json())?.get("examples")?.at(0)?
+    assert clip.get("description")?.as_str() == .Some("Cut the countries to a box around Europe.")
+    assert clip.get("command")?.as_str() == .Some("gtx clip countries.geojson europe.geojson --bbox -25,34,45,72")
+    assert clip.get("args")?.len() == 5
+    assert clip.get("params")?.get("bbox")?.at(0)?.as_f64() == .Some(-25.0)
+}
+
 test "operations are found by command, id or key" {
     assert find("clip")?.id == "vector.clip"
     assert find("vector.clip")?.command == "clip"
@@ -151,6 +172,14 @@ test "info describes a layer for people and as JSON" {
     let gaps = run("info", b.finish(), [])?
     assert std.text.contains(gaps.text, "  geometry  Empty 2\n")
     assert std.text.contains(gaps.text, "  fields    a     int     1 null\n            note  null    all null\n")
+    assert j.get("dims")?.as_str() == .Some("XY")
+    // Z and M values are said.
+    let z = t.clone()
+    z.geoms[0] = .Point(gtx.geom.xyzm(0.0, 0.0, 5.0, 1.0))
+    z.dims = .XYZM
+    let zr = run("info", z, [])?
+    assert std.text.contains(zr.text, "  geometry  Point 4\n  ordinates XYZM\n  crs  ")
+    assert std.json.Value.parse(zr.report)?.get("dims")?.as_str() == .Some("XYZM")
 }
 
 test "filter and select keep rows and fields" {
