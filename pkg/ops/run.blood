@@ -359,18 +359,44 @@ priv fn select(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
     layer_outcome(o, l, out, "", "", [])
 }
 
+// ---- windows
+
+/// The part of a layer an operation looks at: a box, in `crs` or else in the layer's CRS. Only
+/// the features whose bounding boxes meet it can change what the operation gives, so a reader
+/// that can read a box in part needs to read no more.
+@derive(Eq, Show)
+pub struct Window {
+    pub bbox: gtx.geom.Bbox
+    pub crs: Option<gtx.crs.Crs>
+}
+
+/// The window of the operation called `name`, with parameters written as on the command line:
+/// the box `clip` keeps. `.None` for an operation that looks at every feature.
+pub fn window(name: str, args: [(str, str)]) -> Option<Window> fails { Error } {
+    let o = find(name)?
+    if o.command != "clip" { return .None }
+    .Some(clip_window(bind(o, args)?))
+}
+
+priv fn clip_window(a: Args) -> Window {
+    let bbox = if arg(a, "bbox") is .Bbox(b) { b } else { gtx.geom.Bbox.empty() }
+    Window { bbox, crs: crs_arg(a, "crs") }
+}
+
+/// The window's box in `crs`, the CRS of the layer it is a window on.
+pub fn Window.in_crs(w: Window, crs: gtx.crs.Crs) -> gtx.geom.Bbox fails { Error } {
+    let given = w.crs ?? (return w.bbox)
+    if given == crs { return w.bbox }
+    let t = try { gtx.crs.Transformer.new(given, crs)? } catch {
+        gtx.crs.Error { message, .. } => fail Error { code: "clip-crs", message: "cannot put the box in the layer's CRS, ${crs.label()}: $message" }
+    }
+    t.apply_bbox(w.bbox)
+}
+
 // ---- clip and simplify
 
 priv fn clip(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
-    let b = if arg(a, "bbox") is .Bbox(b) { b } else { gtx.geom.Bbox.empty() }
-    if crs_arg(a, "crs") is .Some(given) {
-        if given != l.crs {
-            let t = try { gtx.crs.Transformer.new(given, l.crs)? } catch {
-                gtx.crs.Error { message, .. } => fail Error { code: "clip-crs", message: "cannot put the box in the layer's CRS, ${l.crs.label()}: $message" }
-            }
-            b = t.apply_bbox(b)
-        }
-    }
+    let b = clip_window(a).in_crs(l.crs)?
     let rows: Vec<u64> = []
     let geoms: Vec<gtx.geom.Geometry> = []
     let cut: u64 = 0
