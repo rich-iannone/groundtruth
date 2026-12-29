@@ -27,6 +27,8 @@ priv fn kinds_of(l: gtx.table.Layer) -> Vec<gtx.table.FieldType> {
 
 priv fn xy(x: f64, y: f64) -> gtx.geom.Coord { gtx.geom.xy(x, y) }
 
+priv fn xyz(x: f64, y: f64, z: f64) -> gtx.geom.Coord { gtx.geom.xyz(x, y, z) }
+
 priv fn square(x0: f64, y0: f64, x1: f64, y1: f64, clockwise: bool) -> Vec<gtx.geom.Coord> {
     if clockwise { [xy(x0, y0), xy(x0, y1), xy(x1, y1), xy(x1, y0), xy(x0, y0)] } else { [xy(x0, y0), xy(x1, y0), xy(x1, y1), xy(x0, y1), xy(x0, y0)] }
 }
@@ -141,15 +143,30 @@ test "every geometry type and column type GDAL writes reads" {
     assert l.value(0, "when") != .Null && l.value(1, "when") == .Null
 }
 
-test "Z values are dropped, with a warning" {
+test "Z and M values are read" {
     let r = provide { std.sys.Host } { read_fixture("z")? }
-    assert r.warnings == ["2 features have Z or M values; GroundTruth keeps x and y only"]
-    assert r.layer.geoms[0] == .MultiLineString([[xy(0.0, 5.0), xy(1.0, 5.0)], [xy(2.0, 5.0), xy(3.0, 5.0)]])
-    assert r.layer.geoms[1] == .MultiLineString([[xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 0.0)]])
+    assert r.warnings == []
+    assert r.layer.dims == .XYZ
+    assert r.layer.geoms[0] == .MultiLineString([[xyz(0.0, 5.0, 1.0), xyz(1.0, 5.0, 2.0)], [xyz(2.0, 5.0, 3.0), xyz(3.0, 5.0, 4.0)]])
+    assert r.layer.geoms[1] == .MultiLineString([[xyz(0.0, 0.0, 10.0), xyz(1.0, 1.0, 20.0), xyz(2.0, 0.0, 30.0)]])
+    let pz = provide { std.sys.Host } { read_fixture("points-z")? }.layer
+    assert pz.dims == .XYZ
+    assert pz.geoms == [.Point(xyz(1.0, 2.0, 3.0)), .Empty, .Point(xyz(4.0, 5.0, -6.5))]
+    // GDAL's features are in Hilbert order.
+    let pm = provide { std.sys.Host } { read_fixture("points-m")? }.layer
+    assert pm.dims == .XYM
+    assert pm.geoms == [.Point(gtx.geom.xym(4.0, 5.0, 20.25)), .Point(gtx.geom.xym(1.0, 2.0, 10.0))]
+    let mp = provide { std.sys.Host } { read_fixture("multipoints-zm")? }.layer
+    assert mp.dims == .XYZM
+    assert mp.geoms[1] == .MultiPoint([gtx.geom.xyzm(0.0, 0.0, 1.0, 2.0), gtx.geom.xyzm(1.0, 1.0, 3.0, 4.0)])
+    let pg = provide { std.sys.Host } { read_fixture("polygons-zm")? }.layer
+    assert pg.dims == .XYZM
+    let .Polygon(rings) = pg.geoms[1] else { assert false }
+    assert rings[0][4] == gtx.geom.xyzm(0.0, 0.0, 1.0, 4.0) && rings[1][2] == gtx.geom.xyzm(4.0, 4.0, 7.0, 2.0)
 }
 
 test "layers GDAL wrote round-trip unchanged" {
-    for name in ["countries", "places", "rivers", "lakes"] {
+    for name in ["countries", "places", "rivers", "lakes", "z", "points-m", "multipoints-zm", "lines-m", "polygons-zm"] {
         let l = provide { std.sys.Host } { read_fixture(name)? }.layer
         let w = write(l)?
         assert w.warnings == []
