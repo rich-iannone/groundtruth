@@ -125,6 +125,11 @@ pub fn geo_json(l: gtx.table.Layer, name: str, version: str) -> str {
 
 /// Writes `l` as GeoParquet.
 pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
+    write_rows(l, gtx.parquet.WriteOptions.defaults().rows_per_group)?
+}
+
+/// Writes `l` as GeoParquet, in row groups of `rows_per_group` rows.
+priv fn write_rows(l: gtx.table.Layer, rows_per_group: u64) -> Written fails { Error } {
     let warnings: Vec<str> = []
     let n = l.len()
     let columns: Vec<gtx.parquet.ColumnOut> = []
@@ -153,6 +158,7 @@ pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
     columns.push(gtx.parquet.ColumnOut { name: name.clone(), physical: gtx.parquet.BYTE_ARRAY, logical: .Geometry { crs }, values, boxes, kinds })
     if ids > 0 { warnings.push("${plural(ids, "feature id was", "feature ids were")} dropped; GeoParquet has no place for ids") }
     let options = gtx.parquet.WriteOptions.defaults()
+    options.rows_per_group = rows_per_group
     options.metadata = [gtx.parquet.KeyValue { key: "geo", value: geo_json(l, name, "2.0.0") }]
     let bytes = try { gtx.parquet.write(columns, n, options)? } catch {
         gtx.parquet.Error { code, message } => fail Error { code, message },
