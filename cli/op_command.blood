@@ -1,5 +1,5 @@
-/// Operation commands (`gtx clip INPUT [OUTPUT] --bbox ...`) and `gtx ops`, both from the
-/// registry in `gtx.ops`.
+/// Operation commands (`gtx clip INPUT [OUTPUT] --bbox ...`), which can add what they did to an
+/// op log, and `gtx ops`, both from the registry in `gtx.ops`.
 namespace gtx.cli
 
 priv fn is_report(o: gtx.ops.Op) -> bool { o.output == .Report }
@@ -24,6 +24,7 @@ priv fn op_spec(mut s: cli.Spec, o: gtx.ops.Op) {
         flag_arg(mut s, cmd, "json", "Print the operation's report as JSON on standard output.")
         flag_arg(mut s, cmd, "quiet", "Print no summary or warnings on standard error.")
     }
+    value_arg(mut s, cmd, "log", "FILE", "Add what the operation did to the op log FILE.", .Files)
 }
 
 /// What a shell offers for the value of a parameter of `kind`.
@@ -41,7 +42,35 @@ priv fn op_failure(move code: str, move message: str) -> Failure {
     Failure { code, message, usage: in_usage }
 }
 
-priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+/// How an operation command is run: as it was given, or again, as an entry of an op log ran.
+priv enum Mode {
+    Run
+    /// Again: what it reads must be what the entry read, and what it makes what the entry made,
+    /// before anything is written. What it makes is written when the bool is true, and is only
+    /// held otherwise.
+    Replay(gtx.ops.Entry, bool)
+}
+
+/// What an operation command did, for the op log and for replay.
+priv struct Done {
+    status: u8
+    input: str
+    /// OUTPUT: `-` for standard output, or empty for a report.
+    output: str
+    /// The parameters, as they were given.
+    params: Vec<(str, str)>
+    /// The files read and written, with their hashes, when they were asked for.
+    read: Vec<gtx.ops.FileDigest>
+    wrote: Vec<gtx.ops.FileDigest>
+    /// In a replay, the files made, by path (`-` for standard output), with their bytes.
+    held: Vec<(str, Vec<u8>)>
+    /// The report, as JSON.
+    report: str
+}
+
+/// Runs the operation `o` as `p` gives it, in `mode`. With `hash`, the files read and written
+/// are hashed.
+priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool) -> Done needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let cmd = o.command
     if p.positionals.len() == 0 { fail usage("`gtx $cmd` needs an INPUT layer: a file, or `-` for GeoJSON on standard input") }
     let most: u64 = if is_report(o) { 1 } else { 2 }
@@ -70,24 +99,165 @@ priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.S
     // An operation with a window, as `clip` has its box, needs only what meets it.
     let window = try { gtx.ops.window(o.command, params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
     let want = if window is .Some(w) { Want.Window(w) } else { Want.All }
+    if mode is .Replay(e, _) { still_there(e)? }
     let noticed = false
-    let read = read_layer(input, stem_of(input), p, want)?
+    let read = read_layer(input, stem_of(input), p, want, hash)?
     tell_read(p, input, read, mut noticed)
+    if mode is .Replay(e, _) { same_reads(e, read.files)? }
     let r = try { gtx.ops.run(o.command, read.layer, params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
     for w in read.warnings { tell(p, "warning: $input: $w") }
+    let shown_output: str = if is_report(o) { "" } else if to_stdout { "-" } else { output.clone() }
+    let none: Vec<gtx.ops.FileDigest> = []
+    let done = Done { status: 0, input: input.clone(), output: shown_output, params, read: read.files.clone(), wrote: none, held: [], report: r.report.clone() }
     if is_report(o) {
+        done.status = if r.ok { 0 } else { 1 }
+        if mode is .Replay(e, _) {
+            same_report(e, r.report)?
+            return done
+        }
         say(if json { "${r.report}\n" } else { r.text.clone() })?
         for w in r.warnings { tell(p, "warning: $w") }
-        return if r.ok { 0 } else { 1 }
+        return done
     }
     if r.text != "" { tell(p, std.text.trim_end(r.text)) }
     for w in r.warnings { tell(p, "warning: $w") }
-    for w in write_layer(r.layer, output, p)? { tell(p, "warning: $w") }
+    let out = layer_out(r.layer, output, p)?
+    if hash { done.wrote = digests_of(out.files) }
+    if mode is .Replay(e, write) {
+        same_writes(e, done.wrote)?
+        same_report(e, r.report)?
+        for (path, bytes) in out.files { done.held.push((if path == "" { "-" } else { path.clone() }, bytes.clone())) }
+        if !write { return done }
+    }
+    for w in write_out(r.layer, output, out)? { tell(p, "warning: $w") }
     if !to_stdout {
         tell(p, "wrote $output (${plural(r.layer.len(), "feature", "features")})")
         if json { say("${r.report}\n")? }
     }
-    0
+    done
+}
+
+/// `gtx OP INPUT [OUTPUT] ...`: runs the operation, and adds what it did to the op log that
+/// `--log` or `GTX_LOG` names, if one does.
+priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net, std.sys.Env, std.sys.Clock } fails { Failure } {
+    let log = option(p, "log") ?? (std.sys.Env.var_non_empty("GTX_LOG") ?? "")
+    if log == "" { return op_run(o, p, .Run, false)?.status }
+    // Who is running it, and the log, are checked before anything is run.
+    let actor = std.sys.Env.var_non_empty("GTX_ACTOR") ?? "user"
+    try { gtx.ops.check_actor(actor)? } catch { gtx.ops.Error { code, message } => fail failure(code, "`GTX_ACTOR`: $message") }
+    let made = open_log(log)?
+    let cwd = working_dir()?
+    let at = now_text()
+    let timer = std.time.Timer.start()
+    let done = try { op_run(o, p, .Run, true)? } catch {
+        // An operation that fails leaves nothing behind, not even a log it made.
+        Failure { code, message, usage } => {
+            unmake(made)
+            fail Failure { code, message, usage }
+        },
+    }
+    let ms = timer.elapsed_ms()
+    let params = try { gtx.ops.given_params(o.command, done.params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let e = gtx.ops.Entry {
+        gtx: VERSION.clone()
+        op: o.key()
+        params
+        cwd: if gtx.ops.is_absolute(cwd) { cwd } else { "" }
+        input: done.input.clone()
+        output: done.output.clone()
+        options: logged_options(o, p)
+        read: done.read.clone()
+        wrote: done.wrote.clone()
+        report: (try { std.json.Value.parse(done.report)? }).ok() ?? .Null
+        actor
+        at
+        ms
+    }
+    append_entry(log, e)?
+    done.status
+}
+
+/// `t`, a time in RFC 3339, to the millisecond: `2026-12-28T09:30:00.25Z` for
+/// `2026-12-28T09:30:00.250918Z`.
+priv fn to_ms(t: str) -> str {
+    if !t.ends_with("Z") { return t.clone() }
+    let dot = (try { std.text.find(t, ".")? }).ok() ?? (return t.clone())
+    let end = t.len() - 1
+    let frac: str = t[dot + 1..std.num.min(end, dot + 4)].clone()
+    while frac.ends_with("0") { frac = frac[..frac.len() - 1].clone() }
+    if frac == "" { "${t[..dot]}Z" } else { "${t[..dot]}.${frac}Z" }
+}
+
+/// Now, as the op log records it.
+priv fn now_text() -> str needs { std.sys.Clock } { to_ms(std.time.format_rfc3339(std.sys.Clock.wall())) }
+
+/// The options for reading, and for a layer operation writing, that `p` gives, as the op log
+/// records them.
+priv fn logged_options(o: gtx.ops.Op, p: Parsed) -> Vec<(str, std.json.Value)> {
+    let names: Vec<str> = ["input-format", "input-crs", "x", "y", "wkt", "delimiter"]
+    if !is_report(o) {
+        names.push("format")
+        names.push("digits")
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for n in names {
+        if option(p, n) is .Some(v) { out.push((n.clone(), .Str { value: v })) }
+    }
+    if !is_report(o) && has_flag(p, "rewind") { out.push(("rewind", .Bool { value: true })) }
+    out
+}
+
+/// The directory `gtx` is running in, as the file system names it: absolute, or `.` on a file
+/// system that has no directories above the one it runs in.
+priv fn working_dir() -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { kind, .. } => fail failure("io", "cannot find the directory gtx is running in: ${kind.message()}"),
+    }
+}
+
+/// Fails unless the op log at `path` can be added to, making it, and the directories it is in,
+/// when they are not there; what was made, outermost first.
+priv fn open_log(path: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    try {
+        // The directories that are not there, innermost first.
+        let missing: Vec<str> = []
+        let dir = (try { std.path.parent(path)? }).ok() ?? ""
+        while dir != "" && !std.sys.Fs.exists(dir)? {
+            missing.push(dir.clone())
+            dir = (try { std.path.parent(dir)? }).ok() ?? ""
+        }
+        let made: Vec<str> = []
+        for i in 0..missing.len() { made.push(missing[missing.len() - 1 - i].clone()) }
+        if missing.len() > 0 { std.sys.Fs.make_dir_all(missing[0])? }
+        if !std.sys.Fs.exists(path)? { made.push(path.clone()) }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        std.sys.Fs.close(move fd)?
+        made
+    } catch {
+        std.sys.IoError { kind, .. } => fail failure("io", "cannot add to the op log `$path`: ${kind.message()}"),
+    }
+}
+
+/// Removes what `open_log` made, innermost first, for an operation that failed.
+priv fn unmake(made: [str]) needs { std.sys.Fs } {
+    for i in 0..made.len() {
+        let _ = (try { std.sys.Fs.remove(made[made.len() - 1 - i])? }).ok()
+    }
+}
+
+/// Adds `e` to the op log at `path`, which `open_log` has made, as a line.
+priv fn append_entry(path: str, e: gtx.ops.Entry) needs { std.sys.Fs } fails { Failure } {
+    let line: [u8] = "${e.to_json()}\n"
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        if (try { std.sys.Fs.write_all(fd, line)? }).err() is .Some(err) {
+            std.sys.Fs.close(move fd)?
+            fail err
+        }
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail failure("io", "cannot add to the op log `$path`: ${kind.message()}"),
+    }
 }
 
 /// A parameter as usage shows it: `--bbox MINX,MINY,MAXX,MAXY`.
@@ -112,6 +282,11 @@ priv fn input_rows(move input: (str, str)) -> Vec<(str, str)> {
         ("--wkt FIELD", "For CSV: a column of WKT geometries, when it is not named like wkt or geometry."),
         ("--delimiter CHAR", "For CSV: the field separator (`tab` for a tab), when it is not the comma, semicolon, tab or pipe the header uses."),
     ]
+}
+
+/// The row of help on `--log`.
+priv fn log_row() -> (str, str) {
+    ("--log FILE", "Add a line to the op log FILE saying what the operation read, wrote and reported, with the BLAKE3 hash of each file, who ran it and when; `GTX_LOG` names a log too, and `GTX_ACTOR` who is running it: `user`, the default, `script:NAME` or `agent:NAME`. `gtx log` shows a log, and `gtx replay` runs it again.")
 }
 
 /// The expression language, in brief.
@@ -148,6 +323,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         [
             ("--json", "Print the report as JSON instead of text."),
             ("--quiet", "Print no warnings on standard error."),
+            log_row(),
         ]
     } else {
         [
@@ -158,6 +334,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
             ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise."),
             ("--json", "Print the operation's report as JSON on standard output; needs an OUTPUT file."),
             ("--quiet", "Print no summary or warnings on standard error."),
+            log_row(),
         ]
     }
     let inputs = input_rows(("INPUT", "The layer: ${input_kinds()}"))
