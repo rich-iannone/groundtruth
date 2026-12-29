@@ -155,7 +155,7 @@ priv struct Bench {
 
 /// One frame: the window's events (so that a live window answers), then the scene stepped and
 /// presented. The milliseconds the step and present took.
-priv fn frame(mut b: Bench, mut app: App) -> f64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+priv fn frame(mut b: Bench, mut app: App) -> f64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
     if b.live {
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut b.ev, 0u64, 64u64)
         let _ = b.sh.poll_inputs_with(0, mut into, mut b.w, mut app, ui.OutlineText {}, draw, ignore)
@@ -172,7 +172,7 @@ priv fn frame(mut b: Bench, mut app: App) -> f64 needs { std.sys.Fs, std.sys.Std
 
 /// The frames of a gesture that moves the view by `step` each frame, without drawing the map
 /// again: how long each took, and the time from one to the next.
-priv fn gesture_frames(mut b: Bench, mut app: App, step: |mut App| -> ()) -> (Spread, Spread) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+priv fn gesture_frames(mut b: Bench, mut app: App, step: |mut App| -> ()) -> (Spread, Spread) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
     let took: Vec<f64> = []
     let gaps: Vec<f64> = []
     let last = std.perf.now_ns()
@@ -256,7 +256,7 @@ priv fn measure_map(mut m: gtx.render.LiveMap, mut redraws: Vec<str>, mut by_str
     ""
 }
 
-priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
     let started = std.perf.now_ns()
     // Reading.
     let files: Vec<str> = []
@@ -330,7 +330,8 @@ priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     let b = Bench {
         sh
         w: ui.Scene.open<Msg>(256, o.width.to_f32(), o.height.to_f32())
-        pics: Pictures.new()
+        // Each redraw timed whole, not a slice at a time.
+        pics: Pictures { whole: true, ..Pictures.new() }
         live: o.live
         ev: std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     }
