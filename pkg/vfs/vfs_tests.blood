@@ -100,6 +100,50 @@ test "a server that ignores ranges is asked once" {
     }
 }
 
+test "spans read are merged where they overlap or meet" {
+    assert merged(spans_of([(10, 5), (0, 3), (3, 2), (12, 10), (40, 0), (30, 1)])) == spans_of([(0, 5), (10, 12), (30, 1)])
+    assert merged([]) == []
+}
+
+test "what was read is hashed in the order of the file" {
+    let data = pattern(300000)
+    let url = "https://example.com/f.bin"
+    let files: Vec<(str, Vec<u8>)> = [(url.clone(), data.clone())]
+    // A digest of every byte is the file's own hash.
+    provide { Source.Memory(data) } {
+        let _ = read_span(200000, 100000)?
+        let _ = read_span(0, 200000)?
+        assert Source.spans() == spans_of([(0, 300000)])
+        assert digest_read()? == (std.hash.blake3(data), 300000)
+    }
+    // A digest of part of the file is the hash of those parts, in order, whatever order they
+    // were read in, and from wherever.
+    let parts: Vec<u8> = data[100..200].to_vec()
+    parts.push_bytes(data[250000..250010])
+    let want: ([u8; 32], u64) = (std.hash.blake3(parts), 110)
+    provide { Source.Memory(data) } {
+        let _ = Source.read(spans_of([(250000, 10), (100, 50), (150, 50)]))?
+        assert Source.spans() == spans_of([(100, 100), (250000, 10)])
+        assert digest_read()? == want
+        assert Source.spans() == spans_of([(100, 100), (250000, 10)])
+    }
+    provide { Net.Memory(files, true), Source.Remote(url) } {
+        let _ = Source.read(spans_of([(150, 50), (100, 50), (250000, 10)]))?
+        let before = Source.traffic()
+        assert digest_read()? == want
+        // The blocks are kept, so hashing fetches nothing more.
+        assert Source.traffic() == before
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/x.bin", data)?
+        provide { Source.File("/x.bin") } {
+            let _ = read_span(250000, 10)?
+            let _ = read_span(100, 100)?
+            assert digest_read()? == want
+        }
+    }
+}
+
 test "small and empty remote files" {
     let files: Vec<(str, Vec<u8>)> = [("https://example.com/small", [7u8, 8u8, 9u8]), ("https://example.com/empty", [])]
     provide { Net.Memory(files, true) } {
