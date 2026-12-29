@@ -1,0 +1,313 @@
+"""Writes the operation reference, docs/operations, from the registry that `gtx ops --json`
+gives: an index of the operations, and a page for each with its parameters, its JSON Schema and
+its examples. Each example is run on the Natural Earth layers of tests/fixtures/ne, in a scratch
+directory, and its page shows what it printed. The gtx in build/ is built first when it is
+missing.
+
+The pages are kept in the repository, like the maps docs/make-images.sh draws, so run this after
+changing an operation. With --check, it writes nothing and fails when a page is not as it would
+write it.
+
+Usage: python3 docs/make-ops.py [--check]
+"""
+
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+GTX = ROOT / "build" / "gtx"
+NE = ROOT / "tests" / "fixtures" / "ne"
+OUT = ROOT / "docs" / "operations"
+
+# The page of the user guide about each operation.
+GUIDE = {
+    "info": ("reading-and-writing-layers", "Reading and Writing Layers"),
+    "convert": ("reading-and-writing-layers", "Reading and Writing Layers"),
+    "reproject": ("coordinate-reference-systems", "Coordinate Reference Systems"),
+    "filter": ("filtering-and-selecting", "Filtering and Selecting"),
+    "select": ("filtering-and-selecting", "Filtering and Selecting"),
+    "clip": ("clipping-and-simplifying", "Clipping and Simplifying"),
+    "simplify": ("clipping-and-simplifying", "Clipping and Simplifying"),
+    "validate": ("checking-geometry", "Checking Geometry"),
+    "centroid": ("measuring", "Measuring"),
+    "area": ("measuring", "Measuring"),
+    "length": ("measuring", "Measuring"),
+}
+
+# How each operation treats coordinates, their units and their CRS.
+NOTES = {
+    "info": "The extent is in the layer's CRS and its units, which the `crs` line names. A layer that "
+    "does not say what CRS it is in is read as `OGC:CRS84`, with a warning, and `--input-crs` gives the "
+    "CRS when the file does not or says it wrongly. [When a File Says the Wrong "
+    "Thing](../user-guide/coordinate-reference-systems.qmd#when-a-file-says-the-wrong-thing) has more.",
+    "convert": "The coordinates are written as they were read, Z and M values included, and the CRS goes "
+    "with them in every format with a place for it. GeoJSON is longitude and latitude on WGS 84, so a "
+    "layer in another CRS is written to it with a `crs` member and a warning, as [Writing a "
+    "CRS](../user-guide/coordinate-reference-systems.qmd#writing-a-crs) explains, and GeoJSON has no "
+    "place for M values, which are left out with a warning.",
+    "reproject": "Only x and y are transformed: Z and M values are kept as they are. GroundTruth does no "
+    "datum shifts yet, so WGS 84 and the datums aligned with it are treated as the same, with a warning, "
+    "a CRS with no datum is taken to be on the other's, and any other pair of datums is an error; "
+    "[Datums](../user-guide/coordinate-reference-systems.qmd#datums) has the details. A feature with a "
+    "position the CRS cannot show, such as the far side of the globe in an orthographic projection, is "
+    "left empty, with a warning.",
+    "filter": "The condition reads the fields, not the geometry, so the CRS does not matter to it. The "
+    "geometry is kept as it was.",
+    "select": "The geometry and its CRS are kept as they were.",
+    "clip": "The box is in the layer's CRS and its units, unless `crs` gives another. Then the box used is "
+    "the smallest one in the layer's CRS that holds the box given, so its edges are straight lines in the "
+    "layer's CRS; [A Box in Another CRS](../user-guide/clipping-and-simplifying.qmd#a-box-in-another-crs) "
+    "shows one. Where an edge is cut, the new position's Z and M values are interpolated along it.",
+    "simplify": "The tolerance is in the layer's units: degrees for longitude and latitude, and usually "
+    "metres in a projected CRS. A tolerance of a degree or more gets a warning. Reprojecting first "
+    "simplifies by a distance on the ground. The positions that are kept keep their Z and M values.",
+    "validate": "The rules are checked in the layer's coordinates, whatever its CRS. In longitude and "
+    "latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 is reported as "
+    "`out-of-range`.",
+    "centroid": "A centroid is found on the coordinates as given, in the layer's CRS. In longitude and "
+    "latitude that treats the globe as flat, which shifts the centroids of large features, so there is a "
+    "warning; reprojecting to an equal-area CRS first gives better ones. The points have no Z or M "
+    "values.",
+    "area": "`geodesic` measures on a sphere with the Earth's mean radius, 6,371,008.8 m, with a projected "
+    "layer taken back to longitude and latitude first, so the result does not depend on the projection. "
+    "`planar` measures in the plane of a projected CRS, in its units converted to metres, and is an error "
+    "for longitude and latitude. Only x and y are measured. [Geodesic and "
+    "Planar](../user-guide/measuring.qmd#geodesic-and-planar) compares the two.",
+    "length": "`geodesic` measures along great circles on a sphere with the Earth's mean radius, "
+    "6,371,008.8 m, with a projected layer taken back to longitude and latitude first, so the result "
+    "does not depend on the projection. `planar` measures in the plane of a projected CRS, in its units "
+    "converted to metres, and is an error for longitude and latitude. Only x and y are measured. "
+    "[Geodesic and Planar](../user-guide/measuring.qmd#geodesic-and-planar) compares the two.",
+}
+
+HEADER = "<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->\n"
+
+
+def gtx(*args, cwd=None):
+    return subprocess.run([str(GTX), *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def yes(b):
+    return "yes" if b else "no"
+
+
+def code(s):
+    """`s` as inline code, with room for backticks in it."""
+    return f"`` {s} ``" if "`" in s else f"`{s}`"
+
+
+def cell(s):
+    return s.replace("|", "\\|").replace("\n", " ")
+
+
+def value_kind(p):
+    """What a parameter's JSON Schema says it takes, in words."""
+    if "enum" in p:
+        words = [code(w) for w in p["enum"]]
+        if len(words) <= 2:
+            return " or ".join(words)
+        return "one of " + ", ".join(words[:-1]) + " or " + words[-1]
+    t = p["type"]
+    if t == "array":
+        item = p["items"]["type"]
+        n = p.get("minItems")
+        if n is not None and n == p.get("maxItems"):
+            return f"{n} {item}s"
+        return f"{item}s"
+    if t == "boolean":
+        return "boolean"
+    if "examples" in p:
+        ex = [code(e) for e in p["examples"]]
+        return f"{t}, such as " + ", ".join(ex[:-1]) + " or " + ex[-1]
+    return t
+
+
+def default_text(p):
+    if "default" not in p:
+        return ""
+    d = p["default"]
+    if isinstance(d, bool):
+        return code("true" if d else "false")
+    return code(str(d))
+
+
+def usage(command):
+    """The usage line of `gtx help COMMAND`."""
+    for line in gtx("help", command).splitlines():
+        if line.startswith("Usage: "):
+            return line[len("Usage: "):]
+    sys.exit(f"make-ops: `gtx help {command}` has no usage line")
+
+
+def option(name, line):
+    """`--name` with the value the usage line gives it, but for a choice of words, which the
+    table lists beside it."""
+    m = re.search(rf"--{re.escape(name)}(?: ([^\s\]]+))?", line)
+    if m and m.group(1) and not m.group(1).startswith("[") and "|" not in m.group(1):
+        return f"--{name} {m.group(1)}"
+    return f"--{name}"
+
+
+def run_example(args, work):
+    """What `gtx ARGS` printed, standard output and standard error together, and its status."""
+    r = subprocess.run([str(GTX), *args], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return r.stdout, r.returncode
+
+
+def op_page(op, work):
+    cmd = op["command"]
+    params = op["params"]
+    line = usage(cmd)
+    h = op["hints"]
+    out = [
+        "---",
+        f'title: "{op["id"]}"',
+        "---",
+        "",
+        HEADER,
+        f"{op['summary']}",
+        "",
+        "```text",
+        line,
+        "```",
+        "",
+        "| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |",
+        "|-----|---------|-------|-----------|-------------|------------|---------------|",
+        f"| `{op['key']}` | `gtx {cmd}` | {'a new layer' if op['output'] == 'layer' else 'a report on its input'} | "
+        f"{yes(h['readOnly'])} | {yes(h['destructive'])} | {yes(h['idempotent'])} | {yes(h['deterministic'])} |",
+        "",
+        "## Parameters",
+        "",
+    ]
+    props = params["properties"]
+    if props:
+        out += [
+            "| Parameter | Option | Takes | Default | Description |",
+            "|-----------|--------|-------|---------|-------------|",
+        ]
+        for name, p in props.items():
+            required = name in params["required"]
+            default = "required" if required else default_text(p)
+            out.append(f"| `{name}` | {code(option(name, line))} | {cell(value_kind(p))} | {default} | {cell(p['description'])} |")
+        out += [
+            "",
+            "On the command line, each parameter is the option of the same name. An array is written with "
+            "commas between its items, and a boolean is an option with no value.",
+        ]
+    else:
+        out.append(f"`{cmd}` takes no parameters.")
+    out += [
+        "",
+        f"Every operation also takes the options for reading its INPUT{'' if op['output'] == 'report' else ' and writing its OUTPUT'}, "
+        f"such as `--input-crs`, which are not parameters. [`gtx {cmd}`](../reference/cli/{cmd}.qmd) in the CLI "
+        "reference lists them.",
+        "",
+    ]
+    if cmd in NOTES:
+        out += ["## Units and CRS", "", NOTES[cmd], ""]
+    out += ["## Examples", ""]
+    for x in op["examples"]:
+        printed, status = run_example(x["args"], work)
+        out += [
+            x["description"],
+            "",
+            '```{.bash filename="Terminal"}',
+            x["command"],
+            "```",
+            "",
+        ]
+        if printed.strip():
+            out += ["```text", printed.rstrip("\n"), "```", ""]
+        if status != 0:
+            out += [f"The exit status is {status}.", ""]
+        if x["params"]:
+            out += [f"Its parameters, as JSON: `{json.dumps(x['params'], separators=(',', ':'))}`", ""]
+    out += [
+        "## JSON Schema",
+        "",
+        f"The parameters as [JSON Schema](https://json-schema.org), as `gtx ops {cmd}` gives them in `params`:",
+        "",
+        "```json",
+        json.dumps(params, indent=2, ensure_ascii=False),
+        "```",
+        "",
+    ]
+    if cmd in GUIDE:
+        page, title = GUIDE[cmd]
+        out += ["## See Also", "", f"- [{title}](../user-guide/{page}.qmd), in the user guide", f"- [`gtx {cmd}`](../reference/cli/{cmd}.qmd), in the CLI reference", ""]
+    return "\n".join(out)
+
+
+def index_page(ops):
+    out = [
+        "---",
+        'title: "Operations"',
+        'description: "Every operation in GroundTruth\'s registry, with its parameters and examples"',
+        "---",
+        "",
+        HEADER,
+        "Every operation GroundTruth has is in its registry, with an id, a version, the parameters it "
+        "takes and examples of its use. The `gtx` commands, their help and the JSON that "
+        "`gtx ops --json` gives are all made from the registry, and so are these pages. "
+        "[Scripting](../user-guide/scripting.qmd#operations-as-data) says how a program reads it.",
+        "",
+        "| Operation | Command | Gives | What it does |",
+        "|-----------|---------|-------|--------------|",
+    ]
+    for op in ops:
+        # The site drops the numbers that order the pages from their names.
+        gives = "a layer" if op["output"] == "layer" else "a report"
+        out.append(f"| [`{op['key']}`]({op['command']}.qmd) | `gtx {op['command']}` | {gives} | {cell(op['summary'])} |")
+    out += [
+        "",
+        "The examples read the Natural Earth layers in the repository's `tests/fixtures/ne`: "
+        "`countries.geojson`, `lakes.geojson`, `rivers.geojson` and `places.csv`. A test runs every "
+        "one, and what each page shows it printing is what it printed when the page was made.",
+        "",
+    ]
+    return "\n".join(out)
+
+
+def pages():
+    ops = json.loads(gtx("ops", "--json"))
+    out = {"index.qmd": index_page(ops)}
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, op in enumerate(ops, 1):
+            # Each operation's examples run in a directory of their own, with the layers fresh.
+            work = pathlib.Path(tmp) / op["command"]
+            work.mkdir()
+            for f in ["countries.geojson", "lakes.geojson", "rivers.geojson", "places.csv"]:
+                shutil.copy(NE / f, work / f)
+            out[f"{i:02d}-{op['command']}.qmd"] = op_page(op, work)
+    return out
+
+
+def main():
+    check = sys.argv[1:] == ["--check"]
+    if sys.argv[1:] not in ([], ["--check"]):
+        sys.exit(__doc__)
+    if not GTX.exists():
+        print("building build/gtx", file=sys.stderr)
+        subprocess.run(["blood", "build", "gtx.main", "-o", "build/gtx"], cwd=ROOT, check=True)
+    want = pages()
+    have = {p.name: p.read_text() for p in OUT.glob("*.qmd")} if OUT.exists() else {}
+    if check:
+        stale = sorted(n for n in set(want) | set(have) if want.get(n) != have.get(n))
+        for n in stale:
+            print(f"make-ops: docs/operations/{n} is not as the registry would make it", file=sys.stderr)
+        sys.exit(1 if stale else 0)
+    OUT.mkdir(exist_ok=True)
+    for n in set(have) - set(want):
+        (OUT / n).unlink()
+    for n, text in want.items():
+        (OUT / n).write_text(text)
+    print(f"wrote {len(want)} pages in docs/operations", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
