@@ -9,7 +9,7 @@ priv struct Ran {
 }
 
 /// Runs `gtx args`, and takes what it printed out of the capture.
-priv fn ran(args: [str]) -> Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+priv fn ran(args: [str]) -> Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, gtx.vfs.Net } fails { std.Malformed } {
     let code = run(args)
     let out = std.sys.Stdio.Capture.stdout_text()?
     let err = std.sys.Stdio.Capture.stderr_text()?
@@ -28,7 +28,7 @@ priv fn lines_fit(text: str) -> bool {
 }
 
 test "help, the version, and unknown commands" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let none: Vec<str> = []
         let top = ran(none)?
         assert top.code == 0 && top.out.starts_with("gtx is the GroundTruth command line: it reads and writes vector layers,") && top.err == ""
@@ -77,7 +77,7 @@ priv fn rows_headed(text: str) -> bool {
 }
 
 test "help is laid out as the docs' CLI reference reads it" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let none: Vec<str> = []
         let top = ran(none)?.out
         assert rows_headed(top) && std.text.contains(top, "\nOptions:\n  -h, --help  ")
@@ -99,7 +99,7 @@ test "help is laid out as the docs' CLI reference reads it" {
 }
 
 test "the command line is checked before anything is read" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let missing = ran(["clip"])?
         assert missing.code == 2
         assert missing.err == "error[usage]: `gtx clip` needs an INPUT layer: a file, or `-` for GeoJSON on standard input\nrun `gtx help clip` for usage\n"
@@ -141,7 +141,7 @@ priv fn long_options(text: str) -> Vec<str> {
 
 test "the command line is read with std's cli" {
     let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         // A long option with one dash is a typo for two.
         assert ran(["clip", "countries.geojson", "-bbox", "0,0,1,1"])?.err == "error[usage]: `clip` has no option `-bbox`; did you mean `--bbox`?\nrun `gtx help clip` for usage\n"
@@ -185,7 +185,7 @@ test "the command line is read with std's cli" {
 test "reports go to standard output, as text or JSON" {
     let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
     let broken = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/invalid/broken.geojson")? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         let info = ran(["info", "countries.geojson"])?
         assert info.code == 0 && info.err == ""
@@ -213,7 +213,7 @@ test "reports go to standard output, as text or JSON" {
 test "layer commands write files, or GeoJSON to standard output" {
     let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
     let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         std.sys.Fs.write("places.csv", places)?
         let clip = ran(["clip", "countries.geojson", "out/europe.geojson", "--bbox", "-25,34,45,72"])?
@@ -249,7 +249,7 @@ test "layer commands write files, or GeoJSON to standard output" {
 test "projected layers say how their CRS can be read back" {
     let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
     let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         let laea = ran(["reproject", "countries.geojson", "laea.geojson", "--to", "EPSG:3035"])?
         assert laea.code == 0
@@ -287,7 +287,7 @@ priv fn put_files(files: [(str, Vec<u8>)]) needs { std.sys.Fs } fails { std.sys.
 
 test "shapefiles and FlatGeobuf are read and written" {
     let countries = provide { std.sys.Host } { gdal_files("countries", ["shp", "shx", "dbf", "prj", "cpg", "fgb"])? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         put_files(countries)?
         let shp = ran(["info", "countries.shp"])?
         assert shp.code == 0 && shp.err == ""
@@ -344,7 +344,7 @@ test "GeoParquet and Arrow IPC are read and written" {
             ("views.arrow", std.sys.Fs.read("tests/fixtures/arrow/string-view.arrow")?),
         ]
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         put_files(countries)?
         put_files(made)?
         // geopandas' GeoParquet and Feather, and a GeoArrow stream, read the same.
@@ -403,7 +403,7 @@ test "GeoParquet and Arrow IPC are read and written" {
 
 test "a CRS that cannot be read can be given instead" {
     let lakes = provide { std.sys.Host } { gdal_files("lakes", ["shp", "shx", "dbf", "cpg"])? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         put_files(lakes)?
         let bare = ran(["info", "lakes.shp"])?
         assert bare.code == 0 && bare.err == "warning: lakes.shp: there is no .prj to say what CRS the shapefile is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)\n"
@@ -425,7 +425,7 @@ test "a CRS that cannot be read can be given instead" {
 }
 
 test "ops and crs describe what GroundTruth can do" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let list = ran(["ops"])?
         assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info       Describes a layer")
         assert std.text.contains(list.out, "\n             vector.clip@1, writes a layer\n")
@@ -453,7 +453,7 @@ test "ops and crs describe what GroundTruth can do" {
 test "render draws SVG and PNG, with a style or without" {
     let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
     let lakes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/lakes.geojson")? }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         std.sys.Fs.write("lakes.geojson", lakes)?
         let svg = ran(["render", "countries.geojson", "lakes.geojson", "-o", "maps/world.svg", "--crs", "EPSG:8857", "--width", "600"])?
@@ -482,11 +482,83 @@ test "render draws SVG and PNG, with a style or without" {
         let styled = ran(["render", "lakes.geojson", "--style", "map/style.json", "-o", "styled.svg"])?
         assert styled.code == 0 && std.text.contains(styled.err, " px, in ESRI:54009 (World_Mollweide)\n")
         let fetch = ran(["render", "--style", "map/style.json", "-o", "styled.svg"])?
-        assert fetch.code == 1 && fetch.err.starts_with("error[render-source]: map/style.json: source `lakes` is at `https://example.com/lakes.geojson`, and GroundTruth does not fetch data")
+        assert fetch.code == 1 && fetch.err == "error[net-off]: cannot read `https://example.com/lakes.geojson`: this build of GroundTruth has no network access\n"
         let extra = ran(["render", "lakes.geojson", "countries.geojson", "--style", "map/style.json", "-o", "styled.svg"])?
         assert std.text.contains(extra.err, "warning: the style has no source `countries`, so it is not drawn\n")
         assert ran(["render", "-o", "map.jpg", "lakes.geojson"])?.err.starts_with("error[usage]: `gtx render` draws .svg or .png files, not `map.jpg`")
         assert ran(["render"])?.code == 2
         assert ran(["render", "lakes.geojson", "--width", "0"])?.err.starts_with("error[render-size]: the width must be from 1 to 16384 pixels, not 0")
+    }
+}
+
+test "files are read over https, and only in part for a box" {
+    let countries = provide { std.sys.Host } { gdal_files("countries", ["shp", "shx", "dbf", "prj", "cpg", "fgb"])? }
+    let lakes = provide { std.sys.Host } { gdal_files("lakes", ["shp", "shx", "dbf", "cpg"])? }
+    let parquet = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/geoparquet/lakes-1.1.0.parquet")? }
+    let lakes_json = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/lakes.geojson")? }
+    let served: Vec<(str, Vec<u8>)> = []
+    for (name, bytes) in countries { served.push(("https://example.com/data/$name", bytes.clone())) }
+    for (name, bytes) in lakes { served.push(("https://example.com/data/$name", bytes.clone())) }
+    served.push(("https://example.com/data/lakes.parquet", parquet.clone()))
+    served.push(("https://example.com/lakes.geojson", lakes_json))
+    let style: [u8] = r##"{"version":8,"sources":{
+        "land":{"type":"geojson","data":"data/countries.fgb"},
+        "lakes":{"type":"geojson","data":"/lakes.geojson"}},
+      "layers":[
+        {"id":"land","type":"fill","source":"land","paint":{"fill-color":"#eed"}},
+        {"id":"lakes","type":"fill","source":"lakes","paint":{"fill-color":"#9bd"}}]}"##
+    served.push(("https://example.com/style.json", style.to_vec()))
+    let local: [u8] = r##"{"version":8,"sources":{"land":{"type":"geojson","data":"file:///etc/land.geojson"}},"layers":[{"id":"land","type":"fill","source":"land"}]}"##
+    served.push(("https://example.com/local.json", local.to_vec()))
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Memory(served, true) } {
+        put_files(countries)?
+        let note = "$NET_NOTE\n"
+        // A remote file reads as the same file here does, after a note on how it is fetched.
+        let info = ran(["info", "https://example.com/data/countries.fgb"])?
+        assert info.code == 0 && info.out == ran(["info", "countries.fgb"])?.out
+        assert info.err == "${note}read https://example.com/data/countries.fgb: 177 features, fetching 232.5 kB in 2 requests\n"
+        assert ran(["info", "https://example.com/data/countries.fgb", "--quiet"])?.err == ""
+        // With a box, only the features that meet it are read, through the file's index, and
+        // clipping them gives what clipping the whole layer does.
+        let clip = ran(["clip", "https://example.com/data/countries.fgb", "out/europe.fgb", "--bbox", "-25,34,45,72"])?
+        assert clip.err == "${note}read https://example.com/data/countries.fgb: the 53 of 177 features that meet the box, fetching 196.6 kB of 232.5 kB in 2 requests\nkept 53 of 53 features; cut 14 features at the box's edge\nwrote out/europe.fgb (53 features)\n"
+        let here = ran(["clip", "countries.fgb", "out/here.fgb", "--bbox", "-25,34,45,72"])?
+        assert here.err == "read countries.fgb: the 53 of 177 features that meet the box, 64.4 kB of its 232.5 kB\nkept 53 of 53 features; cut 14 features at the box's edge\nwrote out/here.fgb (53 features)\n"
+        assert ran(["clip", "countries.shp", "out/whole.fgb", "--bbox", "-25,34,45,72", "--quiet"])?.code == 0
+        let whole = std.sys.Fs.read("out/whole.fgb")?
+        assert std.sys.Fs.read("out/europe.fgb")? == whole && std.sys.Fs.read("out/here.fgb")? == whole
+        // A shapefile comes with the files beside it that the server has.
+        let shp = ran(["info", "https://example.com/data/lakes.shp"])?
+        assert shp.code == 0 && shp.out.starts_with("lakes\n  features  24\n")
+        assert shp.err == "${note}read https://example.com/data/lakes.shp: 24 features, fetching 13.4 kB in 4 requests\nwarning: https://example.com/data/lakes.shp: there is no .prj to say what CRS the shapefile is in; it was read as longitude/latitude on WGS 84 (OGC:CRS84)\n"
+        let pq = ran(["info", "https://example.com/data/lakes.parquet", "--quiet"])?
+        assert pq.code == 0 && pq.out.starts_with("lakes\n  features  24\n")
+        // A GeoParquet file of one row group is read whole, and the features that meet the box
+        // are kept.
+        std.sys.Fs.write("lakes.parquet", parquet)?
+        let one = ran(["clip", "lakes.parquet", "out/north.parquet", "--bbox", "-170,15,-50,75"])?
+        assert one.err == "read lakes.parquet: the 13 of 24 features that meet the box, all 17.8 kB of it\nkept 13 of 13 features; cut 0 features at the box's edge\nwrote out/north.parquet (13 features)\n"
+        // A map of a box is drawn the same from the features that meet what it shows.
+        let shown = ran(["render", "countries.fgb", "-o", "eu.svg", "--bbox", "-10,35,30,60"])?
+        assert shown.err == "read countries.fgb: the 50 of 177 features that meet the box, 63.2 kB of its 232.5 kB\nwrote eu.svg: 1024 × 652 px, in EPSG:4326 (WGS 84)\n"
+        assert ran(["convert", "countries.fgb", "whole/countries.arrow", "--quiet"])?.code == 0
+        assert ran(["render", "whole/countries.arrow", "-o", "eu-whole.svg", "--bbox", "-10,35,30,60"])?.err == "wrote eu-whole.svg: 1024 × 652 px, in EPSG:4326 (WGS 84)\n"
+        assert std.sys.Fs.read("eu.svg")? == std.sys.Fs.read("eu-whole.svg")?
+        // A remote style's data is fetched from beside it, and the note is said once.
+        let styled = ran(["render", "--style", "https://example.com/style.json", "-o", "styled.svg", "--bbox", "-10,35,30,60"])?
+        assert styled.code == 0 && styled.err == "${note}read https://example.com/style.json: fetching 334 bytes in 1 request\nread https://example.com/data/countries.fgb: the 50 of 177 features that meet the box, fetching 196.6 kB of 232.5 kB in 2 requests\nread https://example.com/lakes.geojson: 24 features, fetching 14.0 kB in 1 request\nwrote styled.svg: 1024 × 652 px, in EPSG:4326 (WGS 84)\n"
+        let refused = ran(["render", "--style", "https://example.com/local.json", "-o", "x.svg"])?
+        assert refused.code == 1 && refused.err.ends_with("error[render-source]: https://example.com/local.json: source `land` is at `file:///etc/land.geojson`, on this computer; a style fetched over the network has its data fetched too\n")
+        // What cannot be fetched says why.
+        assert ran(["info", "https://example.com/data/missing.fgb"])?.err == "error[net-not-found]: cannot read `https://example.com/data/missing.fgb`: there is nothing there\n"
+        let plain = ran(["info", "http://example.com/data/countries.fgb"])?
+        assert plain.code == 1 && plain.err.starts_with("error[vfs-url]: `http://example.com/data/countries.fgb` is a plain http URL")
+        let secret = ran(["info", "https://example.com/data/countries.fgb?token=abc"])?
+        assert secret.code == 1 && secret.err.starts_with("error[vfs-url]: `https://example.com/data/countries.fgb` is given with a credential, `token`")
+    }
+    // A server that ignores `Range` sends the whole file, once.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Memory(served, false) } {
+        let whole = ran(["clip", "https://example.com/data/countries.fgb", "europe.fgb", "--bbox", "-25,34,45,72"])?
+        assert whole.code == 0 && std.text.contains(whole.err, "\nread https://example.com/data/countries.fgb: the 53 of 177 features that meet the box, fetching 232.5 kB in 1 request\n")
     }
 }
