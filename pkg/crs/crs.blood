@@ -94,6 +94,10 @@ pub fn Crs.listed() -> Vec<Crs> {
 
 pub fn Crs.is_geographic(c: Crs) -> bool { c.method == .LonLat }
 
+/// Whether `c` is longitude and latitude on WGS 84, the CRS RFC 7946 GeoJSON is always in:
+/// OGC:CRS84, EPSG:4326, or EPSG:4979, which has heights above the ellipsoid as well.
+pub fn Crs.is_wgs84_lonlat(c: Crs) -> bool { c.code == "OGC:CRS84" || c.code == "EPSG:4326" || c.code == "EPSG:4979" }
+
 /// The unit of the coordinates, spelled out.
 pub fn Crs.unit_name(c: Crs) -> str {
     if c.is_geographic() { return "degree" }
@@ -130,7 +134,7 @@ pub fn Crs.proj_string(c: Crs) -> str {
             push_param(mut out, "lat_2", p.lat_2 ?? p.lat_1)
         },
         _ => {
-            if c.method != .Moll && c.method != .Natearth && c.method != .Eqearth { push_param(mut out, "lat_0", p.lat_0) }
+            if c.method != .Moll && c.method != .Natearth && c.method != .Robin && c.method != .Eqearth { push_param(mut out, "lat_0", p.lat_0) }
             push_param(mut out, "lon_0", p.lon_0)
         },
     }
@@ -441,11 +445,13 @@ pub fn Transformer.new(source: Crs, target: Crs) -> Transformer fails { Error } 
 /// Whether the transform leaves coordinates as they are.
 pub fn Transformer.is_identity(t: Transformer) -> bool { t.identity }
 
-/// One position, or NaN where the target projection does not reach.
+/// One position, or NaN where the target projection does not reach. Z and M are kept as they
+/// are: heights are not transformed.
 pub fn Transformer.apply(t: Transformer, c: gtx.geom.Coord) -> gtx.geom.Coord {
     if t.identity { return c }
     let ll = t.from.inverse(c.x, c.y)
-    t.to.forward(ll.x, ll.y)
+    let p = t.to.forward(ll.x, ll.y)
+    gtx.geom.xyzm(p.x, p.y, c.z, c.m)
 }
 
 /// Every position of a geometry.
@@ -519,7 +525,7 @@ test "proj strings are read strictly" {
     assert c.proj_string() == "+proj=lcc +lat_0=0 +lon_0=-96 +lat_1=33 +lat_2=45 +k_0=1 +x_0=0 +y_0=0 +datum=NAD83 +units=us-ft"
     let s = parse_or_none("+proj=ortho +lat_0=40 +lon_0=-100 +R=6371000") ?? Crs.wgs84()
     assert s.ellipsoid.is_sphere() && s.ellipsoid.a == 6371000.0
-    assert error_code("+proj=robin") == "crs-unsupported"
+    assert error_code("+proj=sinu") == "crs-unsupported"
     assert error_code("+proj=merc +foo=1") == "crs-unsupported"
     assert error_code("+proj=merc +lon_0=x") == "crs-syntax"
     assert error_code("+proj=utm") == "crs-syntax"
@@ -571,6 +577,25 @@ test "a transform through two projections round trips" {
         }
     }
     assert t.is_some() && back.is_some()
+}
+
+test "the poles of world projections come back" {
+    // Mollweide's forward projection of a pole is a little off the centre line, as PROJ's is,
+    // and its inverse once took that for a position beyond the edge.
+    for spec in ["ESRI:54009", "ESRI:54030", "ESRI:54077", "EPSG:8857", "+proj=moll +lon_0=150 +R=6371000"] {
+        let p = (try { Crs.parse(spec)?.projection()? }).ok()
+        assert p.is_some()
+        if p is .Some(q) {
+            let lons: Vec<f64> = [-180.0, -75.0, 0.0, 105.0, 180.0]
+            for lon in lons {
+                for lat in [-90.0f64, 90.0] {
+                    let f = q.forward(lon, lat)
+                    let g = q.inverse(f.x, f.y)
+                    assert (g.y - lat).abs() < 1e-9
+                }
+            }
+        }
+    }
 }
 
 /// Checks a CRS against PROJ's projections of lon/lat points: `v` holds lon, lat, x, y rows.
