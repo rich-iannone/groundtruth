@@ -244,6 +244,93 @@ test "a view drawn in strips at once is the view drawn whole" {
     }
 }
 
+test "a view begun and drawn a few strips at a time is the view drawn at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 2.0)?
+        let at_once = Strips.new()
+        let whole = m.draw_strips(v, mut at_once, 12)?
+        assert at_once.shown() == .Some(v) && at_once.under_way() == .None && at_once.progress() == 1.0
+        // Another view first, so there is a picture to keep while the next is drawn.
+        let st = Strips.new()
+        let first = v.zoomed(2.0, 100.0, 100.0)
+        let _ = m.draw_strips(first, mut st, 4)?
+        let kept = st.rgba.clone()
+        m.begin(v, mut st, 12)?
+        assert st.under_way() == .Some(v) && st.progress() == 0.0
+        let slices: u64 = 0
+        let done: Option<Drawing> = .None
+        while done == .None {
+            done = m.go_on(mut st, 5)?
+            slices += 1
+            if done == .None {
+                // Until the last strip, the picture and its view are the last drawn.
+                assert st.rgba == kept && st.shown() == .Some(first) && st.progress() > 0.0 && st.progress() < 1.0
+            }
+        }
+        assert slices == 3
+        let d = done ?? no_drawing()
+        assert d == whole && st.rgba == at_once.rgba && st.shown() == .Some(v) && st.under_way() == .None
+        assert m.go_on(mut st, 5)? == .None
+        // Stopped, a view is left half drawn and the picture is the last.
+        m.begin(first, mut st, 6)?
+        assert m.go_on(mut st, 2)? == .None
+        st.stop()
+        assert st.under_way() == .None && m.go_on(mut st, 6)? == .None
+        assert st.rgba == at_once.rgba && st.shown() == .Some(v)
+    }
+}
+
+test "the labels over a feature are drawn over its highlight" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 2.0)?.zoomed(3.0, 320.0, 110.0)
+        let st = Strips.new()
+        let d = m.draw_strips(v, mut st, 4)?
+        assert d.labels > 0
+        let j: u64 = 0
+        while m.sources[j].name != "countries" { j += 1 }
+        let row: u64 = 0
+        while m.sources[j].layer.value(row, "NAME").to_text() != "France" { row += 1 }
+        let hit = Hit { layer: m.layer_of(j, row) ?? 0, source: j, row }
+        assert hit.layer == layer_at(m.style, "countries-fill")
+        let p = Painter.new()
+        let h = m.highlight(v, hit, Color.rgb(255, 0, 0), mut p)? ?? (fail Error { code: "test", message: "no highlight" })
+        assert h.under == hit.layer + 1
+        let bare = p.rgba.clone()
+        // Not for another view than the one shown.
+        m.labels_over(st, v.panned(5.0, 0.0), h, mut p)
+        assert p.rgba == bare
+        m.labels_over(st, v, h, mut p)
+        assert p.rgba.len() == bare.len()
+        // The name, and its neighbours', are now in the picture, over the tint, as the map has them.
+        let changed: u64 = 0
+        let same_as_map: u64 = 0
+        for y in 0..p.height {
+            for x in 0..p.width {
+                let o = (y * p.width + x) * 4
+                if p.rgba[o + 3] == bare[o + 3] && p.rgba[o] == bare[o] && p.rgba[o + 1] == bare[o + 1] { continue }
+                changed += 1
+                if p.rgba[o + 3] == 255u8 {
+                    let q = ((y + h.top) * st.width + x + h.left) * 4
+                    let close = std.num.max(p.rgba[o].to_u64(), st.rgba[q].to_u64()) - std.num.min(p.rgba[o].to_u64(), st.rgba[q].to_u64()) < 8
+                    if close { same_as_map += 1 }
+                }
+            }
+        }
+        assert changed > 100
+        assert same_as_map.to_f64() > 0.5 * changed.to_f64()
+        // Labels of the layers under the feature are not drawn over it.
+        let again = Painter.new()
+        let low = m.highlight(v, hit, Color.rgb(255, 0, 0), mut again)? ?? (fail Error { code: "test", message: "no highlight" })
+        let before = again.rgba.clone()
+        m.labels_over(st, v, Highlight { under: m.style.layers.len(), ..low }, mut again)
+        assert again.rgba == before
+    }
+}
+
 /// `n` features scattered over the world, by a linear congruential generator: points, or
 /// pairs of points when `pairs`.
 priv fn scattered(name: str, n: u64, pairs: bool) -> gtx.table.Layer {
