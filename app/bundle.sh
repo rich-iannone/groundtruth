@@ -6,8 +6,9 @@
 # an Info.plist. It is signed ad hoc, which is enough to run it on the Mac that built it; to give it
 # to others it needs a Developer ID signature and notarizing.
 #
-# Files given with `open build/GroundTruth.app --args FILE...` open with it. Finder's Open With
-# and dropping files on the icon send them by Apple Event, which the app does not read yet.
+# Files given with `open build/GroundTruth.app --args FILE...` open with it, as do those opened
+# with it from the Finder or dropped on its icon. The Info.plist names the kinds of file it reads,
+# for Open With, ranked Alternate so that it takes no kind from the app that opens it now.
 #
 # Usage: app/bundle.sh [--no-build] [--open]
 #   --no-build  bundle build/GroundTruth as it is, without building it first
@@ -55,6 +56,34 @@ cat > "$app/Contents/Info.plist" <<EOF
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Geospatial data</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>geojson</string>
+        <string>geojsonl</string>
+        <string>geojsons</string>
+        <string>json</string>
+        <string>shp</string>
+        <string>gpkg</string>
+        <string>fgb</string>
+        <string>parquet</string>
+        <string>geoparquet</string>
+        <string>arrow</string>
+        <string>arrows</string>
+        <string>feather</string>
+        <string>csv</string>
+        <string>tsv</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleDisplayName</key>
   <string>GroundTruth</string>
   <key>CFBundleExecutable</key>
