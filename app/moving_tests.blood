@@ -102,14 +102,21 @@ test "a double click zooms in about where it is, or out with ⌥; measuring, it 
         let _ = sent(mut s, Msg.Move { x: 340.0, y: 200.0 })
         let _ = sent(mut s, Msg.Release { x: 340.0, y: 200.0, add: false })
         assert close(s.zoom(), z, 1e-9) && near(s.lonlat_at(340.0, 200.0), at, 1e-9) && s.view != view
-        // Measuring, each click is a point.
+        // Measuring, each click is a point, and a double click does not zoom: it finishes the
+        // measurement on its last point, once there is enough of it to keep.
         let _ = sent(mut s, Msg.Measure { on: true })
         let z2 = s.zoom()
         let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0 })
         let _ = sent(mut s, Msg.Release { x: 300.0, y: 200.0, add: false })
         let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0, double: true })
         let _ = sent(mut s, Msg.Release { x: 300.0, y: 200.0, add: false })
-        assert s.measure.len() == 2 && close(s.zoom(), z2, 1e-12)
+        assert s.measuring && s.measure.len() == 1 && close(s.zoom(), z2, 1e-12)
+        let kept = s.measures.kept.len()
+        let _ = sent(mut s, Msg.Press { x: 360.0, y: 200.0 })
+        let _ = sent(mut s, Msg.Release { x: 360.0, y: 200.0, add: false })
+        let _ = sent(mut s, Msg.Press { x: 360.0, y: 200.0, double: true })
+        let _ = sent(mut s, Msg.Release { x: 360.0, y: 200.0, add: false })
+        assert !s.measuring && s.measures.kept.len() == kept + 1 && s.measures.at == .Some(kept) && s.tab == .Measure && close(s.zoom(), z2, 1e-12)
     }
 }
 
@@ -504,7 +511,7 @@ test "the menu bar's items are there when they can be done, checked as things ar
         // The Layers menu lists the files, from the top of the map down, and names the active one.
         let layers = labels_in(m, "Layers")
         let name = s.files[s.active].name.clone()
-        assert layers.len() == 7 && layers[0] == s.files[s.order[0]].name && layers[1] == s.files[s.order[1]].name && layers[2] == "Zoom to “$name”"
+        assert layers.len() == 8 && layers[0] == s.files[s.order[0]].name && layers[1] == s.files[s.order[1]].name && layers[2] == "Zoom to “$name”"
         assert checked_in(m, "countries") && checked_in(m, "lakes")
         // Each does what it says.
         assert sends(mut m, "Zoom In") == .Some(Msg.Zoom { factor: 2.0 }) && sends(mut m, "Back") == .Some(Msg.Back)
