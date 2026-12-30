@@ -211,29 +211,66 @@ priv fn legend_lines(s: App, k: Looks, i: u64, most: u64, indent: f32, mut v: ui
 
 // ---- the panel at the right
 
+/// The view's name, at the top of the panel.
+pub fn Tab.title(t: Tab) -> str {
+    match t {
+        .Inspect => "Inspector",
+        .Measure => "Measure",
+        .Layer => "Layer",
+        .Tools => "Tools",
+    }
+}
+
+/// The panel at the right, showing the view picked in the toolbar: its name, with what may be
+/// done to the view as a whole; the Layer view's parts; and the view.
 priv fn side_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
-    let open = s.files.len() > 0
     v.col("side", ui.Box { style: k.side, w: .Fixed(SIDE_W), h: .Fill }) { v =>
-        v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0) }) { v =>
-            for (t, name) in [(Tab.Inspect, "Inspect"), (Tab.Style, "Style"), (Tab.Tools, "Tools")] {
-                // Without a file, there is only the Earth to inspect.
-                if !open && t != .Inspect { continue }
-                v.button_styled(name, name, if s.tab == t || !open { k.tab_on } else { k.tab }, Msg.Tab { tab: t })
+        v.row("head", ui.Box { gap: 6.0, align: .Center, min_h: 40.0, pad: ui.Insets { left: 14.0, top: 6.0, right: 10.0, bottom: 6.0 } }) { v =>
+            v.text("title", s.tab.title(), k.strong)
+            v.space()
+            if s.tab == .Inspect && s.pinned is .Some(_) {
+                v.button_styled("unlock", "Unlock", k.chip, Msg.Unlock)
+                v.describe_click_label("Let go of the feature locked here (Esc)")
             }
-            if !open {
-                v.space()
-                v.button_styled("close", "✕", k.chip, Msg.Escape)
+            if s.tab == .Measure && s.measures.at is .Some(_) {
+                v.button_styled("new", "New", k.chip, Msg.Measure { on: true })
+                v.describe_click_label("Start a new measurement")
+            }
+        }
+        if s.tab == .Layer {
+            v.col("parts", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { v =>
+                segmented("part", [("style", "Style", s.layer_part == .Style, Msg.LayerPart { part: .Style }), ("info", "Info", s.layer_part == .Info, Msg.LayerPart { part: .Info })], k, mut v)
             }
         }
         v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
         v.scroll("pane", ui.Box { h: .Fill }) { v =>
             v.col("body", ui.Box { gap: 4.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 16.0 } }) { v =>
-                match if open { s.tab } else { Tab.Inspect } {
-                    .Inspect => inspect_tab(s, k, mut v),
-                    .Style => style_tab(s, k, mut v),
+                match s.tab {
+                    .Inspect => inspect_view(s, k, mut v),
+                    .Measure => {
+                        measure_card(s, k, mut v)
+                        if s.measures.kept.len() > 0 { measure_list(s, k, mut v) }
+                    },
+                    .Layer => {
+                        if s.layer_part == .Style {
+                            style_tab(s, k, mut v)
+                        } else if s.map is .Some(m) {
+                            file_card(s, m, k, mut v)
+                        }
+                    },
                     .Tools => tools_tab(s, k, mut v),
                 }
             }
+        }
+    }
+}
+
+/// A segmented control, as wide as it may be: a segment for each of `parts`, by its key, its
+/// name, whether it is the one picked, and what picking it does.
+pub fn segmented(key: str, parts: [(str, str, bool, Msg)], k: Looks, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { style: k.seg, w: .Fill, gap: 2.0, align: .Center, pad: ui.Insets.all(2.0) }) { v =>
+        for (part, name, on, msg) in parts {
+            v.button_box(part, name, .Fill, .Hug, if on { k.seg_item_on } else { k.seg_item }, msg.clone())
         }
     }
 }
@@ -248,15 +285,17 @@ priv fn info_line(key: str, label: str, value: str, k: Looks, mut v: ui.View<Msg
 
 // ---- inspecting
 
-priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
-    if s.measuring || s.measures.at is .Some(_) {
-        measure_card(s, k, mut v)
-        if s.measures.kept.len() > 0 { measure_list(s, k, mut v) }
-        return
-    }
+/// The Inspector: the feature locked there, or else the one under the pointer, saying which;
+/// and the selection.
+priv fn inspect_view(s: App, k: Looks, mut v: ui.View<Msg>) {
     if s.map is .Some(m) {
         let hit = s.inspected()
         if hit is .Some(h) {
+            let locked = s.pinned != .None
+            v.row("lock", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { v =>
+                v.icon_styled("icon", if locked { "lock.fill" } else { "cursorarrow.rays" }, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: ui.IconKind.Symbol, weight: 1u8, pt_size: 11.0, tint: ui.IconTint.StyleInk }, k.dim)
+                v.text_box("how", if locked { "Locked here; Esc lets it go" } else { "Under the pointer; a click locks it here" }, .Fill, .Hug, k.dim)
+            }
             if s.earth_layer(h.source) != "" {
                 earth_card(s, m, h, k, mut v)
             } else if s.street_layer(h.source) != "" {
@@ -265,12 +304,10 @@ priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
                 feature_card(s, m, h, k, mut v)
             }
         } else {
-            let hint = if s.globe { "Click a feature to see its fields; shift-click to add more, or take one out. The flat map shows them as the pointer moves." } else { "Point at a feature to see its fields. Click it to select it; shift-click to add more, or take one out." }
-            v.text_box("hint", hint, .Fill, .Hug, k.dim)
+            let more = if s.files.len() > 0 { " Shift-click adds a file's features to the selection, or takes them out." } else { "" }
+            v.text_box("hint", "Point at a feature to see its fields here, and click it to lock it in place.$more", .Fill, .Hug, k.dim)
         }
         if s.sel_rows.len() > 0 { selection_card(s, k, mut v) }
-        if s.measures.kept.len() > 0 { measure_list(s, k, mut v) }
-        if hit == .None { file_card(s, m, k, mut v) }
     }
 }
 
@@ -302,12 +339,11 @@ priv fn measure_card(s: App, k: Looks, mut v: ui.View<Msg>) {
         v.text_box("how", how, .Fill, .Hug, k.dim)
     } else {
         heading("measurement", "NEW MEASUREMENT", k, mut v)
-        v.text_box("how", "Click the map to add points, or write them below. Save it to keep it.", .Fill, .Hug, k.dim)
+        let finish = if area { "double-click the last point, or click the first again, to close the area and keep it" } else { "double-click the last point to keep it" }
+        v.text_box("how", "Click the map to add points, or write them below; $finish. Return keeps it too.", .Fill, .Hug, k.dim)
     }
-    v.row("kind", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 2.0 } }) { v =>
-        v.text_box("label", "Measures", .Fixed(66.0), .Hug, k.dim)
-        v.button_styled("line", "A line", if area { k.chip } else { k.chip_on }, Msg.MeasureKind { area: false })
-        v.button_styled("area", "An area", if area { k.chip_on } else { k.chip }, Msg.MeasureKind { area: true })
+    v.col("kind", ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 2.0 } }) { v =>
+        segmented("kinds", [("line", "Line", !area, Msg.MeasureKind { area: false }), ("area", "Area", area, Msg.MeasureKind { area: true })], k, mut v)
     }
     let facts = measure_facts(pts, area)
     if facts.len() == 0 {
@@ -357,7 +393,7 @@ priv fn measure_card(s: App, k: Looks, mut v: ui.View<Msg>) {
                     if pts.len() > 0 { v.button_styled("zoom", "Zoom to", k.chip, Msg.MeasureZoom { at: i }) }
                     v.button_styled("show", if m.shown { "Hide" } else { "Show" }, k.chip, Msg.MeasureShow { at: i, on: !m.shown })
                     if s.measuring {
-                        v.button_styled("done", "Done adding", k.chip_on, Msg.Measure { on: false })
+                        v.button_styled("done", "Done adding", k.chip_on, Msg.MeasureDone)
                     } else {
                         v.button_styled("more", "Add points", k.chip, Msg.MeasureMore { at: i })
                     }
@@ -371,11 +407,15 @@ priv fn measure_card(s: App, k: Looks, mut v: ui.View<Msg>) {
             }
         }
     } else {
+        // Done keeps the draft, when it measures something; else it stops measuring.
         v.row("acts", ui.Box { gap: 6.0 }) { v =>
-            if s.can_save_measure() { v.button_styled("save", "Save", k.primary, Msg.MeasureSave) }
-            if pts.len() > 0 { v.button_styled("clear", "Clear", k.chip, Msg.Measure { on: true }) }
+            if s.can_save_measure() {
+                v.button_styled("done", "Done", k.primary, Msg.MeasureDone)
+                v.describe_click_label("Keep the measurement (Return)")
+            }
+            if pts.len() > 0 { v.button_styled("clear", "Clear", k.chip, Msg.MeasureClear) }
             v.space()
-            v.button_styled("done", "Done", k.chip, Msg.Measure { on: false })
+            if !s.can_save_measure() { v.button_styled("stop", "Stop measuring", k.chip, Msg.MeasureDone) }
         }
     }
 }
@@ -418,9 +458,8 @@ priv fn feature_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks,
     let src = m.sources[h.source]
     let l = src.layer
     let g = l.geoms[h.row]
-    let how = if s.hover == .None { "picked" } else { "under the pointer" }
     v.text_box("name", clipped(feature_name(l, h.row), 60), .Fill, .Hug, k.strong)
-    v.text_box("kind", "${src.name} #${h.row + 1}  ·  ${g.kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+    v.text_box("kind", "${src.name} #${h.row + 1}  ·  ${g.kind().name()}", .Fill, .Hug, k.dim)
     let size = size_text(g, l.crs)
     if size != "" { v.text_box("size", size, .Fill, .Hug, k.body) }
     v.row("acts", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
@@ -450,9 +489,8 @@ priv fn earth_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks, m
     let g = l.geoms[h.row]
     let layer = earth_layer_of(src.name)
     let name = earth_feature_name(l, h.row)
-    let how = if s.hover == .None { "picked" } else { "under the pointer" }
     v.text_box("name", clipped(if name == "" { feature_name(l, h.row) } else { name.clone() }, 60), .Fill, .Hug, k.strong)
-    v.text_box("kind", "Natural Earth ${earth_title(layer)} #${h.row + 1}  ·  ${g.kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+    v.text_box("kind", "Natural Earth ${earth_title(layer)} #${h.row + 1}  ·  ${g.kind().name()}", .Fill, .Hug, k.dim)
     let size = size_text(g, l.crs)
     if size != "" { v.text_box("size", size, .Fill, .Hug, k.body) }
     let called = if name == "" { "it" } else { "“${clipped(name, 24)}”" }
@@ -488,10 +526,9 @@ priv fn street_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks, 
     let layer = street_layer_of(src.name)
     let name = street_feature_name(l, h.row)
     let kind = street_feature_kind(l, h.row)
-    let how = if s.hover == .None { "picked" } else { "under the pointer" }
     v.text_box("name", clipped(if name != "" { name.clone() } else if kind != "" { capital_first(kind) } else { capital_first(street_title(layer)) }, 60), .Fill, .Hug, k.strong)
     let what = if kind != "" && name != "" { "${capital_first(kind)}  ·  " } else { "" }
-    v.text_box("kind", "${what}OpenStreetMap ${street_title(layer)}  ·  ${g.kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+    v.text_box("kind", "${what}OpenStreetMap ${street_title(layer)}  ·  ${g.kind().name()}", .Fill, .Hug, k.dim)
     let size = size_text(g, l.crs)
     if size != "" { v.text_box("size", size, .Fill, .Hug, k.body) }
     let called = if name == "" { "it" } else { "“${clipped(name, 24)}”" }
@@ -530,6 +567,7 @@ priv fn selection_card(s: App, k: Looks, mut v: ui.View<Msg>) {
         v.row("more", ui.Box { gap: 6.0 }) { v =>
             v.button_styled("export", "Export…", k.chip, Msg.ExportSelection)
             v.button_styled("tool", "Run a tool…", k.chip, Msg.Tab { tab: .Tools })
+            v.describe_click_label("Show the Tools view, to run an operation on the selection (⌘4)")
             v.button_styled("clear", "Clear", k.chip, Msg.ClearSelection)
         }
     }
