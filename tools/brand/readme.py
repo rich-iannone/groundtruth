@@ -6,6 +6,8 @@
 - `projections`: six maps `gtx render` draws of the same layers, each in another CRS.
 - `app-globe`, `app-map` and `app-table`: GroundTruth's window, as `GroundTruth --screenshot`
   takes it, over the Earth in assets/earth.
+- `app-health`: the window with the places' x and y swapped, by `gtx swap-xy`, and their
+  health checked, which finds them so.
 - `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
   OpenStreetMap's streets fetched from OpenFreeMap (so these need the network): a feature
   picked, measurements kept, and the sheet that downloads an area.
@@ -552,6 +554,7 @@ SHOTS = {
     "app-globe": ["--globe", "--pin", "30,26"],
     "app-map": ["--crs", "EPSG:8857", "--color-by", "POP_EST", "--panel", "style", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
     "app-table": ["--where", "CONTINENT = 'Africa'", "--table", "places.geojson", "lakes.geojson", "countries.geojson"],
+    "app-health": ["--health", "swapped.geojson"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
     "app-download": ["--at", "-79.38,43.66,12", "--panel", "hidden", "--download"],
@@ -583,6 +586,8 @@ def screenshots(work: Path) -> list[Path]:
     out = []
     # A home of its own, so that the window lists no file opened lately on this computer.
     env = {**os.environ, "HOME": str(work)}
+    # The file app-health checks.
+    gtx(work, "swap-xy", "places.geojson", "swapped.geojson")
     for name, args in SHOTS.items():
         # Only app-measure keeps measurements; the others are of a window that has none.
         kept = measurements(work) if name == "app-measure" else None
