@@ -357,9 +357,9 @@ test "the labels over a feature are drawn over its highlight" {
         assert h.under == hit.layer + 1
         let bare = p.rgba.clone()
         // Not for another view than the one shown.
-        m.labels_over(st, v.panned(5.0, 0.0), h, mut p)
+        m.labels_over(mut st, v.panned(5.0, 0.0), h, mut p)
         assert p.rgba == bare
-        m.labels_over(st, v, h, mut p)
+        m.labels_over(mut st, v, h, mut p)
         assert p.rgba.len() == bare.len()
         // The name, and its neighbours', are now in the picture, over the tint, as the map has them.
         let changed: u64 = 0
@@ -382,8 +382,49 @@ test "the labels over a feature are drawn over its highlight" {
         let again = Painter.new()
         let low = m.highlight(v, hit, Color.rgb(255, 0, 0), mut again)? ?? (fail Error { code: "test", message: "no highlight" })
         let before = again.rgba.clone()
-        m.labels_over(st, v, Highlight { under: m.style.layers.len(), ..low }, mut again)
+        m.labels_over(mut st, v, Highlight { under: m.style.layers.len(), ..low }, mut again)
         assert again.rgba == before
+    }
+}
+
+test "the labels over a highlight most of the picture wide are drawn once, and laid over each as if drawn there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 2.0)?.zoomed(3.0, 320.0, 110.0)
+        let st = Strips.new()
+        let _ = m.draw_strips(v, mut st, 4)?
+        let j: u64 = 0
+        while m.sources[j].name != "countries" { j += 1 }
+        let row: u64 = 0
+        while m.sources[j].layer.value(row, "NAME").to_text() != "Germany" { row += 1 }
+        let hit = Hit { layer: m.layer_of(j, row) ?? 0, source: j, row }
+        let red = Color.rgb(255, 0, 0)
+        // Germany is small: its labels are drawn over it.
+        let drawn = Painter.new()
+        let h = m.highlight(v, hit, red, mut drawn)? ?? (fail Error { code: "test", message: "no highlight" })
+        assert 4 * drawn.width * drawn.height < st.width * st.height
+        m.labels_over(mut st, v, h, mut drawn)
+        // Every country is most of the picture: the labels are drawn alone, and laid over it.
+        let rows: Vec<u64> = []
+        for r in 0..m.sources[j].layer.len() { rows.push(r) }
+        let all = Painter.new()
+        let ha = m.highlight_rows(v, j, rows, red, mut all)? ?? (fail Error { code: "test", message: "no highlight" })
+        assert 4 * all.width * all.height >= st.width * st.height && ha.under == h.under
+        let bare = all.rgba.clone()
+        m.labels_over(mut st, v, ha, mut all)
+        assert all.rgba != bare
+        // Germany again: its labels laid over it from those drawn alone, as they were drawn on it.
+        let laid = Painter.new()
+        let again = m.highlight(v, hit, red, mut laid)? ?? (fail Error { code: "test", message: "no highlight" })
+        let tinted = laid.rgba.clone()
+        m.labels_over(mut st, v, again, mut laid)
+        assert laid.rgba != tinted && laid.rgba.len() == drawn.rgba.len()
+        let most: u64 = 0
+        for i in 0..laid.rgba.len() {
+            most = std.num.max(most, std.num.max(laid.rgba[i].to_u64(), drawn.rgba[i].to_u64()) - std.num.min(laid.rgba[i].to_u64(), drawn.rgba[i].to_u64()))
+        }
+        assert most <= 2
     }
 }
 
@@ -719,5 +760,316 @@ test "some sources are framed, as the whole map is" {
         // A sphere, and sources not there, frame nothing.
         assert m.fit_sources([0, 99], 640, 337, 16.0, 1.0)? == .None
         assert m.fit_sources([], 640, 337, 16.0, 1.0)? == .None
+    }
+}
+
+/// A layer `name` of `boxes`, each a polygon with its `kind`.
+priv fn boxes_layer(name: str, boxes: [(gtx.geom.Bbox, str)]) -> gtx.table.Layer {
+    let b = gtx.table.Builder.new(name.clone(), gtx.crs.Crs.wgs84())
+    b.declare("kind", .Str)
+    for (bx, kind) in boxes {
+        let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(bx.minx, bx.miny), gtx.geom.xy(bx.maxx, bx.miny), gtx.geom.xy(bx.maxx, bx.maxy), gtx.geom.xy(bx.minx, bx.maxy), gtx.geom.xy(bx.minx, bx.miny)]
+        b.push(.Polygon([ring]), .Null, [gtx.table.Prop { key: "kind", value: .Str(kind.clone()) }])
+    }
+    b.finish()
+}
+
+/// A layer `name` of `geoms`, each of kind "stop".
+priv fn stops_layer(name: str, geoms: [gtx.geom.Geometry]) -> gtx.table.Layer {
+    let b = gtx.table.Builder.new(name.clone(), gtx.crs.Crs.wgs84())
+    b.declare("kind", .Str)
+    for g in geoms { b.push(g.clone(), .Null, [gtx.table.Prop { key: "kind", value: .Str("stop") }]) }
+    b.finish()
+}
+
+priv fn tiles_style() -> Style fails { Error } {
+    style_of(r##"{"version":8,"sources":{"parks":{"type":"geojson","data":"parks"},"stops":{"type":"geojson","data":"stops"}},"layers":[
+        {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+        {"id":"park","type":"fill","source":"parks","gtx:where":"kind = 'park'","paint":{"fill-color":"#00ff00","fill-outline-color":"#000000"}},
+        {"id":"stops","type":"circle","source":"stops","paint":{"circle-radius":3,"circle-color":"#ff0000"}}
+    ]}"##)?
+}
+
+test "a source added a tile at a time draws as one, with no outline along the tiles' cuts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = tiles_style()?
+        let park = gtx.geom.Bbox.of(0.0, 0.0, 20.0, 10.0)
+        let whole = LiveMap.open(st, [Source { name: "parks", layer: boxes_layer("parks", [(park, "park")]) }, Source { name: "stops", layer: stops_layer("stops", [.Point(gtx.geom.xy(5.0, 5.0)), .Point(gtx.geom.xy(15.0, 5.0))]) }], .Some(gtx.crs.Crs.wgs84()))?
+        let m = LiveMap.open(st, [Source { name: "parks", layer: boxes_layer("parks", []) }, Source { name: "stops", layer: stops_layer("stops", []) }], .Some(gtx.crs.Crs.wgs84()))?
+        let framed = m.extent
+        // Two tiles, west and east of 10° E, each cut half a degree past it; and a lake in the
+        // second that the park layer leaves out.
+        let west = gtx.geom.Bbox.of(-1.0, -1.0, 10.5, 11.0)
+        let east = gtx.geom.Bbox.of(9.5, -1.0, 21.0, 11.0)
+        m.add_piece("parks", 1, boxes_layer("parks", [(gtx.geom.Bbox.of(0.0, 0.0, 10.5, 10.0), "park")]), west)?
+        m.add_piece("parks", 2, boxes_layer("parks", [(gtx.geom.Bbox.of(9.5, 0.0, 20.0, 10.0), "park"), (gtx.geom.Bbox.of(20.5, 2.0, 21.5, 4.0), "lake")]), east)?
+        m.add_piece("stops", 1, stops_layer("stops", [.Point(gtx.geom.xy(5.0, 5.0))]), west)?
+        m.add_piece("stops", 2, stops_layer("stops", [.Point(gtx.geom.xy(15.0, 5.0))]), east)?
+        assert m.pieces("parks") == [1, 2] && m.pieces("stops") == [1, 2] && m.pieces("roads").len() == 0
+        assert m.sources[0].layer.len() == 3 && m.extent == framed
+        let v = Viewport { width: 200, height: 100, x: 10.0, y: 5.0, scale: 8.0, ratio: 1.0 }
+        let p = Painter.new()
+        let q = Painter.new()
+        let a = m.draw(v, mut p)?
+        let b = whole.draw(v, mut q)?
+        // The park in two pieces, and no lake.
+        assert a.features == b.features + 1
+        let (mean, far) = picture_gap(p.rgba, q.rgba, 32)
+        assert mean < 0.5 && far < 0.01
+        // No outline where the tiles were cut, and the lake is not drawn.
+        assert pixel_at(p, 104, 50) == (0, 255, 0, 255) && pixel_at(p, 96, 50) == (0, 255, 0, 255)
+        assert pixel_at(p, 188, 26) == (255, 255, 255, 255)
+        // Features are found, with the tile they came from.
+        let h = m.identify(v, 60.0, 30.0) ?? (fail Error { code: "test", message: "nothing found in the west" })
+        assert m.sources[h.source].name == "parks" && h.row == 0 && m.piece_of(h.source, h.row) == .Some(1)
+        assert m.identify(v, 140.0, 30.0) is .Some(e) && e.row == 1 && m.piece_of(e.source, e.row) == .Some(2)
+        assert m.identify(v, 60.0, 50.0) is .Some(s) && m.sources[s.source].name == "stops"
+        // A tile that is not a point makes the stops runs, which are drawn as the points were.
+        m.add_piece("stops", 3, stops_layer("stops", [.MultiPoint([gtx.geom.xy(10.0, 2.0), gtx.geom.xy(10.0, 8.0)])]), gtx.geom.Bbox.empty())?
+        let _ = m.draw(v, mut p)?
+        let (r, g, _, _) = pixel_at(p, 60, 50)
+        assert r == 255 && g == 0
+        let (r2, g2, _, _) = pixel_at(p, 100, 74)
+        assert r2 == 255 && g2 == 0
+        // Projected again, the tiles still have no outline along their cuts.
+        m.reproject(ortho(10.0, 5.0)?)?
+        let globe = m.fit_box(park, 200, 100, 0.0, 1.0)?
+        let _ = m.draw(globe, mut p)?
+        let cut = globe.to_pixel(m.pr.point(gtx.geom.xy(10.5, 5.0)) ?? gtx.geom.xy(0.0, 0.0))
+        assert pixel_at(p, cut.x.to_u64(), cut.y.to_u64()) == (0, 255, 0, 255)
+        m.reproject(gtx.crs.Crs.wgs84())?
+        // Tiles taken out leave the others, found and drawn as before.
+        m.drop_pieces("parks", [2, 7])?
+        m.drop_pieces("stops", [1, 2, 3])?
+        assert m.pieces("parks") == [2] && m.sources[0].layer.len() == 2
+        let _ = m.draw(v, mut p)?
+        assert pixel_at(p, 60, 30) == (255, 255, 255, 255) && pixel_at(p, 140, 30) == (0, 255, 0, 255)
+        assert m.identify(v, 140.0, 30.0) is .Some(k) && k.row == 0 && m.piece_of(k.source, k.row) == .Some(2)
+        assert m.identify(v, 60.0, 30.0) == .None
+        // Tiles taken out whole, and put back together, draw as they did.
+        let before = Painter.new()
+        let _ = m.draw(v, mut before)?
+        let taken = m.take_pieces("parks")
+        assert taken.len() == 1 && taken[0].0 == 2 && taken[0].1.len() == 2 && taken[0].2 == east
+        assert m.pieces("parks").len() == 0 && m.sources[0].layer.len() == 0 && m.take_pieces("roads").len() == 0
+        m.add_pieces("parks", taken)?
+        let after = Painter.new()
+        let _ = m.draw(v, mut after)?
+        assert m.pieces("parks") == [2] && before.rgba == after.rgba
+        // A tile must have the source's properties.
+        let other = gtx.table.Builder.new("parks", gtx.crs.Crs.wgs84())
+        other.declare("class", .Str)
+        let wrong = try {
+            m.add_piece("parks", 9, other.finish(), west)?
+            ""
+        } catch {
+            e => e.code,
+        }
+        assert wrong == "render-source"
+    }
+}
+
+test "labels follow lines, turned to read left to right" {
+    provide { std.sys.Host } {
+        let st = style_of(r##"{"version":8,"sources":{"roads":{"type":"geojson","data":"roads"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+            {"id":"road","type":"line","source":"roads","paint":{"line-color":"#888888","line-width":6}},
+            {"id":"names","type":"symbol","source":"roads","layout":{"text-field":["get","kind"],"text-size":12,"symbol-placement":"line"},"paint":{"text-color":"#000000","text-halo-color":"#ffffff","text-halo-width":1}}
+        ]}"##)?
+        assert st.warnings.len() == 0
+        // Up and to the east, one drawn west from its east end, and one too short for its name.
+        let roads = stops_layer("roads", [.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(20.0, 10.0)]), .LineString([gtx.geom.xy(20.0, -10.0), gtx.geom.xy(0.0, -20.0)]), .LineString([gtx.geom.xy(-15.0, 0.0), gtx.geom.xy(-14.5, 0.0)])])
+        let m = LiveMap.open(st, [Source { name: "roads", layer: roads.clone() }], .Some(gtx.crs.Crs.wgs84()))?
+        // Drawn as render_png draws them.
+        let o = MapOptions { width: 300, height: 300, bbox: .Some(gtx.geom.Bbox.of(-13.75, -23.75, 23.75, 13.75)), padding: 0.0, ..MapOptions.defaults() }
+        let surf = png_pixels(st, [Source { name: "roads", layer: roads.clone() }], o)?
+        let fv = m.fit_box(gtx.geom.Bbox.of(-13.75, -23.75, 23.75, 13.75), 300, 300, 0.0, 1.0)?
+        let p = Painter.new()
+        let d = m.draw(fv, mut p)?
+        assert d.labels == 2
+        let (mean, far) = picture_gap(surf.pixels, p.rgba, 32)
+        assert mean < 1.0 && far < 0.01
+        let svg_text = render_svg(st, [Source { name: "roads", layer: roads }], o)?.svg
+        // Both turned to the slope of the lines, -atan(1/2), whichever way they were drawn.
+        let turns = std.text.split(svg_text, "rotate(").len() - 1
+        assert turns >= 2 && std.text.split(svg_text, "rotate(-26.57").len() - 1 == turns
+    }
+}
+
+test "a long line is labelled every symbol-spacing along it, and a short one once" {
+    provide { std.sys.Host } {
+        let st = style_of(r##"{"version":8,"sources":{"roads":{"type":"geojson","data":"roads"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+            {"id":"names","type":"symbol","source":"roads","layout":{"text-field":["get","kind"],"text-size":12,"symbol-placement":"line","symbol-spacing":100}}
+        ]}"##)?
+        // At 10 pixels a degree, a line 1,000 pixels long, and one 150.
+        let roads = stops_layer("roads", [.LineString([gtx.geom.xy(-50.0, 10.0), gtx.geom.xy(50.0, 10.0)]), .LineString([gtx.geom.xy(-7.5, -10.0), gtx.geom.xy(7.5, -10.0)])])
+        let m = LiveMap.open(st, [Source { name: "roads", layer: roads }], .Some(gtx.crs.Crs.wgs84()))?
+        let p = Painter.new()
+        let d = m.draw(Viewport { width: 1040, height: 400, x: 0.0, y: 0.0, scale: 10.0, ratio: 1.0 }, mut p)?
+        assert d.labels == 10 + 1
+    }
+}
+
+/// Whether row `y` of the picture drawn in view `v` shows the dashes of a line from x = -50 to
+/// 50 along it, 8 pixels on and 4 off, away from column `skip` where another line crosses it:
+/// dark well inside each dash and light well inside each gap.
+priv fn dashed_row(p: Painter, v: Viewport, y: u64, skip: u64) -> bool {
+    for c in 0..p.width {
+        if c + 20 > skip && c < skip + 20 { continue }
+        let along = c.to_f64() + 0.5 - v.width.to_f64() / 2.0 + (v.x + 50.0) * v.scale
+        if along > 996.0 { continue }
+        let at = along - std.f64.floor(along / 12.0) * 12.0
+        let (r, _, _, _) = pixel_at(p, c, y)
+        if at > 1.0 && at < 7.0 && r > 60u8 { return false }
+        if at > 9.0 && at < 11.0 && r < 200u8 { return false }
+    }
+    true
+}
+
+test "a dashed line is drawn in dashes that stay put as the view moves, at once or in strips" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = style_of(r##"{"version":8,"sources":{"roads":{"type":"geojson","data":"roads"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+            {"id":"roads","type":"line","source":"roads","paint":{"line-color":"#000000","line-width":4,"line-dasharray":[2,1]}}
+        ]}"##)?
+        assert st.warnings.len() == 0
+        // At 10 pixels a degree, a line 1,000 pixels long across the view, and one crossing it.
+        let roads = stops_layer("roads", [.LineString([gtx.geom.xy(-50.0, 0.0), gtx.geom.xy(50.0, 0.0)]), .LineString([gtx.geom.xy(-50.0, -20.0), gtx.geom.xy(50.0, 20.0)])])
+        let m = LiveMap.open(st, [Source { name: "roads", layer: roads }], .Some(gtx.crs.Crs.wgs84()))?
+        assert m.warnings.len() == 0
+        let p = Painter.new()
+        let v = Viewport { width: 400, height: 100, x: 0.0, y: 0.0, scale: 10.0, ratio: 1.0 }
+        let whole = m.draw(v, mut p)?
+        assert dashed_row(p, v, 50, 200) && dashed_row(p, v, 49, 200)
+        let dark: u64 = 0
+        for c in 0..400u64 {
+            let (r, _, _, _) = pixel_at(p, c, 50)
+            if r < 128u8 { dark += 1 }
+        }
+        assert dark > 240 && dark < 300
+        // Moved by a part of a dash, or far along the line.
+        for x in [0.35f64, -4.15, 31.0] {
+            let moved = Viewport { x, ..v }
+            m.draw(moved, mut p)?
+            assert dashed_row(p, moved, 50, std.f64.max(200.0 - x * 10.0, 0.0).to_u64())
+        }
+        m.draw(v, mut p)?
+        let strips = Strips.new()
+        for n in [3u64, 7] {
+            let d = m.draw_strips(v, mut strips, n)?
+            let (mean, far) = picture_gap(p.rgba, strips.rgba, 2)
+            assert mean < 0.01 && far < 0.0005
+            assert d.features == whole.features
+        }
+        // A pattern with no gaps, or finer than 2 pixels, is drawn solid.
+        for dashes in ["[1,0]", "[0.2,0.2]"] {
+            let solid = style_of(std.text.replace(r##"{"version":8,"sources":{"roads":{"type":"geojson","data":"roads"}},"layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+                {"id":"roads","type":"line","source":"roads","paint":{"line-color":"#000000","line-width":4,"line-dasharray":DASHES}}
+            ]}"##, "DASHES", dashes))?
+            m.restyle(solid)?
+            m.draw(v, mut p)?
+            for c in [5u64, 15, 100, 310, 390] {
+                let (r, _, _, _) = pixel_at(p, c, 50)
+                assert r < 60u8
+            }
+        }
+    }
+}
+
+/// The towns as icons, on blue discs, with their names under them; text-optional is `optional`,
+/// and the city's icon is `city`.
+priv fn icon_style(optional: str, city: str) -> Style fails { Error } {
+    style_of(std.text.replace(std.text.replace(r##"{"version":8,"sources":{"towns":{"type":"geojson","data":"towns"}},"layers":[
+        {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+        {"id":"names","type":"symbol","source":"towns","layout":{"text-field":["get","name"],"text-size":10,"text-anchor":"top","text-offset":[0,2.2],"icon-image":["match",["get","kind"],"city","CITY","town","fast_food","nothing"],"icon-size":2,"text-optional":OPTIONAL},
+         "paint":{"icon-color":"#ffffff","icon-halo-color":"#0000ff","icon-halo-width":4,"text-color":"#000000"}}
+    ]}"##, "OPTIONAL", optional), "CITY", city))?
+}
+
+/// Whether the pixel at `x`, `y` is the discs' blue.
+priv fn blue_at(p: Painter, x: u64, y: u64) -> bool {
+    let (r, g, b, _) = pixel_at(p, x, y)
+    b > 200u8 && r < 60u8 && g < 60u8
+}
+
+test "a symbol layer draws Maki's icons on discs, its text beside them, and drops both together" {
+    provide { std.sys.Host } {
+        assert maki_icon("restaurant") is .Some(_) && maki_icon("fast_food") == maki_icon("fast-food") && maki_icon("fast-food") is .Some(_)
+        assert maki_icon("nowhere") == .None && maki_icon("") == .None && maki_names().len() == 211
+        let st = icon_style("false", "restaurant")?
+        assert st.warnings.len() == 0
+        let m = LiveMap.open(st, [Source { name: "towns", layer: towns() }], .None)?
+        let p = Painter.new()
+        let _ = m.draw(town_view(), mut p)?
+        // Ava's restaurant, at (20, 50), on a blue disc 38 points across; Bo and Cy, under it,
+        // give way. Di's, at (180, 50), is a fast food's.
+        assert blue_at(p, 20 + 17, 50) && blue_at(p, 20, 50 - 17) && blue_at(p, 180 + 17, 50)
+        let blue: u64 = 0
+        let white: u64 = 0
+        for y in 32..68 {
+            for x in 2..38 {
+                let (r, g, b, _) = pixel_at(p, x, y)
+                let dx = x.to_f64() - 20.0
+                let dy = y.to_f64() - 50.0
+                if b > 200u8 && r < 60u8 { blue += 1 }
+                if r > 230u8 && g > 230u8 && b > 230u8 && dx * dx + dy * dy < 225.0 { white += 1 }
+            }
+        }
+        // The glyph, white, is inside the disc; its arcs are drawn too.
+        assert blue > 500 && white > 50
+        // Every icon is drawn, those with arcs too, within the square it is drawn in.
+        for name in maki_names() {
+            let one = LiveMap.open(icon_style("false", name)?, [Source { name: "towns", layer: towns() }], .None)?
+            let _ = one.draw(town_view(), mut p)?
+            let inside: u64 = 0
+            let outside: u64 = 0
+            for y in 30..70 {
+                for x in 0..40 {
+                    let (r, g, b, _) = pixel_at(p, x, y)
+                    let dx = x.to_f64() - 20.0
+                    let dy = y.to_f64() - 50.0
+                    if r > 200u8 && g > 200u8 && b > 200u8 {
+                        let off = std.f64.abs(dx) > 16.0 || std.f64.abs(dy) > 16.0
+                        if !off { inside += 1 } else if dx * dx + dy * dy < 17.0 * 17.0 { outside += 1 }
+                    }
+                }
+            }
+            if inside < 20 || outside > 0 { assert "$name: $inside in, $outside out" == "" }
+        }
+        let _ = m.draw(town_view(), mut p)?
+        // The text is under the disc: black, not blue.
+        let dark: u64 = 0
+        for y in 70..100 {
+            for x in 0..60 {
+                let (r, g, b, _) = pixel_at(p, x, y)
+                if r < 100u8 && g < 100u8 && b < 100u8 { dark += 1 }
+            }
+        }
+        assert dark > 10
+        // In SVG, each icon is a circle and a path.
+        let doc = render(st, [Source { name: "towns", layer: towns() }], MapOptions { width: 300, height: 140, bbox: .Some(gtx.geom.Bbox.of(-5.0, -10.0, 45.0, 10.0)), ..MapOptions.defaults() }, false)?
+        assert count(doc.svg, "<circle") == 2 && count(doc.svg, "<path transform=\"translate(") == 2
+        // An icon whose text does not fit is not drawn, unless the text is optional.
+        let narrow = Viewport { width: 200, height: 60, x: 20.0, y: 0.0, scale: 4.0, ratio: 1.0 }
+        let _ = m.draw(narrow, mut p)?
+        assert !blue_at(p, 20 + 17, 30)
+        let om = LiveMap.open(icon_style("true", "restaurant")?, [Source { name: "towns", layer: towns() }], .None)?
+        let _ = om.draw(narrow, mut p)?
+        assert blue_at(p, 20 + 17, 30)
+        // With no text, the icons are drawn alone; a name that is not Maki's is warned of.
+        let alone = style_of(r##"{"version":8,"sources":{"towns":{"type":"geojson","data":"towns"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+            {"id":"odd","type":"symbol","source":"towns","layout":{"icon-image":"river","text-field":"x","symbol-placement":"line"}},
+            {"id":"dots","type":"symbol","source":"towns","layout":{"icon-image":"circle","icon-size":2},"paint":{"icon-halo-color":"#0000ff","icon-halo-width":4}}
+        ]}"##)?
+        assert alone.warnings == [
+            "layer `odd`: `icon-image` names `river`, which is not one of Maki's icons, so no icon is drawn",
+            "layer `odd`: icons are drawn only at points, not along lines, so they are left out",
+        ]
+        let am = LiveMap.open(alone, [Source { name: "towns", layer: towns() }], .None)?
+        let _ = am.draw(town_view(), mut p)?
+        assert blue_at(p, 20 + 17, 50) && blue_at(p, 180 + 17, 50) && !blue_at(p, 100, 50)
     }
 }
