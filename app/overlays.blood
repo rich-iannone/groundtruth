@@ -19,6 +19,8 @@ priv fn modal(key: str, w: f32, top: f32, k: Looks, mut v: ui.View<Msg>, body: |
                 v.spacer("left", .Fill, .Fixed(0.0))
                 v.col("panel", ui.Box { style: k.panel, w: .Fixed(w), h: .Hug, gap: 8.0 }) { v =>
                     v.key(ui.KeyIn.Escape, ui.Mods {}, close_of(key))
+                    // The keys behind are kept from it, but not what the menus and gestures send.
+                    v.key(ui.KeyIn.Hotkey { id: INBOX_KEY }, ui.Mods {}, Msg.Inbox)
                     body(mut v)
                 }
                 v.spacer("right", .Fill, .Fixed(0.0))
@@ -33,7 +35,8 @@ priv const PALETTE_ROWS: u64 = 12
 
 priv fn palette_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
     modal("palette", 600.0, 72.0, k, mut v) { v =>
-        v.field("query", "Search", s.query, ui.FieldSpec { h: .Fixed(38.0), style: k.big_field }, |move t| Msg.Query { text: t })
+        let ask = if s.goto { "Latitude, longitude, as 48.8566, 2.3522 or 48°51′N 2°21′E; or a scale, as 1:50000" } else { "Search, or type a place's latitude and longitude" }
+        v.field("query", ask, s.query, ui.FieldSpec { h: .Fixed(38.0), style: k.big_field }, |move t| Msg.Query { text: t })
         v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.PaletteMove { by: 1 })
         v.on_key(ui.KeyIn.Up, ui.Mods {}, Msg.PaletteMove { by: -1 })
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.PaletteRun { at: s.palette_at })
@@ -51,10 +54,20 @@ priv fn palette_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
                 }
                 v.on_click(Msg.PaletteRun { at })
             }
-            if n == 0 { v.text_box("none", "Nothing matches. Try a command, a layer, a tool, a projection or a feature's name.", .Fill, .Hug, k.dim) }
+            if n == 0 {
+                let none = if !s.goto {
+                    "Nothing matches. Try a command, a layer, a tool, a projection or a feature's name, or a place's latitude and longitude."
+                } else if std.text.trim(s.query) == "" {
+                    "Type where to go: latitude then longitude, in degrees, or with minutes and seconds, with N, S, E or W if you like; or a scale, as 1:25000, to zoom to."
+                } else {
+                    "That is no place or scale. Write latitude then longitude, as 48.8566, 2.3522, or a scale, as 1:25000."
+                }
+                v.text_box("none", none, .Fill, .Hug, k.dim)
+            }
         }
         let more = if n > last { "  ·  ${n - last} more below" } else { "" }
-        v.text("hint", "↑ ↓ to choose  ·  Enter to run  ·  Esc to close$more", k.dim)
+        let run = if s.goto { "Enter to go" } else { "Enter to run" }
+        v.text("hint", "↑ ↓ to choose  ·  $run  ·  Esc to close$more", k.dim)
     }
 }
 
@@ -89,13 +102,15 @@ pub fn shortcuts() -> Vec<(str, str)> {
     [
         ("⌘K  or  /", "Search commands, layers, tools, projections and features"),
         ("⌘O", "Open files"),
-        ("0", "Fit the map to the window"),
-        ("+  −", "Zoom in and out"),
+        ("⌘V", "Open the files on the clipboard"),
+        ("⌘0  or  0", "Fit the map to the window"),
+        ("⌘=  ⌘−", "Zoom in and out; + and − too"),
+        ("⌘[  ⌘]", "Back to the view before, and forward again"),
+        ("⌘L", "Go to a latitude and longitude, or zoom to a scale"),
         ("← → ↑ ↓", "Pan"),
-        ("Click", "Select a feature"),
-        ("⇧-click", "Add a feature to the selection, or take it out"),
         ("⌘A", "Select all the layer's features"),
         ("⌘C", "Copy the selection, as text with tabs"),
+        ("⌥⌘C", "Copy the map as a picture"),
         ("Esc", "Close, stop measuring, or clear the selection"),
         ("T", "Show or hide the table"),
         ("M", "Measure distances and areas"),
@@ -109,19 +124,47 @@ pub fn shortcuts() -> Vec<(str, str)> {
     ]
 }
 
-priv fn help_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
-    modal("help", 520.0, 48.0, k, mut v) { v =>
-        v.text("title", "Keyboard shortcuts", k.strong)
-        v.col("keys", ui.Box { gap: 3.0 }) { v =>
-            let all = shortcuts()
-            for i in 0..all.len() {
-                v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { v =>
-                    v.row("cap", ui.Box { w: .Fixed(120.0) }) { v => v.text("k", all[i].0, k.key_cap) }
-                    v.text_box("what", all[i].1, .Fill, .Hug, k.body)
-                }
+/// What the mouse and the trackpad do over the map, each with what does it.
+pub fn gestures() -> Vec<(str, str)> {
+    [
+        ("Drag", "Pan"),
+        ("Two-finger scroll", "Pan; ⌘-scroll, or a mouse's wheel, zooms about the pointer"),
+        ("Pinch", "Zoom about the fingers"),
+        ("Double-click", "Zoom in there; with ⌥, out"),
+        ("Two-finger double-tap", "Zoom in there"),
+        ("Click", "Select a feature"),
+        ("⇧-click", "Add a feature to the selection, or take it out"),
+        ("⇧-drag", "Zoom to the box drawn"),
+        ("⌘-drag", "Select what the box drawn holds; with ⇧ too, add it"),
+        ("Right-click", "What may be done there: zoom, centre, copy the place, measure"),
+        ("Drop files", "Open them"),
+    ]
+}
+
+/// A list of keys or gestures, each in a cap `cap` points wide, with what it does.
+priv fn key_list(key: str, all: Vec<(str, str)>, cap: f32, k: Looks, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { w: .Fill, gap: 3.0 }) { v =>
+        for i in 0..all.len() {
+            v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { v =>
+                v.row("cap", ui.Box { w: .Fixed(cap) }) { v => v.text("k", all[i].0, k.key_cap) }
+                v.text_box("what", all[i].1, .Fill, .Hug, k.body)
             }
         }
-        v.text_box("mouse", "Drag, or scroll with two fingers, to pan; ⌘-scroll or a mouse's wheel zooms about the pointer.", .Fill, .Hug, k.dim)
+    }
+}
+
+priv fn help_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    modal("help", 900.0, 48.0, k, mut v) { v =>
+        v.row("cols", ui.Box { w: .Fill, gap: 28.0 }) { v =>
+            v.col("left", ui.Box { w: .Fill, gap: 8.0 }) { v =>
+                v.text("title", "Keyboard shortcuts", k.strong)
+                key_list("keys", shortcuts(), 100.0, k, mut v)
+            }
+            v.col("right", ui.Box { w: .Fill, gap: 8.0 }) { v =>
+                v.text("title", "Mouse and trackpad", k.strong)
+                key_list("gestures", gestures(), 148.0, k, mut v)
+            }
+        }
         v.row("acts", ui.Box { gap: 6.0 }) { v =>
             v.space()
             v.button_styled("close", if s.files.len() > 0 { "Back to the map" } else { "Close" }, k.primary, Msg.Help { on: false })
