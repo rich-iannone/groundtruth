@@ -1,0 +1,527 @@
+/// The checks of a layer: the geometry rules of `gtx.geom`, which are always checked, and those
+/// asked for in `Checks`, with the rules of Pointblank's `col_vals_geo_*` steps.
+///
+/// What a check finds when it is asked for with a limit (the geometry types allowed, an
+/// orientation, the fewest decimals, the most features at one place, the CRS's area of use) is an
+/// error. What is found without asking (repeated points, the RFC 7946 orientation, features that
+/// share a place) is a warning.
+namespace gtx.validate
+
+/// How the rings of polygons must run.
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    /// Shells counter-clockwise and holes clockwise, as RFC 7946 asks, or a warning.
+    Rfc7946
+    /// Shells counter-clockwise and holes clockwise, or an error.
+    Ccw
+    /// Shells clockwise and holes counter-clockwise, or an error.
+    Cw
+    /// Either way.
+    Any
+}
+
+pub fn Orientation.name(o: Orientation) -> str {
+    match o {
+        .Rfc7946 => "rfc7946",
+        .Ccw => "ccw",
+        .Cw => "cw",
+        .Any => "any",
+    }
+}
+
+/// The orientation named `text`: `rfc7946`, `ccw`, `cw` or `any`.
+pub fn Orientation.parse(text: str) -> Option<Orientation> {
+    let all: Vec<Orientation> = [.Rfc7946, .Ccw, .Cw, .Any]
+    for o in all {
+        if o.name() == text { return .Some(o) }
+    }
+    .None
+}
+
+/// What to check beyond the geometry rules.
+@derive(Eq, Show)
+pub struct Checks {
+    pub orientation: Orientation = .Rfc7946
+    /// The geometry types allowed, or none for any. Empty geometries are not checked: the
+    /// geometry rules find them.
+    pub types: Vec<gtx.geom.Kind> = []
+    /// The fewest decimals a feature's coordinates must have: a feature passes when one of its x
+    /// and y coordinates has this many or more. 0 or less checks for coordinates rounded to tens,
+    /// hundreds and so on: with 0, a feature whose coordinates are all multiples of 10 fails.
+    pub min_decimals: Option<i64> = .None
+    /// The most features that may share a place, beyond which each of them is an error. With
+    /// none, features that share a place are warnings.
+    pub max_stacked: Option<u64> = .None
+    /// The decimals positions are rounded to before they are compared, for features that are at
+    /// nearly the same place; with none, they are compared exactly.
+    pub stacked_decimals: Option<i64> = .None
+    /// Whether to check that the features of a projected layer are within its CRS's area of use.
+    pub crs_area: bool = false
+}
+
+pub fn Checks.defaults() -> Checks { Checks {} }
+
+/// Features that share a place: that are at the same point, or have the same geometry, whatever
+/// the order of their positions and parts.
+@derive(Eq, Show)
+pub struct Stack {
+    /// Their rows, in order.
+    pub rows: Vec<u64>
+    /// The geometry type of the first of them.
+    pub kind: gtx.geom.Kind
+    /// The first position of the first of them, rounded as they were compared.
+    pub at: gtx.geom.Coord
+}
+
+/// What became of the check of the CRS's area of use.
+@derive(Copy, Eq, Show)
+pub enum AreaCheck {
+    NotAsked
+    /// The layer is in longitude and latitude, where the geometry rules check every coordinate.
+    Geographic
+    /// The CRS has no area of use: one read from a PROJ string, say.
+    Unknown
+    /// Checked, against the area of use in the CRS's units.
+    Checked(gtx.geom.Bbox)
+}
+
+/// What the checks of a layer found.
+@derive(Eq, Show)
+pub struct Checked {
+    /// The issues of each feature, by row: the geometry rules' first, then the checks'.
+    pub issues: Vec<Vec<gtx.geom.Issue>>
+    /// The places that more features share than may, the most shared first.
+    pub stacks: Vec<Stack>
+    pub crs_area: AreaCheck
+}
+
+/// The geometry type named `text`, in any case: `polygon`, `MultiPolygon`.
+pub fn kind_named(text: str) -> Option<gtx.geom.Kind> {
+    let t = std.text.lower(std.text.trim(text))
+    let all: Vec<gtx.geom.Kind> = [.Point, .MultiPoint, .LineString, .MultiLineString, .Polygon, .MultiPolygon, .GeometryCollection]
+    for k in all {
+        if std.text.lower(k.name()) == t { return .Some(k) }
+    }
+    .None
+}
+
+priv fn issue(move code: str, severity: gtx.geom.Severity, move message: str, at: Option<gtx.geom.Coord>) -> gtx.geom.Issue {
+    gtx.geom.Issue { code, severity, message, at }
+}
+
+/// Every issue of every feature of `l`.
+pub fn check(l: gtx.table.Layer, c: Checks) -> Checked {
+    let opts = gtx.geom.ValidOptions { geographic: l.crs.is_geographic() }
+    let area = area_check(l.crs, c.crs_area)
+    let issues: Vec<Vec<gtx.geom.Issue>> = Vec.with_capacity(l.len())
+    for g in l.geoms {
+        let out: Vec<gtx.geom.Issue> = []
+        for i in g.validate(opts) {
+            if c.orientation == .Rfc7946 || i.code != "wrong-orientation" { out.push(i.clone()) }
+        }
+        if !g.is_empty() {
+            if c.orientation == .Ccw || c.orientation == .Cw { check_orientation(g, c.orientation == .Ccw, mut out) }
+            if c.types.len() > 0 { check_type(g, c.types, mut out) }
+            if c.min_decimals is .Some(d) { check_decimals(g, d, mut out) }
+            if area is .Checked(b) { check_area(g, l.crs, b, mut out) }
+        }
+        issues.push(out)
+    }
+    let stacks = stacks_of(l.geoms, c)
+    for s in stacks {
+        let i = stacked_issue(s, c)
+        for r in s.rows {
+            issues[r].push(i.clone())
+        }
+    }
+    Checked { issues, stacks, crs_area: area }
+}
+
+// Orientation -----------------------------------------------------------------------------------
+
+/// The rings of `g`'s polygons, each polygon's shell first.
+priv fn polygons_of(g: gtx.geom.Geometry, mut out: Vec<Vec<Vec<gtx.geom.Coord>>>) {
+    match g {
+        .Polygon(rings) => out.push(rings.clone()),
+        .MultiPolygon(polys) => for p in polys { out.push(p.clone()) },
+        .Collection(parts) => for p in parts { polygons_of(p, mut out) },
+        _ => {},
+    }
+}
+
+/// A ring with no net area runs clockwise here, as it does in Pointblank (after shapely's
+/// `is_ccw()`).
+priv fn check_orientation(g: gtx.geom.Geometry, ccw: bool, mut out: Vec<gtx.geom.Issue>) {
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    polygons_of(g, mut polys)
+    let shell: Option<gtx.geom.Coord> = .None
+    let hole: Option<gtx.geom.Coord> = .None
+    for p in polys {
+        for i in 0..p.len() {
+            let r = p[i]
+            // Too short to run either way; the geometry rules have found it.
+            if r.len() < 4 { continue }
+            let runs_ccw = gtx.geom.ring_is_ccw(r)
+            if i == 0 && shell == .None && runs_ccw != ccw { shell = .Some(r[0]) }
+            if i > 0 && hole == .None && runs_ccw == ccw { hole = .Some(r[0]) }
+        }
+    }
+    let way = if ccw { "counter-clockwise" } else { "clockwise" }
+    let other = if ccw { "clockwise" } else { "counter-clockwise" }
+    if shell is .Some(at) {
+        out.push(issue("wrong-orientation", .Error, "the shell runs $other, and $way was asked for", .Some(at)))
+    }
+    if hole is .Some(at) {
+        out.push(issue("wrong-orientation", .Error, "a hole runs $way, and $other was asked for", .Some(at)))
+    }
+}
+
+// Geometry types --------------------------------------------------------------------------------
+
+/// `Polygon`, `Polygon or MultiPolygon`, `Point, LineString or Polygon`.
+pub fn kinds_text(kinds: [gtx.geom.Kind]) -> str {
+    let out: str = ""
+    for i in 0..kinds.len() {
+        if i > 0 { out.push(if i + 1 == kinds.len() { " or " } else { ", " }) }
+        out.push(kinds[i].name())
+    }
+    out
+}
+
+priv fn check_type(g: gtx.geom.Geometry, kinds: [gtx.geom.Kind], mut out: Vec<gtx.geom.Issue>) {
+    let k = g.kind()
+    for want in kinds {
+        if want == k { return }
+    }
+    out.push(issue("wrong-type", .Error, "it is a ${k.name()}, where ${kinds_text(kinds)} was asked for", .None))
+}
+
+// Precision -------------------------------------------------------------------------------------
+
+/// A coordinate times a power of 10 that is this large is taken to be a whole number.
+priv const WHOLE_ABOVE: f64 = 1e15
+
+/// The fewest decimals a coordinate is counted with, for `min`: 0 (a whole number), or for a
+/// `min` of 0 or less, one less than it (a multiple of `10 ^ (1 - min)`).
+priv fn decimals_floor(min: i64) -> i64 { std.num.min(0, min - 1) }
+
+/// The decimals of `v`, from `decimals_floor(min)` to `min` (for that many or more): the fewest
+/// with which `v` is a whole number, to a tolerance that grows with it.
+priv fn coord_decimals(v: f64, min: i64) -> i64 {
+    let d = decimals_floor(min)
+    while d < min {
+        let s = v * std.f64.pow(10.0, d.to_f64())
+        if s.abs() >= WHOLE_ABOVE || (s - std.f64.round(s)).abs() < 1e-9 + 1e-12 * s.abs() { return d }
+        d += 1
+    }
+    min
+}
+
+/// The most decimals of any of `g`'s x and y coordinates, from `decimals_floor(min)` to `min`.
+pub fn geometry_decimals(g: gtx.geom.Geometry, min: i64) -> i64 {
+    let most = decimals_floor(min)
+    g.each_coord { c =>
+        most = std.num.max(most, std.num.max(coord_decimals(c.x, min), coord_decimals(c.y, min)))
+    }
+    most
+}
+
+/// `10`, `100`, ...: what every coordinate is a multiple of when it has `d` decimals, `d` < 0.
+priv fn multiple_text(d: i64) -> str {
+    let out: str = "1"
+    for _ in 0..(-d).to_u64() {
+        out.push("0")
+    }
+    out
+}
+
+priv fn check_decimals(g: gtx.geom.Geometry, min: i64, mut out: Vec<gtx.geom.Issue>) {
+    let d = geometry_decimals(g, min)
+    if d >= min { return }
+    let asked = if min == 1 { "at least 1 decimal was asked for" } else if min > 0 { "at least $min decimals were asked for" } else if min == 0 { "whole numbers that are not all multiples of 10 were asked for" } else { "numbers that are not all multiples of ${multiple_text(min - 1)} were asked for" }
+    let has = if d == 1 { "no coordinate has more than 1 decimal" } else if d > 0 { "no coordinate has more than $d decimals" } else if d == 0 { "every coordinate is a whole number" } else { "every coordinate is a multiple of ${multiple_text(d)}" }
+    out.push(issue("too-few-decimals", .Error, "$has, and $asked", first_coord(g)))
+}
+
+priv fn first_coord(g: gtx.geom.Geometry) -> Option<gtx.geom.Coord> {
+    let first: Option<gtx.geom.Coord> = .None
+    g.each_coord { c =>
+        if first == .None { first = .Some(c) }
+    }
+    first
+}
+
+// The CRS's area of use -------------------------------------------------------------------------
+
+/// Whether `crs` has an area of use: one that may run east across the antimeridian, with its
+/// west edge greater than its east. A CRS read from a PROJ string, or from WKT that is not in the
+/// registry, has none: its area is the world's only because nothing says otherwise.
+priv fn has_area(crs: gtx.crs.Crs) -> bool {
+    let a = crs.area
+    crs.code != "" && a.minx.is_finite() && a.maxx.is_finite() && a.miny.is_finite() && a.maxy.is_finite() && a.miny <= a.maxy
+}
+
+/// The box of `crs`'s area of use in its units: the bounds of the area's edges, projected, each
+/// sampled at 21 points, as pyproj's `transform_bounds()` does.
+pub fn area_box(crs: gtx.crs.Crs) -> Option<gtx.geom.Bbox> {
+    if crs.is_geographic() || !has_area(crs) { return .None }
+    let p = (try { crs.projection()? }).ok() ?? (return .None)
+    let a = crs.area
+    let east = if a.minx > a.maxx { a.maxx + 360.0 } else { a.maxx }
+    let b = gtx.geom.Bbox.empty()
+    let n: u64 = 20
+    for i in 0..(n + 1) {
+        let t = i.to_f64() / n.to_f64()
+        let lon = a.minx + t * (east - a.minx)
+        let lat = a.miny + t * (a.maxy - a.miny)
+        let edges: Vec<gtx.geom.Coord> = [p.forward(wrapped(lon), a.miny), p.forward(wrapped(lon), a.maxy), p.forward(wrapped(a.minx), lat), p.forward(wrapped(east), lat)]
+        for c in edges {
+            if c.is_finite() { b = b.add(c) }
+        }
+    }
+    if b.is_empty() { .None } else { .Some(b) }
+}
+
+/// A longitude in -180..180.
+priv fn wrapped(lon: f64) -> f64 { if lon > 180.0 { lon - 360.0 } else { lon } }
+
+priv fn area_check(crs: gtx.crs.Crs, asked: bool) -> AreaCheck {
+    if !asked { return .NotAsked }
+    if crs.is_geographic() { return .Geographic }
+    if area_box(crs) is .Some(b) { .Checked(b) } else { .Unknown }
+}
+
+/// `metres`, `feet`, `US survey feet`.
+pub fn units_text(crs: gtx.crs.Crs) -> str {
+    let u = crs.unit_name()
+    if u == "foot" { "feet" } else if u == "US survey foot" { "US survey feet" } else if u.ends_with(" m") { u.clone() } else { "${u}s" }
+}
+
+/// Whether `b` is within -180..180 and -90..90, where degrees are.
+pub fn in_degree_range(b: gtx.geom.Bbox) -> bool {
+    !b.is_empty() && b.minx >= -180.0 && b.maxx <= 180.0 && b.miny >= -90.0 && b.maxy <= 90.0
+}
+
+priv fn check_area(g: gtx.geom.Geometry, crs: gtx.crs.Crs, area: gtx.geom.Bbox, mut out: Vec<gtx.geom.Issue>) {
+    let b = g.bbox()
+    if in_degree_range(b) {
+        out.push(issue("degrees", .Error, "its coordinates are all within -180..180 and -90..90, as degrees are, where ${crs.code} is in ${units_text(crs)}", first_coord(g)))
+    } else if b.minx < area.minx || b.maxx > area.maxx || b.miny < area.miny || b.maxy > area.maxy {
+        out.push(issue("outside-crs-area", .Error, "it is outside the area of use of ${crs.label()}", first_coord(g)))
+    }
+}
+
+// Stacked features ------------------------------------------------------------------------------
+
+priv fn stacked_issue(s: Stack, c: Checks) -> gtx.geom.Issue {
+    let points = s.kind == .Point
+    let base = if c.max_stacked is .Some(n) && n > 1 {
+        if points { "more than $n features are at the same place" } else { "more than $n features have the same geometry" }
+    } else {
+        if points { "another feature is at the same place" } else { "another feature has the same geometry" }
+    }
+    let message = if c.stacked_decimals == .Some(1) { "$base, to 1 decimal" } else if c.stacked_decimals is .Some(d) { "$base, to $d decimals" } else { base }
+    let severity: gtx.geom.Severity = if c.max_stacked == .None { .Warning } else { .Error }
+    issue("stacked", severity, message, .Some(s.at))
+}
+
+/// The places more features share than `c` allows, the most shared first.
+pub fn stacks_of(geoms: [gtx.geom.Geometry], c: Checks) -> Vec<Stack> {
+    let scale: Option<f64> = if c.stacked_decimals is .Some(d) { .Some(std.f64.pow(10.0, d.to_f64())) } else { .None }
+    let keys: Vec<(u64, u64, u64)> = []
+    for i in 0..geoms.len() {
+        let g = geoms[i]
+        if g.is_empty() { continue }
+        let k = key_of(g, scale)
+        keys.push((k.0, k.1, i))
+    }
+    keys.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    let most = c.max_stacked ?? 1
+    let out: Vec<Stack> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        let j = i + 1
+        while j < keys.len() && keys[j].0 == keys[i].0 && keys[j].1 == keys[i].1 {
+            j += 1
+        }
+        if j - i > most {
+            let rows: Vec<u64> = []
+            for k in i..j {
+                rows.push(keys[k].2)
+            }
+            let g = geoms[rows[0]]
+            let at = snapped(first_coord(g) ?? gtx.geom.xy(0.0, 0.0), scale)
+            out.push(Stack { rows, kind: g.kind(), at })
+        }
+        i = j
+    }
+    out.sort_by { s, t => t.rows.len().cmp(s.rows.len()).then(s.rows[0].cmp(t.rows[0])) }
+    out
+}
+
+/// `c` in 2D, rounded to `1 / scale` (halves up, as GEOS rounds) when there is a scale, with
+/// negative zeros made positive.
+priv fn snapped(c: gtx.geom.Coord, scale: Option<f64>) -> gtx.geom.Coord {
+    if scale is .Some(s) {
+        gtx.geom.xy(std.f64.floor(c.x * s + 0.5) / s + 0.0, std.f64.floor(c.y * s + 0.5) / s + 0.0)
+    } else {
+        gtx.geom.xy(c.x + 0.0, c.y + 0.0)
+    }
+}
+
+/// `pts` snapped, with the repeats that rounding makes taken out.
+priv fn snapped_line(pts: [gtx.geom.Coord], scale: Option<f64>) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        let s = snapped(c, scale)
+        if scale == .None || out.len() == 0 || !out[out.len() - 1].same_xy(s) { out.push(s) }
+    }
+    out
+}
+
+/// x, then y.
+priv fn coord_cmp(a: gtx.geom.Coord, b: gtx.geom.Coord) -> std.Ordering { a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+
+priv fn reversed(pts: Vec<gtx.geom.Coord>) -> Vec<gtx.geom.Coord> {
+    let out = pts.clone()
+    out.reverse()
+    out
+}
+
+/// A line read in the direction GEOS's `normalize()` reads it: from the end whose first
+/// differing position is smaller.
+priv fn normal_line(move pts: Vec<gtx.geom.Coord>) -> Vec<gtx.geom.Coord> {
+    let n = pts.len()
+    for i in 0..(n / 2) {
+        let j = n - 1 - i
+        if pts[i].same_xy(pts[j]) { continue }
+        if coord_cmp(pts[j], pts[i]) == .Less { return reversed(pts) }
+        break
+    }
+    pts
+}
+
+/// A ring as GEOS's `normalize()` has it: from its smallest position, clockwise for a shell and
+/// counter-clockwise for a hole.
+priv fn normal_ring(move r: Vec<gtx.geom.Coord>, clockwise: bool) -> Vec<gtx.geom.Coord> {
+    let n = r.len()
+    if n < 4 || !r[0].same_xy(r[n - 1]) { return r }
+    let k: u64 = 0
+    for i in 1..(n - 1) {
+        if coord_cmp(r[i], r[k]) == .Less { k = i }
+    }
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(n)
+    for i in 0..(n - 1) {
+        out.push(r[(k + i) % (n - 1)])
+    }
+    out.push(r[k])
+    if gtx.geom.ring_is_ccw(out) == clockwise { reversed(out) } else { out }
+}
+
+priv fn push_coords(mut w: std.bytes.Writer, pts: [gtx.geom.Coord]) {
+    w.push_u64_le(pts.len())
+    for c in pts {
+        w.push_u64_le(std.f64.to_bits(c.x))
+        w.push_u64_le(std.f64.to_bits(c.y))
+    }
+}
+
+priv fn push_keys(mut w: std.bytes.Writer, mut keys: Vec<(u64, u64)>) {
+    keys.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    w.push_u64_le(keys.len())
+    for k in keys {
+        w.push_u64_le(k.0)
+        w.push_u64_le(k.1)
+    }
+}
+
+priv fn digest(move w: std.bytes.Writer) -> (u64, u64) {
+    let h = std.hash.blake3(w.into_vec())
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | h[i].to_u64()
+        lo = (lo << 8) | h[i + 8].to_u64()
+    }
+    (hi, lo)
+}
+
+priv fn ring_key(move r: Vec<gtx.geom.Coord>, clockwise: bool) -> (u64, u64) {
+    let w = std.bytes.Writer.new()
+    push_coords(mut w, normal_ring(r, clockwise))
+    digest(move w)
+}
+
+priv fn polygon_key(rings: [Vec<gtx.geom.Coord>], scale: Option<f64>) -> (u64, u64) {
+    let w = std.bytes.Writer.new()
+    w.push_u8(5)
+    if rings.len() > 0 {
+        push_coords(mut w, normal_ring(snapped_line(rings[0], scale), true))
+    } else {
+        w.push_u64_le(0)
+    }
+    let holes: Vec<(u64, u64)> = []
+    for i in 1..rings.len() {
+        holes.push(ring_key(snapped_line(rings[i], scale), false))
+    }
+    push_keys(mut w, mut holes)
+    digest(move w)
+}
+
+/// A digest of `g` that is the same for geometries that are the same in 2D after rounding to
+/// `1 / scale`, whatever the order of their parts, where their rings start, and which way their
+/// lines and rings run: Pointblank's key for `col_vals_geo_not_stacked()`, the normalized WKB of
+/// the geometry with its precision set.
+priv fn key_of(g: gtx.geom.Geometry, scale: Option<f64>) -> (u64, u64) {
+    match g {
+        .Polygon(rings) => return polygon_key(rings, scale),
+        _ => {},
+    }
+    let w = std.bytes.Writer.new()
+    match g {
+        .Empty => w.push_u8(0),
+        .Point(c) => {
+            w.push_u8(1)
+            push_coords(mut w, [snapped(c, scale)])
+        },
+        .MultiPoint(pts) => {
+            w.push_u8(2)
+            let s: Vec<gtx.geom.Coord> = []
+            for c in pts {
+                s.push(snapped(c, scale))
+            }
+            s.sort_by { a, b => coord_cmp(a, b) }
+            push_coords(mut w, s)
+        },
+        .LineString(pts) => {
+            w.push_u8(3)
+            push_coords(mut w, normal_line(snapped_line(pts, scale)))
+        },
+        .MultiLineString(lines) => {
+            w.push_u8(4)
+            let keys: Vec<(u64, u64)> = []
+            for l in lines {
+                keys.push(key_of(.LineString(l.clone()), scale))
+            }
+            push_keys(mut w, mut keys)
+        },
+        .Polygon(_) => {},
+        .MultiPolygon(polys) => {
+            w.push_u8(6)
+            let keys: Vec<(u64, u64)> = []
+            for p in polys {
+                keys.push(polygon_key(p, scale))
+            }
+            push_keys(mut w, mut keys)
+        },
+        .Collection(parts) => {
+            w.push_u8(7)
+            let keys: Vec<(u64, u64)> = []
+            for p in parts {
+                keys.push(key_of(p, scale))
+            }
+            push_keys(mut w, mut keys)
+        },
+    }
+    digest(move w)
+}
