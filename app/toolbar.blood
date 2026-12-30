@@ -1,0 +1,319 @@
+/// The toolbar: its tools in groups, each with an SF Symbol, a name and a tooltip; shown as icons
+/// over their names, as Pages has them, as icons alone in rounded groups, as Sketch has them, or
+/// as buttons of text. A right click on the bar picks which, and the choice is kept.
+namespace gtx.app
+
+/// How the toolbar shows its tools.
+@derive(Copy, Eq, Show)
+pub enum ToolbarMode {
+    IconAndText
+    IconOnly
+    TextOnly
+}
+
+/// The mode's name, as the menus show it.
+pub fn ToolbarMode.name(m: ToolbarMode) -> str {
+    match m {
+        .IconAndText => "Icon and Text",
+        .IconOnly => "Icon Only",
+        .TextOnly => "Text Only",
+    }
+}
+
+/// The mode's word, as the settings and `--toolbar` have it.
+pub fn ToolbarMode.word(m: ToolbarMode) -> str {
+    match m {
+        .IconAndText => "icon-and-text",
+        .IconOnly => "icon-only",
+        .TextOnly => "text-only",
+    }
+}
+
+pub fn toolbar_modes() -> Vec<ToolbarMode> { [ToolbarMode.IconAndText, ToolbarMode.IconOnly, ToolbarMode.TextOnly] }
+
+/// The mode `word` names, if any.
+pub fn toolbar_mode_named(word: str) -> Option<ToolbarMode> {
+    for m in toolbar_modes() {
+        if m.word() == word { return .Some(m) }
+    }
+    .None
+}
+
+/// One of the toolbar's tools: its name under its icon, its text as a button, its SF Symbol, what
+/// its tooltip says, whether it is on, and what it does.
+@derive(Eq, Show)
+pub struct Tool {
+    pub key: str
+    pub label: str
+    pub text: str
+    pub symbol: str
+    pub tip: str
+    pub on: bool
+    pub msg: Msg
+}
+
+/// Tools that go together, drawn side by side; `joined` when they are the halves of one choice, as
+/// the map flat and the globe.
+@derive(Eq, Show)
+pub struct ToolGroup {
+    pub key: str
+    pub tools: Vec<Tool>
+    pub joined: bool
+}
+
+/// The toolbar's groups at its left, for the window as it is now: before a map, only Open.
+pub fn toolbar_groups(s: App) -> Vec<ToolGroup> {
+    let out: Vec<ToolGroup> = []
+    out.push(ToolGroup { key: "file", tools: [Tool { key: "open", label: "Open", text: "Open…", symbol: "folder", tip: "Open files (⌘O)", on: false, msg: Msg.Open }], joined: false })
+    if s.map is .None { return out }
+    let open = s.files.len() > 0
+    out.push(ToolGroup {
+        key: "find"
+        tools: [
+            Tool { key: "fit", label: "Fit", text: "Fit", symbol: "viewfinder", tip: "Zoom to fit the map (0)", on: false, msg: Msg.Fit },
+            Tool { key: "search", label: "Search", text: "Search  ⌘K", symbol: "magnifyingglass", tip: "Search commands, layers, features and places (⌘K)", on: s.palette, msg: Msg.Palette { on: !s.palette } },
+        ]
+        joined: false
+    })
+    out.push(ToolGroup {
+        key: "view"
+        tools: [
+            Tool { key: "map", label: "Map", text: "Map", symbol: "map", tip: "Show the map flat (G)", on: !s.globe, msg: Msg.GlobeView { on: false } },
+            Tool { key: "globe", label: "Globe", text: "Globe", symbol: "globe.europe.africa", tip: "Show the globe (G)", on: s.globe, msg: Msg.GlobeView { on: true } },
+        ]
+        joined: true
+    })
+    let tools: Vec<Tool> = [Tool { key: "measure", label: "Measure", text: "Measure", symbol: "ruler", tip: "Measure distances and areas (M)", on: s.measuring, msg: Msg.Measure { on: !s.measuring } }]
+    if open { tools.push(Tool { key: "table", label: "Table", text: "Table", symbol: "tablecells", tip: "Show the attribute table (T)", on: s.table, msg: Msg.Table { on: !s.table } }) }
+    if s.earth is .Some(_) { tools.push(Tool { key: "download", label: "Download", text: "Download…", symbol: "arrow.down.circle", tip: "Download an area for use offline (⇧⌘D)", on: s.downloads.sheet, msg: Msg.DownloadSheet { on: !s.downloads.sheet } }) }
+    tools.push(Tool { key: "projection", label: "Projection", text: "Projection…", symbol: "skew", tip: "Choose the map's projection (P)", on: s.crs_picker, msg: Msg.CrsPicker { on: !s.crs_picker } })
+    out.push(ToolGroup { key: "tools", tools, joined: false })
+    let saves: Vec<Tool> = []
+    if open { saves.push(Tool { key: "export", label: "Export", text: "Export…", symbol: "square.and.arrow.up", tip: "Export the active layer to a file (⌘E)", on: false, msg: Msg.ExportLayer }) }
+    saves.push(Tool { key: "png", label: "Save PNG", text: "Save PNG…", symbol: "photo", tip: "Save the map as a PNG picture (⇧⌘E)", on: false, msg: Msg.ExportMap })
+    out.push(ToolGroup { key: "out", tools: saves, joined: false })
+    out
+}
+
+/// The group at the toolbar's right: the theme, and the keyboard's shortcuts.
+pub fn toolbar_window_group(s: App) -> ToolGroup {
+    let theme = if s.light { Tool { key: "theme", label: "Dark", text: "Dark", symbol: "moon", tip: "Use the dark theme", on: false, msg: Msg.Theme { light: false } } } else { Tool { key: "theme", label: "Light", text: "Light", symbol: "sun.max", tip: "Use the light theme", on: false, msg: Msg.Theme { light: true } } }
+    ToolGroup {
+        key: "window"
+        tools: [theme, Tool { key: "help", label: "Shortcuts", text: "?", symbol: "keyboard", tip: "Show the keyboard shortcuts (?)", on: s.help, msg: Msg.Help { on: !s.help } }]
+        joined: false
+    }
+}
+
+/// The id of the toolbar.
+pub fn toolbar_id() -> ui.Id { ui.key("root").child("main").child("bar") }
+
+/// The toolbar's tooltips: each tool's id, and what its tooltip says.
+pub fn toolbar_tips(s: App) -> Vec<(ui.Id, str)> {
+    let out: Vec<(ui.Id, str)> = []
+    let groups = toolbar_groups(s)
+    groups.push(toolbar_window_group(s))
+    for g in groups {
+        for t in g.tools { out.push((toolbar_id().child(g.key).child(t.key), t.tip.clone())) }
+    }
+    out
+}
+
+/// The menu a right click on the toolbar shows: how it shows its tools.
+pub fn toolbar_menu(s: App) -> ui.Menu<Msg> {
+    let m = ui.Menu.with_base_id<Msg>(CONTEXT_BASE)
+    for mode in toolbar_modes() {
+        m.item(mode.name(), Msg.Toolbar { mode })
+        m.checked(s.toolbar == mode)
+    }
+    m
+}
+
+/// A right click on the toolbar, or a click with ⌃, asks for its menu.
+priv fn toolbar_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    match e.kind {
+        .Down { button, clicks: _ } => match button {
+            .Right => .Send(Msg.ToolbarMenu { x, y }),
+            .Left => if e.mods.ctrl { .Send(Msg.ToolbarMenu { x, y }) } else { .Pass },
+            _ => .Pass,
+        },
+        _ => .Pass,
+    }
+}
+
+/// The sizes of a tool shown as an icon with its name: the icon's well, the name's type, and the
+/// least width of the tool.
+priv const WELL_W: f32 = 38.0
+priv const WELL_H: f32 = 26.0
+priv const LABEL_PT: f32 = 10.5
+/// A tool shown as an icon alone, in its group's pill.
+priv const ICON_W: f32 = 34.0
+priv const ICON_H: f32 = 28.0
+priv const ICON_PT: f32 = 15.0
+/// The box an SF Symbol is drawn in.
+priv const GLYPH: f32 = 22.0
+/// The space between the title and the tools.
+priv const TITLE_GAP: f32 = 18.0
+
+priv fn label_font() -> ui.Font { ui.Font.sized(LABEL_PT, ui.FACE_REGULAR) }
+
+/// How wide tool `t` is drawn in mode `mode`.
+priv fn tool_w(mode: ToolbarMode, t: Tool, mut v: ui.View<Msg>) -> f32 {
+    match mode {
+        .IconAndText => {
+            let named = v.measure_text(t.label, label_font()) + 10.0
+            if named > WELL_W + 4.0 { named } else { WELL_W + 4.0 }
+        },
+        .IconOnly => ICON_W,
+        .TextOnly => v.measure_text(t.text, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 20.0,
+    }
+}
+
+/// The gaps between groups, and between the tools in one.
+priv fn group_gap(mode: ToolbarMode) -> f32 {
+    match mode {
+        .IconAndText => 16.0,
+        .IconOnly => 10.0,
+        .TextOnly => 14.0,
+    }
+}
+
+priv fn tool_gap(mode: ToolbarMode, joined: bool) -> f32 {
+    if joined { return 0.0 }
+    match mode {
+        .IconAndText => 2.0,
+        .IconOnly => 0.0,
+        .TextOnly => 6.0,
+    }
+}
+
+/// How wide `groups` are drawn, side by side.
+priv fn groups_w(mode: ToolbarMode, groups: [ToolGroup], mut v: ui.View<Msg>) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if i > 0 { w += group_gap(mode) }
+        for j in 0..g.tools.len() {
+            if j > 0 { w += tool_gap(mode, g.joined) }
+            w += tool_w(mode, g.tools[j], mut v)
+        }
+        if mode == .IconOnly { w += 4.0 }
+    }
+    w
+}
+
+/// How wide the toolbar is drawn in `mode`, from `left`, without its title.
+priv fn bar_w(mode: ToolbarMode, groups: [ToolGroup], right: ToolGroup, left: f32, mut v: ui.View<Msg>) -> f32 {
+    left + 12.0 + groups_w(mode, groups, mut v) + group_gap(mode) + groups_w(mode, [right.clone()], mut v)
+}
+
+/// The toolbar, in the mode chosen; as icons alone in a window too narrow for it so, and with
+/// the title where the tools leave room for it.
+pub fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let left: f32 = if s.titlebar { BUTTONS_W } else { 12.0 }
+    let least: f32 = if s.titlebar { TITLEBAR_H } else { 0.0 }
+    let groups = toolbar_groups(s)
+    let right = toolbar_window_group(s)
+    let mode = if s.toolbar != .IconOnly && v.width() < bar_w(s.toolbar, groups, right, left, mut v) { ToolbarMode.IconOnly } else { s.toolbar }
+    let pad_y: f32 = if mode == .IconAndText { 4.0 } else { 7.0 }
+    let need = bar_w(mode, groups, right, left, mut v)
+    let titled = v.width() - need >= v.measure_text("GroundTruth", ui.Font.sized(14.0, ui.FACE_SEMIBOLD)) + TITLE_GAP + 8.0
+    v.row("bar", ui.Box { style: k.bar, gap: group_gap(mode), align: .Center, min_h: least, pad: ui.Insets { left, top: pad_y, right: 12.0, bottom: pad_y } }) { v =>
+        if titled {
+            v.text("name", "GroundTruth", k.title)
+            v.spacer("gap", .Fixed(TITLE_GAP - group_gap(mode)), .Fixed(0.0))
+        }
+        for g in groups { tool_group(mode, g, k, mut v) }
+        v.space()
+        tool_group(mode, right, k, mut v)
+    }
+    v.on_input(|move e| toolbar_input(move e))
+}
+
+/// The tools of group `g`, in a row of their own; in a pill, when shown as icons alone.
+priv fn tool_group(mode: ToolbarMode, g: ToolGroup, k: Looks, mut v: ui.View<Msg>) {
+    let style = if mode == .IconOnly { k.tool_pill } else { ui.StyleId.none() }
+    let pad = if mode == .IconOnly { ui.Insets.all(2.0) } else { ui.Insets.zero() }
+    v.row(g.key, ui.Box { style, w: .Hug, h: .Hug, gap: tool_gap(mode, g.joined), align: .Center, pad }) { v =>
+        for t in g.tools {
+            match mode {
+                .IconAndText => icon_and_text(t, tool_w(mode, t, mut v), k, mut v),
+                .IconOnly => {
+                    v.col(t.key, ui.Box { style: if t.on { k.tool_icon_on } else { k.tool_icon }, w: .Fixed(ICON_W), h: .Fixed(ICON_H), align: .Center, justify: .Center }) { v =>
+                        v.on_click(t.msg.clone())
+                        v.describe_click_label(t.tip)
+                        glyph(t, k, mut v)
+                    }
+                },
+                .TextOnly => {
+                    v.button_styled(t.key, t.text, if t.on { k.button_on } else { k.button }, t.msg.clone())
+                    v.describe_click_label(t.tip)
+                },
+            }
+        }
+    }
+}
+
+/// Tool `t` as an icon in a well, over its name, `w` points wide: as one control, lit as a whole
+/// when pointed at.
+priv fn icon_and_text(t: Tool, w: f32, k: Looks, mut v: ui.View<Msg>) {
+    v.col(t.key, ui.Box { w: .Fixed(w), h: .Hug, gap: 1.0, align: .Center }) { v =>
+        v.on_click(t.msg.clone())
+        v.describe_click_label(t.tip)
+        v.col("well", ui.Box { style: if t.on { k.tool_well_on } else { k.tool_well }, w: .Fixed(WELL_W), h: .Fixed(WELL_H), align: .Center, justify: .Center }) { v =>
+            glyph(t, k, mut v)
+        }
+        v.text("label", t.label, if t.on { k.tool_label_on } else { k.tool_label })
+    }
+}
+
+/// Tool `t`'s SF Symbol, inked as the tool is.
+priv fn glyph(t: Tool, k: Looks, mut v: ui.View<Msg>) {
+    v.icon_styled("icon", t.symbol, ui.Size { w: GLYPH, h: GLYPH }, ui.IconSpec { kind: ui.IconKind.Symbol, weight: 1u8, pt_size: ICON_PT, tint: ui.IconTint.StyleInk }, if t.on { k.tool_glyph_on } else { k.tool_glyph })
+}
+
+/// The settings kept between runs, a `key=value` a line: how the toolbar shows its tools.
+pub fn settings_text(s: App) -> str { "toolbar=${s.toolbar.word()}\n" }
+
+/// Takes the settings of `text`, as `settings_text` writes them; lines it does not know, or whose
+/// values it does not, are passed over.
+pub fn App.take_settings(mut s: App, text: str) {
+    for line in std.text.lines(text) {
+        let parts = std.text.split(std.text.trim(line), "=")
+        if parts.len() != 2 { continue }
+        if std.text.trim(parts[0]) == "toolbar" {
+            if toolbar_mode_named(std.text.trim(parts[1])) is .Some(m) { s.toolbar = m }
+        }
+    }
+}
+
+/// The file the settings are kept in: in Application Support on a Mac, and else in
+/// `XDG_CONFIG_HOME`, or `~/.config`; "" without a home to keep it in.
+pub fn settings_file(home: str) -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1u8 { return if home == "" { "" } else { "$home/Library/Application Support/GroundTruth/settings" } }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if std.text.starts_with(config, "/") { return "$config/groundtruth/settings" }
+    if home == "" { "" } else { "$home/.config/groundtruth/settings" }
+}
+
+/// Reads the settings kept at `path`, if it can.
+pub fn App.read_settings(mut s: App, path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    let text = (try { std.sys.Fs.read_text(path)? }).ok() ?? return
+    s.take_settings(text)
+}
+
+/// Keeps the settings at `path`. Whether it could.
+pub fn write_settings(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = (try { std.path.parent(path)? }).ok() ?? return false
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
