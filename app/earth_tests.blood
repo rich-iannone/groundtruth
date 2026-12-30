@@ -245,6 +245,28 @@ test "the Earth's features are picked, shown, and added to the layers as files o
     }
 }
 
+test "over the globe, the pointer marks nothing as it moves, and a click picks the feature" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        assert s.globe && !s.hovers()
+        let at = pane_point(s, 10.0, 25.0)
+        assert s.hover_at(at.x, at.y) is .Some(_)
+        let _ = sent(mut s, Msg.Move { x: at.x, y: at.y })
+        assert s.hover == .None && s.inspected() == .None
+        // A click picks it, to inspect, and the pointer moving off it leaves it picked.
+        let _ = sent(mut s, Msg.Press { x: at.x, y: at.y })
+        let _ = sent(mut s, Msg.Release { x: at.x, y: at.y, add: false })
+        assert s.hover == .None && s.base_pinned() is .Some(h) && s.earth_layer(h.source) == "countries" && s.tab == .Inspect
+        let _ = sent(mut s, Msg.Move { x: 2.0, y: 2.0 })
+        assert s.base_pinned() is .Some(_) && s.inspected() == s.base_pinned()
+        // Flat, it marks what is under it again.
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        let flat = pane_point(s, -52.0, -8.0)
+        let _ = sent(mut s, Msg.Move { x: flat.x, y: flat.y })
+        assert s.hovers() && s.hover is .Some(f) && s.earth_layer(f.source) == "countries"
+    }
+}
+
 test "the first file opened onto the Earth makes the globe flat, unless the globe was chosen" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = over_earth([])
