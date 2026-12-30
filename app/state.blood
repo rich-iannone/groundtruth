@@ -30,8 +30,9 @@ pub struct File {
     pub path: str
     /// What it holds, as "4,596 areas".
     pub summary: str
-    /// Its CRS, as `gtx info` labels it.
+    /// Its CRS, as `gtx info` labels it, and its extent in it.
     pub crs: str
+    pub bbox: gtx.geom.Bbox
     pub shown: bool
     /// Which of areas, lines and points it has.
     pub kinds: Vec<bool>
@@ -43,7 +44,7 @@ pub struct File {
 /// The file read from `path` as `l`, as a source called `name`, drawn as such files start.
 pub fn File.new(name: str, path: str, l: gtx.table.Layer) -> File {
     let kinds = kinds_of(l)
-    File { name: name.clone(), path: path.clone(), summary: summary_of(l), crs: l.crs.label(), shown: true, look: Look.for_file(name, kinds), kinds, names: names_of(l) }
+    File { name: name.clone(), path: path.clone(), summary: summary_of(l), crs: l.crs.label(), bbox: l.bbox(), shown: true, look: Look.for_file(name, kinds), kinds, names: names_of(l) }
 }
 
 /// The names of `l`'s features, in lower case.
@@ -165,8 +166,24 @@ pub enum Msg {
     Open
     Fit
     Show { file: u64, on: bool }
-    Globe { on: bool }
+    /// Shows the map as the globe, or flat.
+    GlobeView { on: bool }
+    Graticule { on: bool }
+    /// Rings the globe with the glow of its air, or not.
+    Halo { on: bool }
+    /// Draws `basemap` under the files.
+    UseBasemap { basemap: Basemap }
     Labels { on: bool }
+    /// Goes to place `at` of those the Earth names.
+    GoToPlace { at: u64 }
+    /// Opens the Earth's layer `layer` as a file of its own: its feature `row`, or all of it.
+    AddEarth { layer: str, row: Option<u64> }
+    /// Frames feature `row` of the map's source `source`.
+    FrameFeature { source: u64, row: u64 }
+    /// Lists the Earth's layers in the layers panel, or not.
+    EarthList { on: bool }
+    /// Shows how to open a file over the Earth, or not.
+    Welcome { on: bool }
     /// Zooms about the pane's centre, in by `factor` (out, below 1).
     Zoom { factor: f64 }
     /// Zooms by `factor` about (`x`, `y`).
@@ -322,13 +339,37 @@ pub struct App {
     pub srcs: Vec<Option<u64>>
     /// Longitude and latitude to the map's CRS.
     pub forward: Option<gtx.crs.Transformer>
-    /// Whether the files span much of the world, so that the globe is drawn under them.
+    /// Whether the map draws the world's outline under the files: under the Earth, the globe, or
+    /// files that span much of the world.
     pub world: bool
-    /// The CRS chosen to draw the map in; without one, the first file's.
+    /// The CRS chosen to draw the map flat in; without one, the first file's.
     pub crs: Option<gtx.crs.Crs>
     /// What each file's colours mean.
     pub legends: Vec<Legend>
+    /// What the map draws under the files; the Earth it draws, once read; and what the map was
+    /// last opened with besides the files.
+    pub basemap: Basemap
+    pub earth: Option<Earth>
+    pub base: Base
+    /// Whether the map is the globe; the longitude and latitude it faces, and those it was last
+    /// turned to face.
     pub globe: bool
+    pub centre: gtx.geom.Coord
+    pub turned: gtx.geom.Coord
+    /// The place the globe faced in the picture shown.
+    pub shown_centre: gtx.geom.Coord
+    /// Whether the globe, or the flat map, was chosen, and the basemap, so that opening a file
+    /// keeps them.
+    pub globe_chosen: bool
+    pub basemap_chosen: bool
+    /// Whether the picture shown was drawn roughly, as the globe turned.
+    pub rough: bool
+    pub graticule: bool
+    pub halo: bool
+    /// Whether the layers panel lists the Earth's layers, and whether how to open a file is
+    /// shown over the Earth.
+    pub earth_open: bool
+    pub welcome: bool
     pub labels: bool
     /// Whether the window is in the light theme.
     pub light: bool
@@ -431,10 +472,9 @@ pub struct App {
     /// Whether the view flies to another rather than jumping there, and the flight under way.
     pub motion: bool
     pub flight: Option<Flight>
-    /// The views gone back to with Back, the latest last, and those Forward goes on to; each with
-    /// the CRS it was in, since a view of one is none of another.
-    pub back: Vec<(gtx.render.Viewport, str)>
-    pub ahead: Vec<(gtx.render.Viewport, str)>
+    /// The views gone back to with Back, the latest last, and those Forward goes on to.
+    pub back: Vec<Spot>
+    pub ahead: Vec<Spot>
     /// Whether a gesture moves the view, and so has been remembered for Back.
     pub moving: bool
     /// The view a refit flies from.
@@ -469,6 +509,15 @@ pub struct App {
     pub inbox: Vec<Msg>
 }
 
+/// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
+/// place the globe faced.
+@derive(Eq, Show)
+pub struct Spot {
+    pub view: gtx.render.Viewport
+    pub label: str
+    pub centre: gtx.geom.Coord
+}
+
 /// The key the window gives itself to read `App.inbox`. What comes from outside the window's own
 /// inputs, as a menu picked or a pinch, waits there to be read as any message is, so that what
 /// it asks of the window, as a timer or the focus, is done.
@@ -491,7 +540,20 @@ pub fn App.new() -> App {
         world: false
         crs: .None
         legends: []
+        basemap: .Imagery
+        earth: .None
+        base: Base.plain(false)
         globe: true
+        centre: gtx.geom.xy(10.0, 25.0)
+        turned: gtx.geom.xy(10.0, 25.0)
+        shown_centre: gtx.geom.xy(10.0, 25.0)
+        globe_chosen: false
+        basemap_chosen: false
+        rough: false
+        graticule: true
+        halo: true
+        earth_open: false
+        welcome: true
         labels: true
         light: false
         view: no_view()
@@ -661,13 +723,36 @@ pub fn App.add(mut s: App, move opened: Vec<(str, gtx.table.Layer)>) {
     s.rebuild(move opened, true)
 }
 
+/// The CRS the map is drawn in: the globe's, facing `centre`; or else the one chosen; or else
+/// `first`, the first file's; or else, with no file, Equal Earth.
+priv fn App.map_crs(s: App, first: Option<gtx.crs.Crs>) -> gtx.crs.Crs {
+    if s.globe {
+        if globe_crs(s.centre) is .Some(c) { return c.clone() }
+    }
+    if s.crs is .Some(c) { return c.clone() }
+    if first is .Some(c) { return c.clone() }
+    (try { gtx.crs.Crs.parse(WORLD_CRS)? }).ok() ?? gtx.crs.Crs.wgs84()
+}
+
+/// Whether what is in `from` can be drawn in `to`.
+pub fn fits_in(from: gtx.crs.Crs, to: gtx.crs.Crs) -> bool {
+    (try {
+        let _ = gtx.crs.Transformer.new(from, to)?
+        true
+    }).ok() ?? false
+}
+
 /// Opens the map again from the files' layers and the layers `added`, each read from the path
-/// beside it, drawn as the files' looks ask in the CRS chosen; and frames it when `refit`. A
-/// layer that cannot be drawn in the map's CRS is left out, with `note` saying so.
+/// beside it, drawn as the files' looks ask in the CRS chosen, over the Earth if it is drawn; and
+/// frames it when `refit`. A layer that cannot be drawn in the map's CRS is left out, with `note`
+/// saying so. The first file opened onto the Earth turns the globe flat, over the atlas's map,
+/// unless the view or the basemap was chosen.
 pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: bool) {
     let files: Vec<File> = s.files.clone()
     let sources: Vec<gtx.render.Source> = []
-    // The layers already open, back out of the map.
+    let earth: Vec<gtx.render.Source> = []
+    let pictures: Vec<gtx.render.Picture> = []
+    // The layers already open, back out of the map, and the Earth's with them.
     let old = s.map.take()
     if move old is .Some(m) {
         for f in files {
@@ -678,11 +763,22 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
                 }
             }
         }
+        for j in 0..m.sources.len() {
+            if is_earth(m.sources[j].name) && m.kinds[j] == .GeoJson {
+                earth.push(gtx.render.Source { name: m.sources[j].name.clone(), layer: std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())) })
+            }
+        }
+        pictures = m.take_pictures()
     }
+    if files.len() == 0 && added.len() > 0 && !s.globe_chosen {
+        s.globe = false
+        if s.basemap == .Imagery && !s.basemap_chosen { s.basemap = .Map }
+    }
+    let first: Option<gtx.crs.Crs> = if sources.len() > 0 { .Some(sources[0].layer.crs.clone()) } else if added.len() > 0 { .Some(added[0].1.crs.clone()) } else { .None }
+    let target = s.map_crs(first)
     let notes: Vec<str> = []
     let fresh: Vec<u64> = []
     for (path, layer) in move added {
-        let target = if s.crs is .Some(c) { c.clone() } else if sources.len() > 0 { sources[0].layer.crs.clone() } else { layer.crs.clone() }
         let fits = (try {
             let _ = gtx.crs.Transformer.new(layer.crs, target)?
             true
@@ -704,19 +800,40 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         order.push(fresh[k])
     }
     for i in s.order { order.push(i) }
+    // The Earth, when it is to be drawn and can be in the map's CRS.
+    let has_earth = s.earth is .Some(_)
+    let earth_on = has_earth && s.basemap != .Off && fits_in(gtx.crs.Crs.wgs84(), target)
+    if has_earth && s.basemap != .Off && !earth_on { notes.push("cannot draw the Earth in ${target.label()}") }
+    if !earth_on {
+        earth = []
+    } else if earth.len() == 0 {
+        if s.earth is .Some(e) {
+            for src in e.layers { earth.push(src.clone()) }
+        }
+    }
+    if earth_on && s.basemap == .Imagery && !has_picture(pictures, RELIEF) {
+        let p = s.take_relief()
+        if move p is .Some(r) { pictures.push(r) }
+    }
+    let relief = earth_on && s.basemap == .Imagery && has_picture(pictures, RELIEF)
+    let names: Vec<str> = []
+    for src in earth { names.push(earth_layer_of(src.name)) }
+    let world = earth_on || s.globe || files.len() == 0 || spans_world(sources)
+    let base = Base { basemap: if earth_on { s.basemap } else { .Off }, world, globe: s.globe, earth: names, relief }
     let opened: Option<gtx.render.LiveMap> = .None
     let legends: Vec<Legend> = []
-    let world = spans_world(sources)
-    if files.len() > 0 {
-        let (style, made) = style_for(files, order, sources, world)
+    if files.len() > 0 || has_earth {
+        for src in move earth { sources.push(src) }
+        let (style, made) = style_for(files, order, sources, base)
         legends = made
-        let crs = s.crs.clone()
-        opened = try { Option.Some(gtx.render.LiveMap.open(style, sources, crs)?) } catch {
+        opened = try { Option.Some(gtx.render.LiveMap.open_with(style, sources, pictures, .Some(target.clone()))?) } catch {
             e => {
-                notes.push("cannot draw the files: ${e.message}")
+                notes.push("cannot draw the ${if files.len() > 0 { "files" } else { "Earth" }}: ${e.message}")
                 .None
             },
         }
+    } else {
+        s.give_relief(move pictures)
     }
     if move opened is .Some(m) {
         s.forward = (try { Option.Some(gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), m.crs)?) }).ok() ?? .None
@@ -724,7 +841,9 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         s.files = files
         s.order = order
         s.world = world
+        s.base = base
         s.legends = legends
+        s.turned = s.centre
         if fresh.len() > 0 { s.active = fresh[fresh.len() - 1] }
     } else {
         // The layers went with the map.
@@ -733,6 +852,7 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         s.legends = []
         s.forward = .None
         s.sel_rows = []
+        s.base = Base.plain(false)
     }
     if s.active >= s.files.len() { s.active = 0 }
     s.relink()
@@ -786,7 +906,7 @@ pub fn App.rows_in(s: App, i: u64) -> u64 {
 pub fn App.restyle(mut s: App) {
     let taken = s.map.take()
     if move taken is .Some(m) {
-        let (style, legends) = style_for(s.files, s.order, m.sources, s.world)
+        let (style, legends) = style_for(s.files, s.order, m.sources, s.base)
         let done = try {
             m.restyle(style)?
             true
@@ -814,10 +934,17 @@ pub fn App.show(mut s: App) {
     if move taken is .Some(m) {
         for i in 0..m.style.layers.len() {
             let sl = m.style.layers[i]
-            let on = if sl.source == "gtx-sphere" || sl.source == "gtx-graticule" {
-                s.globe
+            // The world's outline goes with the graticule over files alone, drawn flat.
+            let on = if sl.source == "gtx-graticule" {
+                s.graticule
+            } else if sl.id.starts_with("gtx-halo") {
+                s.halo
+            } else if sl.source == "gtx-sphere" {
+                s.graticule || s.globe || s.base.basemap != .Off
             } else if sl.kind == .Background {
                 true
+            } else if is_earth(sl.source) {
+                sl.kind != .Symbol || s.labels
             } else {
                 let shown = for f in s.files {
                     if f.name == sl.source { break f.shown }
@@ -882,58 +1009,157 @@ pub fn App.zoom(s: App) -> f64 {
     0.0
 }
 
-/// Frames the map in the pane, and keeps the zoom within reach of that.
-pub fn App.fit(mut s: App) {
+/// Frames the map in the pane: its files, over the Earth, and the globe turned to face them; or
+/// else the whole map. The zoom is kept within reach of the whole map.
+pub fn App.fit(mut s: App) { s.fit_view(true) }
+
+/// Frames the map in the pane as `fit` does, or the whole map, without `files`.
+pub fn App.fit_view(mut s: App, files: bool) {
     let w = std.f64.round(s.pane_w * s.ratio).to_u64()
     let h = std.f64.round(s.pane_h * s.ratio).to_u64()
     if w == 0 || h == 0 { return }
-    let framed: Option<(gtx.render.Viewport, f64)> = .None
+    let js: Vec<u64> = []
+    if files && (s.base.earth.len() > 0 || s.base.relief) {
+        for i in 0..s.files.len() {
+            if s.src(i) is .Some(j) { js.push(j) }
+        }
+    }
+    if s.globe && js.len() > 0 {
+        let b = s.files_lonlat()
+        if !b.is_empty() && b.width() < 300.0 { s.turn_to(middle(b)) }
+    }
+    let framed: Option<(gtx.render.Viewport, gtx.render.Viewport, f64)> = .None
     if s.map is .Some(m) {
-        let fitted: Option<gtx.render.Viewport> = try { Option.Some(m.fit(w, h, FIT_PADDING, s.ratio)?) } catch {
+        framed = try {
+            let whole = m.fit(w, h, FIT_PADDING, s.ratio)?
+            let v = if js.len() > 0 { (m.fit_sources(js, w, h, FIT_PADDING, s.ratio)?) ?? whole } else { whole }
+            Option.Some((v, whole, m.zoom(whole)))
+        } catch {
             e => {
                 s.note = "cannot frame the map: ${e.message}"
                 .None
             },
         }
-        if fitted is .Some(v) { framed = .Some((v, m.zoom(v))) }
     }
-    if framed is .Some((v, z)) {
-        s.view = v
-        let pts = v.scale / v.ratio
+    if framed is .Some((v, whole, z)) {
+        let pts = whole.scale / whole.ratio
         s.least = pts * LEAST_FIT
         s.most = pts * std.f64.exp2(MAX_ZOOM - z)
+        s.view = s.centred(v)
         s.stale = true
     }
     s.refit = false
 }
 
+/// The view `v`, at the centre of the globe when the map is the globe: what the globe faces is
+/// at its centre.
+pub fn App.centred(s: App, v: gtx.render.Viewport) -> gtx.render.Viewport { if s.globe { gtx.render.Viewport { x: 0.0, y: 0.0, ..v } } else { v } }
+
+/// The longitude/latitude box around the files shown.
+priv fn App.files_lonlat(s: App) -> gtx.geom.Bbox {
+    let b = gtx.geom.Bbox.empty()
+    if s.map is .Some(m) {
+        for i in 0..s.files.len() {
+            if !s.files[i].shown { continue }
+            if s.src(i) is .Some(j) { b = b.union(m.source_box(j)) }
+        }
+    }
+    b
+}
+
+/// The view `v`, zoomed no closer nor further out than the view may zoom.
+priv fn App.within_reach(s: App, v: gtx.render.Viewport) -> gtx.render.Viewport {
+    let pts = v.scale / v.ratio
+    let f: f64 = if s.most > 0.0 && pts > s.most { s.most / pts } else if s.least > 0.0 && pts < s.least { s.least / pts } else { 1.0 }
+    if f != 1.0 { v.zoomed(f, v.width.to_f64() / 2.0, v.height.to_f64() / 2.0) } else { v }
+}
+
 /// Frames features `rows` of file `i`, no closer than the view may zoom. Whether it could.
 pub fn App.frame_rows(mut s: App, i: u64, rows: [u64]) -> bool {
     let j = s.src(i) ?? return false
+    s.frame_source_rows(j, rows)
+}
+
+/// Frames features `rows` of the map's source `j`, as `frame_rows` does, the globe turned to face
+/// them.
+pub fn App.frame_source_rows(mut s: App, j: u64, rows: [u64]) -> bool {
     let w = std.f64.round(s.pane_w * s.ratio).to_u64()
     let h = std.f64.round(s.pane_h * s.ratio).to_u64()
     if w == 0 || h == 0 { return false }
+    if s.globe {
+        let b = s.rows_lonlat(j, rows)
+        if !b.is_empty() { s.turn_to(middle(b)) }
+    }
     let framed: Option<gtx.render.Viewport> = .None
     if s.map is .Some(m) { framed = (try { m.fit_rows(j, rows, w, h, FIT_PADDING * 3.0, s.ratio)? }).ok() ?? .None }
     let v = framed ?? return false
-    let pts = v.scale / v.ratio
-    let f: f64 = if s.most > 0.0 && pts > s.most { s.most / pts } else if s.least > 0.0 && pts < s.least { s.least / pts } else { 1.0 }
-    s.view = if f != 1.0 { v.zoomed(f, v.width.to_f64() / 2.0, v.height.to_f64() / 2.0) } else { v }
+    s.view = s.centred(s.within_reach(v))
     s.hover = .None
     s.stale = true
     true
 }
 
-/// Moves the view so that what is at (x, y) in the pane is at (x + `dx`, y + `dy`).
-pub fn App.pan(mut s: App, dx: f64, dy: f64) { s.view = s.view.panned(dx * s.ratio, dy * s.ratio) }
+/// Frames `b`, a longitude/latitude box, no closer than zoom `top`, the globe turned to face it.
+/// Whether it could.
+pub fn App.frame_box(mut s: App, b: gtx.geom.Bbox, top: f64) -> bool {
+    let w = std.f64.round(s.pane_w * s.ratio).to_u64()
+    let h = std.f64.round(s.pane_h * s.ratio).to_u64()
+    if w == 0 || h == 0 || b.is_empty() { return false }
+    if s.globe { s.turn_to(middle(b)) }
+    let framed: Option<(gtx.render.Viewport, f64)> = .None
+    if s.map is .Some(m) {
+        framed = (try {
+            let v = m.fit_box(b, w, h, FIT_PADDING * 3.0, s.ratio)?
+            Option.Some((v, m.zoom(v)))
+        }).ok() ?? .None
+    }
+    let (v, z) = framed ?? return false
+    let near = if z > top { v.zoomed(std.f64.exp2(top - z), v.width.to_f64() / 2.0, v.height.to_f64() / 2.0) } else { v }
+    s.view = s.centred(s.within_reach(near))
+    s.hover = .None
+    s.stale = true
+    true
+}
 
-/// Zooms the view by `factor` about (`x`, `y`) in the pane, no further than it may.
+/// The longitude/latitude box around features `rows` of the map's source `j`.
+priv fn App.rows_lonlat(s: App, j: u64, rows: [u64]) -> gtx.geom.Bbox {
+    let b = gtx.geom.Bbox.empty()
+    if s.map is .Some(m) {
+        if j >= m.sources.len() { return b }
+        let l = m.sources[j].layer
+        for r in rows {
+            if r < l.len() { b = b.union(l.geoms[r].bbox()) }
+        }
+        if b.is_empty() || l.crs.is_geographic() { return b }
+        let t = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch { gtx.crs.Error { .. } => return gtx.geom.Bbox.empty() }
+        return t.apply_bbox(b)
+    }
+    b
+}
+
+/// Moves the view so that what is at (x, y) in the pane is at (x + `dx`, y + `dy`); or turns the
+/// globe so.
+pub fn App.pan(mut s: App, dx: f64, dy: f64) {
+    if s.globe {
+        s.spin(dx, dy)
+    } else {
+        s.view = s.view.panned(dx * s.ratio, dy * s.ratio)
+    }
+}
+
+/// Zooms the view by `factor` about (`x`, `y`) in the pane, no further than it may; the globe
+/// zooms about its centre.
 pub fn App.zoom_about(mut s: App, factor: f64, x: f64, y: f64) {
     let pts = s.view.scale / s.view.ratio
     let f = factor
     if s.least > 0.0 && pts * f < s.least { f = s.least / pts }
     if s.most > 0.0 && pts * f > s.most { f = s.most / pts }
-    if f > 0.0 && f != 1.0 { s.view = s.view.zoomed(f, x * s.ratio, y * s.ratio) }
+    if !(f > 0.0 && f != 1.0) { return }
+    if s.globe {
+        s.view = s.centred(s.view.zoomed(f, s.view.width.to_f64() / 2.0, s.view.height.to_f64() / 2.0))
+    } else {
+        s.view = s.view.zoomed(f, x * s.ratio, y * s.ratio)
+    }
 }
 
 /// Counts a gesture, and asks to be told once it has been the last for `SETTLE_MS`.
@@ -1129,6 +1355,13 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
             s.activate(i)
             return
         }
+        // The Earth's feature is picked, to inspect.
+        if s.earth_layer(h.source) != "" {
+            if !add { s.clear_selection() }
+            s.pinned = hit
+            s.tab = .Inspect
+            return
+        }
     }
     if !add { s.clear_selection() }
 }
@@ -1193,10 +1426,21 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                 s.show()
             }
         },
-        .Globe { on } => {
-            s.globe = on
+        .GlobeView { on } => s.set_globe(on),
+        .Graticule { on } => {
+            s.graticule = on
             s.show()
         },
+        .Halo { on } => {
+            s.halo = on
+            s.show()
+        },
+        .UseBasemap { basemap } => s.use_basemap(basemap),
+        .GoToPlace { at } => s.go_to_place(at),
+        .AddEarth { layer, row } => s.add_earth(layer, row),
+        .FrameFeature { source, row } => s.frame_feature(source, row),
+        .EarthList { on } => s.earth_open = on,
+        .Welcome { on } => s.welcome = on,
         .Labels { on } => {
             s.labels = on
             s.show()
@@ -1209,7 +1453,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .ZoomAt { x, y, factor } => s.zoom_at(factor, x, y),
         .CenterAt { x, y } => {
             let from = s.begin_move()
-            s.pan(s.pane_w / 2.0 - x, s.pane_h / 2.0 - y)
+            s.centre_at(x, y)
             s.arrive(from)
         },
         .Nudge { dx, dy } => {
@@ -1255,7 +1499,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                     s.gesture(mut cmds)
                 }
             } else if !s.measuring {
-                s.hover = s.find(x, y)
+                s.hover = s.hover_at(x, y)
             }
             s.pointer = .Some(gtx.geom.xy(x, y))
         },
@@ -1276,7 +1520,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.press = .None
             s.moving = false
             s.pointer = .Some(gtx.geom.xy(x, y))
-            s.hover = if s.measuring { .None } else { s.find(x, y) }
+            s.hover = if s.measuring { .None } else { s.hover_at(x, y) }
         },
         .Cancel => {
             s.press = .None
