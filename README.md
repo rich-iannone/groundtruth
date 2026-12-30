@@ -149,16 +149,23 @@ online or not; only the street map, closer in, is fetched. `tools/earth/make_ear
 downloading each file and checking it against its recorded SHA-256, and makes it again, as from a
 new release of Natural Earth.
 
-On a Mac, `app/bundle.sh` builds it into `build/GroundTruth.app`, with its icon and the Earth,
-ready to drag to `/Applications`, and `--open` opens it:
+On a Mac, there are three ways to install it, and each one builds it first:
 
 ```bash
-app/bundle.sh --open
+app/install.sh            # into /Applications; --user installs into ~/Applications instead
+app/dmg.sh --open         # a disk image, build/GroundTruth-0.1.0.dmg: drag the app onto Applications
+app/bundle.sh --open      # just the app, build/GroundTruth.app, to put wherever you like
 ```
 
-Shell completions for bash, zsh and fish come from `gtx --completions SHELL`; the
+The disk image is the one to give to others. It is signed ad hoc unless `GROUNDTRUTH_SIGN_ID`
+names a Developer ID, and notarized when `GROUNDTRUTH_NOTARY_PROFILE` names a `notarytool`
+profile too. The app needs a Mac with Apple silicon and macOS 15 or later. The
 [installation guide](https://rich-iannone.github.io/groundtruth/user-guide/installation.html)
-says where each one goes.
+covers each way in turn, how to install from the disk image in a terminal, and what to do when
+macOS asks about an app from the internet.
+
+Shell completions for bash, zsh and fish come from `gtx --completions SHELL`, and the
+installation guide says where each one goes.
 
 ## A 60-second tour
 
@@ -367,8 +374,11 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   and all.
 - **The attribute table.** Every feature and field, page by page, with the selection shown in
   it; copy the selected rows as TSV, ready for a spreadsheet.
-- **Measure.** Click out a path to measure its length along great circles, and the area it
-  closes.
+- **Measure, and keep the measurements.** Click out a line to measure its length along great
+  circles, or an area and its perimeter. Return keeps it, named, on the map and in the inspector,
+  where its points can be typed in as a latitude and longitude, added to, moved or taken out. Keep
+  as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
+  export. They are kept between runs, as GeoJSON.
 - **Every operation is a tool.** The Tools tab runs `gtx`'s eleven operations on a layer, with a
   form for their parameters, and shows the `gtx` command that does the same from a shell.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
@@ -379,7 +389,10 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   lately, tools, projections, features, the Earth's places, and the streets and places nearby by
   name, and reads coordinates and scales to go to.
 - **A Mac app.** Its own menus in the menu bar, a menu at the pointer on a right-click, pinch and
-  smart zoom on the trackpad, and **Open With** from the Finder.
+  smart zoom on the trackpad, and **Open With** from the Finder. The toolbar shows its tools as
+  SF Symbols with their names under them, as Pages does, or as icons alone in rounded groups, as
+  Sketch does, or as text. A right-click on it picks which, and a tooltip names each tool and its
+  key.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
 - **Smooth with big layers.** The map is drawn a strip at a time, the strips of a slice in
@@ -389,6 +402,13 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-streets.dark.webp">
     <img src="assets/readme/app-streets.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 16, with OpenStreetMap's street map from OpenFreeMap: buildings, Front Street West and the Gardiner Expressway, the rail lines into Union Station, parks, and shops, restaurants, stations and schools marked with icons and named. The CN Tower is picked, and the Inspect tab on the right gives its fields from OpenStreetMap, its class, subclass, name and rank, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view. The credit in the map's corner names OpenStreetMap, OpenMapTiles and OpenFreeMap, beside a Work offline switch.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-measure.dark.webp">
+    <img src="assets/readme/app-measure.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labelled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The inspector on the right shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
   </picture>
 </p>
 
@@ -428,6 +448,7 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 | T | Show or hide the table |
 | M | Measure |
 | Delete | Take back the last measured point |
+| Return | Keep the measurement, in the inspector and on the map |
 | L | Show or hide the labels |
 | P | Pick a projection |
 | ⌘E | Export the layer |
@@ -455,7 +476,8 @@ options, to start the window so:
   --where COND (select the top file's features), --pin LON,LAT,
   --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
   --table, --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/...,
-  --shortcuts, --theme light|dark
+  --measure-area, --measurement N (pick the Nth measurement kept), --shortcuts,
+  --toolbar icon-and-text|icon-only|text-only, --theme light|dark
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
@@ -466,7 +488,12 @@ GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by 
   --tab style places.geojson rivers.geojson lakes.geojson countries.geojson
 GroundTruth --screenshot app-streets.png --size 1280x800 --basemap map \
   --at -79.3862,43.6436,16.3 --pin -79.38709,43.64256
+GroundTruth --screenshot app-measure.png --size 1280x800 --basemap map \
+  --at -79.3860,43.6560,13.9 --measurement 2
 ```
+
+For the last, `readme.py` first keeps three measurements in the home it gives the app. A
+screenshot reads the measurements kept but never writes them.
 
 </details>
 
