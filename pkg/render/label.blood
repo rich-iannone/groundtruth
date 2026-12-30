@@ -21,6 +21,21 @@ priv struct Label {
     color: Color
     halo: Color
     halo_width: f64
+    /// How far the label is turned clockwise about (`cx`, `cy`), in radians: 0 but for labels
+    /// along lines.
+    angle: f64 = 0.0
+    cx: f64 = 0.0
+    cy: f64 = 0.0
+    /// The Maki icon drawn with the label, by its place among them, centred on (`icon_x`,
+    /// `icon_y`) and `icon_size` across, in `icon_color`; on a disc `disc` across in
+    /// `disc_color`. A label with an icon may have no lines, when its text is optional.
+    icon: Option<u64> = .None
+    icon_x: f64 = 0.0
+    icon_y: f64 = 0.0
+    icon_size: f64 = 0.0
+    icon_color: Color = Color { r: 0, g: 0, b: 0, a: 0.0 }
+    disc: f64 = 0.0
+    disc_color: Color = Color { r: 0, g: 0, b: 0, a: 0.0 }
 }
 
 /// A box taken by a label, padding included.
@@ -122,6 +137,46 @@ priv fn line_middle(lines: [Vec<gtx.geom.Coord>]) -> Option<gtx.geom.Coord> {
     .Some(pts[0])
 }
 
+/// The longest piece of a line geometry, or `.None` when it has no lines.
+priv fn longest_piece(g: gtx.geom.Geometry) -> Option<Vec<gtx.geom.Coord>> {
+    let pieces: Vec<Vec<gtx.geom.Coord>> = []
+    match g {
+        .LineString(pts) => pieces.push(pts.clone()),
+        .MultiLineString(lines) => for ln in lines { pieces.push(ln.clone()) },
+        .Collection(parts) => for part in parts {
+            if longest_piece(part) is .Some(ln) { pieces.push(ln) }
+        },
+        _ => {},
+    }
+    let best: Option<u64> = .None
+    let best_len = 0.0
+    for i in 0..pieces.len() {
+        let len = gtx.geom.path_length(pieces[i])
+        if len > best_len {
+            best_len = len
+            best = .Some(i)
+        }
+    }
+    let i = best ?? (return .None)
+    .Some(pieces[i].clone())
+}
+
+/// The point `d` along path `pts` (clamped to its ends).
+priv fn point_along(pts: [gtx.geom.Coord], d: f64) -> gtx.geom.Coord {
+    let walked = 0.0
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let step = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if walked + step >= d && step > 0.0 {
+            let f = std.f64.max(0.0, (d - walked) / step)
+            return gtx.geom.xy(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+        }
+        walked += step
+    }
+    pts[pts.len() - 1]
+}
+
 /// The rings of a polygon part, biggest first, and the biggest's area.
 priv fn biggest_first(rings: [Vec<gtx.geom.Coord>]) -> (Vec<Vec<gtx.geom.Coord>>, f64) {
     let out: Vec<Vec<gtx.geom.Coord>> = rings.to_vec()
@@ -182,12 +237,14 @@ priv fn anchors_of(g: gtx.geom.Geometry, mut out: Vec<gtx.geom.Coord>) -> f64 {
     }
 }
 
-/// One feature's label waiting to be placed.
+/// One feature's label waiting to be placed: at one of `points`, or along `path`.
 priv struct Candidate {
     row: u64
     text: str
     points: Vec<gtx.geom.Coord>
+    path: Vec<gtx.geom.Coord>
     key: f64
+    length: f64
 }
 
 /// The anchors a layer tries, in order.
@@ -201,11 +258,14 @@ priv fn layer_anchors(v: Val, single: str) -> Vec<str> {
 }
 
 /// A feature's label text, or "" when it has none, where its labels may go, and the area of the
-/// polygon they are in (0 for points and lines).
+/// polygon they are in (0 for points and lines). A layer that places its labels along lines has
+/// the longest of the feature's lines in `path` instead of points. A feature with no text has
+/// points only when its layer draws icons, at points.
 priv struct Anchored {
     text: str
     points: Vec<gtx.geom.Coord>
     area: f64
+    path: Vec<gtx.geom.Coord> = []
 }
 
 /// What symbol layer `sl` labels feature `r` of `l` with, and where, given the feature's
@@ -215,9 +275,68 @@ priv fn anchored(sl: StyleLayer, l: gtx.table.Layer, r: u64, px: gtx.geom.Geomet
     let transform = sl.text("text-transform", l, r, zoom, "none")
     let t = if transform == "uppercase" { std.text.upper(text) } else if transform == "lowercase" { std.text.lower(text) } else { text }
     let points: Vec<gtx.geom.Coord> = []
-    if std.text.trim(t) == "" { return Anchored { text: "", points, area: 0.0 } }
+    let blank = std.text.trim(t) == ""
+    if blank && !sl.sets("icon-image") { return Anchored { text: "", points, area: 0.0 } }
+    if sl.text("symbol-placement", l, r, zoom, "point") != "point" {
+        if blank { return Anchored { text: "", points, area: 0.0 } }
+        if longest_piece(px) is .Some(path) { return Anchored { text: t, points, area: 0.0, path } }
+    }
     let area = anchors_of(px, mut points)
-    Anchored { text: t, points, area }
+    Anchored { text: if blank { "" } else { t }, points, area }
+}
+
+/// Where label text `width` pixels wide and `height` high goes along `path` (in pixels), about
+/// `at` (a fraction) of the way along: its centre and its angle, turned to read left to right.
+/// `.None` when the path is too short or too bent there.
+priv fn along_path(path: [gtx.geom.Coord], at: f64, width: f64, height: f64) -> Option<(gtx.geom.Coord, f64)> {
+    let len = gtx.geom.path_length(path)
+    if len < width + height { return .None }
+    let mid = std.f64.clamp(len * at, width / 2.0 + height / 2.0, len - width / 2.0 - height / 2.0)
+    let a = point_along(path, mid - width / 2.0)
+    let b = point_along(path, mid + width / 2.0)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    // Too bent for straight text to follow.
+    if std.f64.hypot(dx, dy) < 0.8 * width { return .None }
+    let angle = std.f64.atan2(dy, dx)
+    if angle > std.f64.PI / 2.0 { angle -= std.f64.PI } else if angle <= -std.f64.PI / 2.0 { angle += std.f64.PI }
+    .Some((gtx.geom.xy((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), angle))
+}
+
+/// The boxes, padded by `pad`, that a label `width` by `height` centred on `c` and turned by
+/// `angle` takes: squares along it, so that a turned label takes no more than it covers.
+priv fn turned_boxes(c: gtx.geom.Coord, angle: f64, width: f64, height: f64, pad: f64) -> Vec<Taken> {
+    let n = std.num.max(1, std.f64.ceil(width / height).to_u64())
+    let ux = std.f64.cos(angle)
+    let uy = std.f64.sin(angle)
+    let half = height / 2.0 + pad
+    let out: Vec<Taken> = []
+    for i in 0..n {
+        let t = ((i.to_f64() + 0.5) / n.to_f64() - 0.5) * width
+        let x = c.x + t * ux
+        let y = c.y + t * uy
+        out.push(Taken { x0: x - half, y0: y - half, x1: x + half, y1: y + half })
+    }
+    out
+}
+
+/// Whether any of `boxes` overlaps any of `taken`, or leaves the canvas.
+priv fn blocked(boxes: [Taken], taken: [Taken], width: f64, height: f64) -> bool {
+    for b in boxes {
+        if b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > width || b.y1 > height { return true }
+        for t in taken {
+            if t.overlaps(b) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a label of `text` was placed within `spacing` of `at`, among those `along` lines.
+priv fn repeated(along: [(str, gtx.geom.Coord)], text: str, at: gtx.geom.Coord, spacing: f64) -> bool {
+    for (t, c) in along {
+        if t == text && std.f64.hypot(c.x - at.x, c.y - at.y) < spacing { return true }
+    }
+    false
 }
 
 /// Places the labels of a symbol layer, given the features that pass its filters (`rows`) and
@@ -234,26 +353,93 @@ priv fn place_layer(sl: StyleLayer, l: gtx.table.Layer, px: [gtx.geom.Geometry],
 priv fn place_anchored(sl: StyleLayer, l: gtx.table.Layer, found: [Anchored], rows: [u64], zoom: f64, width: f64, height: f64, mut taken: Vec<Taken>) -> Vec<Label> {
     let cands: Vec<Candidate> = []
     let has_key = sl.sets("symbol-sort-key")
+    let icons = sl.sets("icon-image")
     let polygons = false
     for i in 0..rows.len() {
         let r = rows[i]
         let a = found[i]
-        if a.text == "" { continue }
+        if a.text == "" && !icons { continue }
         if a.area > 0.0 { polygons = true }
-        if a.points.len() == 0 { continue }
-        let key = if has_key { sl.num("symbol-sort-key", l, r, zoom, std.f64.INFINITY) } else { -a.area }
-        cands.push(Candidate { row: r, text: a.text.clone(), points: a.points.clone(), key })
+        if a.points.len() == 0 && a.path.len() < 2 { continue }
+        // Lines are labelled longest first, as polygons are biggest first.
+        let length = if a.path.len() >= 2 { gtx.geom.path_length(a.path) } else { 0.0 }
+        if length > 0.0 { polygons = true }
+        let key = if has_key { sl.num("symbol-sort-key", l, r, zoom, std.f64.INFINITY) } else { -a.area - length }
+        cands.push(Candidate { row: r, text: a.text.clone(), points: a.points.clone(), path: a.path.clone(), key, length })
     }
-    if has_key || polygons { cands.sort_by { a, b => a.key.cmp(b.key) } }
+    // Where each line's label was placed: with `symbol-spacing`, no label along a line comes
+    // nearer than that to one of the same text, as a line cut into pieces would label each; of
+    // lines sorted alike, the longest is labelled first.
+    let spaced = sl.sets("symbol-spacing")
+    if spaced {
+        cands.sort_by { a, b => if a.key == b.key { b.length.cmp(a.length) } else { a.key.cmp(b.key) } }
+    } else if has_key || polygons {
+        cands.sort_by { a, b => a.key.cmp(b.key) }
+    }
     let out: Vec<Label> = []
+    let along: Vec<(str, gtx.geom.Coord)> = []
     for c in cands {
         let r = c.row
         let size = sl.num("text-size", l, r, zoom, 16.0)
         if !(size > 0.0) { continue }
         let max_width = sl.num("text-max-width", l, r, zoom, 10.0) * size
         let lh = sl.num("text-line-height", l, r, zoom, 1.2) * size
-        let lines = wrap_lines(c.text, size, max_width)
-        if lines.len() == 0 { continue }
+        if c.path.len() >= 2 {
+            // Along a line: on one line, turned to follow it, at its middle or else a quarter of
+            // the way from either end. With `symbol-spacing`, a line twice that long is labelled
+            // every `symbol-spacing` along it, as a web map's is, each label at its stop or else
+            // a quarter of the spacing either side.
+            let text = std.text.join(wrap_lines(c.text, size, 0.0), " ")
+            if text == "" { continue }
+            let w = text_width(text, size)
+            let pad = sl.num("text-padding", l, r, zoom, 2.0)
+            let allow_overlap = sl.flag("text-allow-overlap", l, r, zoom)
+            let ignore = sl.flag("text-ignore-placement", l, r, zoom)
+            let spacing = if spaced { sl.num("symbol-spacing", l, r, zoom, 250.0) } else { 0.0 }
+            let stops: Vec<f64> = []
+            let shifts: Vec<f64> = [0.0, -0.25, 0.25]
+            if spacing > 0.0 && c.length >= 2.0 * spacing {
+                let n = std.f64.floor(c.length / spacing)
+                let first = (c.length - (n - 1.0) * spacing) / 2.0
+                for i in 0..n.to_u64() { stops.push((first + i.to_f64() * spacing) / c.length) }
+                shifts = [0.0, -0.25 * spacing / c.length, 0.25 * spacing / c.length]
+            } else {
+                stops.push(0.5)
+            }
+            for stop in stops {
+                let spot: Option<(gtx.geom.Coord, f64)> = for d in shifts {
+                    let (centre, angle) = along_path(c.path, stop + d, w, lh) ?? continue
+                    if spacing > 0.0 && repeated(along, text, centre, 0.75 * spacing) { continue }
+                    let boxes = turned_boxes(centre, angle, w, lh, pad)
+                    if allow_overlap { if blocked(boxes, [], width, height) { continue } } else if blocked(boxes, taken, width, height) { continue }
+                    if !ignore {
+                        for b in boxes { taken.push(b) }
+                    }
+                    break .Some((centre, angle))
+                } else {
+                    .None
+                }
+                let (centre, angle) = spot ?? continue
+                if spaced { along.push((text.clone(), centre)) }
+                out.push(Label {
+                    lines: [text.clone()]
+                    xs: [centre.x - w / 2.0]
+                    baselines: [centre.y + 0.36 * size]
+                    left: centre.x - w / 2.0
+                    width: w
+                    justify: 1
+                    size
+                    color: sl.color("text-color", l, r, zoom, Color.black()).fade(sl.num("text-opacity", l, r, zoom, 1.0))
+                    halo: sl.color("text-halo-color", l, r, zoom, Color { r: 0, g: 0, b: 0, a: 0.0 })
+                    halo_width: std.f64.max(sl.num("text-halo-width", l, r, zoom, 0.0), 0.0)
+                    angle
+                    cx: centre.x
+                    cy: centre.y
+                })
+            }
+            continue
+        }
+        let lines = if c.text == "" { [] } else { wrap_lines(c.text, size, max_width) }
         let widths: Vec<f64> = []
         let bw = 0.0
         for line in lines {
@@ -272,8 +458,41 @@ priv fn place_anchored(sl: StyleLayer, l: gtx.table.Layer, found: [Anchored], ro
         let allow_overlap = sl.flag("text-allow-overlap", l, r, zoom)
         let ignore = sl.flag("text-ignore-placement", l, r, zoom)
         let justify_name = sl.text("text-justify", l, r, zoom, "center")
+        // The icon at the point, on its disc: `icon-halo-width` is how far the disc reaches past
+        // the icon, in `icon-halo-color`, edged in the text's halo.
+        let icon: Option<u64> = if sl.sets("icon-image") { maki_icon(sl.text("icon-image", l, r, zoom, "")) } else { .None }
+        let icon_size = ICON_SIZE * std.f64.max(sl.num("icon-size", l, r, zoom, 1.0), 0.0)
+        let disc = icon_size + 2.0 * std.f64.max(sl.num("icon-halo-width", l, r, zoom, 0.0), 0.0)
+        let icon_pad = sl.num("icon-padding", l, r, zoom, 2.0)
+        let icon_opacity = sl.num("icon-opacity", l, r, zoom, 1.0)
+        let icon_color = sl.color("icon-color", l, r, zoom, Color.black()).fade(icon_opacity)
+        let disc_color = sl.color("icon-halo-color", l, r, zoom, Color { r: 0, g: 0, b: 0, a: 0.0 }).fade(icon_opacity)
+        let optional = sl.flag("text-optional", l, r, zoom)
+        let icon_overlap = sl.flag("icon-allow-overlap", l, r, zoom)
+        let icon_ignore = sl.flag("icon-ignore-placement", l, r, zoom)
+        let icon_optional = sl.flag("icon-optional", l, r, zoom)
+        if lines.len() == 0 && icon == .None { continue }
         for p in c.points {
-            let placed: Option<(str, f64, f64)> = for a in tries {
+            let icon_box: Option<Taken> = if icon is .Some(_) && icon_size > 0.0 {
+                let half = disc / 2.0
+                let off = p.x - half < 0.0 || p.y - half < 0.0 || p.x + half > width || p.y + half > height
+                let b = Taken { x0: p.x - half - icon_pad, y0: p.y - half - icon_pad, x1: p.x + half + icon_pad, y1: p.y + half + icon_pad }
+                let hit = !icon_overlap && for t in taken {
+                    if t.overlaps(b) { break true }
+                } else {
+                    false
+                }
+                // An optional icon that does not fit leaves its text to be placed alone.
+                if off || hit {
+                    if !icon_optional || lines.len() == 0 { continue }
+                    .None
+                } else {
+                    .Some(b)
+                }
+            } else {
+                .None
+            }
+            let placed: Option<(str, f64, f64)> = if lines.len() == 0 { .None } else { for a in tries {
                 let (ax, ay) = anchor_fractions(a)
                 let (ox, oy) = if variable {
                     variable_offset(a, offset, radial)
@@ -298,6 +517,34 @@ priv fn place_anchored(sl: StyleLayer, l: gtx.table.Layer, found: [Anchored], ro
                 break .Some((a.clone(), left, top))
             } else {
                 .None
+            } }
+            // The text placed, or optional, or not there, the icon is too; as a symbol's text and
+            // icon are placed together, they do not collide with each other.
+            if placed == .None && !((optional || lines.len() == 0) && icon_box is .Some(_)) { continue }
+            if !icon_ignore {
+                if icon_box is .Some(ib) { taken.push(ib) }
+            }
+            if placed == .None {
+                out.push(Label {
+                    lines: []
+                    xs: []
+                    baselines: []
+                    left: p.x
+                    width: 0.0
+                    justify: 1
+                    size
+                    color: Color { r: 0, g: 0, b: 0, a: 0.0 }
+                    halo: Color { r: 0, g: 0, b: 0, a: 0.0 }
+                    halo_width: 0.0
+                    icon
+                    icon_x: p.x
+                    icon_y: p.y
+                    icon_size
+                    icon_color
+                    disc
+                    disc_color
+                })
+                continue
             }
             let (a, left, top) = placed ?? continue
             let (ax, _) = anchor_fractions(a)
@@ -328,6 +575,13 @@ priv fn place_anchored(sl: StyleLayer, l: gtx.table.Layer, found: [Anchored], ro
                 color: sl.color("text-color", l, r, zoom, Color.black()).fade(sl.num("text-opacity", l, r, zoom, 1.0))
                 halo: sl.color("text-halo-color", l, r, zoom, Color { r: 0, g: 0, b: 0, a: 0.0 })
                 halo_width: std.f64.max(sl.num("text-halo-width", l, r, zoom, 0.0), 0.0)
+                icon: if icon_box is .Some(_) { icon } else { .None }
+                icon_x: p.x
+                icon_y: p.y
+                icon_size
+                icon_color
+                disc
+                disc_color
             })
         }
     }
@@ -366,10 +620,41 @@ priv fn push_paint(mut out: str, attr: str, c: Color, opacity_attr: str) {
     }
 }
 
-/// Labels as SVG `<text>`, set in the font family the viewer has.
+/// The icon of label `lb`, if it has one, on its disc, as SVG.
+priv fn push_icon(mut out: str, lb: Label) {
+    let i = lb.icon ?? return
+    if lb.disc > lb.icon_size && lb.disc_color.a > 0.0 {
+        out.push("<circle cx=\"")
+        push_num(mut out, lb.icon_x)
+        out.push("\" cy=\"")
+        push_num(mut out, lb.icon_y)
+        out.push("\" r=\"")
+        push_num(mut out, lb.disc / 2.0)
+        out.push("\"")
+        push_paint(mut out, "fill", lb.disc_color, "fill-opacity")
+        if lb.halo_width > 0.0 && lb.halo.a > 0.0 {
+            push_paint(mut out, "stroke", lb.halo, "stroke-opacity")
+            out.push(" stroke-width=\"1\"")
+        }
+        out.push("/>\n")
+    }
+    if lb.icon_color.a <= 0.0 { return }
+    out.push("<path transform=\"translate(")
+    push_num(mut out, lb.icon_x - lb.icon_size / 2.0)
+    out.push(" ")
+    push_num(mut out, lb.icon_y - lb.icon_size / 2.0)
+    out.push(") scale(")
+    out.push_f64_shortest_compact(lb.icon_size / ICON_SIZE)
+    out.push(")\"")
+    push_paint(mut out, "fill", lb.icon_color, "fill-opacity")
+    out.push(" d=\"${maki_path(i)}\"/>\n")
+}
+
+/// Labels as SVG `<text>`, set in the font family the viewer has, each after its icon.
 priv fn push_labels_text(mut out: str, labels: [Label]) {
     for lb in labels {
-        if lb.color.a <= 0.0 { continue }
+        push_icon(mut out, lb)
+        if lb.color.a <= 0.0 || lb.lines.len() == 0 { continue }
         out.push("<text font-family=\"$FONT_FAMILY\" font-size=\"")
         push_num(mut out, lb.size)
         out.push("\"")
@@ -382,6 +667,11 @@ priv fn push_labels_text(mut out: str, labels: [Label]) {
         }
         let (x, anchor) = if lb.justify == 0 { (lb.left, "start") } else if lb.justify == 2 { (lb.left + lb.width, "end") } else { (lb.left + lb.width / 2.0, "middle") }
         if anchor != "start" { out.push(" text-anchor=\"$anchor\"") }
+        if lb.angle != 0.0 {
+            out.push(" transform=\"")
+            push_turn(mut out, lb)
+            out.push("\"")
+        }
         out.push(">")
         for i in 0..lb.lines.len() {
             out.push("<tspan x=\"")
@@ -421,11 +711,27 @@ priv fn push_glyph_defs(mut out: str, seen: [bool]) {
     out.push("</defs>\n")
 }
 
+/// `rotate(...)`, turning label `lb` about its centre as it is turned.
+priv fn push_turn(mut out: str, lb: Label) {
+    out.push("rotate(")
+    push_num(mut out, lb.angle * 180.0 / std.f64.PI)
+    out.push(" ")
+    push_num(mut out, lb.cx)
+    out.push(" ")
+    push_num(mut out, lb.cy)
+    out.push(")")
+}
+
 /// One label's lines as glyph outlines, at font-unit scale.
 priv fn push_glyph_lines(mut out: str, lb: Label) {
     let k = lb.size / 1000.0
     for i in 0..lb.lines.len() {
-        out.push("<g transform=\"translate(")
+        out.push("<g transform=\"")
+        if lb.angle != 0.0 {
+            push_turn(mut out, lb)
+            out.push(" ")
+        }
+        out.push("translate(")
         push_num(mut out, lb.xs[i])
         out.push(" ")
         push_num(mut out, lb.baselines[i])
@@ -443,10 +749,11 @@ priv fn push_glyph_lines(mut out: str, lb: Label) {
     }
 }
 
-/// Labels as outlines from the built-in font, for renderers without text.
+/// Labels as outlines from the built-in font, for renderers without text, each after its icon.
 priv fn push_labels_paths(mut out: str, labels: [Label]) {
     for lb in labels {
-        if lb.color.a <= 0.0 { continue }
+        push_icon(mut out, lb)
+        if lb.color.a <= 0.0 || lb.lines.len() == 0 { continue }
         if lb.halo_width > 0.0 && lb.halo.a > 0.0 {
             out.push("<g")
             push_paint(mut out, "fill", lb.halo, "fill-opacity")
