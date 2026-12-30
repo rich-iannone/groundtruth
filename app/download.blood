@@ -1,0 +1,1284 @@
+/// Areas downloaded to keep on this computer: OpenFreeMap's street map of an area, as PMTiles to
+/// zoom 14, which the map reads before the network, and offline; and Overture's places,
+/// buildings, roads and addresses in it, as GeoParquet files to open as layers. The window asks a
+/// worker to download an area, and the worker tells it how far it got, and which areas are kept.
+///
+/// Only public data is fetched, with no credentials. Overture's files are read only where its
+/// catalogue says they are, on its own hosts, and only the parts of them the area needs.
+namespace gtx.app
+
+/// The most tiles, and bytes, of an area's street map; and the most its first tiles may promise
+/// before the rest are fetched.
+pub const AREA_MOST_TILES: u64 = 3000
+pub const AREA_MOST_BYTES: u64 = 50000000
+priv const AREA_PROMISED_MOST: u64 = 60000000
+
+/// The most bytes, and rows, of each of Overture's kinds read for an area, and the widest and
+/// tallest area, in degrees, read from them.
+pub const OVERTURE_MOST_BYTES: u64 = 150000000
+pub const OVERTURE_MOST_ROWS: u64 = 1000000
+pub const OVERTURE_MOST_DEGREES: f64 = 1.0
+
+/// Where Overture's catalogue is, and where its files are.
+pub const OVERTURE_STAC: str = "https://stac.overturemaps.org/"
+pub const OVERTURE_DATA: str = "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release/"
+
+/// How many of an area's tiles are fetched between asking whether to stop, and how many at once;
+/// and the most bytes of one.
+priv const AREA_BATCH: u64 = 16
+priv const AREA_IN_FLIGHT: u64 = 4
+priv const AREA_TILE_BYTES: u64 = 8388608
+
+/// What a download stopped by the window says, as its error.
+pub const STOPPED: str = "stopped"
+
+/// What of an area is downloaded.
+@derive(Copy, Eq, Show)
+pub enum AreaKind {
+    /// OpenStreetMap's map, as the map draws it.
+    Streets
+    /// Overture's places of interest, buildings, roads and paths, and addresses.
+    Places
+    Buildings
+    Roads
+    Addresses
+}
+
+/// What of an area can be downloaded, in the order the sheet lists them.
+pub fn area_kinds() -> Vec<AreaKind> { [AreaKind.Streets, AreaKind.Places, AreaKind.Buildings, AreaKind.Roads, AreaKind.Addresses] }
+
+pub fn AreaKind.title(k: AreaKind) -> str {
+    match k {
+        .Streets => "Street map",
+        .Places => "Places",
+        .Buildings => "Buildings",
+        .Roads => "Roads and paths",
+        .Addresses => "Addresses",
+    }
+}
+
+/// What the sheet says of kind `k`.
+pub fn AreaKind.about(k: AreaKind) -> str {
+    match k {
+        .Streets => "OpenStreetMap's map, as the map draws it, to zoom 14: offline too",
+        .Places => "Shops, restaurants, schools and the like, from Overture",
+        .Buildings => "Footprints, with heights where known, from Overture",
+        .Roads => "Streets, paths and rail as lines, from Overture",
+        .Addresses => "House numbers and streets, from Overture",
+    }
+}
+
+/// How kind `k` is named in an area's files: "streets", "places".
+pub fn AreaKind.key(k: AreaKind) -> str {
+    match k {
+        .Streets => "streets",
+        .Places => "places",
+        .Buildings => "buildings",
+        .Roads => "roads",
+        .Addresses => "addresses",
+    }
+}
+
+/// Whether `kinds` has `k`.
+pub fn has_kind(kinds: [AreaKind], k: AreaKind) -> bool {
+    for c in kinds {
+        if c == k { return true }
+    }
+    false
+}
+
+/// The file of an area that holds kind `k`.
+pub fn AreaKind.file(k: AreaKind) -> str { if k == .Streets { "streets.pmtiles" } else { "${k.key()}.parquet" } }
+
+/// Overture's theme and type that kind `k` is read from; ("", "") for the street map.
+pub fn AreaKind.overture(k: AreaKind) -> (str, str) {
+    match k {
+        .Streets => ("", ""),
+        .Places => ("places", "place"),
+        .Buildings => ("buildings", "building"),
+        .Roads => ("transportation", "segment"),
+        .Addresses => ("addresses", "address"),
+    }
+}
+
+/// Under what terms kind `k` is had, and whom to credit.
+pub fn AreaKind.licence(k: AreaKind) -> str {
+    match k {
+        .Streets => "© OpenStreetMap contributors, under the ODbL; tiles © OpenMapTiles, served by OpenFreeMap",
+        .Places => "Overture Maps Foundation, under CDLA Permissive 2.0; credit each place's `sources`",
+        .Buildings => "© OpenStreetMap contributors and others, via Overture, under the ODbL",
+        .Roads => "© OpenStreetMap contributors and others, via Overture, under the ODbL",
+        .Addresses => "Overture Maps Foundation, under the open licences each address's `sources` names",
+    }
+}
+
+/// Where the box of the area to download comes from.
+@derive(Copy, Eq, Show)
+pub enum AreaFrom {
+    /// What the view shows.
+    View
+    /// A place the Earth names.
+    Place
+    /// A box drawn on the map.
+    Drawn
+}
+
+/// An area downloaded: the directory it is in, among the areas', its title, box and date, and
+/// the files it has, each with its bytes.
+@derive(Eq, Show)
+pub struct Area {
+    pub name: str
+    pub title: str
+    pub bbox: gtx.geom.Bbox
+    pub files: Vec<(AreaKind, u64)>
+    pub bytes: u64
+    pub date: str
+}
+
+/// Whether area `a` has kind `k`.
+pub fn Area.has(a: Area, k: AreaKind) -> bool {
+    for f in a.files {
+        if f.0 == k { return true }
+    }
+    false
+}
+
+/// What the window asks of the worker that downloads areas.
+pub enum AreaAsk {
+    /// To download `kinds` of box `bbox`, as an area titled `title`.
+    Get { title: str, bbox: gtx.geom.Bbox, kinds: Vec<AreaKind> }
+    /// To stop the download under way.
+    Cancel
+    /// To say which areas are kept.
+    List
+    /// To delete the area in directory `name`.
+    Delete { name: str }
+}
+
+/// What the worker that downloads areas tells the window.
+pub enum AreaWord {
+    /// How far the download got: at what step, what share of it is done, and the bytes fetched.
+    Progress { step: str, share: f64, bytes: u64 }
+    /// The download of area `title` is done, or why not (`STOPPED` when it was stopped); and what
+    /// else there is to say of it.
+    Done { title: str, error: str, notes: Vec<str> }
+    /// The areas kept.
+    Areas { list: Vec<Area> }
+    /// Area `title` was deleted, or why not.
+    Deleted { title: str, error: str }
+}
+
+/// What the window knows of the areas downloaded, and of the one being.
+pub struct Downloads {
+    /// Whether the sheet to download an area shows; where its box comes from; the box drawn, and
+    /// whether one is being drawn.
+    pub sheet: bool
+    pub from: AreaFrom
+    pub drawn: Option<gtx.geom.Bbox>
+    pub drawing: bool
+    /// The place typed, and the Earth's place picked for it; the name typed for the area.
+    pub place_text: str
+    pub place: Option<u64>
+    pub name: str
+    /// What of the area to download.
+    pub kinds: Vec<AreaKind>
+    /// Whether an area is being downloaded, its title, at what step, the share done, and the
+    /// bytes fetched; why the last could not be.
+    pub busy: bool
+    pub busy_title: str
+    pub step: str
+    pub share: f64
+    pub bytes: u64
+    pub error: str
+    /// The areas kept; whether the panel lists them; the one asked to be deleted, by where it is.
+    pub areas: Vec<Area>
+    pub list_open: bool
+    pub deleting: Option<u64>
+    /// Where the areas are kept ("" without a home); a directory to show in the Finder.
+    pub dir: str
+    pub reveal: str
+    /// What to ask of the worker.
+    pub outbox: Vec<AreaAsk>
+}
+
+pub fn Downloads.new() -> Downloads {
+    Downloads {
+        sheet: false
+        from: .View
+        drawn: .None
+        drawing: false
+        place_text: ""
+        place: .None
+        name: ""
+        kinds: [AreaKind.Streets, AreaKind.Places, AreaKind.Buildings, AreaKind.Roads]
+        busy: false
+        busy_title: ""
+        step: ""
+        share: 0.0
+        bytes: 0
+        error: ""
+        areas: []
+        list_open: true
+        deleting: .None
+        dir: ""
+        reveal: ""
+        outbox: []
+    }
+}
+
+// ---- the area
+
+/// The box `kx` km east and west, and `ky` km north and south, of `c`, in degrees.
+pub fn box_around(c: gtx.geom.Coord, kx: f64, ky: f64) -> gtx.geom.Bbox {
+    let lat = std.f64.clamp(c.y, -85.0, 85.0)
+    let dx = kx / (111.32 * std.f64.max(std.f64.cos(lat * std.f64.PI / 180.0), 0.05))
+    let dy = ky / 110.57
+    gtx.geom.Bbox.of(std.f64.max(c.x - dx, -180.0), std.f64.max(lat - dy, -85.0), std.f64.min(c.x + dx, 180.0), std.f64.min(lat + dy, 85.0))
+}
+
+/// The box of the Earth's place `k` to download: a country's or a sea's own, and about a town's
+/// middle, 16 km by 12 for a city of millions and 10 km by 8 for another.
+pub fn App.place_box(s: App, k: u64) -> gtx.geom.Bbox {
+    if s.earth is .Some(e) {
+        if k < e.places.len() {
+            let p = e.places[k]
+            if !p.bbox.is_empty() { return p.bbox }
+            return if p.zoom <= 9.0 { box_around(p.at, 8.0, 6.0) } else { box_around(p.at, 5.0, 4.0) }
+        }
+    }
+    gtx.geom.Bbox.empty()
+}
+
+/// The box of the area to download, in longitude and latitude, as the sheet chooses it; empty
+/// when there is none.
+pub fn App.area_box(s: App) -> gtx.geom.Bbox {
+    match s.downloads.from {
+        .View => s.view_lonlat(),
+        .Place => if s.downloads.place is .Some(k) { s.place_box(k) } else { gtx.geom.Bbox.empty() },
+        .Drawn => s.downloads.drawn ?? gtx.geom.Bbox.empty(),
+    }
+}
+
+/// The Earth's town nearest the middle of box `b`, and in it or within half a degree of its
+/// middle: its title.
+pub fn App.town_near(s: App, b: gtx.geom.Bbox) -> Option<str> {
+    if b.is_empty() { return .None }
+    let e = s.earth ?? return .None
+    let cx = (b.minx + b.maxx) / 2.0
+    let cy = (b.miny + b.maxy) / 2.0
+    let shrink = std.f64.cos(cy * std.f64.PI / 180.0)
+    let best: Option<(f64, u64)> = .None
+    for k in 0..e.places.len() {
+        let p = e.places[k]
+        if !p.bbox.is_empty() || !(p.detail.starts_with("City") || p.detail.starts_with("Capital")) { continue }
+        let dx = (p.at.x - cx) * shrink
+        let dy = p.at.y - cy
+        let d = dx * dx + dy * dy
+        if !b.contains(p.at) && d > 0.25 { continue }
+        let nearer = if best is .Some((was, _)) { d < was } else { true }
+        if nearer { best = .Some((d, k)) }
+    }
+    let (_, k) = best ?? return .None
+    .Some(e.places[k].title.clone())
+}
+
+/// The title of the area to download: the name typed; else `area_default_title`.
+pub fn App.area_title(s: App) -> str {
+    let typed = std.text.trim(s.downloads.name)
+    if typed != "" { typed } else { s.area_default_title() }
+}
+
+/// The title of the area to download, without a name typed: the place's; else after the town in
+/// it; else "Area".
+pub fn App.area_default_title(s: App) -> str {
+    if s.downloads.from == .Place {
+        if s.downloads.place is .Some(k) {
+            if s.earth is .Some(e) {
+                if k < e.places.len() { return e.places[k].title.clone() }
+            }
+        }
+    }
+    if s.town_near(s.area_box()) is .Some(t) { return "Around $t" }
+    "Area"
+}
+
+/// The Earth's places the place typed finds, at most six.
+pub fn App.area_places(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.earth is .Some(e) {
+        for (_, k) in e.search(s.downloads.place_text) {
+            if out.len() < 6 { out.push(k) }
+        }
+    }
+    out
+}
+
+/// What downloading kinds of an area would take: the street map's tiles, and a guess at their
+/// bytes; and why it cannot be downloaded so, or "".
+@derive(Eq, Show)
+pub struct AreaEstimate {
+    pub tiles: u64
+    pub bytes: u64
+    pub why: str
+}
+
+/// About how many bytes a tile of the street map at zoom `z` is, packed, over a town: as
+/// OpenFreeMap's are.
+priv fn tile_guess(z: u64) -> u64 {
+    if z <= 5 { 60000 } else if z <= 10 { 80000 } else if z <= 12 { 50000 } else if z == 13 { 55000 } else { 70000 }
+}
+
+/// What downloading `kinds` of box `b` would take.
+pub fn area_estimate(b: gtx.geom.Bbox, kinds: [AreaKind]) -> AreaEstimate {
+    let e = AreaEstimate { tiles: 0, bytes: 0, why: "" }
+    if b.is_empty() || !(b.width() > 0.0) || !(b.height() > 0.0) {
+        e.why = "there is no area to download: the view shows nothing of the earth"
+        return e
+    }
+    if kinds.len() == 0 {
+        e.why = "choose what to download"
+        return e
+    }
+    if has_kind(kinds, AreaKind.Streets) {
+        for z in 0..gtx.tiles.OMT_MAX_ZOOM + 1 {
+            let n = gtx.tiles.count_over(b, z, z)
+            e.tiles += n
+            e.bytes += n * tile_guess(z)
+        }
+        if e.tiles > AREA_MOST_TILES || e.bytes > AREA_MOST_BYTES {
+            e.why = "the street map of so large an area would be about ${size_of_bytes(e.bytes)} in ${grouped(e.tiles)} tiles, and the most is ${size_of_bytes(AREA_MOST_BYTES)} in ${grouped(AREA_MOST_TILES)}: choose a smaller area"
+            return e
+        }
+    }
+    let overture = false
+    for k in kinds {
+        if k != .Streets { overture = true }
+    }
+    if overture && (b.width() > OVERTURE_MOST_DEGREES || b.height() > OVERTURE_MOST_DEGREES) {
+        e.why = "Overture's data of an area more than a degree across is too much to download here: choose a smaller area"
+    }
+    e
+}
+
+/// What the sheet says the area would take.
+pub fn estimate_text(e: AreaEstimate, kinds: [AreaKind]) -> str {
+    let parts: Vec<str> = []
+    if has_kind(kinds, AreaKind.Streets) { parts.push("The street map is about ${size_of_bytes(e.bytes)}, in ${grouped(e.tiles)} tiles.") }
+    let overture = false
+    for k in kinds {
+        if k != .Streets { overture = true }
+    }
+    if overture { parts.push("Overture's data is sized once its catalogue is read, and is at most ${size_of_bytes(OVERTURE_MOST_BYTES)} of each kind.") }
+    std.text.join(parts, " ")
+}
+
+// ---- the window's side
+
+/// Opens the sheet to download an area, or closes it.
+pub fn App.download_sheet(mut s: App, on: bool) {
+    s.downloads.sheet = on
+    s.downloads.drawing = false
+    if !on { return }
+    s.palette = false
+    s.help = false
+    s.downloads.error = ""
+    if s.downloads.from == .Drawn && s.downloads.drawn == .None { s.downloads.from = .View }
+}
+
+/// Takes the place typed for the area: the first the Earth names for it is picked.
+pub fn App.area_place(mut s: App, move text: str) {
+    s.downloads.place_text = text
+    s.downloads.error = ""
+    let found = s.area_places()
+    s.downloads.place = if found.len() > 0 { .Some(found[0]) } else { .None }
+}
+
+/// Picks the Earth's place `k` for the area.
+pub fn App.area_place_pick(mut s: App, k: u64) {
+    if s.earth is .Some(e) {
+        if k < e.places.len() { s.downloads.place_text = e.places[k].title.clone() }
+    }
+    s.downloads.place = .Some(k)
+    s.downloads.from = .Place
+}
+
+/// Downloads kind `k` of the area too, or not.
+pub fn App.area_kind_on(mut s: App, k: AreaKind, on: bool) {
+    let kinds: Vec<AreaKind> = []
+    for c in area_kinds() {
+        if (c == k && on) || (c != k && s.downloads.kinds.contains(c)) { kinds.push(c) }
+    }
+    s.downloads.kinds = kinds
+    s.downloads.error = ""
+}
+
+/// Hides the sheet so that a box can be drawn on the map, a drag drawing it.
+pub fn App.draw_area(mut s: App) {
+    s.downloads.sheet = false
+    s.downloads.drawing = true
+    s.note = "drag a box over the map to download; Escape stops"
+}
+
+/// The box drawn from (`x0`, `y0`) to (`x1`, `y1`) in the pane, taken as the area's, and the sheet
+/// shown again.
+pub fn App.drew_area(mut s: App, x0: f64, y0: f64, x1: f64, y1: f64) {
+    s.downloads.drawing = false
+    let b = gtx.geom.Bbox.empty()
+    let n: u64 = 8
+    for k in 0..n + 1 {
+        let t = k.to_f64() / n.to_f64()
+        let edges: Vec<(f64, f64)> = [(x0 + (x1 - x0) * t, y0), (x0 + (x1 - x0) * t, y1), (x0, y0 + (y1 - y0) * t), (x1, y0 + (y1 - y0) * t)]
+        for (x, y) in edges {
+            if s.lonlat_at(x, y) is .Some(c) { b = b.add(c) }
+        }
+    }
+    s.note = ""
+    if b.is_empty() {
+        s.downloads.error = "the box drawn is off the earth"
+    } else {
+        s.downloads.drawn = .Some(b)
+        s.downloads.from = .Drawn
+        s.downloads.error = ""
+    }
+    s.downloads.sheet = true
+}
+
+/// Stops drawing a box, and shows the sheet again.
+pub fn App.stop_drawing(mut s: App) {
+    s.downloads.drawing = false
+    s.downloads.sheet = true
+    s.note = ""
+}
+
+/// Asks the worker to download the area the sheet chooses, or says why it cannot be.
+pub fn App.start_download(mut s: App) {
+    if s.downloads.busy { return }
+    if s.streets.offline {
+        s.downloads.error = "working offline: turn Work Offline off to download"
+        return
+    }
+    if s.downloads.dir == "" {
+        s.downloads.error = "there is no home directory to keep areas in"
+        return
+    }
+    let b = s.area_box()
+    let why = area_estimate(b, s.downloads.kinds).why
+    if why != "" {
+        s.downloads.error = why
+        return
+    }
+    let title = s.area_title()
+    s.downloads.outbox.push(AreaAsk.Get { title: title.clone(), bbox: b, kinds: s.downloads.kinds.clone() })
+    s.downloads.busy = true
+    s.downloads.busy_title = title
+    s.downloads.step = "Starting"
+    s.downloads.share = 0.0
+    s.downloads.bytes = 0
+    s.downloads.error = ""
+}
+
+/// Asks the worker to stop the download under way.
+pub fn App.cancel_download(mut s: App) {
+    if !s.downloads.busy { return }
+    s.downloads.outbox.push(AreaAsk.Cancel)
+    s.downloads.step = "Stopping"
+}
+
+/// Takes what the worker that downloads areas said.
+pub fn App.heard_area(mut s: App, move w: AreaWord) {
+    match move w {
+        .Progress { step, share, bytes } => {
+            s.downloads.step = step
+            s.downloads.share = share
+            s.downloads.bytes = bytes
+        },
+        .Done { title, error, notes } => {
+            s.downloads.busy = false
+            s.downloads.step = ""
+            if error == STOPPED {
+                s.note = "stopped downloading “$title”"
+            } else if error != "" {
+                s.downloads.error = error.clone()
+                s.note = "cannot download “$title”: $error"
+            } else {
+                let said = if notes.len() > 0 { ": ${std.text.join(notes, "; ")}" } else { "" }
+                s.note = "downloaded “$title”$said"
+                s.downloads.sheet = false
+                s.downloads.list_open = true
+                s.downloads.name = ""
+                // The street map reads the area's tiles from now on.
+                s.streets.outbox.push(StreetAsk.Areas)
+            }
+        },
+        .Areas { list } => {
+            s.downloads.areas = list
+            s.downloads.deleting = .None
+        },
+        .Deleted { title, error } => {
+            s.note = if error == "" { "deleted “$title”" } else { "cannot delete “$title”: $error" }
+            s.streets.outbox.push(StreetAsk.Areas)
+        },
+    }
+}
+
+/// Frames area `at` of those kept.
+pub fn App.go_to_area(mut s: App, at: u64) {
+    if at >= s.downloads.areas.len() { return }
+    let b = s.downloads.areas[at].bbox
+    if b.is_empty() { return }
+    let from = s.begin_move()
+    s.goto_pin = .None
+    if !s.frame_box(b, 24.0) { s.note = "cannot show that on the map in ${s.crs_title()}" }
+    s.arrive(from)
+}
+
+/// Opens the files of Overture's data in area `at` as layers.
+pub fn App.open_area(mut s: App, at: u64) {
+    if at >= s.downloads.areas.len() { return }
+    let a = s.downloads.areas[at]
+    let paths: Vec<str> = []
+    for (k, _) in a.files {
+        if k != .Streets { paths.push("${s.downloads.dir}/${a.name}/${k.file()}") }
+    }
+    if paths.len() == 0 {
+        s.note = "“${a.title}” has only its street map, which the map draws by itself"
+        return
+    }
+    for p in paths { s.opening.push(p.clone()) }
+}
+
+/// Asks for area `at` to be shown in the Finder.
+pub fn App.reveal_area(mut s: App, at: u64) {
+    if at >= s.downloads.areas.len() { return }
+    s.downloads.reveal = "${s.downloads.dir}/${s.downloads.areas[at].name}"
+}
+
+/// Asks the worker to delete area `at`, once asked whether to.
+pub fn App.delete_area(mut s: App, at: u64) {
+    if at >= s.downloads.areas.len() { return }
+    s.downloads.deleting = .None
+    s.downloads.outbox.push(AreaAsk.Delete { name: s.downloads.areas[at].name.clone() })
+}
+
+// ---- the areas kept
+
+/// The name of a directory for an area titled `title`: its letters, digits, `-`, `_` and `.`,
+/// with a space for each run of anything else, at most 60 of them, and not starting with a dot;
+/// "Area" when that leaves nothing.
+pub fn area_name(title: str) -> str {
+    let b = std.text.Builder.new()
+    let n: u64 = 0
+    let gap = false
+    for c in title.chars() {
+        let keep = std.text.is_alphanumeric(c) || c == '-' || c == '_' || (c == '.' && n > 0)
+        if !keep {
+            gap = true
+            continue
+        }
+        if gap && n > 0 {
+            if n + 2 > 60 { break }
+            b.push_str(" ")
+            n += 1
+        }
+        if n + 1 > 60 { break }
+        gap = false
+        b.push_char(c)
+        n += 1
+    }
+    let out = b.finish()
+    if out == "" { "Area" } else { out }
+}
+
+/// A name for an area titled `title` that none of `taken` has, as `area_name` makes it, with a
+/// number after it if need be: "Toronto 2". Names differing only in case are the same.
+pub fn unique_area_name(title: str, taken: [str]) -> str {
+    let base = area_name(title)
+    let lower: Vec<str> = []
+    for t in taken { lower.push(std.text.lower(t)) }
+    if !lower.contains(std.text.lower(base)) { return base }
+    let k: u64 = 2
+    loop {
+        let name = "$base $k"
+        if !lower.contains(std.text.lower(name)) { return name }
+        k += 1
+    }
+}
+
+/// The names of the directories in `dir`, those hidden too.
+priv fn dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try { std.sys.Fs.list(dir)? }).ok() ?? [] {
+        if e.kind == .Dir { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// Text field `key` of JSON object `v`; "" without it.
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// The box JSON array `v` gives, as [west, south, east, north].
+priv fn json_box(v: std.json.Value) -> Option<gtx.geom.Bbox> {
+    if !v.is_array() || v.len() < 4 { return .None }
+    let at: Vec<f64> = []
+    for i in 0..4 {
+        let x = v.at_view(i) ?? return .None
+        at.push(x.as_f64() ?? return .None)
+    }
+    if !(at[0] <= at[2] && at[1] <= at[3]) { return .None }
+    .Some(gtx.geom.Bbox.of(at[0], at[1], at[2], at[3]))
+}
+
+/// The areas kept in `dir`, the latest first: each with the files of it there are, titled and
+/// placed as its `area.json` says.
+pub fn list_areas(dir: str) -> Vec<Area> needs { std.sys.Fs } {
+    let out: Vec<Area> = []
+    if dir == "" { return out }
+    for e in (try { std.sys.Fs.list(dir)? }).ok() ?? [] {
+        if e.kind != .Dir || e.hidden || e.name.starts_with(".") { continue }
+        let at = "$dir/${e.name}"
+        let files: Vec<(AreaKind, u64)> = []
+        let bytes: u64 = 0
+        for k in area_kinds() {
+            let st = (try { Option.Some(std.sys.Fs.stat("$at/${k.file()}")?) }).ok() ?? .None
+            if st is .Some(s) {
+                files.push((k, s.len))
+                bytes += s.len
+            }
+        }
+        if files.len() == 0 { continue }
+        let a = Area { name: e.name.clone(), title: e.name.clone(), bbox: gtx.geom.Bbox.empty(), files, bytes, date: "" }
+        let read = (try { Option.Some(std.json.Value.parse_bytes(std.sys.Fs.read("$at/area.json")?)?) }).ok() ?? .None
+        if read is .Some(v) {
+            let title = json_str(v, "title")
+            if title != "" { a.title = title }
+            a.date = json_str(v, "date")
+            if v.get_view("bbox") is .Some(b) { a.bbox = json_box(b) ?? a.bbox }
+        }
+        out.push(a)
+    }
+    out.sort_by { a, b => if a.date != b.date { std.text.cmp(b.date, a.date) } else { std.text.cmp(a.title, b.title) } }
+    out
+}
+
+/// Whether `dir` is where the app keeps areas, and `name` one of them: so that nothing else is
+/// ever deleted.
+pub fn may_delete(dir: str, name: str) -> bool {
+    let d = std.text.lower(dir)
+    if !d.ends_with("/areas") || !std.text.contains(d, "groundtruth") { return false }
+    name != "" && !name.starts_with(".") && !std.text.contains(name, "/") && !std.text.contains(name, "..")
+}
+
+/// Deletes the area in directory `name` of `dir`: its title, and why it could not be, or "".
+pub fn delete_area_dir(dir: str, name: str) -> (str, str) needs { std.sys.Fs } {
+    let title = name.clone()
+    for a in list_areas(dir) {
+        if a.name == name { title = a.title.clone() }
+    }
+    if !may_delete(dir, name) { return (title, "it is not among the areas kept") }
+    let failed = try {
+        std.sys.Fs.remove_tree("$dir/$name")?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    (title, failed)
+}
+
+// ---- Overture's catalogue
+
+/// The bytes at `url`, all of them, through `gtx.vfs.Net`.
+priv fn fetch_whole(url: str) -> Vec<u8> needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
+    provide { gtx.vfs.Source.Remote(url.clone()) } { gtx.vfs.read_all()? }
+}
+
+/// The JSON at `url`.
+priv fn fetch_json(url: str) -> std.json.Value needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
+    let bytes = fetch_whole(url)?
+    try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => fail gtx.vfs.Error { code: "net-reply", message: "`$url` is not JSON" },
+    }
+}
+
+/// Whether `v` may name a release of Overture's: letters, digits, `-` and `.`, as "2026-12-16.0".
+priv fn safe_release(v: str) -> bool { safe_version(v) && !std.text.contains(v, "_") }
+
+/// Overture's latest release, as its catalogue says.
+pub fn overture_release() -> str needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
+    let v = fetch_json("${OVERTURE_STAC}catalog.json")?
+    let latest = json_str(v, "latest")
+    if !safe_release(latest) { fail gtx.vfs.Error { code: "net-reply", message: "Overture's catalogue does not say which release is the latest" } }
+    latest
+}
+
+/// The items Overture's collection `v`, at `base`, lists, by where they are: each with the box its
+/// extent gives it, when it gives one for each.
+pub fn collection_items(v: std.json.Value, base: str) -> Vec<(str, Option<gtx.geom.Bbox>)> {
+    let hrefs: Vec<str> = []
+    if v.get_view("links") is .Some(links) {
+        for i in 0..links.len() {
+            let l = links.at_view(i) ?? continue
+            if json_str(l, "rel") != "item" { continue }
+            let h = json_str(l, "href")
+            if h == "" { continue }
+            hrefs.push(if h.starts_with("https://") { h } else if h.starts_with("./") { "$base${h[2..]}" } else { "$base$h" })
+        }
+    }
+    // The extent's first box is the collection's; the rest, its items', in order.
+    let boxes: Vec<Option<gtx.geom.Bbox>> = []
+    if v.get_view("extent") is .Some(x) {
+        if x.get_view("spatial") is .Some(sp) {
+            if sp.get_view("bbox") is .Some(bs) {
+                for i in 1..bs.len() {
+                    if bs.at_view(i) is .Some(b) { boxes.push(json_box(b)) } else { boxes.push(.None) }
+                }
+            }
+        }
+    }
+    let out: Vec<(str, Option<gtx.geom.Bbox>)> = []
+    for i in 0..hrefs.len() {
+        let b: Option<gtx.geom.Bbox> = if boxes.len() == hrefs.len() { boxes[i] } else { .None }
+        out.push((hrefs[i].clone(), b))
+    }
+    out
+}
+
+/// Where the file of Overture's item `v` is, if it is on Overture's host, in `release`; and the
+/// item's box.
+pub fn item_file(v: std.json.Value, release: str) -> (str, Option<gtx.geom.Bbox>) {
+    let b: Option<gtx.geom.Bbox> = if v.get_view("bbox") is .Some(x) { json_box(x) } else { .None }
+    let href = if v.get_view("assets") is .Some(a) {
+        if a.get_view("aws") is .Some(aws) { json_str(aws, "href") } else { "" }
+    } else {
+        ""
+    }
+    if !overture_file_ok(href, release) { return ("", b) }
+    (href, b)
+}
+
+/// Whether `href` is a file of Overture's `release`, on its own host, with nothing in its path
+/// that could lead elsewhere.
+pub fn overture_file_ok(href: str, release: str) -> bool {
+    if release == "" || !href.starts_with("$OVERTURE_DATA$release/") { return false }
+    let rest = "${href[OVERTURE_DATA.len()..]}"
+    !std.text.contains(rest, "..") && !std.text.contains(rest, "?") && !std.text.contains(rest, "#") && !std.text.contains(rest, "@") && rest.ends_with(".parquet")
+}
+
+/// Where Overture's files of `theme` and `kind` in `release` are, of those its catalogue says meet
+/// box `b`.
+pub fn overture_files(release: str, theme: str, kind: str, b: gtx.geom.Bbox) -> Vec<str> needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
+    let base = "$OVERTURE_STAC$release/$theme/$kind/"
+    let collection = fetch_json("${base}collection.json")?
+    let out: Vec<str> = []
+    for (item, near) in collection_items(collection, base) {
+        // Only the catalogue's own items.
+        if !item.starts_with(base) || std.text.contains("${item[base.len()..]}", "..") { continue }
+        if near is .Some(nb) {
+            if !nb.intersects(b) { continue }
+        }
+        let (href, ib) = item_file(fetch_json(item)?, release)
+        if ib is .Some(x) {
+            if !x.intersects(b) { continue }
+        }
+        if href == "" { fail gtx.vfs.Error { code: "net-reply", message: "Overture's item `$item` does not say where its file is, on Overture's own host" } }
+        out.push(href)
+    }
+    out
+}
+
+// ---- the worker
+
+/// An Overture file of an area's kind: where it is, its footer, and the rows and bytes of it to
+/// read.
+priv struct OvertureFile {
+    kind: AreaKind
+    href: str
+    opened: gtx.io.geoparquet.Opened
+    rows: u64
+    bytes: u64
+}
+
+/// An area being downloaded, as the worker keeps it.
+priv struct Job {
+    title: str
+    bbox: gtx.geom.Bbox
+    /// Where the area's files are written, before the directory is put among the areas.
+    part: str
+    /// How much of the work is done, and all there is of it; and the bytes fetched.
+    done: f64
+    total: f64
+    bytes: u64
+    /// The kinds downloaded, each with its file's bytes; what there is to say of them.
+    files: Vec<(AreaKind, u64)>
+    notes: Vec<str>
+    /// Overture's release read, and the version of the street map's tiles.
+    release: str
+    version: str
+}
+
+/// How much work reading Overture's catalogue is, the street map, and each of Overture's kinds.
+priv const CATALOGUE_WORK: f64 = 1.0
+priv const STREETS_WORK: f64 = 4.0
+priv const OVERTURE_WORK: f64 = 2.0
+
+/// Tells the window the job is at `step`, `within` of the way through work of `work`.
+priv fn Job.tell(j: Job, step: str, within: f64, work: f64, words: std.sync.Channel<AreaWord>) {
+    let share = std.f64.clamp((j.done + within * work) / std.f64.max(j.total, 1.0), 0.0, 1.0)
+    let _ = words.send(AreaWord.Progress { step: step.clone(), share, bytes: j.bytes })
+}
+
+/// Whether the window asked for the download to stop, or is gone; what else it asked meanwhile is
+/// done at once.
+priv fn stopped(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>, dir: str) -> bool needs { std.sys.Fs } {
+    loop {
+        match asks.try_recv() {
+            .Ok(a) => match move a {
+                .Cancel => return true,
+                .List => { let _ = words.send(AreaWord.Areas { list: list_areas(dir) }) },
+                .Delete { name } => take_delete(name, dir, words),
+                .Get { .. } => {},
+            },
+            .Err(e) => return e is .Closed,
+        }
+    }
+}
+
+/// Deletes the area in directory `name` of `dir`, and tells the window.
+priv fn take_delete(name: str, dir: str, words: std.sync.Channel<AreaWord>) needs { std.sys.Fs } {
+    let (title, error) = delete_area_dir(dir, name)
+    let _ = words.send(AreaWord.Deleted { title, error })
+    let _ = words.send(AreaWord.Areas { list: list_areas(dir) })
+}
+
+/// Downloads the areas the window asks for in `asks` into `dir`, one at a time, telling it how far
+/// each got in `words`: the street map's tiles read from those kept in `cache` before they are
+/// fetched. It stops once `asks` is closed.
+pub fn download_areas(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>, dir: str, cache: str) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    provide { gtx.net.Net.Https } {
+        loop {
+            let a = (try { asks.recv()? }).ok() ?? return
+            match move a {
+                .Get { title, bbox, kinds } => {
+                    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+                    let date = if now.len() >= 10 { "${now[0..10]}" } else { now }
+                    let _ = words.send(download_area(title, bbox, kinds, date, dir, cache, asks, words))
+                    let _ = words.send(AreaWord.Areas { list: list_areas(dir) })
+                },
+                .Cancel => {},
+                .List => { let _ = words.send(AreaWord.Areas { list: list_areas(dir) }) },
+                .Delete { name } => take_delete(name, dir, words),
+            }
+        }
+    }
+}
+
+/// Downloads `kinds` of box `b` as an area titled `title`, on `date`, into a new directory of
+/// `dir`: Overture's files sized first, so that too much of them is refused before anything is
+/// fetched; then the street map, then Overture's data. It is written beside, then put in its
+/// place, so that no area is kept half downloaded. What to tell the window once it is done, or
+/// stopped, or could not be.
+pub fn download_area(title: str, b: gtx.geom.Bbox, kinds: [AreaKind], date: str, dir: str, cache: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> AreaWord needs { std.sys.Fs, http.Client, gtx.vfs.Net } {
+    let why = area_estimate(b, kinds).why
+    if why == "" && dir == "" { why = "there is no home directory to keep areas in" }
+    if why != "" { return AreaWord.Done { title: title.clone(), error: why, notes: [] } }
+    let name = unique_area_name(title, dir_names(dir))
+    let part = "$dir/.$name.part"
+    let made = try {
+        if std.sys.Fs.exists(part)? { std.sys.Fs.remove_tree(part)? }
+        std.sys.Fs.make_dir_all(part)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if made != "" { return AreaWord.Done { title: title.clone(), error: "cannot make `$part`: $made", notes: [] } }
+    let overture: Vec<AreaKind> = []
+    for k in kinds {
+        if k != .Streets { overture.push(k) }
+    }
+    let streets = has_kind(kinds, AreaKind.Streets)
+    let total = (if overture.len() > 0 { CATALOGUE_WORK } else { 0.0 }) + (if streets { STREETS_WORK } else { 0.0 }) + OVERTURE_WORK * overture.len().to_f64()
+    let j = Job { title: title.clone(), bbox: b, part: part.clone(), done: 0.0, total, bytes: 0, files: [], notes: [], release: "", version: "" }
+    let failed = j.run(streets, overture, cache, dir, asks, words)
+    if failed == "" { failed = j.finish(date, "$dir/$name") }
+    if failed != "" {
+        let _ = (try {
+            std.sys.Fs.remove_tree(part)?
+            true
+        }).ok() ?? false
+        return AreaWord.Done { title: title.clone(), error: failed, notes: [] }
+    }
+    AreaWord.Done { title: title.clone(), error: "", notes: j.notes }
+}
+
+/// Downloads the job's street map, if `streets`, and Overture's `overture` kinds. Why it could
+/// not, or "": what of it could be is kept, and what could not is noted.
+priv fn Job.run(mut j: Job, streets: bool, overture: [AreaKind], cache: str, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, http.Client, gtx.vfs.Net } {
+    let found: Vec<OvertureFile> = []
+    let failures: Vec<str> = []
+    if overture.len() > 0 {
+        let (files, why) = j.find_overture(overture, dir, asks, words)
+        if why == STOPPED { return why }
+        // Too much of them is refused whole: a smaller area is to be chosen.
+        if why.starts_with("too much") { return why }
+        if why != "" { failures.push(why) }
+        found = files
+        j.done += CATALOGUE_WORK
+    }
+    if streets {
+        let why = j.get_streets(cache, dir, asks, words)
+        if why == STOPPED || why.starts_with("too much") { return why }
+        if why != "" { failures.push("the street map: $why") }
+        j.done += STREETS_WORK
+    }
+    for k in overture {
+        let mine: Vec<OvertureFile> = []
+        let rest: Vec<OvertureFile> = []
+        for f in move found {
+            if f.kind == k { mine.push(f) } else { rest.push(f) }
+        }
+        found = rest
+        if j.release != "" {
+            let why = j.get_overture(k, mine, dir, asks, words)
+            if why == STOPPED { return why }
+            if why != "" { failures.push("${std.text.lower(k.title())}: $why") }
+        }
+        j.done += OVERTURE_WORK
+    }
+    if j.files.len() == 0 {
+        return if failures.len() > 0 { failures[0].clone() } else { "there was nothing to download" }
+    }
+    for f in failures { j.notes.push("without ${f}") }
+    ""
+}
+
+/// Overture's files of `kinds` that meet the job's box, each opened, with what of it would be
+/// read; or why they could not be found, or are too much to read (saying "too much").
+priv fn Job.find_overture(mut j: Job, kinds: [AreaKind], dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> (Vec<OvertureFile>, str) needs { std.sys.Fs, gtx.vfs.Net } {
+    let out: Vec<OvertureFile> = []
+    j.tell("Reading Overture's catalogue", 0.0, CATALOGUE_WORK, words)
+    let release = try { overture_release()? } catch {
+        gtx.vfs.Error { message, .. } => return (out, "Overture's data: cannot read its catalogue: $message"),
+    }
+    j.release = release.clone()
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        if stopped(asks, words, dir) { return (out, STOPPED) }
+        j.tell("Finding Overture's ${std.text.lower(k.title())}", i.to_f64() / kinds.len().to_f64(), CATALOGUE_WORK, words)
+        let (theme, kind) = k.overture()
+        let rows: u64 = 0
+        let bytes: u64 = 0
+        let failed = try {
+            for href in overture_files(release, theme, kind, j.bbox)? {
+                let o = provide { gtx.vfs.Source.Remote(href.clone()) } { gtx.io.geoparquet.open_from(.None)? }
+                let (r, n) = o.reach(.Some(j.bbox))
+                rows += r
+                bytes += n
+                if r > 0 { out.push(OvertureFile { kind: k, href: href.clone(), opened: o, rows: r, bytes: n }) }
+            }
+            ""
+        } catch {
+            gtx.vfs.Error { message, .. } => message.clone(),
+            gtx.io.geoparquet.Error { message, .. } => message.clone(),
+        }
+        if failed != "" { return (out, "Overture's ${std.text.lower(k.title())}: $failed") }
+        if bytes > OVERTURE_MOST_BYTES || rows > OVERTURE_MOST_ROWS {
+            return (out, "too much of Overture's ${std.text.lower(k.title())}: about ${size_of_bytes(bytes)} in ${grouped(rows)} rows, and the most is ${size_of_bytes(OVERTURE_MOST_BYTES)} in ${grouped(OVERTURE_MOST_ROWS)}; choose a smaller area")
+        }
+    }
+    (out, "")
+}
+
+/// Where OpenFreeMap's tiles are, and their version, from its TileJSON, fetched or else as kept in
+/// `cache`; or why that could not be found.
+priv fn find_tiles(cache: str) -> (str, str, str) needs { std.sys.Fs, http.Client } {
+    let got = gtx.net.fetch_all([STREETS_TILEJSON], .Plain, 1, 1048576)
+    if got[0].ok() {
+        if tilejson_template(got[0].bytes) is .Some((t, v)) { return (t, v, "") }
+    }
+    if cache != "" {
+        let kept = (try { Option.Some(std.sys.Fs.read("$cache/planet.json")?) }).ok() ?? .None
+        if kept is .Some(b) {
+            if tilejson_template(b) is .Some((t, v)) { return (t, v, "") }
+        }
+    }
+    ("", "", if got[0].error != "" { got[0].error.clone() } else { "OpenFreeMap's TileJSON does not say where its tiles are" })
+}
+
+/// The order an area's tiles are fetched in: scattered over it, so that the first fetched say how
+/// many bytes all of them will be.
+priv fn scatter(t: gtx.tiles.TileId) -> u64 { t.key() * 2654435761 % 4294967296 }
+
+/// Fetches `tiles` by `template`, adding those that came to `got`, gzip packed, and those that did
+/// not to `failed`. The bytes that came, and why the last that did not could not.
+priv fn fetch_tiles(template: str, tiles: [gtx.tiles.TileId], mut got: Vec<(gtx.tiles.TileId, Vec<u8>)>, mut failed: Vec<gtx.tiles.TileId>) -> (u64, str) needs { http.Client } {
+    let urls: Vec<str> = []
+    for t in tiles { urls.push(tile_url(template, t)) }
+    let answers = gtx.net.fetch_all(urls, .Gzip, AREA_IN_FLIGHT, AREA_TILE_BYTES)
+    let bytes: u64 = 0
+    let problem = ""
+    for i in 0..answers.len() {
+        // A tile with nothing on it may come as no content.
+        if answers[i].ok() || answers[i].status == 204 {
+            let b = std.mem.take(mut answers[i].bytes)
+            bytes += b.len()
+            got.push((tiles[i], gtx.tiles.packed(b)))
+        } else {
+            problem = answers[i].error.clone()
+            failed.push(tiles[i])
+        }
+    }
+    (bytes, problem)
+}
+
+/// Fetches the street map of the job's box, to zoom 14, into its `streets.pmtiles`: each tile
+/// from those kept in `cache` if it is there, else from OpenFreeMap. Why it could not be, or "".
+priv fn Job.get_streets(mut j: Job, cache: str, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, http.Client } {
+    let title = AreaKind.Streets.title()
+    j.tell("$title: finding OpenFreeMap's tiles", 0.0, STREETS_WORK, words)
+    let (template, version, problem) = find_tiles(cache)
+    if template == "" { return "cannot find OpenFreeMap's tiles: $problem" }
+    j.version = version.clone()
+    let all: Vec<gtx.tiles.TileId> = []
+    for z in 0..gtx.tiles.OMT_MAX_ZOOM + 1 {
+        for t in gtx.tiles.tiles_over(j.bbox, z) { all.push(t) }
+    }
+    all.sort_by_key { t => scatter(t) }
+    let got: Vec<(gtx.tiles.TileId, Vec<u8>)> = []
+    let failed: Vec<gtx.tiles.TileId> = []
+    let why = ""
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while at < all.len() {
+        if stopped(asks, words, dir) { return STOPPED }
+        let end = std.num.min(at + AREA_BATCH, all.len())
+        let want: Vec<gtx.tiles.TileId> = []
+        for t in all[at..end] {
+            let kept: Option<Vec<u8>> = if cache != "" { (try { Option.Some(std.sys.Fs.read("$cache/$version/${t.z}/${t.x}/${t.y}.pbf")?) }).ok() ?? .None } else { .None }
+            if move kept is .Some(k) {
+                bytes += k.len()
+                got.push((t, gtx.tiles.packed(k)))
+            } else {
+                want.push(t)
+            }
+        }
+        if want.len() > 0 {
+            let (came, p) = fetch_tiles(template, want, mut got, mut failed)
+            bytes += came
+            j.bytes += came
+            if p != "" { why = p }
+        }
+        at = end
+        // What the first tiles promise of the rest, then what all have come to.
+        let promised = bytes * all.len() / at
+        if (at >= 50 && at * 10 >= all.len() && promised > AREA_PROMISED_MOST) || bytes > AREA_MOST_BYTES {
+            return "too much of the street map: about ${size_of_bytes(std.num.max(promised, bytes))}, and the most is ${size_of_bytes(AREA_MOST_BYTES)}; choose a smaller area"
+        }
+        j.tell("$title: ${grouped(at)} of ${grouped(all.len())} tiles", at.to_f64() / all.len().to_f64(), STREETS_WORK, words)
+    }
+    // Those that did not come are asked for once more.
+    if failed.len() > 0 {
+        let again = std.mem.take(mut failed)
+        let (came, p) = fetch_tiles(template, again, mut got, mut failed)
+        bytes += came
+        j.bytes += came
+        if p != "" { why = p }
+    }
+    if failed.len() > 0 { return "${grouped(failed.len())} of its tiles could not be fetched: $why" }
+    let attribution = "${gtx.tiles.OMT_ATTRIBUTION}, served by OpenFreeMap"
+    let about = gtx.tiles.About {
+        min_zoom: 0
+        max_zoom: gtx.tiles.OMT_MAX_ZOOM
+        bounds: j.bbox
+        center_zoom: 12
+        center_lon: (j.bbox.minx + j.bbox.maxx) / 2.0
+        center_lat: (j.bbox.miny + j.bbox.maxy) / 2.0
+        metadata: "{\"name\":${std.json.encode(j.title)},\"attribution\":${std.json.encode(attribution)},\"version\":${std.json.encode(version)},\"type\":\"baselayer\",\"format\":\"pbf\"}"
+    }
+    let archive = gtx.tiles.write_archive(got, about)
+    let n = archive.len()
+    let failed_write = try {
+        std.sys.Fs.write("${j.part}/${AreaKind.Streets.file()}", archive)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if failed_write != "" { return "cannot write it: $failed_write" }
+    j.files.push((AreaKind.Streets, n))
+    ""
+}
+
+/// Reads Overture's `files` of kind `k` into the job's directory: their features in its box, in
+/// one GeoParquet file, each named. Why they could not be, or "".
+priv fn Job.get_overture(mut j: Job, k: AreaKind, move files: Vec<OvertureFile>, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, gtx.vfs.Net } {
+    let what = std.text.lower(k.title())
+    if files.len() == 0 {
+        j.notes.push("Overture has no $what in the area")
+        return ""
+    }
+    let parts: Vec<gtx.table.Layer> = []
+    let warned: Vec<str> = []
+    let n = files.len()
+    let i: u64 = 0
+    for f in move files {
+        if stopped(asks, words, dir) { return STOPPED }
+        j.tell("${k.title()}: reading about ${size_of_bytes(f.bytes)} from Overture", i.to_f64() / n.to_f64(), OVERTURE_WORK, words)
+        let read = try {
+            provide { gtx.vfs.Source.Remote(f.href.clone()) } {
+                let r = gtx.io.geoparquet.read_opened(f.opened, k.key(), .Some(j.bbox))?
+                Option.Some((r, gtx.vfs.Source.traffic().bytes))
+            }
+        } catch {
+            gtx.vfs.Error { message, .. } => return message.clone(),
+            gtx.io.geoparquet.Error { message, .. } => return message.clone(),
+        }
+        if move read is .Some((r, fetched)) {
+            j.bytes += fetched
+            for w in r.warnings {
+                if !warned.contains(w) && warned.len() < 3 { warned.push(w.clone()) }
+            }
+            parts.push(r.layer)
+        }
+        i += 1
+    }
+    let l = with_names(joined(move parts, k.key()), k)
+    if l.len() == 0 {
+        j.notes.push("Overture has no $what in the area")
+        return ""
+    }
+    let written = try { gtx.io.geoparquet.write(l)? } catch {
+        gtx.io.geoparquet.Error { message, .. } => return "cannot write them: $message",
+    }
+    let size = written.bytes.len()
+    let failed = try {
+        std.sys.Fs.write("${j.part}/${k.file()}", written.bytes)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if failed != "" { return "cannot write them: $failed" }
+    for w in warned { j.notes.push("$what: $w") }
+    j.files.push((k, size))
+    ""
+}
+
+/// Writes the job's `area.json` and `README.txt`, and puts its directory in its place, `to`. Why
+/// it could not, or "".
+priv fn Job.finish(j: Job, date: str, to: str) -> str needs { std.sys.Fs } {
+    let b = j.bbox
+    let keys: Vec<str> = []
+    let lines: Vec<str> = []
+    for (k, _) in j.files {
+        keys.push(std.json.encode(k.key()))
+        lines.push("${k.file()}: ${k.title()}. ${k.licence()}.")
+    }
+    let corners = "${std.text.fmt_f64_fixed(b.minx, 6)},${std.text.fmt_f64_fixed(b.miny, 6)},${std.text.fmt_f64_fixed(b.maxx, 6)},${std.text.fmt_f64_fixed(b.maxy, 6)}"
+    let about = "{\"title\":${std.json.encode(j.title)},\"bbox\":[$corners],\"date\":${std.json.encode(date)},\"kinds\":[${std.text.join(keys, ",")}],\"overture\":${std.json.encode(j.release)},\"tiles\":${std.json.encode(j.version)}}\n"
+    let from: Vec<str> = []
+    if j.version != "" { from.push("OpenFreeMap's tiles, version ${j.version}: https://openfreemap.org") }
+    if j.release != "" { from.push("Overture Maps, release ${j.release}: https://overturemaps.org") }
+    let readme = "${j.title}\n\nDownloaded by GroundTruth on $date: the box from longitude ${std.text.fmt_f64_fixed(b.minx, 4)} to ${std.text.fmt_f64_fixed(b.maxx, 4)}, and latitude ${std.text.fmt_f64_fixed(b.miny, 4)} to ${std.text.fmt_f64_fixed(b.maxy, 4)}.\n\n${std.text.join(lines, "\n")}\n\n${std.text.join(from, "\n")}\n"
+    try {
+        std.sys.Fs.write("${j.part}/area.json", std.bytes.of_str(about))?
+        std.sys.Fs.write("${j.part}/README.txt", std.bytes.of_str(readme))?
+        std.sys.Fs.rename(j.part, to)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "cannot keep it: ${kind.message()}",
+    }
+}
+
+// ---- Overture's features
+
+/// The features of `parts`, one after another, in one layer called `name`: their fields by name,
+/// in the order they first come, each as wide as all its values, and Null where a part has none.
+pub fn joined(move parts: Vec<gtx.table.Layer>, name: str) -> gtx.table.Layer {
+    let crs = if parts.len() > 0 { parts[0].crs.clone() } else { gtx.crs.Crs.wgs84() }
+    let out = gtx.table.Layer.new(name.clone(), crs)
+    for p in parts {
+        for f in p.fields {
+            if out.field_index(f.name) is .Some(i) {
+                out.fields[i].kind = out.fields[i].kind.widen(f.kind)
+            } else {
+                out.fields.push(f.clone())
+                out.columns.push([])
+            }
+        }
+    }
+    for p in move parts {
+        let n = p.len()
+        for i in 0..out.fields.len() {
+            let kind = out.fields[i].kind
+            let at = p.field_index(out.fields[i].name)
+            if at is .Some(c) {
+                for v in move std.mem.take(mut p.columns[c]) { out.columns[i].push(fit(v, kind)) }
+            } else {
+                for _ in 0..n { out.columns[i].push(.Null) }
+            }
+        }
+        for g in move std.mem.take(mut p.geoms) { out.geoms.push(g) }
+        for v in move std.mem.take(mut p.ids) { out.ids.push(v) }
+        out.dims = out.dims.union(p.dims)
+    }
+    out
+}
+
+/// Value `v` as a field of type `kind` holds it: text, when the field is text.
+priv fn fit(move v: gtx.table.Value, kind: gtx.table.FieldType) -> gtx.table.Value {
+    if kind != .Str || v is .Null || v is .Str(_) { return v }
+    .Str(v.to_text())
+}
+
+/// Text field `key` of the JSON object that value `v` holds; "".
+priv fn primary_of(v: gtx.table.Value, key: str) -> str {
+    let text = match v {
+        .Json(t) => t.clone(),
+        .Str(t) => t.clone(),
+        _ => return "",
+    }
+    let read = (try { std.json.Cursor.new(std.bytes.of_str(text)).opt_str(key)? }).ok() ?? .None
+    std.text.trim(read ?? "")
+}
+
+/// `l` with a field `name` first, of each feature's name as Overture gives it in `names`, its
+/// primary one; for an address, its number and street. A place has a field `category` second, of
+/// its primary one in `categories`, unless it has a basic category.
+pub fn with_names(move l: gtx.table.Layer, k: AreaKind) -> gtx.table.Layer {
+    if l.field_index("name") != .None { return l }
+    let n = l.len()
+    let names: Vec<gtx.table.Value> = []
+    let at_names = l.field_index("names")
+    let at_number = l.field_index("number")
+    let at_street = l.field_index("street")
+    for row in 0..n {
+        let t = if k == .Addresses {
+            let number = if at_number is .Some(c) { std.text.trim(l.columns[c][row].to_text()) } else { "" }
+            let street = if at_street is .Some(c) { std.text.trim(l.columns[c][row].to_text()) } else { "" }
+            std.text.trim("$number $street")
+        } else if at_names is .Some(c) {
+            primary_of(l.columns[c][row], "primary")
+        } else {
+            ""
+        }
+        names.push(if t == "" { .Null } else { .Str(t) })
+    }
+    let fields: Vec<gtx.table.Field> = [gtx.table.Field { name: "name", kind: .Str }]
+    let columns: Vec<Vec<gtx.table.Value>> = [names]
+    let at_categories = l.field_index("categories")
+    if k == .Places && l.field_index("category") == .None && l.field_index("basic_category") == .None {
+        if at_categories is .Some(c) {
+            let cats: Vec<gtx.table.Value> = []
+            for row in 0..n {
+                let t = std.text.replace(primary_of(l.columns[c][row], "primary"), "_", " ")
+                cats.push(if t == "" { .Null } else { .Str(t) })
+            }
+            fields.push(gtx.table.Field { name: "category", kind: .Str })
+            columns.push(cats)
+        }
+    }
+    for f in l.fields { fields.push(f.clone()) }
+    for c in move std.mem.take(mut l.columns) { columns.push(c) }
+    l.fields = fields
+    l.columns = columns
+    l
+}
