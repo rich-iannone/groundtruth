@@ -28,7 +28,7 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-616_passing-2ea44f" alt="616 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-635_passing-2ea44f" alt="635 tests, all passing"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/GDAL_oracle-876_checks-5a9b3e" alt="876 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
@@ -314,11 +314,18 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   </picture>
 </p>
 
+- **Move around as on any map.** Drag, pinch, double-click or ⇧-drag a box to zoom, with
+  buttons over the map to zoom in, out and to fit, a scale bar, and Back and Forward (⌘[ and ⌘])
+  through the views moved to.
+- **Go anywhere.** ⌘L takes a latitude and longitude as people write them, `48.8566, 2.3522` or
+  `48°51′24″N 2°21′08″E`, and centres the map there with a pin; or a scale, such as `1:50,000`.
+- **Open files your way.** Pick them, drop them on the window, paste them with ⌘V, open them
+  from the Finder, or pick one from **Open Recent** or the list the window starts with.
 - **Style by any field.** Colour a layer by a field, in three to seven classes by quantile,
   equal or natural breaks, from six ramps, with the legend drawn for it; set its opacity and its
   labels.
 - **Point, click, select.** Point at a feature to see its fields; click to select it, shift-click
-  to add more, or select every feature that meets a condition such as
+  to add more, ⌘-drag a box over some, or select every feature that meets a condition such as
   `POP_EST > 10000000 and CONTINENT = 'Africa'`. Selected features are drawn in front, labels
   and all.
 - **The attribute table.** Every feature and field, page by page, with the selection shown in
@@ -330,9 +337,11 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
   the map redraws in it, with the globe's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
-  a PNG.
-- **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, tools,
-  projections and features by name.
+  a PNG; or copy the map as a picture with ⌥⌘C.
+- **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
+  lately, tools, projections and features by name, and reads places and scales to go to.
+- **A Mac app.** Its own menus in the menu bar, a menu at the pointer on a right-click, pinch and
+  smart zoom on the trackpad, and **Open With** from the Finder.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
 - **Smooth with big layers.** The map is drawn a strip at a time, the strips of a slice in
@@ -350,16 +359,24 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 
 | Key | Action |
 |---|---|
-| ⌘K or / | Search commands, layers, tools, projections and features |
+| ⌘K or / | Search commands, layers, tools, projections, features and places |
 | ⌘O | Open files |
-| 0 | Fit the map to the layers |
-| + and − | Zoom in and out |
+| ⌘V | Open the files on the clipboard |
+| ⌘0 or 0 | Fit the map to the layers |
+| ⌘= and ⌘−, or + and − | Zoom in and out |
+| ⌘[ and ⌘] | Back to the view before, and forward again |
+| ⌘L | Go to a latitude and longitude, or zoom to a scale |
 | Arrow keys | Pan |
 | Click | Select a feature |
 | ⇧-click | Add a feature to the selection, or take it out |
-| ⌘A | Select every feature of the top layer |
+| Double-click | Zoom in there; with ⌥, out |
+| ⇧-drag | Zoom to the box drawn |
+| ⌘-drag | Select what the box drawn touches; with ⇧ too, add it |
+| Right-click | What can be done there |
+| ⌘A | Select every feature of the active layer |
 | ⌘C | Copy the selection as TSV |
-| Esc | Close a panel, stop measuring, or clear the selection |
+| ⌥⌘C | Copy the map as a picture |
+| Esc | Close a panel, stop measuring, take the pin away, or clear the selection |
 | T | Show or hide the table |
 | M | Measure |
 | Delete | Take back the last measured point |
@@ -400,7 +417,8 @@ GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by 
 </details>
 
 The app opens local files only, and never touches the network. It runs on macOS today; Linux
-needs testing.
+needs testing, and there the keys, the buttons and the palette stand in for the Mac's menus and
+gestures.
 
 ## Use cases
 
@@ -596,7 +614,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 
 ## Tested and validated
 
-- **616 tests** in Blood, across the geometry, CRS, expression, table, index, format, render and
+- **635 tests** in Blood, across the geometry, CRS, expression, table, index, format, render and
   ops packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
@@ -618,7 +636,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 20 packages, about 34,000 lines of code and 9,000 of tests.
+GroundTruth is a Blood workspace of 21 packages, about 36,000 lines of code and 10,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -644,6 +662,7 @@ Blood code can use any of the libraries directly; the
 | `bin/gtx` | Its entry point, the one program with network access |
 | `web` | The command line in a web page, as WebAssembly, for the Playground |
 | `app` | GroundTruth, the desktop app |
+| `gtx.app.native` | What the app takes from macOS beyond its window: pinches, dropped files, the menus and Recent Items |
 
 </details>
 
