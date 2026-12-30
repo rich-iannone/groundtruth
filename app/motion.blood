@@ -1,0 +1,210 @@
+/// How the view moves: flying from one view to the next, remembering views for Back and Forward,
+/// and zooming to a point, a box, a scale or a place; and selecting what a box holds.
+namespace gtx.app
+
+/// The web map zoom going to a place zooms in to, at least: a town's.
+pub const GOTO_ZOOM: f64 = 11.0
+
+/// The view the pane is on its way to: where the flight under way lands, or else the view.
+pub fn App.target(s: App) -> gtx.render.Viewport { if s.flight is .Some(f) { f.to } else { s.view } }
+
+/// Ends the flight under way where it was to land.
+pub fn App.land(mut s: App) {
+    if s.flight is .Some(f) {
+        s.view = f.to
+        s.flight = .None
+    }
+}
+
+/// Remembers the view the pane is on its way to, for Back, and forgets those Forward went on to.
+pub fn App.remember(mut s: App) {
+    let v = s.target()
+    if v.width == 0 { return }
+    let label = s.crs_title()
+    let n = s.back.len()
+    let same = n > 0 && s.back[n - 1].0 == v && s.back[n - 1].1 == label
+    if !same {
+        if n >= MOST_BACK { let _ = s.back.try_remove(0) }
+        s.back.push((v, label))
+    }
+    s.ahead = []
+}
+
+/// Begins a move a key, a button or a menu asks for: lands the flight under way, remembers where,
+/// and gives the view shown, for the move to fly from.
+pub fn App.begin_move(mut s: App) -> gtx.render.Viewport {
+    let from = s.view
+    s.land()
+    s.remember()
+    from
+}
+
+/// Ends a move begun at `from`: flies there, or else has the picture drawn again.
+pub fn App.arrive(mut s: App, from: gtx.render.Viewport) {
+    s.hover = .None
+    if !s.fly(from) && s.view != s.shown { s.stale = true }
+}
+
+/// Flies to the view from `from`, when the window moves so and the view has the same size as it:
+/// whether it does.
+pub fn App.fly(mut s: App, from: gtx.render.Viewport) -> bool {
+    let to = s.view
+    if !s.motion || from == to || from.width == 0 { return false }
+    if from.width != to.width || from.height != to.height || from.ratio != to.ratio { return false }
+    s.flight = .Some(Flight { from, to, start_ns: 0 })
+    s.view = from
+    s.hover = .None
+    true
+}
+
+/// Takes the flight under way on to where it is at `now_ns`, landing it once its time is up; the
+/// picture is drawn again then. Whether there is a flight.
+pub fn App.step_flight(mut s: App, now_ns: u64) -> bool {
+    let f = s.flight ?? return false
+    if f.start_ns == 0 {
+        s.flight = .Some(Flight { start_ns: std.num.max(now_ns, 1), ..f })
+        return true
+    }
+    let t = if now_ns <= f.start_ns { 0.0 } else { (now_ns - f.start_ns).to_f64() / FLIGHT_NS.to_f64() }
+    if t >= 1.0 {
+        s.view = f.to
+        s.flight = .None
+        if s.view != s.shown { s.stale = true }
+    } else {
+        let u = 1.0 - t
+        s.view = flown(f.from, f.to, 1.0 - u * u * u)
+    }
+    true
+}
+
+/// The view a share `e` of the way from `a` to `b`. The zoom goes by equal factors, about the
+/// point the two views have at the same place in the pane, so that what is zoomed into stays
+/// put; a pan alone goes evenly.
+pub fn flown(a: gtx.render.Viewport, b: gtx.render.Viewport, e: f64) -> gtx.render.Viewport {
+    let r = b.scale / a.scale
+    if !(r > 0.0) || std.f64.abs(std.f64.ln(r)) < 1e-6 {
+        return gtx.render.Viewport { x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, scale: a.scale + (b.scale - a.scale) * e, ..b }
+    }
+    let scale = a.scale * std.f64.pow(r, e)
+    let fx = (b.x * b.scale - a.x * a.scale) / (b.scale - a.scale)
+    let fy = (b.y * b.scale - a.y * a.scale) / (b.scale - a.scale)
+    gtx.render.Viewport { x: fx - (fx - a.x) * a.scale / scale, y: fy - (fy - a.y) * a.scale / scale, scale, ..b }
+}
+
+/// Marks the view as moved by a gesture: the first step of one remembers where it began, for
+/// Back, and stops the flight under way where it is.
+pub fn App.moved(mut s: App) {
+    if !s.moving {
+        s.remember()
+        s.moving = true
+    }
+    s.flight = .None
+}
+
+/// Goes back to the view before, or forward again, if there is one in the CRS the map is in.
+pub fn App.history(mut s: App, back: bool) {
+    let here = s.target()
+    let label = s.crs_title()
+    let found: Option<gtx.render.Viewport> = .None
+    while found == .None {
+        let next = (if back { s.back.try_pop() } else { s.ahead.try_pop() }) ?? break
+        if next.1 == label && next.0 != here { found = .Some(next.0) }
+    }
+    let v = found ?? return
+    if here.width > 0 {
+        if back { s.ahead.push((here, label)) } else { s.back.push((here, label)) }
+    }
+    let from = s.view
+    s.land()
+    // A view of a pane since resized keeps its centre and scale.
+    s.view = if s.view.width > 0 { v.resized(s.view.width, s.view.height, s.view.ratio) } else { v }
+    s.arrive(from)
+}
+
+/// Zooms by `factor` about (`x`, `y`), as a click, a button or a menu asks.
+pub fn App.zoom_at(mut s: App, factor: f64, x: f64, y: f64) {
+    let from = s.begin_move()
+    s.zoom_about(factor, x, y)
+    s.arrive(from)
+}
+
+/// Zooms so that the box from (`x0`, `y0`) to (`x1`, `y1`) fills the pane.
+pub fn App.zoom_box(mut s: App, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let bw = std.f64.max(std.f64.abs(x1 - x0), 1.0)
+    let bh = std.f64.max(std.f64.abs(y1 - y0), 1.0)
+    let from = s.begin_move()
+    s.pan(s.pane_w / 2.0 - (x0 + x1) / 2.0, s.pane_h / 2.0 - (y0 + y1) / 2.0)
+    s.zoom_about(std.f64.min(s.pane_w / bw, s.pane_h / bh), s.pane_w / 2.0, s.pane_h / 2.0)
+    s.arrive(from)
+}
+
+/// The file a box selects in: the active file if it is shown, or else the topmost shown.
+pub fn App.box_file(s: App) -> Option<u64> {
+    if s.active < s.files.len() && s.files[s.active].shown { return .Some(s.active) }
+    for i in s.order {
+        if s.files[i].shown { return .Some(i) }
+    }
+    .None
+}
+
+/// Selects the features of `box_file` drawn in the box from (`x0`, `y0`) to (`x1`, `y1`); or,
+/// with `add`, adds them to its selection.
+pub fn App.select_box(mut s: App, x0: f64, y0: f64, x1: f64, y1: f64, add: bool) {
+    let i = s.box_file() ?? return
+    let j = s.src(i) ?? return
+    let r = s.ratio
+    let rows: Vec<u64> = if s.map is .Some(m) { m.within(s.view, j, x0 * r, y0 * r, x1 * r, y1 * r) } else { [] }
+    if add && s.sel_file == i {
+        for row in s.sel_rows { rows.push(row) }
+    }
+    s.activate(i)
+    s.select(i, rows)
+    s.pinned = .None
+}
+
+/// The box being drawn, from where it was pressed to the pointer, and whether it selects rather
+/// than zooms.
+pub fn App.boxing(s: App) -> Option<(gtx.geom.Coord, gtx.geom.Coord, bool)> {
+    let p = s.press ?? return .None
+    if !p.dragged || p.how == .Pan { return .None }
+    let at = s.pointer ?? return .None
+    .Some((gtx.geom.xy(p.x, p.y), at, p.how != .ZoomBox))
+}
+
+/// Shows longitude `lon` and latitude `lat` at the pane's centre, zoomed in to `GOTO_ZOOM` if the
+/// view is further out, and marks it; or says why it cannot.
+pub fn App.go_to(mut s: App, lon: f64, lat: f64) {
+    let c = gtx.geom.xy(lon, lat)
+    let at: Option<gtx.geom.Coord> = if s.forward is .Some(t) { .Some(t.apply(c)) } else { .None }
+    let p = at ?? return
+    if s.view.width == 0 || !(p.x.is_finite() && p.y.is_finite()) {
+        s.note = "cannot show ${lat_lon_text(c, s.dms)} on the map in ${s.crs_title()}"
+        return
+    }
+    let from = s.begin_move()
+    s.view = gtx.render.Viewport { x: p.x, y: p.y, ..s.view }
+    let z = s.zoom()
+    if z < GOTO_ZOOM { s.zoom_about(std.f64.exp2(GOTO_ZOOM - z), s.pane_w / 2.0, s.pane_h / 2.0) }
+    s.goto_pin = .Some(c)
+    s.arrive(from)
+}
+
+/// Zooms about the pane's centre to the scale of 1 to `n`.
+pub fn App.zoom_scale(mut s: App, n: f64) {
+    if !(n >= 1.0) { return }
+    let from = s.begin_move()
+    if s.metres_per_point() is .Some(mpp) { s.zoom_about(mpp / (n * POINT_METRES), s.pane_w / 2.0, s.pane_h / 2.0) }
+    s.arrive(from)
+}
+
+/// Opens the palette, asked `text`; asking where to go, when `goto`.
+pub fn App.open_palette(mut s: App, text: str, goto: bool, mut cmds: ui.Cmds<Msg>) {
+    s.palette = true
+    s.goto = goto
+    s.help = false
+    s.crs_picker = false
+    s.query = text.clone()
+    s.items = s.palette_items()
+    s.palette_at = 0
+    cmds.focus(palette_field_id())
+}
