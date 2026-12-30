@@ -40,3 +40,11 @@ int32_t blood_gtx_native_note_recent(const uint8_t *path, uint64_t n) {
 }
 
 uint32_t blood_gtx_native_reduce_motion(void) { return 0; }
+
+int32_t blood_gtx_native_set_tips(const double *rects, uint64_t n, const uint8_t *text, uint64_t m) {
+    (void)rects;
+    (void)n;
+    (void)text;
+    (void)m;
+    return 0;
+}
