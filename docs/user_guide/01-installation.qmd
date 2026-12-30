@@ -6,7 +6,9 @@ guide-section: "Getting Started"
 # Installation
 
 GroundTruth is built from source with the Blood toolchain. The result is one executable, `gtx`,
-which needs nothing else at run time. Even the font used for map labels is built in.
+which needs nothing else at run time. Even the font used for map labels is built in. The desktop
+app is a second executable, which on a Mac can be installed as an app (see
+[Install the App](#install-the-app)).
 
 ## Get Blood
 
@@ -56,7 +58,7 @@ gtx --version
 gtx 0.1.0
 ```
 
-## Build the App
+## Install the App
 
 The desktop app, GroundTruth, is built the same way, from its own entry point:
 
@@ -65,14 +67,130 @@ blood build gtx.app.main -o build/GroundTruth
 build/GroundTruth --version
 ```
 
-On a Mac, `app/bundle.sh` builds it and makes it an app, `build/GroundTruth.app`, with its icon,
-which can be dragged to `/Applications`. `--open` opens it when it is made:
+```text
+GroundTruth 0.1.0
+```
+
+That executable runs from where it is. On a Mac it can also be installed as an app,
+`GroundTruth.app`, with its icon, the Earth it opens onto and the kinds of file it opens. There are
+a few ways to do that, and each script below builds the app first unless it is given
+`--no-build`. [The Desktop App](the-app.qmd) shows what the app does.
+
+The app needs a Mac with Apple silicon, running macOS 15 or later. It's about 17 MB once
+installed, and its disk image is about 10 MB.
+
+### With the Install Script
+
+`app/install.sh` builds the app and installs it in `/Applications`, replacing any copy there.
+With `--user`, it installs it in `~/Applications` instead, which needs no administrator, and
+`--open` opens it once it's installed:
+
+```{.bash filename="Terminal"}
+app/install.sh
+app/install.sh --user --open
+```
+
+A copy that's open keeps running as it was until it's quit.
+
+### From a Disk Image
+
+`app/dmg.sh` makes a disk image, `build/GroundTruth-0.1.0.dmg`, with the app in it beside a link
+to `/Applications`. This is the way to give the app to someone else. It prints the image's size
+and SHA-256, and `--open` opens it:
+
+```{.bash filename="Terminal"}
+app/dmg.sh --open
+```
+
+```text
+made build/GroundTruth-0.1.0.dmg (10M, signed ad hoc)
+sha256 …
+```
+
+Open the image, drag **GroundTruth** onto **Applications**, and eject the image. GroundTruth has
+no published releases yet, so for now the image is one you make yourself. A release's image will
+install the same way.
+
+To install from the image in a terminal instead, attach it, copy the app out with `ditto`, which
+keeps everything in the bundle as it is, and detach it again:
+
+```{.bash filename="Terminal"}
+hdiutil attach -nobrowse -mountpoint /tmp/groundtruth build/GroundTruth-0.1.0.dmg
+ditto /tmp/groundtruth/GroundTruth.app /Applications/GroundTruth.app
+hdiutil detach /tmp/groundtruth
+```
+
+To check that an image is the one that was made, compare its SHA-256 with the one `app/dmg.sh`
+printed:
+
+```{.bash filename="Terminal"}
+shasum -a 256 GroundTruth-0.1.0.dmg
+```
+
+### From the Bundle
+
+`app/bundle.sh` just makes the app, `build/GroundTruth.app`, to drag to `/Applications` or to
+open from where it is. `--open` opens it once it's made:
 
 ```{.bash filename="Terminal"}
 app/bundle.sh --open
 ```
 
-[The Desktop App](the-app.qmd) shows what it does.
+### Opening It the First Time
+
+The scripts sign the app ad hoc, which is enough for the Mac that built it: an app or an image you
+made yourself opens without a question. A Mac that downloads the image, or gets it some other way
+from another computer, asks first. It says that Apple could not verify that GroundTruth is free of
+malware, and doesn't open it. To open it anyway:
+
+1. Try to open GroundTruth once, and close the message with **Done**.
+2. Open **System Settings ▸ Privacy & Security**, and scroll to **Security**. It says that
+   GroundTruth was blocked.
+3. Click **Open Anyway**, and confirm with your password or Touch ID.
+
+macOS asks no more after that. In a terminal, taking away the mark that the download put on the
+app does the same:
+
+```{.bash filename="Terminal"}
+xattr -dr com.apple.quarantine /Applications/GroundTruth.app
+```
+
+### Signing and Notarizing
+
+A disk image that opens on any Mac without the question needs a Developer ID from Apple's
+Developer Program, and Apple's notarizing. `app/dmg.sh` does both when two variables are set:
+
+- `GROUNDTRUTH_SIGN_ID` names the Developer ID Application certificate in the keychain, such as
+  `"Developer ID Application: Your Name (TEAMID)"`. The script signs the app with it, with the
+  hardened runtime, and the image too.
+- `GROUNDTRUTH_NOTARY_PROFILE` names the credentials `notarytool` keeps for your account. The script
+  sends the image to Apple to be notarized, waits, and staples the ticket to it. This needs
+  `GROUNDTRUTH_SIGN_ID` too.
+
+Store the credentials once, then make the image:
+
+```{.bash filename="Terminal"}
+xcrun notarytool store-credentials groundtruth \
+  --apple-id you@example.com --team-id TEAMID
+GROUNDTRUTH_SIGN_ID="Developer ID Application: Your Name (TEAMID)" \
+  GROUNDTRUTH_NOTARY_PROFILE=groundtruth app/dmg.sh
+```
+
+### Uninstalling
+
+Drag **GroundTruth** from Applications to the Trash. What it keeps is in your home folder:
+
+- `~/Library/Application Support/GroundTruth`: the settings, the files opened lately, the
+  measurements kept, and the areas downloaded
+- `~/Library/Caches/GroundTruth`: the street map's tiles, up to 500 MB
+
+Remove those too to leave nothing behind.
+
+### Other Systems
+
+On Linux, the executable is all there is: build it as above and run `build/GroundTruth`. It still
+needs testing there. The keys, the buttons and the command palette do what the Mac's
+menus and gestures do (see [The Desktop App](the-app.qmd)).
 
 ## Shell Completions
 
