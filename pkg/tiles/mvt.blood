@@ -1,0 +1,559 @@
+/// Vector tiles, as the Mapbox Vector Tile specification (2.1) writes them: protocol buffers
+/// holding layers of features, each with a geometry in a grid `extent` units across (4096 for
+/// most) whose rows run down from the tile's top, and properties shared out of each layer's
+/// tables of keys and values.
+///
+/// `decode` reads the layers asked for into `gtx.table.Layer`s in longitude/latitude, cut to the
+/// tile so that the features of tiles side by side meet without being drawn twice.
+namespace gtx.tiles
+
+priv fn damaged(what: str) -> Error { Error { code: "tile-invalid", message: "the tile is damaged: $what" } }
+
+/// The most bytes a tile is unpacked to.
+pub const MAX_TILE_BYTES: u64 = 67108864
+
+/// `bytes`, unpacked when gzip packed them, as servers and archives often send tiles.
+pub fn unpacked(bytes: [u8]) -> Vec<u8> fails { Error } {
+    if bytes.len() < 2 || bytes[0] != 0x1Fu8 || bytes[1] != 0x8Bu8 { return bytes.to_vec() }
+    try { std.compress.gzip.decompress(bytes, MAX_TILE_BYTES)? } catch {
+        _ => fail Error { code: "tile-invalid", message: "the tile's gzip packing is damaged" },
+    }
+}
+
+// Protocol buffers: each field a key (its number and wire type), then its value.
+
+priv const WIRE_VARINT: u64 = 0
+priv const WIRE_64: u64 = 1
+priv const WIRE_BYTES: u64 = 2
+priv const WIRE_32: u64 = 5
+
+priv fn pb_varint(b: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= end { fail damaged("it ends inside a number") }
+        let c = b[at]
+        at += 1
+        if shift > 63 || (shift == 63 && c > 1) { fail damaged("a number has more than 64 bits") }
+        v = v | ((c & 0x7F).to_u64() << shift)
+        if c < 0x80 { break }
+        shift += 7
+    }
+    v
+}
+
+priv fn unzigzag(n: u64) -> i64 { (n >> 1).to_i64() ^ (0 - (n & 1).to_i64()) }
+
+/// The 64 bits of `n` read as a two's complement number.
+priv fn two_complement(n: u64) -> i64 { if n <= 0x7FFFFFFFFFFFFFFF { n.to_i64() } else { 0 - (~n).to_i64() - 1 } }
+
+/// A field of a message: its number and wire type, its value when a number, and where its bytes
+/// are (from `from` up to `to`) otherwise.
+@derive(Copy)
+priv struct PbField {
+    num: u64
+    wire: u64
+    value: u64
+    from: u64
+    to: u64
+}
+
+/// The field at `at`, before `end`; `at` moves past it.
+priv fn pb_field(b: [u8], mut at: u64, end: u64) -> PbField fails { Error } {
+    let key = pb_varint(b, mut at, end)?
+    let num = key >> 3
+    let wire = key & 7
+    if wire == WIRE_VARINT {
+        let v = pb_varint(b, mut at, end)?
+        return PbField { num, wire, value: v, from: at, to: at }
+    }
+    let n: u64 = if wire == WIRE_64 {
+        8
+    } else if wire == WIRE_32 {
+        4
+    } else if wire == WIRE_BYTES {
+        pb_varint(b, mut at, end)?
+    } else {
+        fail damaged("a field has wire type $wire")
+    }
+    if n > end - at { fail damaged("a field runs past the end") }
+    let from = at
+    at += n
+    PbField { num, wire, value: 0, from, to: at }
+}
+
+/// The little-endian number in bytes `from` up to `to`.
+priv fn le_bits(b: [u8], from: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    let i = to
+    while i > from {
+        i -= 1
+        v = (v << 8) | b[i].to_u64()
+    }
+    v
+}
+
+priv fn pb_text(b: [u8], f: PbField) -> str { std.text.from_utf8_lossy(b[f.from..f.to]) }
+
+/// A layer's value message: a string, a number or a boolean.
+priv fn read_value(b: [u8], from: u64, to: u64) -> gtx.table.Value fails { Error } {
+    let at = from
+    let v: gtx.table.Value = .Null
+    while at < to {
+        let f = pb_field(b, mut at, to)?
+        if f.num == 1 && f.wire == WIRE_BYTES {
+            v = .Str(pb_text(b, f))
+        } else if f.num == 2 && f.wire == WIRE_32 {
+            v = .Float(std.f32.from_bits(le_bits(b, f.from, f.to).to_u32()).to_f64())
+        } else if f.num == 3 && f.wire == WIRE_64 {
+            v = .Float(std.f64.from_bits(le_bits(b, f.from, f.to)))
+        } else if f.num == 4 && f.wire == WIRE_VARINT {
+            v = .Int(two_complement(f.value))
+        } else if f.num == 5 && f.wire == WIRE_VARINT {
+            v = if f.value <= 0x7FFFFFFFFFFFFFFF { .Int(f.value.to_i64()) } else { .Float(f.value.to_f64()) }
+        } else if f.num == 6 && f.wire == WIRE_VARINT {
+            v = .Int(unzigzag(f.value))
+        } else if f.num == 7 && f.wire == WIRE_VARINT {
+            v = .Bool(f.value != 0)
+        }
+    }
+    v
+}
+
+/// `v` as a value of a field of type `kind`: numbers as the kind of number asked for, anything as
+/// text for a text field, and null when it cannot be one.
+priv fn as_kind(v: gtx.table.Value, kind: gtx.table.FieldType) -> gtx.table.Value {
+    match kind {
+        .Str => match v {
+            .Str(_) | .Null => v.clone(),
+            .Int(n) => .Str("$n"),
+            .Float(_) => .Str(v.to_text()),
+            .Bool(x) => .Str(if x { "true" } else { "false" }),
+            _ => .Null,
+        },
+        .Float => match v {
+            .Float(_) => v.clone(),
+            .Int(n) => .Float(n.to_f64()),
+            _ => .Null,
+        },
+        .Int => match v {
+            .Int(_) => v.clone(),
+            .Float(x) => if x.is_finite() { .Int(std.f64.round(x).to_i64()) } else { .Null },
+            .Bool(x) => .Int(if x { 1 } else { 0 }),
+            _ => .Null,
+        },
+        .Bool => match v {
+            .Bool(_) => v.clone(),
+            .Int(n) => .Bool(n != 0),
+            _ => .Null,
+        },
+        _ => v.clone(),
+    }
+}
+
+/// A layer of a tile to read, and which of its properties to keep, as fields of the types given.
+@derive(Eq, Show)
+pub struct Wanted {
+    pub name: str
+    pub fields: Vec<gtx.table.Field>
+}
+
+/// The geometry types of features.
+priv const GEOM_POINT: u64 = 1
+priv const GEOM_LINE: u64 = 2
+priv const GEOM_POLYGON: u64 = 3
+
+/// What a tile's grid is cut to: the tile grown by `margin` of its side on every side, from `lo`
+/// to `hi` across and down, in fractions of the side.
+@derive(Copy)
+priv struct Cut {
+    lo: f64
+    hi: f64
+}
+
+priv fn Cut.holds(c: Cut, p: gtx.geom.Coord) -> bool { p.x >= c.lo && p.x <= c.hi && p.y >= c.lo && p.y <= c.hi }
+
+/// Whether the box of `pts` is within the cut.
+priv fn Cut.holds_all(c: Cut, pts: [gtx.geom.Coord]) -> bool {
+    for p in pts {
+        if !c.holds(p) { return false }
+    }
+    true
+}
+
+/// Whether `p` is inside edge `e` of the cut: 0 the west, 1 the east, 2 the top, 3 the bottom.
+priv fn Cut.inside(c: Cut, p: gtx.geom.Coord, e: u64) -> bool {
+    if e == 0 { p.x >= c.lo } else if e == 1 { p.x <= c.hi } else if e == 2 { p.y >= c.lo } else { p.y <= c.hi }
+}
+
+/// Where the segment from `a` to `b` crosses edge `e`, which it does.
+priv fn Cut.crossing(c: Cut, a: gtx.geom.Coord, b: gtx.geom.Coord, e: u64) -> gtx.geom.Coord {
+    if e < 2 {
+        let x = if e == 0 { c.lo } else { c.hi }
+        let t = (x - a.x) / (b.x - a.x)
+        gtx.geom.xy(x, a.y + (b.y - a.y) * t)
+    } else {
+        let y = if e == 2 { c.lo } else { c.hi }
+        let t = (y - a.y) / (b.y - a.y)
+        gtx.geom.xy(a.x + (b.x - a.x) * t, y)
+    }
+}
+
+/// Ring `pts` (closed) cut to `c`, closed, by Sutherland and Hodgman's way; empty when less than
+/// a triangle is left.
+priv fn Cut.ring(c: Cut, pts: [gtx.geom.Coord]) -> Vec<gtx.geom.Coord> {
+    if c.holds_all(pts) { return pts.to_vec() }
+    let out: Vec<gtx.geom.Coord> = pts[0..pts.len() - 1].to_vec()
+    for e in 0..4 {
+        if out.len() == 0 { break }
+        let was = std.mem.take(mut out)
+        let prev = was[was.len() - 1]
+        for cur in was {
+            let cin = c.inside(cur, e)
+            let pin = c.inside(prev, e)
+            if cin {
+                if !pin { out.push(c.crossing(prev, cur, e)) }
+                out.push(cur)
+            } else if pin {
+                out.push(c.crossing(prev, cur, e))
+            }
+            prev = cur
+        }
+    }
+    if out.len() < 3 { return [] }
+    out.push(out[0])
+    out
+}
+
+/// The parts of line `pts` within `c`, pushed onto `out`, by Liang and Barsky's way.
+priv fn Cut.line(c: Cut, pts: [gtx.geom.Coord], mut out: Vec<Vec<gtx.geom.Coord>>) {
+    if pts.len() < 2 { return }
+    if c.holds_all(pts) {
+        out.push(pts.to_vec())
+        return
+    }
+    let cur: Vec<gtx.geom.Coord> = []
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let t0 = 0.0
+        let t1 = 1.0
+        let ps: Vec<f64> = [-dx, dx, -dy, dy]
+        let qs: Vec<f64> = [a.x - c.lo, c.hi - a.x, a.y - c.lo, c.hi - a.y]
+        let keep = true
+        for k in 0..4 {
+            let p = ps[k]
+            let q = qs[k]
+            if p == 0.0 {
+                if q < 0.0 { keep = false }
+            } else {
+                let r = q / p
+                if p < 0.0 {
+                    if r > t1 { keep = false } else if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { keep = false } else if r < t1 { t1 = r }
+                }
+            }
+        }
+        if !keep {
+            if cur.len() >= 2 { out.push(std.mem.take(mut cur)) } else { cur = [] }
+            continue
+        }
+        let ca = if t0 > 0.0 { gtx.geom.xy(a.x + dx * t0, a.y + dy * t0) } else { a }
+        let cb = if t1 < 1.0 { gtx.geom.xy(a.x + dx * t1, a.y + dy * t1) } else { b }
+        if cur.len() > 0 && t0 > 0.0 {
+            if cur.len() >= 2 { out.push(std.mem.take(mut cur)) } else { cur = [] }
+        }
+        if cur.len() == 0 { cur.push(ca) }
+        cur.push(cb)
+        if t1 < 1.0 {
+            if cur.len() >= 2 { out.push(std.mem.take(mut cur)) } else { cur = [] }
+        }
+    }
+    if cur.len() >= 2 { out.push(cur) }
+}
+
+/// Twice the area of ring `pts` in the tile's grid, whose rows run down: more than 0 when it
+/// runs clockwise as drawn, as the outer rings of polygons do.
+priv fn grid_area(pts: [gtx.geom.Coord]) -> f64 {
+    let a = 0.0
+    for i in 1..pts.len() { a += pts[i - 1].x * pts[i].y - pts[i].x * pts[i - 1].y }
+    a
+}
+
+/// Positions in the tile's grid, as fractions of its side, to longitude and latitude.
+@derive(Copy)
+priv struct Place {
+    t: TileId
+    west: f64
+    width: f64
+}
+
+priv fn Place.new(t: TileId) -> Place { Place { t, west: t.lon(0.0), width: t.lon(1.0) - t.lon(0.0) } }
+
+priv fn Place.lonlat(p: Place, c: gtx.geom.Coord) -> gtx.geom.Coord { gtx.geom.xy(p.west + c.x * p.width, p.t.lat(c.y)) }
+
+priv fn Place.path(p: Place, pts: [gtx.geom.Coord]) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    for c in pts { out.push(p.lonlat(c)) }
+    out
+}
+
+/// Ring `pts` in longitude/latitude, turned the other way: rows run down the tile's grid but
+/// latitude runs up, so a ring that ran clockwise there runs anticlockwise now.
+priv fn Place.ring(p: Place, pts: [gtx.geom.Coord]) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    let i = pts.len()
+    while i > 0 {
+        i -= 1
+        out.push(p.lonlat(pts[i]))
+    }
+    out
+}
+
+/// The paths of a feature's geometry: its points (each a path of one), lines, or rings, in
+/// fractions of the tile's side.
+priv fn read_paths(b: [u8], from: u64, to: u64, extent: f64, kind: u64) -> Vec<Vec<gtx.geom.Coord>> fails { Error } {
+    let paths: Vec<Vec<gtx.geom.Coord>> = []
+    let cur: Vec<gtx.geom.Coord> = []
+    let x: i64 = 0
+    let y: i64 = 0
+    let at = from
+    while at < to {
+        let c = pb_varint(b, mut at, to)?
+        let cmd = c & 7
+        let count = c >> 3
+        if cmd == 1 || cmd == 2 {
+            for _ in 0..count {
+                x += unzigzag(pb_varint(b, mut at, to)?)
+                y += unzigzag(pb_varint(b, mut at, to)?)
+                let p = gtx.geom.xy(x.to_f64() / extent, y.to_f64() / extent)
+                if cmd == 1 {
+                    if cur.len() > 0 { paths.push(std.mem.take(mut cur)) }
+                    if kind == GEOM_POINT {
+                        paths.push([p])
+                        continue
+                    }
+                }
+                cur.push(p)
+            }
+        } else if cmd == 7 {
+            if cur.len() > 0 {
+                cur.push(cur[0])
+                paths.push(std.mem.take(mut cur))
+            }
+        } else {
+            fail damaged("a geometry has command $cmd")
+        }
+    }
+    if cur.len() > 0 { paths.push(cur) }
+    paths
+}
+
+/// A feature's geometry, cut to `cut`, in longitude/latitude; empty when nothing of it is left.
+priv fn feature_geometry(paths: [Vec<gtx.geom.Coord>], kind: u64, cut: Cut, place: Place) -> gtx.geom.Geometry {
+    if kind == GEOM_POINT {
+        let pts: Vec<gtx.geom.Coord> = []
+        for p in paths {
+            if p.len() == 0 { continue }
+            let c = p[0]
+            // Only those in the tile itself, not its margin: the tile beside has the rest.
+            if c.x >= 0.0 && c.x < 1.0 && c.y >= 0.0 && c.y < 1.0 { pts.push(place.lonlat(c)) }
+        }
+        if pts.len() == 0 { return .Empty }
+        return if pts.len() == 1 { .Point(pts[0]) } else { .MultiPoint(pts) }
+    }
+    if kind == GEOM_LINE {
+        let lines: Vec<Vec<gtx.geom.Coord>> = []
+        let cut_lines: Vec<Vec<gtx.geom.Coord>> = []
+        for p in paths { cut.line(p, mut cut_lines) }
+        for ln in cut_lines { lines.push(place.path(ln)) }
+        if lines.len() == 0 { return .Empty }
+        return if lines.len() == 1 { .LineString(lines.pop() ?? []) } else { .MultiLineString(lines) }
+    }
+    // Rings: each outer one starts a polygon, and the inner ones after it are its holes. The
+    // first ring is an outer one, so its winding says which way outer rings run.
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    let outer_sign: f64 = 0.0
+    let dropped = false
+    for p in paths {
+        if p.len() < 4 { continue }
+        let a = grid_area(p)
+        if a == 0.0 { continue }
+        if outer_sign == 0.0 { outer_sign = if a > 0.0 { 1.0 } else { -1.0 } }
+        let outer = a * outer_sign > 0.0
+        let ring = cut.ring(p)
+        if outer {
+            dropped = ring.len() == 0
+            if !dropped { polys.push([if outer_sign > 0.0 { place.ring(ring) } else { place.path(ring) }]) }
+        } else if !dropped && polys.len() > 0 && ring.len() > 0 {
+            polys[polys.len() - 1].push(if outer_sign > 0.0 { place.ring(ring) } else { place.path(ring) })
+        }
+    }
+    if polys.len() == 0 { return .Empty }
+    if polys.len() == 1 { .Polygon(polys.pop() ?? []) } else { .MultiPolygon(polys) }
+}
+
+/// The box `decode` cuts tile `t`'s lines and polygons to, in longitude/latitude: the tile grown
+/// by `margin` of its side on every side.
+pub fn cut_box(t: TileId, margin: f64) -> gtx.geom.Bbox {
+    let p = Place.new(t)
+    let a = p.lonlat(gtx.geom.xy(-margin, 1.0 + margin))
+    let b = p.lonlat(gtx.geom.xy(1.0 + margin, -margin))
+    gtx.geom.Bbox.of(a.x, a.y, b.x, b.y)
+}
+
+/// The names of the layers of vector tile `bytes`, in order.
+pub fn layer_names(bytes: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let end = bytes.len()
+    while at < end {
+        let f = pb_field(bytes, mut at, end)?
+        if f.num != 3 || f.wire != WIRE_BYTES { continue }
+        let lat = f.from
+        while lat < f.to {
+            let g = pb_field(bytes, mut lat, f.to)?
+            if g.num == 1 && g.wire == WIRE_BYTES { out.push(pb_text(bytes, g)) }
+        }
+    }
+    out
+}
+
+/// The layers `wanted` of vector tile `bytes`, which is tile `t`, in the order wanted: each named
+/// as it is wanted, with the fields wanted (null where a feature has no such property) and an id
+/// for each feature that has one, its features in longitude/latitude (WGS84). A layer the tile
+/// does not have is empty.
+///
+/// Lines and polygons are cut where they leave the tile grown by `margin` of its side (as
+/// `cut_box` gives it), and points off the tile itself are left out, so that the features of
+/// tiles side by side meet and are not drawn twice.
+pub fn decode(bytes: [u8], t: TileId, wanted: [Wanted], margin: f64) -> Vec<gtx.table.Layer> fails { Error } {
+    let out: Vec<gtx.table.Layer> = []
+    for w in wanted {
+        let l = gtx.table.Layer.new(w.name.clone(), gtx.crs.Crs.wgs84())
+        l.fields = w.fields.clone()
+        for _ in w.fields { l.columns.push([]) }
+        out.push(l)
+    }
+    let place = Place.new(t)
+    let cut = Cut { lo: -margin, hi: 1.0 + margin }
+    let at: u64 = 0
+    let end = bytes.len()
+    while at < end {
+        let f = pb_field(bytes, mut at, end)?
+        if f.num != 3 || f.wire != WIRE_BYTES { continue }
+        read_layer(bytes, f.from, f.to, wanted, mut out, cut, place)?
+    }
+    out
+}
+
+/// Reads the layer message from `from` up to `to` into its layer of `out`, if it is wanted.
+priv fn read_layer(b: [u8], from: u64, to: u64, wanted: [Wanted], mut out: Vec<gtx.table.Layer>, cut: Cut, place: Place) fails { Error } {
+    // The name, the extent and the tables first: features may come before them.
+    let name: str = ""
+    let extent: u64 = 4096
+    let keys: Vec<str> = []
+    let value_at: Vec<(u64, u64)> = []
+    let features: Vec<(u64, u64)> = []
+    let at = from
+    while at < to {
+        let f = pb_field(b, mut at, to)?
+        if f.num == 1 && f.wire == WIRE_BYTES {
+            name = pb_text(b, f)
+        } else if f.num == 2 && f.wire == WIRE_BYTES {
+            features.push((f.from, f.to))
+        } else if f.num == 3 && f.wire == WIRE_BYTES {
+            keys.push(pb_text(b, f))
+        } else if f.num == 4 && f.wire == WIRE_BYTES {
+            value_at.push((f.from, f.to))
+        } else if f.num == 5 && f.wire == WIRE_VARINT {
+            extent = f.value
+        }
+    }
+    let k = for i in 0..wanted.len() {
+        if wanted[i].name == name { break Option<u64>.Some(i) }
+    } else {
+        Option<u64>.None
+    }
+    let li = k ?? return
+    if extent == 0 { fail damaged("layer `$name` has an extent of 0") }
+    let fields = wanted[li].fields
+    // Which field, if any, each key is.
+    let field_of: Vec<Option<u64>> = []
+    for key in keys {
+        let at_field = for j in 0..fields.len() {
+            if fields[j].name == key { break Option<u64>.Some(j) }
+        } else {
+            Option<u64>.None
+        }
+        field_of.push(at_field)
+    }
+    let values: Vec<gtx.table.Value> = []
+    for (vf, vt) in value_at { values.push(read_value(b, vf, vt)?) }
+    let l = std.mem.replace(mut out[li], gtx.table.Layer.new("", gtx.crs.Crs.wgs84()))
+    let props: Vec<gtx.table.Value> = Vec.filled(fields.len(), gtx.table.Value.Null)
+    for (ff, ft) in features {
+        let id: gtx.table.Value = .Null
+        let kind: u64 = 0
+        let tags: (u64, u64) = (0, 0)
+        let geom: (u64, u64) = (0, 0)
+        let fat = ff
+        while fat < ft {
+            let g = pb_field(b, mut fat, ft)?
+            if g.num == 1 && g.wire == WIRE_VARINT {
+                id = if g.value <= 0x7FFFFFFFFFFFFFFF { .Int(g.value.to_i64()) } else { .Null }
+            } else if g.num == 2 && g.wire == WIRE_BYTES {
+                tags = (g.from, g.to)
+            } else if g.num == 3 && g.wire == WIRE_VARINT {
+                kind = g.value
+            } else if g.num == 4 && g.wire == WIRE_BYTES {
+                geom = (g.from, g.to)
+            }
+        }
+        if kind < GEOM_POINT || kind > GEOM_POLYGON { continue }
+        let (gf, gt) = geom
+        let paths = read_paths(b, gf, gt, extent.to_f64(), kind)?
+        let g = feature_geometry(paths, kind, cut, place)
+        if g is .Empty { continue }
+        for j in 0..props.len() { props[j] = .Null }
+        let (tf, tt) = tags
+        let tat = tf
+        while tat < tt {
+            let ki = pb_varint(b, mut tat, tt)?
+            let vi = pb_varint(b, mut tat, tt)?
+            if ki >= field_of.len() || vi >= values.len() { fail damaged("a feature of layer `$name` has a tag past its tables") }
+            if field_of[ki] is .Some(j) { props[j] = as_kind(values[vi], fields[j].kind) }
+        }
+        for j in 0..props.len() { l.columns[j].push(std.mem.replace(mut props[j], .Null)) }
+        l.geoms.push(g)
+        l.ids.push(id)
+    }
+    out[li] = l
+}
+
+
+test "cutting keeps what is in the tile's box" {
+    let c = Cut { lo: 0.0, hi: 1.0 }
+    // A square half off the east edge keeps its west half.
+    let sq: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.5, 0.2), gtx.geom.xy(1.5, 0.2), gtx.geom.xy(1.5, 0.6), gtx.geom.xy(0.5, 0.6), gtx.geom.xy(0.5, 0.2)]
+    let r = c.ring(sq)
+    assert r.len() == 5 && r[0] == r[4]
+    for p in r { assert p.x >= 0.5 && p.x <= 1.0 }
+    assert std.f64.abs(std.f64.abs(grid_area(r)) / 2.0 - 0.5 * 0.4) < 1e-12
+    // A square wholly off is gone.
+    let off: Vec<gtx.geom.Coord> = [gtx.geom.xy(2.0, 2.0), gtx.geom.xy(3.0, 2.0), gtx.geom.xy(3.0, 3.0), gtx.geom.xy(2.0, 2.0)]
+    assert c.ring(off).len() == 0
+    // A line that leaves and comes back is two lines.
+    let lines: Vec<Vec<gtx.geom.Coord>> = []
+    c.line([gtx.geom.xy(0.2, 0.5), gtx.geom.xy(1.5, 0.5), gtx.geom.xy(1.5, 0.8), gtx.geom.xy(0.3, 0.8)], mut lines)
+    assert lines.len() == 2
+    assert lines[0] == [gtx.geom.xy(0.2, 0.5), gtx.geom.xy(1.0, 0.5)]
+    assert lines[1] == [gtx.geom.xy(1.0, 0.8), gtx.geom.xy(0.3, 0.8)]
+    // One wholly within is kept as it is.
+    let inside: Vec<Vec<gtx.geom.Coord>> = []
+    c.line([gtx.geom.xy(0.1, 0.1), gtx.geom.xy(0.9, 0.9)], mut inside)
+    assert inside == [[gtx.geom.xy(0.1, 0.1), gtx.geom.xy(0.9, 0.9)]]
+}
