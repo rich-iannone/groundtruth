@@ -63,6 +63,7 @@ map bering.svg \
 # Map styles
 map world.svg "gtx render --style world.json -o world.svg"
 map income.svg "gtx render countries.geojson --style income.json -o income.svg"
+map people.svg "gtx render --style people.json -o people.svg"
 
 # Clipping and simplifying
 map coarse.svg \
