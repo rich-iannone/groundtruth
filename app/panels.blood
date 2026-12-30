@@ -12,20 +12,59 @@ priv fn layers_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
             v.button_styled("add", "+ Add", k.chip, Msg.Open)
         }
         if s.files.len() == 0 {
-            v.text_box("none", "No files open yet. Add one to start: the first sets the map's projection.", .Fill, .Hug, k.dim)
+            let none = if s.base.earth.len() > 0 { "No files open yet. Add one to draw it over the Earth: the first sets the map's projection." } else { "No files open yet. Add one to start: the first sets the map's projection." }
+            v.text_box("none", none, .Fill, .Hug, k.dim)
         }
         v.scroll("list", ui.Box { h: .Fill }) { v =>
             v.col("rows", ui.Box { gap: 4.0 }) { v =>
                 for i in s.order { layer_row(s, k, i, mut v) }
             }
+            if s.base.earth.len() > 0 { earth_list(s, k, mut v) }
         }
-        if s.files.len() > 0 {
+        if s.map is .Some(_) {
             v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
-            switch("globe", "Globe and graticule", s.globe, k, mut v) { on => Msg.Globe { on } }
+            v.row("view", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { v =>
+                v.text_box("label", "View", .Fixed(58.0), .Hug, k.dim)
+                v.button_styled("map", "Map", if s.globe { k.chip } else { k.chip_on }, Msg.GlobeView { on: false })
+                v.button_styled("globe", "Globe", if s.globe { k.chip_on } else { k.chip }, Msg.GlobeView { on: true })
+            }
+            if s.earth is .Some(_) {
+                v.row("basemap", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { v =>
+                    v.text_box("label", "Basemap", .Fixed(58.0), .Hug, k.dim)
+                    for b in [Basemap.Imagery, Basemap.Map, Basemap.Off] {
+                        v.button_styled(b.name(), b.name(), if s.basemap == b { k.chip_on } else { k.chip }, Msg.UseBasemap { basemap: b })
+                    }
+                }
+            }
             switch("labels", "Labels", s.labels, k, mut v) { on => Msg.Labels { on } }
+            switch("graticule", "Graticule", s.graticule, k, mut v) { on => Msg.Graticule { on } }
+            if s.globe { switch("halo", "Halo", s.halo, k, mut v) { on => Msg.Halo { on } } }
             v.button_box("projection", "Projection: ${clipped(s.crs_title(), 22)}", .Fill, .Hug, k.name, Msg.CrsPicker { on: true })
         }
     }
+}
+
+/// The Earth's layers the map draws, under the files, each to open as a file of its own.
+priv fn earth_list(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("earth", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.button_box("head", "${if s.earth_open { "▾" } else { "▸" }}  NATURAL EARTH  ${s.base.earth.len()}", .Fill, .Hug, k.link, Msg.EarthList { on: !s.earth_open })
+        if s.earth_open {
+            v.text_box("about", "Drawn under the files. Add one to the layers to style, query, clip, join or export it.", .Fill, .Hug, k.dim)
+            for at in 0..s.base.earth.len() {
+                let name = s.base.earth[at]
+                v.row_ix(at, ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 1.0) }) { v =>
+                    v.text_box("name", capital_first(earth_title(name)), .Fill, .Hug, k.body)
+                    v.button_styled("add", "+ Add", k.chip, Msg.AddEarth { layer: name.clone(), row: .None })
+                }
+            }
+        }
+    }
+}
+
+/// `text` with its first letter a capital.
+pub fn capital_first(text: str) -> str {
+    if text == "" { return "" }
+    "${std.text.upper("${text[0..1]}")}${text[1..]}"
 }
 
 /// A toggle reading as a dot and `label`, filled when `on`.
@@ -80,16 +119,23 @@ priv fn legend_lines(s: App, k: Looks, i: u64, most: u64, indent: f32, mut v: ui
 // ---- the panel at the right
 
 priv fn side_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let open = s.files.len() > 0
     v.col("side", ui.Box { style: k.side, w: .Fixed(SIDE_W), h: .Fill }) { v =>
         v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0) }) { v =>
             for (t, name) in [(Tab.Inspect, "Inspect"), (Tab.Style, "Style"), (Tab.Tools, "Tools")] {
-                v.button_styled(name, name, if s.tab == t { k.tab_on } else { k.tab }, Msg.Tab { tab: t })
+                // Without a file, there is only the Earth to inspect.
+                if !open && t != .Inspect { continue }
+                v.button_styled(name, name, if s.tab == t || !open { k.tab_on } else { k.tab }, Msg.Tab { tab: t })
+            }
+            if !open {
+                v.space()
+                v.button_styled("close", "✕", k.chip, Msg.Escape)
             }
         }
         v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
         v.scroll("pane", ui.Box { h: .Fill }) { v =>
             v.col("body", ui.Box { gap: 4.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 16.0 } }) { v =>
-                match s.tab {
+                match if open { s.tab } else { Tab.Inspect } {
                     .Inspect => inspect_tab(s, k, mut v),
                     .Style => style_tab(s, k, mut v),
                     .Tools => tools_tab(s, k, mut v),
@@ -113,7 +159,7 @@ priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
     if s.map is .Some(m) {
         let hit = s.inspected()
         if hit is .Some(h) {
-            feature_card(s, m, h, k, mut v)
+            if s.earth_layer(h.source) != "" { earth_card(s, m, h, k, mut v) } else { feature_card(s, m, h, k, mut v) }
         } else {
             v.text_box("hint", "Point at a feature to see its fields. Click it to select it; shift-click to add more, or take one out.", .Fill, .Hug, k.dim)
         }
@@ -159,6 +205,46 @@ priv fn feature_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks,
     }
 }
 
+/// The most of an Earth's feature's fields the inspector lists.
+priv const MOST_EARTH_FIELDS: u64 = 80
+
+/// The Earth's feature `h`: its name, what it is, and its fields; to zoom to, or to add to the
+/// layers, alone or with the rest of its layer.
+priv fn earth_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks, mut v: ui.View<Msg>) {
+    let src = m.sources[h.source]
+    let l = src.layer
+    let g = l.geoms[h.row]
+    let layer = earth_layer_of(src.name)
+    let name = earth_feature_name(l, h.row)
+    let how = if s.hover == .None { "picked" } else { "under the pointer" }
+    v.text_box("name", clipped(if name == "" { feature_name(l, h.row) } else { name.clone() }, 60), .Fill, .Hug, k.strong)
+    v.text_box("kind", "Natural Earth ${earth_title(layer)} #${h.row + 1}  ·  ${g.kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+    let size = size_text(g, l.crs)
+    if size != "" { v.text_box("size", size, .Fill, .Hug, k.body) }
+    let called = if name == "" { "it" } else { "“${clipped(name, 24)}”" }
+    v.col("acts", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.row("one", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("zoom", "Zoom to", k.chip, Msg.FrameFeature { source: h.source, row: h.row })
+            v.button_styled("add", "Add $called to the layers", k.chip, Msg.AddEarth { layer: layer.clone(), row: .Some(h.row) })
+        }
+        v.button_styled("all", "Add all the ${earth_title(layer)} to the layers", k.chip, Msg.AddEarth { layer: layer.clone(), row: .None })
+    }
+    let n = std.num.min(l.fields.len(), MOST_EARTH_FIELDS)
+    heading("fields", "FIELDS  ${l.fields.len()}", k, mut v)
+    v.col("list", ui.Box { gap: 3.0 }) { v =>
+        for c in 0..n {
+            let text = cell_text(l.columns[c][h.row])
+            if text == "" { continue }
+            v.row_ix(c, ui.Box { gap: 8.0 }) { v =>
+                v.text_box("k", clipped(l.fields[c].name, 16), .Fixed(92.0), .Hug, k.dim)
+                v.text_box("v", clipped(text, 120), .Fill, .Hug, k.value)
+            }
+        }
+        if l.fields.len() > n { v.text("more", "and ${l.fields.len() - n} more: add it to the layers to see them all", k.dim) }
+    }
+    v.text_box("credit", "From Natural Earth, in the public domain.", .Fill, .Hug, k.dim)
+}
+
 priv fn selection_card(s: App, k: Looks, mut v: ui.View<Msg>) {
     let n = s.sel_rows.len()
     let name = if s.sel_file < s.files.len() { s.files[s.sel_file].name.clone() } else { "" }
@@ -189,7 +275,7 @@ priv fn file_card(s: App, m: gtx.render.LiveMap, k: Looks, mut v: ui.View<Msg>) 
     v.spacer("gap", .Fill, .Fixed(4.0))
     info_line("holds", "Features", f.summary, k, mut v)
     info_line("crs", "CRS", f.crs, k, mut v)
-    let b = l.bbox()
+    let b = f.bbox
     if !b.is_empty() {
         info_line("x", "x", "${decimals(b.minx, 5)} to ${decimals(b.maxx, 5)}", k, mut v)
         info_line("y", "y", "${decimals(b.miny, 5)} to ${decimals(b.maxy, 5)}", k, mut v)
