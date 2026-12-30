@@ -107,9 +107,10 @@
 - **Maps in any projection.** `gtx render` draws SVG and PNG, styled with a subset of the
   MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ string of 14
   methods.
-- **A desktop app for everyone else.** GroundTruth opens the same files on a map you can style,
-  query, select, measure and transform, with a table, a legend, a command palette and every
-  operation a click away. See [The desktop app](#the-desktop-app).
+- **A desktop app for everyone else.** GroundTruth opens onto the Earth, a globe to turn, and
+  draws the same files over it on a map you can style, query, select, measure and transform,
+  with a table, a legend, a command palette and every operation a click away. See
+  [The desktop app](#the-desktop-app).
 - **It runs in a browser too.** The [Playground](https://rich-iannone.github.io/groundtruth/playground/)
   is `gtx` compiled to WebAssembly, with nothing to install.
 
@@ -142,8 +143,13 @@ The desktop app is a second executable, built the same way:
 blood build gtx.app.main -o build/GroundTruth
 ```
 
-On a Mac, `app/bundle.sh` builds it into `build/GroundTruth.app`, with its icon, ready to drag to
-`/Applications`, and `--open` opens it:
+It opens onto the Earth, which comes with the repository in `assets/earth`: about 8 MB of Natural
+Earth's layers and NASA's Blue Marble, both in the public domain. The app reads it from the disk
+and never goes online. `tools/earth/make_earth.py` made it, downloading each file and checking it
+against its recorded SHA-256, and makes it again, as from a new release of Natural Earth.
+
+On a Mac, `app/bundle.sh` builds it into `build/GroundTruth.app`, with its icon and the Earth,
+ready to drag to `/Applications`, and `--open` opens it:
 
 ```bash
 app/bundle.sh --open
@@ -300,8 +306,19 @@ checked 4 operations of ops.jsonl: each still reads what it read, and makes what
 
 ## The desktop app
 
-GroundTruth is the same engine in a window. Open a few files and they are layers on a map, drawn
-by GroundTruth's own renderer, in any CRS it knows:
+GroundTruth is the same engine in a window. It opens onto the Earth, as a globe to turn: Natural
+Earth's countries, cities, seas, lakes and rivers over NASA's Blue Marble, all on the disk, with
+nothing fetched. Click a country to see its fields, or type a place's name to go there.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-globe.dark.webp">
+    <img src="assets/readme/app-globe.light.webp" width="100%" alt="GroundTruth's window, opened with no file, showing the Earth as a globe facing Europe and Africa: the Blue Marble's relief, with the borders of the countries and the names of countries, cities and seas over it. Egypt is picked and outlined in orange, and the Inspect tab on the right gives its 22 fields from Natural Earth, such as its population, GDP, economy and income group, with buttons to zoom to it, to add it to the layers, or to add all the countries. A card in the lower left corner, under the scale bar, offers to open a file or to go to a place.">
+  </picture>
+</p>
+
+Open a few files and they are layers over it, on a map drawn by GroundTruth's own renderer, in
+any CRS it knows:
 
 ```bash
 build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
@@ -314,10 +331,20 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   </picture>
 </p>
 
+- **The Earth, built in.** Natural Earth's world at 1:50 million, with 7,342 cities and towns,
+  airports, peaks, seas, lakes and rivers, under the files, over the Blue Marble or as an
+  atlas's map. About 8 MB, read from the disk: the app never goes online.
+- **A globe to turn.** G shows the map as the globe, or flat again: drag to turn it, pinch to come
+  closer, with a halo of air if you like. Selecting, measuring, the tools and exporting work on
+  it as on the flat map.
+- **The basemap is data.** Point at a country or a city to see its fields, and **Add to the
+  layers** opens it, or the whole of its layer, as a layer of its own, to style, clip, join or
+  export.
 - **Move around as on any map.** Drag, pinch, double-click or ⇧-drag a box to zoom, with
   buttons over the map to zoom in, out and to fit, a scale bar, and Back and Forward (⌘[ and ⌘])
   through the views moved to.
-- **Go anywhere.** ⌘L takes a latitude and longitude as people write them, `48.8566, 2.3522` or
+- **Go anywhere.** ⌘L takes a place's name, such as `Nairobi`, `Lake Victoria` or `LHR`, and
+  goes there; or a latitude and longitude as people write them, `48.8566, 2.3522` or
   `48°51′24″N 2°21′08″E`, and centres the map there with a pin; or a scale, such as `1:50,000`.
 - **Open files your way.** Pick them, drop them on the window, paste them with ⌘V, open them
   from the Finder, or pick one from **Open Recent** or the list the window starts with.
@@ -335,11 +362,12 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 - **Every operation is a tool.** The Tools tab runs `gtx`'s eleven operations on a layer, with a
   form for their parameters, and shows the `gtx` command that does the same from a shell.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
-  the map redraws in it, with the globe's edge and graticule.
+  the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
   a PNG; or copy the map as a picture with ⌥⌘C.
 - **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
-  lately, tools, projections and features by name, and reads places and scales to go to.
+  lately, tools, projections, features and the Earth's places by name, and reads coordinates and
+  scales to go to.
 - **A Mac app.** Its own menus in the menu bar, a menu at the pointer on a right-click, pinch and
   smart zoom on the trackpad, and **Open With** from the Finder.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
@@ -365,8 +393,10 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 | ⌘0 or 0 | Fit the map to the layers |
 | ⌘= and ⌘−, or + and − | Zoom in and out |
 | ⌘[ and ⌘] | Back to the view before, and forward again |
-| ⌘L | Go to a latitude and longitude, or zoom to a scale |
+| ⌘L | Go to a place by name, or a latitude and longitude, or zoom to a scale |
+| G | Show the globe, or the map flat |
 | Arrow keys | Pan |
+| Drag | Pan, or turn the globe |
 | Click | Select a feature |
 | ⇧-click | Add a feature to the selection, or take it out |
 | Double-click | Zoom in there; with ⌥, out |
@@ -402,21 +432,24 @@ usage: GroundTruth [OPTIONS] [FILE...]
        GroundTruth --version
        GroundTruth --help
 options, to start the window so:
-  --crs CODE, --color-by FIELD, --where COND (select the top file's features), --pin LON,LAT,
-  --table, --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/..., --shortcuts,
+  --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
+  --where COND (select the top file's features), --pin LON,LAT, --table,
+  --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/..., --shortcuts,
   --theme light|dark
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
 
 ```bash
+GroundTruth --screenshot app-globe.png --size 1280x800 --globe --pin 30,26
 GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by POP_EST \
   --tab style places.geojson rivers.geojson lakes.geojson countries.geojson
 ```
 
 </details>
 
-The app opens local files only, and never touches the network. It runs on macOS today; Linux
+The app opens local files only, and never touches the network: the Earth it shows is on the disk,
+in the app. It runs on macOS today; Linux
 needs testing, and there the keys, the buttons and the palette stand in for the Mac's menus and
 gestures.
 
