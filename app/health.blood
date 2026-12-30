@@ -1,0 +1,163 @@
+/// A file's health, in the Layer view's info: what `gtx validate` finds of its geometry unasked,
+/// and what the CRS doctor finds of its CRS, with the tool that fixes it when one does. It is
+/// checked when asked, as checking a big layer takes a while.
+namespace gtx.app
+
+/// A line of a file's health: what it is about (empty for more of the line before), what was
+/// found, whether that is a problem, and a fix, when there is one.
+@derive(Eq, Show)
+pub struct HealthLine {
+    pub about: str
+    pub found: str
+    pub bad: bool
+    pub fix: Option<gtx.validate.Fix> = .None
+}
+
+priv fn health_line(about: str, found: str, bad: bool) -> HealthLine { HealthLine { about: about.clone(), found: found.clone(), bad } }
+
+/// The most codes, or CRSs, a line names.
+priv const MOST_NAMED: u64 = 3
+
+/// `names`, as a line lists them: the first few, and how many more there are.
+priv fn named(names: [str]) -> str {
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(names.len(), MOST_NAMED) { shown.push(names[i].clone()) }
+    let more = if names.len() > MOST_NAMED { ", and ${names.len() - MOST_NAMED} more" } else { "" }
+    "${std.text.join(shown, ", ")}$more"
+}
+
+/// What checking `l` finds: its geometry, as `gtx validate` checks it with nothing asked, and
+/// its CRS, as `gtx doctor` does.
+pub fn health_of(l: gtx.table.Layer) -> Vec<HealthLine> {
+    let out: Vec<HealthLine> = []
+    let found = gtx.validate.check(l, gtx.validate.Checks.defaults())
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    let error_codes: Vec<str> = []
+    let warning_codes: Vec<str> = []
+    for issues in found.issues {
+        let e = false
+        let w = false
+        for i in issues {
+            if i.severity == .Error {
+                e = true
+                if !error_codes.contains(i.code) { error_codes.push(i.code.clone()) }
+            } else {
+                w = true
+                if !warning_codes.contains(i.code) { warning_codes.push(i.code.clone()) }
+            }
+        }
+        if e { errors += 1 }
+        if w { warnings += 1 }
+    }
+    let n = l.len()
+    if n == 0 {
+        out.push(health_line("Geometry", "No features", false))
+    } else if errors == 0 {
+        out.push(health_line("Geometry", if n == 1 { "Valid" } else { "All ${grouped(n)} valid" }, false))
+    } else {
+        out.push(health_line("Geometry", "${grouped(errors)} of ${grouped(n)} invalid: ${named(error_codes)}", true))
+    }
+    if warnings > 0 { out.push(health_line("Warnings", "${grouped(warnings)} with ${named(warning_codes)}", false)) }
+    let d = gtx.validate.diagnose(l)
+    let about = "CRS"
+    if d.fits {
+        out.push(health_line(about, "Fits ${l.crs.label()}", false))
+        about = ""
+    } else if d.findings.len() == 0 {
+        out.push(health_line(about, "Does not fit ${l.crs.label()}", true))
+        about = ""
+    }
+    for f in d.findings {
+        let line = health_line(about, capital_first(f.message), f.severity == .Error)
+        // The likeliest fix, when a tool makes it.
+        if f.fixes.len() > 0 && f.fixes[0].command != "" { line.fix = .Some(f.fixes[0].clone()) }
+        out.push(line)
+        about = ""
+    }
+    if d.candidates.len() > 0 {
+        let codes: Vec<str> = []
+        for c in d.candidates { codes.push(c.code.clone()) }
+        out.push(health_line("Would fit", named(codes), false))
+    }
+    out
+}
+
+/// Checks the active file's health.
+pub fn App.check_health(mut s: App) {
+    if s.active >= s.files.len() { return }
+    let j = s.src(s.active) ?? return
+    let lines: Vec<HealthLine> = if s.map is .Some(m) { health_of(m.sources[j].layer) } else { return }
+    s.files[s.active].health = lines
+}
+
+/// Chooses the tool that is `command`, with `params` written in, for the whole layer, and runs it
+/// when `run`.
+pub fn App.tool_for(mut s: App, command: str, params: [(str, str)], run: bool) {
+    let ops = gtx.ops.registry()
+    let at = for i in 0..ops.len() {
+        if ops[i].command == command { break i }
+    } else {
+        return
+    }
+    s.choose_tool(at)
+    let o = ops[at]
+    for (name, value) in params {
+        for i in 0..o.params.len() {
+            if o.params[i].name == name { s.tool_args[i] = value.clone() }
+        }
+    }
+    s.tool_selected = false
+    s.show_tab(.Tools)
+    s.side = true
+    if run { s.run_tool() }
+}
+
+/// What the Tools view calls the operation that is `command`.
+priv fn command_title(command: str) -> str {
+    for (c, t) in titles() {
+        if c == command { return t.clone() }
+    }
+    command.clone()
+}
+
+/// The Health part of the Layer view's info: what checking the file found, or a button to check
+/// it; with buttons for the full reports, and for the fixes.
+priv fn health_card(s: App, f: File, k: Looks, mut v: ui.View<Msg>) {
+    heading("health_h", "HEALTH", k, mut v)
+    let none: Vec<(str, str)> = []
+    if f.health.len() == 0 {
+        v.text_box("about_health", "Checks the geometry by the OGC rules and for suspect coordinates, and that the coordinates fit the CRS, as gtx validate and gtx doctor do.", .Fill, .Hug, k.dim)
+        v.row("check", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("check", "Check", k.button, Msg.CheckHealth)
+        }
+        return
+    }
+    v.col("health", ui.Box { gap: 3.0 }) { v =>
+        for i in 0..f.health.len() {
+            let h = f.health[i]
+            v.col_ix(i, ui.Box { gap: 3.0 }) { v =>
+                v.row("line", ui.Box { gap: 8.0 }) { v =>
+                    v.text_box("k", h.about, .Fixed(92.0), .Hug, k.dim)
+                    v.text_box("v", h.found, .Fill, .Hug, if h.bad { k.error } else { k.value })
+                }
+                if h.fix is .Some(x) {
+                    // What the fix does, over its button, unless the button says it.
+                    let title = command_title(x.command)
+                    v.col("fix", ui.Box { gap: 4.0, pad: ui.Insets { left: 100.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { v =>
+                        if std.text.lower(x.about) != std.text.lower(title) { v.text_box("about", capital_first(x.about), .Fill, .Hug, k.dim) }
+                        v.row("button", ui.Box { gap: 6.0 }) { v =>
+                            v.button_styled("fix", "$title…", k.chip, Msg.ToolFor { command: x.command.clone(), params: x.params.clone(), run: false })
+                            v.describe_click_label("Show the tool in the Tools view, ready to run on the layer")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.row("reports", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.button_styled("check", "Check again", k.chip, Msg.CheckHealth)
+        v.button_styled("validate", "Geometry report", k.chip, Msg.ToolFor { command: "validate", params: none.clone(), run: true })
+        v.button_styled("doctor", "CRS report", k.chip, Msg.ToolFor { command: "doctor", params: none.clone(), run: true })
+    }
+}
