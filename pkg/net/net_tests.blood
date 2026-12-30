@@ -1,0 +1,65 @@
+namespace gtx.net
+
+priv fn stub_headers(pairs: [(str, str)]) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for (n, v) in pairs { h.set(n, v) ?? () }
+    h
+}
+
+/// A stub server: `/file` gives parts of "0123456789", `/whole` the whole, `/packed` gzip's
+/// bytes, `/gone` nothing, `/private` no entry.
+priv fn served() -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/file" }, 206u16, stub_headers([("Content-Range", "bytes 2-5/10")]), std.bytes.of_str("2345")))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/whole" }, 200u16, "0123456789"))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/packed" }, 200u16, stub_headers([("Content-Encoding", "gzip")]), [0x1Fu8, 0x8Bu8, 8u8]))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/brotli" }, 200u16, stub_headers([("Content-Encoding", "br")]), [1u8]))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/gone" }, 404u16, ""))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/private" }, 403u16, ""))
+}
+
+test "Content-Range values are read" {
+    assert content_range("bytes 2-5/10") == .Some((2u64, 10u64))
+    assert content_range(" bytes */812 ") == .Some((0u64, 812u64))
+    assert content_range("bytes 2-5/*") == .None
+    assert content_range("items 0-1/2") == .None
+}
+
+test "ranges are fetched, saying what GroundTruth is" {
+    provide { http.Client.Stub(served()), Net.Https } {
+        let got = gtx.vfs.Net.get("https://example.org/file", [gtx.vfs.Span { at: 2, len: 4 }])?
+        assert got.len() == 1 && got[0].at == 2 && got[0].size == 10 && got[0].bytes == std.bytes.of_str("2345")
+        let whole = gtx.vfs.Net.get("https://example.org/whole", [gtx.vfs.Span { at: 2, len: 4 }])?
+        assert whole[0].at == 0 && whole[0].size == 10
+        let asked = http.ClientStubCtrl.requests()
+        assert asked.len() == 2
+        assert asked[0].headers.get("User-Agent") == .Some(USER_AGENT)
+        assert asked[0].headers.get("Range") == .Some("bytes=2-5")
+        assert asked[0].headers.get("Authorization") == .None
+        let gone = try { gtx.vfs.Net.get("https://example.org/gone", [gtx.vfs.Span { at: 0, len: 4 }])? }
+        if gone is .Err(e) { assert e.code == "net-not-found" } else { assert false }
+        let private = try { gtx.vfs.Net.get("https://example.org/private", [gtx.vfs.Span { at: 0, len: 4 }])? }
+        if private is .Err(e) { assert e.code == "net-denied" } else { assert false }
+    }
+}
+
+test "what is fetched whole comes in order, packed or not" {
+    provide { http.Client.Stub(served()) } {
+        let urls: Vec<str> = ["https://example.org/whole", "https://example.org/gone", "https://example.org/packed", "https://example.org/private", "https://example.org/brotli", "https://example.org/nowhere"]
+        let got = fetch_all(urls, .Gzip, 4, 1000)
+        assert got.len() == 6
+        assert got[0].ok() && got[0].status == 200 && got[0].bytes == std.bytes.of_str("0123456789")
+        assert !got[1].ok() && got[1].status == 404 && got[1].code == "net-not-found"
+        assert got[2].ok() && got[2].bytes.len() == 3
+        assert !got[3].ok() && got[3].code == "net-denied"
+        assert !got[4].ok() && got[4].code == "net-reply"
+        assert !got[5].ok() && got[5].status == 0 && got[5].code == "net-fetch"
+        let asked = http.ClientStubCtrl.requests()
+        assert asked[0].headers.get("Accept-Encoding") == .Some("gzip")
+        assert asked[0].headers.get("User-Agent") == .Some(USER_AGENT)
+        let plain = fetch_all(["https://example.org/whole"], .Plain, 1, 1000)
+        assert plain[0].ok()
+        let again = http.ClientStubCtrl.requests()
+        assert again[again.len() - 1].headers.get("Accept-Encoding") == .Some("identity")
+    }
+}
