@@ -142,7 +142,7 @@ specification puts them:
 | `background` | the whole map | `background-color`, `background-opacity` | |
 | `fill` | polygons | `fill-color`, `fill-opacity`, `fill-outline-color` | |
 | `line` | lines, and the edges of polygons | `line-color`, `line-width`, `line-opacity`, `line-dasharray` | `line-cap`, `line-join`, `line-miter-limit` |
-| `circle` | points | `circle-radius`, `circle-color`, `circle-opacity`, `circle-stroke-width`, `circle-stroke-color`, `circle-stroke-opacity` | |
+| `circle` | points, or the middles of features | `circle-radius`, `circle-color`, `circle-opacity`, `circle-stroke-width`, `circle-stroke-color`, `circle-stroke-opacity` | `circle-sort-key` |
 | `symbol` | labels and icons | `text-color`, `text-opacity`, `text-halo-color`, `text-halo-width`, `icon-color`, `icon-opacity`, `icon-halo-color`, `icon-halo-width` | `text-field`, `text-size`, `icon-image`, and more, as below |
 
 Every type also takes `visibility`, `visible` or `none`, in `layout`. Sizes are in pixels,
@@ -172,6 +172,10 @@ A layer can also have:
 
 `minzoom`, `maxzoom`
 :   The zooms at which the layer is drawn, as below.
+
+`gtx:placement`
+:   For a `circle` layer, `points`, the default, to draw a circle at each point, or `center` to
+    draw one at the middle of each feature, as in [Sized Circles](#sized-circles).
 
 ### Labels
 
@@ -234,6 +238,66 @@ text out, unless the icon is `icon-optional`. A feature with no text gets its ic
 otherwise) work for icons as the `text-` ones do for text. Icons go only at points: a layer
 with `symbol-placement` `line` gets a warning, and its labels without icons.
 
+### Sized Circles
+
+A `circle` layer draws a circle at each point of its features, so it draws nothing for lines and
+polygons. With `"gtx:placement": "center"`, it draws one circle for each feature instead, at its
+middle, whatever its geometry:
+
+- **Polygons** have it at the point inside the biggest part that is farthest from its edges, as
+  their labels do. It is found from the data, so it does not move with the CRS.
+- **Lines** have it halfway along their longest part.
+- **Points** have it at their mean, so a feature of several points gets a single circle.
+
+A circle's area is what the eye compares, so a radius that grows with the square root of a value
+makes circles that are as big as their values. `people.json`, the third style from
+[Installation](installation.qmd), draws each country's people that way:
+
+```{.json filename="people.json"}
+{
+  "version": 8,
+  "name": "People",
+  "gtx:crs": "EPSG:8857",
+  "sources": {
+    "globe": {"type": "gtx:sphere"},
+    "countries": {"type": "geojson", "data": "countries.geojson"}
+  },
+  "layers": [
+    {"id": "ocean", "type": "fill", "source": "globe", "paint": {"fill-color": "#eef3f6"}},
+    {"id": "countries", "type": "fill", "source": "countries",
+      "paint": {"fill-color": "#e6e2d3", "fill-outline-color": "#ffffff"}},
+    {"id": "people", "type": "circle", "source": "countries",
+      "gtx:placement": "center",
+      "layout": {"circle-sort-key": ["-", ["get", "POP_EST"]]},
+      "paint": {
+        "circle-radius": ["*", 24, ["sqrt", ["/", ["get", "POP_EST"], 1.4e9]]],
+        "circle-color": "#c2523c",
+        "circle-opacity": 0.75,
+        "circle-stroke-color": "#ffffff",
+        "circle-stroke-width": 0.8
+      }}
+  ]
+}
+```
+
+```{.bash filename="Terminal"}
+gtx render --style people.json -o people.svg
+```
+
+```text
+wrote people.svg: 1024 × 515 px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+```
+
+![Each country's people as a circle](images/people.svg){fig-alt="A world map in the Equal Earth projection with the countries in pale beige and a translucent red circle at the middle of each, its area matching the country's population. China's and India's circles are by far the largest, with Bangladesh's small circle drawn over India's."}
+
+The radius is 24 pixels for 1.4 billion people, about China's population, and less for fewer.
+`circle-sort-key` sets the order the circles are drawn in, smallest key first. Here it is the
+population, negated, so the biggest circles are drawn first and the smaller ones over them, as
+Bangladesh's is over India's. Without it, circles are drawn in the order of the features.
+
+The app sizes circles the same way, by any field of numbers, from a layer's style (see
+[Styling a Layer](the-app.qmd#styling-a-layer)).
+
 ## Expressions
 
 Any paint or layout property can be an expression instead of a constant, so that it differs from
@@ -287,7 +351,7 @@ draw more detail on a bigger map.
 
 ## The World Style
 
-`world.json`, the other style from [Installation](installation.qmd), draws all four layers:
+`world.json`, another style from [Installation](installation.qmd), draws all four layers:
 
 ```{.json filename="world.json"}
 {
