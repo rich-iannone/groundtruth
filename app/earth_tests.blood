@@ -249,6 +249,42 @@ test "the Earth's features are picked, shown, and added to the layers as files o
     }
 }
 
+test "zoomed in, the pointer passes over the countries and lakes much larger than the view, unless told not to" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        assert s.skip_large && checked_in(menu_bar(s), "Skip Large Areas When Zoomed In") && enabled_in(menu_bar(s), "Skip Large Areas When Zoomed In")
+        // Zoomed out, Canada and Lake Ontario are found.
+        s.go_to_zoom(-79.0, 50.0, 4.0, false)
+        s.land()
+        let north = pane_point(s, -79.0, 50.0)
+        let lake = pane_point(s, -77.9, 43.6)
+        assert s.hover_at(north.x, north.y) is .Some(h) && s.earth_layer(h.source) == "countries"
+        assert s.hover_at(lake.x, lake.y) is .Some(h) && s.earth_layer(h.source) == "lakes" && s.passed_over(lake.x, lake.y) == .None
+        // Zoomed in on the lake, neither it nor the countries around it are: not by the pointer,
+        // a click, or the menu at the pointer. The Inspector names the lake passed over.
+        s.go_to_zoom(-77.9, 43.6, 11.0, false)
+        s.land()
+        let mid = pane_point(s, -77.9, 43.6)
+        assert s.hover_at(mid.x, mid.y) == .None
+        assert s.passed_over(mid.x, mid.y) is .Some(h) && s.earth_layer(h.source) == "lakes"
+        let _ = sent(mut s, Msg.Press { x: mid.x, y: mid.y })
+        let _ = sent(mut s, Msg.Release { x: mid.x, y: mid.y, add: false })
+        assert s.pinned == .None && !enabled_in(context_menu(s, mid.x, mid.y), "Zoom to “Lake Ontario”")
+        // Told not to, it finds the lake, and keeps that among the settings.
+        s.settings_dirty = false
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "large areas" })
+        assert s.items.len() > 0 && s.items[0].title == "Find large areas when zoomed in" && s.items[0].msg == Msg.SkipLarge { on: false }
+        let _ = sent(mut s, Msg.PaletteRun { at: 0 })
+        assert !s.skip_large && s.settings_dirty && std.text.contains(settings_text(s), "large-areas=found")
+        assert !checked_in(menu_bar(s), "Skip Large Areas When Zoomed In")
+        assert s.hover_at(mid.x, mid.y) is .Some(h) && s.earth_layer(h.source) == "lakes" && s.passed_over(mid.x, mid.y) == .None
+        let _ = sent(mut s, Msg.SkipLarge { on: true })
+        assert s.skip_large && s.hover_at(mid.x, mid.y) == .None
+    }
+}
+
 test "over the globe, the Inspector shows what is under the pointer, unmarked, and a click locks it" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = over_earth([])

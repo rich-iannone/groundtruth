@@ -276,6 +276,9 @@ pub enum Msg {
     MeasureFrom { x: f64, y: f64 }
     /// Shows longitudes and latitudes in degrees, minutes and seconds; or in decimal degrees.
     Dms { on: bool }
+    /// Has the pointer pass over the Earth's countries, seas and lakes much larger than the view;
+    /// or find them, however far in.
+    SkipLarge { on: bool }
     /// The pointer let go: a click selects what is under it, or adds it to the selection, or
     /// takes it out, when `add`.
     Release { x: f64, y: f64, add: bool }
@@ -591,6 +594,9 @@ pub struct App {
     pub goto: bool
     /// Whether longitudes and latitudes are shown in degrees, minutes and seconds.
     pub dms: bool
+    /// Whether the pointer passes over the Earth's countries, seas and lakes much larger than the
+    /// view (`LARGE_AREA`), so that zoomed in on a city, the country around it is not found.
+    pub skip_large: bool
 
     /// The files opened lately, the latest first; the file they are kept in, or "" to keep them
     /// nowhere; whether they have changed since; and those to tell the system of.
@@ -746,6 +752,7 @@ pub fn App.new() -> App {
         goto_pin: .None
         goto: false
         dms: false
+        skip_large: true
         recent: []
         recent_path: ""
         recent_dirty: false
@@ -1125,10 +1132,33 @@ priv fn App.drawn(s: App, h: gtx.render.Hit) -> bool {
     false
 }
 
-/// The feature drawn under (`x`, `y`) in the pane.
+/// How many times as large as the view a country, a sea or a lake of the Earth may be, by its
+/// part under the pointer, and still be found while large areas are skipped. In a window of the
+/// usual size, Canada is passed over from about web map zoom 6, Lake Ontario from 10.5, and the
+/// Vatican only from 18.
+pub const LARGE_AREA: f64 = 8.0
+
+/// The feature drawn under (`x`, `y`) in the pane; with large areas skipped, passing over the
+/// Earth's areas much larger than the view, for what is drawn under them. The files' features,
+/// and the streets', which come cut to tiles, are found however large.
 pub fn App.find(s: App, x: f64, y: f64) -> Option<gtx.render.Hit> {
     if s.view.width == 0 { return .None }
-    if s.map is .Some(m) { return m.identify(s.view, x * s.ratio, y * s.ratio) }
+    if s.map is .Some(m) {
+        if !s.skip_large { return m.identify(s.view, x * s.ratio, y * s.ratio) }
+        return m.identify_passing(s.view, x * s.ratio, y * s.ratio, LARGE_AREA) { h: gtx.render.Hit => s.earth_layer(h.source) != "" }
+    }
+    .None
+}
+
+/// The Earth's area under (`x`, `y`) in the pane that the pointer passes over for being much
+/// larger than the view, if one is: for the Inspector to name, so that it is plain why it is empty.
+pub fn App.passed_over(s: App, x: f64, y: f64) -> Option<gtx.render.Hit> {
+    if !s.skip_large || s.view.width == 0 { return .None }
+    if s.map is .Some(m) {
+        let all = m.identify(s.view, x * s.ratio, y * s.ratio) ?? return .None
+        if s.earth_layer(all.source) == "" || s.find(x, y) == .Some(all) { return .None }
+        return .Some(all)
+    }
     .None
 }
 
@@ -1914,6 +1944,11 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             }
         },
         .Dms { on } => s.dms = on,
+        .SkipLarge { on } => {
+            if s.skip_large != on { s.settings_dirty = true }
+            s.skip_large = on
+            if s.pointer is .Some(p) { s.hover = if s.hovers() { s.hover_at(p.x, p.y) } else { .None } }
+        },
         .Wheel { x, y, dx, dy, precise, zoom } => {
             s.moved()
             if zoom || !precise {
