@@ -154,8 +154,12 @@ test "a drag draws the globe turned roughly at once, and in full once it settles
         assert s.shown == s.view && !s.rough && s.shown_centre == gtx.geom.xy(140.0, 35.0)
         // The card goes when it is closed.
         let card = pane_id().child("chrome").child("base").child("foot").child("welcome")
-        // It sits in the corner, clear of the globe, under the scale.
+        // It sits in the corner, under the scale: clear of the globe, with the panel at the right
+        // hidden, as the pane is then wider than it is high.
         let scale = pane_id().child("chrome").child("base").child("foot").child("scale")
+        let _ = sent(mut s, Msg.Side { on: false })
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
         assert w.rect_of(card.child("recent")) is .Some(_) && off_the_globe(w, s, card) && off_the_globe(w, s, scale) && !off_the_globe(w, s, pane_id())
         assert click_on(mut w, mut s, card.child("acts").child("hide"))
         settle(mut s, mut sh, mut w, mut pics)
@@ -245,25 +249,37 @@ test "the Earth's features are picked, shown, and added to the layers as files o
     }
 }
 
-test "over the globe, the pointer marks nothing as it moves, and a click picks the feature" {
+test "over the globe, the Inspector shows what is under the pointer, unmarked, and a click locks it" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = over_earth([])
-        assert s.globe && !s.hovers()
+        assert s.globe && s.hovers() && s.tab == .Inspect
         let at = pane_point(s, 10.0, 25.0)
         assert s.hover_at(at.x, at.y) is .Some(_)
         let _ = sent(mut s, Msg.Move { x: at.x, y: at.y })
-        assert s.hover == .None && s.inspected() == .None
-        // A click picks it, to inspect, and the pointer moving off it leaves it picked.
+        assert s.hover is .Some(h) && s.earth_layer(h.source) == "countries" && s.inspected() == s.hover && s.mark_wanted() == .None
+        // A click locks it in the Inspector, marked; the pointer moving off it, or onto another,
+        // leaves it there.
         let _ = sent(mut s, Msg.Press { x: at.x, y: at.y })
         let _ = sent(mut s, Msg.Release { x: at.x, y: at.y, add: false })
-        assert s.hover == .None && s.base_pinned() is .Some(h) && s.earth_layer(h.source) == "countries" && s.tab == .Inspect
+        assert s.base_pinned() is .Some(h) && s.earth_layer(h.source) == "countries" && s.tab == .Inspect && s.mark_wanted() == s.base_pinned()
         let _ = sent(mut s, Msg.Move { x: 2.0, y: 2.0 })
-        assert s.base_pinned() is .Some(_) && s.inspected() == s.base_pinned()
-        // Flat, it marks what is under it again.
+        assert s.hover == .None && s.base_pinned() is .Some(_) && s.inspected() == s.base_pinned()
+        let other = pane_point(s, 30.0, 0.0)
+        let _ = sent(mut s, Msg.Move { x: other.x, y: other.y })
+        assert s.hover is .Some(o) && s.base_pinned() is .Some(p) && o.row != p.row && s.inspected() == s.base_pinned()
+        // Unlocked, it shows what is under the pointer again.
+        let _ = sent(mut s, Msg.Unlock)
+        assert s.pinned == .None && s.inspected() == s.hover && s.hover != .None
+        // In the Measure view, the pointer inspects nothing, as a click measures.
+        let _ = sent(mut s, Msg.Tab { tab: .Measure })
+        let _ = sent(mut s, Msg.Move { x: at.x, y: at.y })
+        assert !s.hovers() && s.hover == .None && s.measuring
+        // Flat, it marks what is under it.
+        let _ = sent(mut s, Msg.Tab { tab: .Inspect })
         let _ = sent(mut s, Msg.GlobeView { on: false })
         let flat = pane_point(s, -52.0, -8.0)
         let _ = sent(mut s, Msg.Move { x: flat.x, y: flat.y })
-        assert s.hovers() && s.hover is .Some(f) && s.earth_layer(f.source) == "countries"
+        assert s.hovers() && s.hover is .Some(f) && s.earth_layer(f.source) == "countries" && s.mark_wanted() == s.hover
     }
 }
 
