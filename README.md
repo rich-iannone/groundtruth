@@ -324,7 +324,7 @@ to see its fields, or type a place's name to go there.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-globe.dark.webp">
-    <img src="assets/readme/app-globe.light.webp" width="100%" alt="GroundTruth's window, opened with no file, showing the Earth as a globe facing Europe and Africa: the Blue Marble's relief, with the borders of the countries and the names of countries, cities and seas over it. Egypt is picked and outlined in orange, and the Inspect tab on the right gives its 22 fields from Natural Earth, such as its population, GDP, economy and income group, with buttons to zoom to it, to add it to the layers, or to add all the countries. A card in the lower left corner, under the scale bar, offers to open a file or to go to a place.">
+    <img src="assets/readme/app-globe.light.webp" width="100%" alt="GroundTruth's window, opened with no file, showing the Earth as a globe facing Europe and Africa: the Blue Marble's relief, with the borders of the countries and the names of countries, cities and seas over it. Egypt is locked in the Inspector by a click and outlined in orange, and the Inspector, picked at the toolbar's far right, gives its 22 fields from Natural Earth, such as its population, GDP, economy and income group, with buttons to zoom to it, to add it to the layers, or to add all the countries. A card in the lower left corner, under the scale bar, offers to open a file or to go to a place.">
   </picture>
 </p>
 
@@ -338,7 +338,7 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-map.dark.webp">
-    <img src="assets/readme/app-map.light.webp" width="100%" alt="GroundTruth's window. The layers panel on the left lists countries, lakes, rivers and places, with the countries' legend of five population classes under their name. The map in the middle shows the world in Equal Earth, the countries coloured by population estimate in Viridis, with the places marked and labelled. The Style tab on the right holds the colour swatches, the field to colour by, the number of classes, quantile, equal or natural breaks, six colour ramps, the legend, the opacity, the labels and a filter. The status bar says how many features were drawn, and how fast.">
+    <img src="assets/readme/app-map.light.webp" width="100%" alt="GroundTruth's window. The layers panel on the left lists countries, lakes, rivers and places, with the countries' legend of five population classes under their name. The map in the middle shows the world in Equal Earth, the countries coloured by population estimate in Viridis, with the places marked and labelled. The Layer view on the right, picked at the toolbar's far right and showing its Style, holds the colour swatches, the field to colour by, the number of classes, quantile, equal or natural breaks, six colour ramps, the legend, the opacity, the labels and a filter. The status bar says how many features were drawn, and how fast.">
   </picture>
 </p>
 
@@ -357,9 +357,9 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 - **A globe to turn.** G shows the map as the globe, or flat again: drag to turn it, pinch to come
   closer, with a halo of air if you like. Selecting, measuring, the tools and exporting work on
   it as on the flat map.
-- **The basemap is data.** Point at a country or a city to see its fields, and **Add to the
-  layers** opens it, or the whole of its layer, as a layer of its own, to style, clip, join or
-  export.
+- **The basemap is data.** Point at a country, a city or a shop to see its fields in the
+  Inspector, click to lock it there, and **Add to the layers** opens it, or the whole of its
+  layer, as a layer of its own, to style, clip, join or export.
 - **Move around as on any map.** Drag, pinch, double-click or ⇧-drag a box to zoom, with
   buttons over the map to zoom in, out and to fit, a scale bar, and Back and Forward (⌘[ and ⌘])
   through the views moved to.
@@ -371,18 +371,19 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 - **Style by any field.** Colour a layer by a field, in three to seven classes by quantile,
   equal or natural breaks, from six ramps, with the legend drawn for it; set its opacity and its
   labels.
-- **Point, click, select.** Point at a feature to see its fields; click to select it, shift-click
-  to add more, ⌘-drag a box over some, or select every feature that meets a condition such as
+- **Point, click, select.** Point at a feature to see its fields in the Inspector; click to lock
+  it there and select it, shift-click to add more, ⌘-drag a box over some, or select every feature that meets a condition such as
   `POP_EST > 10000000 and CONTINENT = 'Africa'`. Selected features are drawn in front, labels
   and all.
 - **The attribute table.** Every feature and field, page by page, with the selection shown in
   it; copy the selected rows as TSV, ready for a spreadsheet.
 - **Measure, and keep the measurements.** Click out a line to measure its length along great
-  circles, or an area and its perimeter. Return keeps it, named, on the map and in the inspector,
-  where its points can be typed in as a latitude and longitude, added to, moved or taken out. Keep
-  as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
+  circles, or an area and its perimeter. A double-click on the last point keeps it, as do Return
+  and **Done**, or a click on an area's first point; it is named, drawn on the map and shown in the
+  Measure view, where its points can be typed in as a latitude and longitude, added to, moved or
+  taken out. Keep as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
   export. They are kept between runs, as GeoJSON.
-- **Every operation is a tool.** The Tools tab runs `gtx`'s eleven operations on a layer, with a
+- **Every operation is a tool.** The Tools view runs `gtx`'s eleven operations on a layer, with a
   form for their parameters, and shows the `gtx` command that does the same from a shell, for a
   script or an agent to take up.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
@@ -396,7 +397,8 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   smart zoom on the trackpad, and **Open With** from the Finder. The toolbar shows its tools as
   SF Symbols with their names under them, as Pages does, or as icons alone in rounded groups, as
   Sketch does, or as text. A right-click on it picks which, and a tooltip names each tool and its
-  key.
+  key. At its far right, as in Keynote, **Inspector**, **Measure**, **Layer** and **Tools** pick
+  what the panel at the right shows; picking the one shown, or ⌥⌘I, hides the panel.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
 - **Smooth with big layers.** The map is drawn a strip at a time, the strips of a slice in
@@ -405,21 +407,21 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-streets.dark.webp">
-    <img src="assets/readme/app-streets.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 16, with OpenStreetMap's street map from OpenFreeMap: buildings, Front Street West and the Gardiner Expressway, the rail lines into Union Station, parks, and shops, restaurants, stations and schools marked with icons and named. The CN Tower is picked, and the Inspect tab on the right gives its fields from OpenStreetMap, its class, subclass, name and rank, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view. The credit in the map's corner names OpenStreetMap, OpenMapTiles and OpenFreeMap, beside a Work offline switch.">
+    <img src="assets/readme/app-streets.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 16, with OpenStreetMap's street map from OpenFreeMap: buildings, Front Street West and the Gardiner Expressway, the rail lines into Union Station, parks, and shops, restaurants, stations and schools marked with icons and named. The CN Tower is locked in the Inspector by a click, and the Inspector on the right gives its fields from OpenStreetMap, its class, subclass, name and rank, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view. The credit in the map's corner names OpenStreetMap, OpenMapTiles and OpenFreeMap, beside a Work offline switch.">
   </picture>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-measure.dark.webp">
-    <img src="assets/readme/app-measure.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labelled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The inspector on the right shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
+    <img src="assets/readme/app-measure.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labelled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The Measure view on the right, picked at the toolbar's far right, shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
   </picture>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-table.dark.webp">
-    <img src="assets/readme/app-table.light.webp" width="100%" alt="GroundTruth with Africa's 51 countries selected by the condition CONTINENT = 'Africa' and drawn in blue on the map. The attribute table under the map lists all 177 countries, with the selected rows highlighted. The Inspect tab on the right shows the selection, with buttons to zoom to it, show it in the table, copy, export, run a tool on it or clear it, and the layer's 17 fields with their types.">
+    <img src="assets/readme/app-table.light.webp" width="100%" alt="GroundTruth with Africa's 51 countries selected by the condition CONTINENT = 'Africa' and drawn in blue on the map. The attribute table under the map lists all 177 countries, with the selected rows highlighted. The Inspector on the right says how to inspect a feature, and shows the selection, with buttons to zoom to it, show it in the table, copy, export, run a tool on it or clear it.">
   </picture>
 </p>
 
@@ -439,20 +441,23 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 | G | Show the globe, or the map flat |
 | Arrow keys | Pan |
 | Drag | Pan, or turn the globe |
-| Click | Select a feature |
+| Click | Select a feature, and lock it in the Inspector |
 | ⇧-click | Add a feature to the selection, or take it out |
-| Double-click | Zoom in there; with ⌥, out |
+| Double-click | Zoom in there; with ⌥, out; measuring, keep the measurement |
 | ⇧-drag | Zoom to the box drawn |
 | ⌘-drag | Select what the box drawn touches; with ⇧ too, add it |
 | Right-click | What can be done there |
 | ⌘A | Select every feature of the active layer |
 | ⌘C | Copy the selection as TSV |
 | ⌥⌘C | Copy the map as a picture |
-| Esc | Close a panel, stop measuring, take the pin away, or clear the selection |
+| Esc | Close a panel, stop measuring, let go of what the Inspector locked, or clear the selection |
 | T | Show or hide the table |
 | M | Measure |
 | Delete | Take back the last measured point |
-| Return | Keep the measurement, in the inspector and on the map |
+| Return | Keep the measurement, in the Measure view and on the map |
+| ⌘1 and ⌘2 | Show the Inspector, or the Measure view |
+| ⌘3 and ⌘4 | Show the active layer's style and info, or the tools |
+| ⌥⌘I | Show or hide the panel at the right |
 | L | Show or hide the labels |
 | P | Pick a projection |
 | ⌘E | Export the layer |
@@ -479,9 +484,10 @@ options, to start the window so:
   --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
   --where COND (select the top file's features), --pin LON,LAT,
   --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
-  --table, --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/...,
-  --measure-area, --measurement N (pick the Nth measurement kept), --shortcuts,
-  --toolbar icon-and-text|icon-only|text-only, --theme light|dark
+  --table, --panel inspector|measure|style|info|tools|hidden, --palette TEXT,
+  --measure LON,LAT/..., --measure-area, --measurement N (pick the Nth
+  measurement kept), --shortcuts, --toolbar icon-and-text|icon-only|text-only,
+  --theme light|dark
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
@@ -489,7 +495,7 @@ The pictures above were taken that way, by `tools/brand/readme.py`:
 ```bash
 GroundTruth --screenshot app-globe.png --size 1280x800 --globe --pin 30,26
 GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by POP_EST \
-  --tab style places.geojson rivers.geojson lakes.geojson countries.geojson
+  --panel style places.geojson rivers.geojson lakes.geojson countries.geojson
 GroundTruth --screenshot app-streets.png --size 1280x800 --basemap map \
   --at -79.3862,43.6436,16.3 --pin -79.38709,43.64256
 GroundTruth --screenshot app-measure.png --size 1280x800 --basemap map \
