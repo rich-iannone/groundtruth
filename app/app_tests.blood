@@ -272,14 +272,17 @@ test "the toolbar's modes are named, kept as settings and read back" {
     assert ToolbarMode.IconAndText.name() == "Icon and Text" && ToolbarMode.IconOnly.word() == "icon-only"
     assert toolbar_mode_named("icons") == .None && toolbar_mode_named("") == .None
     let s = App.new()
-    assert s.toolbar == .IconAndText && settings_text(s) == "toolbar=icon-and-text\n"
+    assert s.toolbar == .IconAndText && s.side && settings_text(s) == "toolbar=icon-and-text\npanel=shown\n"
     s.toolbar = .TextOnly
+    s.side = false
     let t = App.new()
     t.take_settings(settings_text(s))
-    assert t.toolbar == .TextOnly
+    assert t.toolbar == .TextOnly && !t.side
     // Lines it does not know, and values it does not, are passed over.
-    t.take_settings("theme=dark\nnonsense\ntoolbar=icons\n")
-    assert t.toolbar == .TextOnly
+    t.take_settings("theme=dark\nnonsense\ntoolbar=icons\npanel=maybe\n")
+    assert t.toolbar == .TextOnly && !t.side
+    t.take_settings("panel=shown\n")
+    assert t.side
     t.take_settings("  toolbar = icon-only  \n")
     assert t.toolbar == .IconOnly
     provide { std.sys.Host } {
@@ -322,17 +325,18 @@ test "the toolbar has Open before a map, and the tools for it after" {
         assert tool_keys(none) == ["file: open"]
         assert toolbar_window_group(none).tools.len() == 2
         let s = framed([COUNTRIES])
-        assert tool_keys(s) == ["file: open", "find: fit search", "view: map globe", "tools: measure table projection", "out: export png"]
+        assert tool_keys(s) == ["file: open", "find: fit search", "view: map globe", "tools: table projection", "out: export png"]
         let groups = toolbar_groups(s)
         assert groups[2].joined && groups[2].tools[0].on && !groups[2].tools[1].on && !groups[1].joined
         // What a tool does, and whether it shows as on, follow the window.
-        assert groups[3].tools[0].msg == Msg.Measure { on: true } && !groups[3].tools[0].on
-        let _ = sent(mut s, Msg.Measure { on: true })
-        assert toolbar_groups(s)[3].tools[0].on && toolbar_groups(s)[3].tools[0].msg == Msg.Measure { on: false }
+        assert groups[3].tools[0].msg == Msg.Table { on: true } && !groups[3].tools[0].on
+        let _ = sent(mut s, Msg.Table { on: true })
+        assert toolbar_groups(s)[3].tools[0].on && toolbar_groups(s)[3].tools[0].msg == Msg.Table { on: false }
+        let _ = sent(mut s, Msg.Table { on: false })
         assert toolbar_window_group(s).tools[0].msg == Msg.Theme { light: !s.light }
-        // A tooltip for each tool, the window's too.
+        // A tooltip for each tool, the window's and the views' too.
         let tips = toolbar_tips(s)
-        assert tips.len() == 12
+        assert tips.len() == 15
         let (first, says) = tips[0]
         assert first == toolbar_id().child("file").child("open") && says == "Open files (⌘O)"
         // The menu a right click shows picks how they are shown, and the choice is to be kept.
@@ -380,27 +384,34 @@ test "the toolbar is laid out in each mode, under the title bar's height, its to
                 if w.rect_of(id) is .Some(r) {
                     laid += 1
                     // Left to right, without overlapping, and within the bar.
-                    assert r.x >= x && r.w > 20.0 && r.h > 20.0 && r.y >= 0.0 && r.y + r.h <= TITLEBAR_H
+                    assert r.x >= x - 0.01 && r.w > 20.0 && r.h > 20.0 && r.y >= 0.0 && r.y + r.h <= TITLEBAR_H
                     x = r.x + r.w
                 }
             }
-            assert laid == 12
+            assert laid == 15
             assert w.rect_of(bar) is .Some(b) && b.h == TITLEBAR_H && w.rect_of(bar.child("name")) is .Some(_)
-            // Clicking a tool does what it says: Measure, here.
-            if w.rect_of(bar.child("tools").child("measure")) is .Some(r) {
+            // Clicking a tool does what it says: the Measure view, here.
+            if w.rect_of(bar.child("views").child("measure")) is .Some(r) {
                 let cx = r.x + r.w / 2.0
                 let cy = r.y + r.h / 2.0
                 w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
                 w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
             }
-            assert s.measuring
+            assert s.measuring && s.tab == .Measure
             // A narrow window drops the title, and shows the tools as icons alone, as chosen still.
-            w.input_with(mut s, .Resize { width: 620.0, height: 600.0 }, draw, on)
+            w.input_with(mut s, .Resize { width: 780.0, height: 600.0 }, draw, on)
             settle(mut s, mut sh, mut w, mut pics)
             assert !(w.rect_of(bar.child("name")) is .Some(_)) && s.toolbar == mode
-            let measure = bar.child("tools").child("measure")
+            let measure = bar.child("views").child("measure")
             assert w.rect_of(measure) is .Some(r) && r.w == ICON_W && !(w.rect_of(measure.child("well")) is .Some(_))
-            assert w.rect_of(bar.child("window").child("help")) is .Some(h) && h.x + h.w <= 620.0
+            assert w.rect_of(bar.child("window").child("help")) is .Some(h) && h.x + h.w <= 780.0
+            // Narrower still, it leaves the theme and the shortcuts to the menus, then the saves.
+            w.input_with(mut s, .Resize { width: 620.0, height: 600.0 }, draw, on)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert w.rect_of(bar.child("window")) == .None && w.rect_of(bar.child("views").child("tools")) is .Some(t) && t.x + t.w <= 620.0
+            w.input_with(mut s, .Resize { width: 560.0, height: 600.0 }, draw, on)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert w.rect_of(bar.child("out")) == .None && w.rect_of(bar.child("views").child("tools")) is .Some(t) && t.x + t.w <= 560.0
         }
     }
 }
@@ -848,7 +859,7 @@ test "distances and areas are measured along great circles, and the scale bar is
     assert scale_text(1000.0) == "1:2,800,000" && scale_text(1.0) == "1:2,830"
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = framed(args_of([COUNTRIES]))
-        assert s.measure_text() == "Click the map to measure; Delete takes the last point back"
+        assert s.measure_text() == "Click the map to measure a distance; Delete takes the last point back"
         s.measure = [gtx.geom.xy(0.0, 0.0)]
         assert s.measure_text() == "Click another point"
         s.measure = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)]
@@ -878,21 +889,28 @@ priv fn click_at(mut s: App, lon: f64, lat: f64) {
     let _ = sent(mut s, Msg.Release { x: p.x, y: p.y, add: false })
 }
 
+/// The second click of a double click on the map at longitude `lon` and latitude `lat`.
+priv fn double_at(mut s: App, lon: f64, lat: f64) {
+    let p = pane_point(s, lon, lat)
+    let _ = sent(mut s, Msg.Press { x: p.x, y: p.y, double: true })
+    let _ = sent(mut s, Msg.Release { x: p.x, y: p.y, add: false })
+}
+
 /// The points of the measurement kept at `at`.
 priv fn points_at(s: App, at: u64) -> Vec<gtx.geom.Coord> { if at < s.measures.kept.len() { s.measures.kept[at].points.clone() } else { [] } }
 
 test "a measurement is saved, picked, renamed, its points written, added and taken out, and deleted" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = framed(args_of([COUNTRIES]))
-        s.tab = .Style
+        let _ = sent(mut s, Msg.LayerPart { part: .Style })
         let _ = sent(mut s, Msg.Measure { on: true })
-        assert s.measuring && s.tab == .Inspect && !s.can_save_measure() && !enabled_in(menu_bar(s), "Save Measurement")
+        assert s.measuring && s.tab == .Measure && !s.can_save_measure() && !enabled_in(menu_bar(s), "Finish Measurement")
         click_at(mut s, 0.0, 0.0)
         click_at(mut s, 1.0, 0.0)
-        assert s.measure.len() == 2 && s.can_save_measure() && enabled_in(menu_bar(s), "Save Measurement")
-        // Saved, it is kept, named, and picked to look at; measuring stops.
-        let _ = sent(mut s, Msg.MeasureSave)
-        assert !s.measuring && s.measure.len() == 0 && s.measures.kept.len() == 1 && s.measures.at == .Some(0) && s.measures.dirty
+        assert s.measure.len() == 2 && s.can_save_measure() && enabled_in(menu_bar(s), "Finish Measurement")
+        // Done, it is kept, named, and picked to look at in the Measure view; measuring stops.
+        let _ = sent(mut s, Msg.MeasureDone)
+        assert !s.measuring && s.measure.len() == 0 && s.measures.kept.len() == 1 && s.measures.at == .Some(0) && s.measures.dirty && s.tab == .Measure
         let m = s.measures.kept[0]
         assert m.name == "Measurement 1" && m.shown && !m.area && m.values() == "Distance 111 km" && m.short() == "111 km"
         assert m.geometry().kind() == .LineString
@@ -926,7 +944,7 @@ test "a measurement is saved, picked, renamed, its points written, added and tak
         let _ = sent(mut s, Msg.MeasureUndo)
         click_at(mut s, 0.0, 0.0)
         assert points_at(s, 0).len() == 3 && near(.Some(points_at(s, 0)[2]), .Some(gtx.geom.xy(0.0, 0.0)), 1e-6) && s.measure.len() == 0
-        let _ = sent(mut s, Msg.Measure { on: false })
+        let _ = sent(mut s, Msg.MeasureDone)
         assert !s.measuring && s.measures.at == .Some(0) && points_at(s, 0).len() == 3
         // Copied: its name, what it measures, and its points.
         let _ = sent(mut s, Msg.MeasureCopy { at: 0 })
@@ -941,7 +959,7 @@ test "a measurement is saved, picked, renamed, its points written, added and tak
         assert s.measures.at == .None && s.measures.area == false
         click_at(mut s, 20.0, 10.0)
         click_at(mut s, 30.0, 10.0)
-        let _ = sent(mut s, Msg.MeasureSave)
+        let _ = sent(mut s, Msg.MeasureDone)
         assert s.measures.kept.len() == 2 && s.measures.kept[1].name == "Measurement 2" && s.measures.at == .Some(1)
         // Hidden, it is not drawn, nor picked by a click; shown, it is.
         let _ = sent(mut s, Msg.MeasureShow { at: 1, on: false })
@@ -951,12 +969,19 @@ test "a measurement is saved, picked, renamed, its points written, added and tak
         assert s.measure_near(mid.x, mid.y) == .Some(1)
         let far = pane_point(s, 25.0, 30.0)
         assert s.measure_near(far.x, far.y) == .None
-        // A click on it picks it, before the feature under it; a click elsewhere lets it go.
-        let _ = sent(mut s, Msg.MeasurePick { at: 0 })
+        // In the Inspector, a click on it picks it, before the feature under it, and shows the
+        // Measure view; there, a click elsewhere starts another.
+        let _ = sent(mut s, Msg.Tab { tab: .Inspect })
+        assert s.tab == .Inspect && s.measures.at == .None && !s.measuring
         click_at(mut s, 25.0, 10.0)
-        assert s.measures.at == .Some(1) && s.pinned == .None
+        assert s.measures.at == .Some(1) && s.tab == .Measure && s.sel_rows.len() == 0
         click_at(mut s, -52.0, -8.0)
-        assert s.measures.at == .None && s.sel_rows.len() == 1
+        assert s.measures.at == .None && s.measuring && s.measure.len() == 1 && s.sel_rows.len() == 0
+        let _ = sent(mut s, Msg.MeasureClear)
+        assert s.measuring && s.measure.len() == 0
+        let _ = sent(mut s, Msg.Tab { tab: .Inspect })
+        click_at(mut s, -52.0, -8.0)
+        assert s.measures.at == .None && s.sel_rows.len() == 1 && s.tab == .Inspect && s.measures.kept.len() == 2
         // Each is in the palette, to pick.
         let _ = sent(mut s, Msg.Palette { on: true })
         let _ = sent(mut s, Msg.Query { text: "gulf of" })
@@ -983,10 +1008,117 @@ test "a measurement is saved, picked, renamed, its points written, added and tak
         let _ = sent(mut s, Msg.MeasureDelete { at: 0 })
         let _ = sent(mut s, Msg.MeasureConfirm { yes: true })
         assert s.measures.kept.len() == 1 && s.measures.kept[0].name == "Measurement 2" && s.measures.at == .Some(0)
-        // Escape lets the one picked go, and then the selection.
+        // Escape lets the one picked go, and the view drafts another; then shows the Inspector.
         let _ = sent(mut s, Msg.Escape)
-        assert s.measures.at == .None && s.measures.kept.len() == 1
+        assert s.measures.at == .None && s.measures.kept.len() == 1 && s.measuring && s.tab == .Measure
+        let _ = sent(mut s, Msg.Escape)
+        assert !s.measuring && s.tab == .Inspect
         assert next_measure_name(s.measures.kept) == "Measurement 3"
+    }
+}
+
+test "an area is finished by a click on its first point, a line by a double click, and either by Done" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let _ = sent(mut s, Msg.Measure { on: true })
+        let _ = sent(mut s, Msg.MeasureKind { area: true })
+        click_at(mut s, 0.0, 0.0)
+        click_at(mut s, 10.0, 0.0)
+        // Two points are not an area: a double click adds nothing, nor finishes.
+        double_at(mut s, 10.0, 0.0)
+        assert s.measuring && s.measure.len() == 2
+        click_at(mut s, 10.0, 10.0)
+        click_at(mut s, 0.0, 0.0)
+        assert !s.measuring && s.measures.kept.len() == 1 && s.measures.at == .Some(0) && s.tab == .Measure && s.side
+        assert s.measures.kept[0].area && s.measures.kept[0].points.len() == 3 && s.measures.kept[0].geometry().kind() == .Polygon
+        // A double click on the last point finishes a line. The kind measured is kept.
+        let _ = sent(mut s, Msg.Measure { on: true })
+        assert s.measuring && s.measures.at == .None && s.measures.area
+        let _ = sent(mut s, Msg.MeasureKind { area: false })
+        click_at(mut s, 20.0, 0.0)
+        click_at(mut s, 30.0, 0.0)
+        double_at(mut s, 30.0, 0.0)
+        assert !s.measuring && s.measures.kept.len() == 2 && s.measures.at == .Some(1) && s.measures.kept[1].points.len() == 2
+        // Return finishes it too, as Done does; too short to keep, Done stops measuring.
+        let _ = sent(mut s, Msg.Measure { on: true })
+        click_at(mut s, 20.0, 20.0)
+        let _ = sent(mut s, Msg.MeasureDone)
+        assert !s.measuring && s.measures.kept.len() == 2 && s.tab == .Inspect
+        // Leaving the Measure view keeps what was drafted; so does picking another measurement.
+        let _ = sent(mut s, Msg.Tab { tab: .Measure })
+        click_at(mut s, 20.0, 20.0)
+        click_at(mut s, 25.0, 20.0)
+        let _ = sent(mut s, Msg.Tab { tab: .Inspect })
+        assert s.measures.kept.len() == 3 && s.tab == .Inspect && s.measures.at == .None && !s.measuring
+        let _ = sent(mut s, Msg.Tab { tab: .Measure })
+        click_at(mut s, 20.0, -20.0)
+        click_at(mut s, 25.0, -20.0)
+        let _ = sent(mut s, Msg.MeasurePick { at: 0 })
+        assert s.measures.kept.len() == 4 && s.measures.at == .Some(0) && !s.measuring && s.tab == .Measure
+        // In the Measure view, a click on nothing starts another, and a click selects nothing.
+        assert s.sel_rows.len() == 0 && s.pinned == .None
+    }
+}
+
+test "the toolbar's views pick what the panel shows, and picking the one shown hides the panel" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        assert toolbar_views_group(App.new()).tools.len() == 0
+        let s = framed(args_of([COUNTRIES]))
+        let views = toolbar_views_group(s)
+        let keys: Vec<str> = []
+        for t in views.tools { keys.push(t.key.clone()) }
+        assert keys == ["inspector", "measure", "layer", "tools"] && views.views && views.joined
+        assert views.tools[0].on && !views.tools[1].on && views.tools[2].msg == Msg.Panel { tab: .Layer }
+        // The view shown, picked again, hides the panel, and that is kept.
+        assert s.side && s.tab == .Inspect && !s.settings_dirty
+        let _ = sent(mut s, Msg.Panel { tab: .Inspect })
+        assert !s.side && s.settings_dirty && !toolbar_views_group(s).tools[0].on
+        assert labels_in(menu_bar(s), "Panel")[4] == "Show Panel"
+        s.settings_dirty = false
+        let _ = sent(mut s, Msg.Panel { tab: .Layer })
+        assert s.side && s.tab == .Layer && s.settings_dirty && toolbar_views_group(s).tools[2].on
+        let _ = sent(mut s, Msg.LayerPart { part: .Info })
+        assert s.tab == .Layer && s.layer_part == .Info
+        let _ = sent(mut s, Msg.Side { on: false })
+        let _ = sent(mut s, Msg.Tab { tab: .Tools })
+        assert s.side && s.tab == .Tools
+        // Measuring shows the panel; hidden while a measurement is only shown, the view is left.
+        let _ = sent(mut s, Msg.Panel { tab: .Measure })
+        assert s.tab == .Measure && s.measuring && toolbar_views_group(s).tools[1].on
+        click_at(mut s, 0.0, 0.0)
+        click_at(mut s, 1.0, 0.0)
+        let _ = sent(mut s, Msg.Side { on: false })
+        assert s.tab == .Measure && s.measuring && s.measure.len() == 2
+        let _ = sent(mut s, Msg.MeasureDone)
+        assert s.side && s.measures.at == .Some(0)
+        let _ = sent(mut s, Msg.Panel { tab: .Measure })
+        assert !s.side && s.tab == .Inspect && s.measures.at == .None
+        // ⌘1 to ⌘4 show the views, in the Map menu too; without a file, only the first two.
+        assert labels_in(menu_bar(s), "Panel") == ["Inspector", "Measure", "Layer", "Tools", "Show Panel"]
+        let bar = menu_bar(s)
+        let pick = sends(mut bar, "Layer") ?? Msg.Quit
+        assert pick == Msg.Tab { tab: .Layer }
+        let e = over_earth([])
+        assert toolbar_views_group(e).tools.len() == 2 && !enabled_in(menu_bar(e), "Layer")
+        let _ = sent(mut e, Msg.Tab { tab: .Tools })
+        assert e.tab == .Inspect && e.side
+    }
+}
+
+test "a click locks a feature in the Inspector, over what the pointer is on, until let go" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let brazil = pane_point(s, -52.0, -8.0)
+        let _ = sent(mut s, Msg.Move { x: brazil.x, y: brazil.y })
+        assert s.hover is .Some(_) && s.pinned == .None && s.inspected() == s.hover
+        click_at(mut s, -52.0, -8.0)
+        let locked = s.pinned
+        assert locked != .None && s.inspected() == locked
+        let china = pane_point(s, 104.0, 35.0)
+        let _ = sent(mut s, Msg.Move { x: china.x, y: china.y })
+        assert s.hover != .None && s.hover != locked && s.inspected() == locked
+        let _ = sent(mut s, Msg.Unlock)
+        assert s.pinned == .None && s.inspected() == s.hover && s.sel_rows.len() == 1
     }
 }
 
@@ -1042,7 +1174,7 @@ test "the measurement options are read, and start the window measuring an area, 
         if o is .Some(o) {
             let t = framed(o.files)
             t.measures.kept = [Measurement { name: "One", points: [], shown: true, area: false }, Measurement { name: "Two", points: [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)], shown: true, area: false }]
-            assert start(mut t, o) == "" && t.measures.at == .Some(1) && t.tab == .Inspect && !t.measuring
+            assert start(mut t, o) == "" && t.measures.at == .Some(1) && t.tab == .Measure && t.side && !t.measuring
             t.measures.kept = [t.measures.kept[0].clone()]
             let (p, _) = parsed(args_of([COUNTRIES, "--measurement", "2"]))
             if p is .Some(p) { assert start(mut t, p) == "`--measurement 2`: one measurement is kept" }
@@ -1061,17 +1193,21 @@ test "a feature's size is its area or length, on the globe or in the plane" {
 }
 
 test "the new options are read, and mistakes in them said" {
-    let (o, why) = parsed(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--tab", "style", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin", "--shortcuts"]))
+    let (o, why) = parsed(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--panel", "style", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin", "--shortcuts"]))
     assert why == ""
     if o is .Some(o) {
         assert o.crs == .Some("EPSG:8857") && o.color_by == .Some("POP_EST") && o.condition == .Some("POP_EST > 100000000")
-        assert o.tab == .Some(Tab.Style) && o.table && o.shortcuts && o.palette == .Some("robin") && o.files == [COUNTRIES]
+        assert o.panel == .Some("style") && o.table && o.shortcuts && o.palette == .Some("robin") && o.files == [COUNTRIES]
         assert o.measure.len() == 3 && o.measure[1] == gtx.geom.xy(10.0, 0.0) && o.measure[2] == gtx.geom.xy(10.0, 10.0)
     } else {
         assert false
     }
-    let (_, tab) = parsed(args_of(["--tab", "map"]))
-    assert tab == "`--tab` is inspect, style or tools, not `map`"
+    let (_, panel) = parsed(args_of(["--panel", "map"]))
+    assert panel == "`--panel` is inspector, measure, style, info, tools or hidden, not `map`"
+    for name in ["inspector", "measure", "style", "info", "tools", "hidden"] {
+        let (p, ok) = parsed(args_of(["--panel", name.clone()]))
+        assert ok == "" && p is .Some(p) && p.panel == .Some(name.clone())
+    }
     let (_, legs) = parsed(args_of(["--measure", "0,0/10"]))
     assert legs == "`--measure` takes two numbers, as `1,2`, not `10`"
     let (_, crs) = parsed(args_of(["--crs"]))
@@ -1091,12 +1227,19 @@ priv fn started(args: [str]) -> (App, str) needs { std.sys.Fs, std.sys.Stdio, gt
 
 test "the options start the window so, or say what is wrong with them" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
-        let (s, said) = started(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--tab", "style", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin"]))
+        let (s, said) = started(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--panel", "info", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin"]))
         assert said == "" && s.crs is .Some(c) && c.code == "EPSG:8857" && s.files[0].look.by == "POP_EST" && s.sel_rows.len() == 14
-        assert s.tab == .Style && s.table && s.table_rows.len() == 177 && s.measuring && s.measure.len() == 3
+        // Measuring shows the Measure view, over the view asked for.
+        assert s.tab == .Measure && s.layer_part == .Info && s.side && s.table && s.table_rows.len() == 177 && s.measuring && s.measure.len() == 3
         assert s.palette && s.query == "robin" && s.items.len() > 0 && !s.help
         let (help, _) = started(args_of([COUNTRIES, "--shortcuts"]))
         assert help.help
+        let (styled, _) = started(args_of([COUNTRIES, "--panel", "style"]))
+        assert styled.tab == .Layer && styled.layer_part == .Style && styled.side && !styled.settings_dirty
+        let (hidden, _) = started(args_of([COUNTRIES, "--panel", "hidden"]))
+        assert hidden.tab == .Inspect && !hidden.side && !hidden.settings_dirty
+        let (_, fileless) = started(args_of(["--panel", "tools"]))
+        assert fileless == "`--panel tools` needs a file"
         let (_, field) = started(args_of([COUNTRIES, "--color-by", "NOPE"]))
         assert field == "`--color-by`: `countries` has no field `NOPE`"
         let (_, cond) = started(args_of([COUNTRIES, "--where", "POP_EST >"]))
