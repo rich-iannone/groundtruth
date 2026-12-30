@@ -267,6 +267,144 @@ test "under a Mac's title bar, the bar is as tall and clears the window's button
     }
 }
 
+test "the toolbar's modes are named, kept as settings and read back" {
+    for m in toolbar_modes() { assert toolbar_mode_named(m.word()) == .Some(m) && m.name() != "" }
+    assert ToolbarMode.IconAndText.name() == "Icon and Text" && ToolbarMode.IconOnly.word() == "icon-only"
+    assert toolbar_mode_named("icons") == .None && toolbar_mode_named("") == .None
+    let s = App.new()
+    assert s.toolbar == .IconAndText && settings_text(s) == "toolbar=icon-and-text\n"
+    s.toolbar = .TextOnly
+    let t = App.new()
+    t.take_settings(settings_text(s))
+    assert t.toolbar == .TextOnly
+    // Lines it does not know, and values it does not, are passed over.
+    t.take_settings("theme=dark\nnonsense\ntoolbar=icons\n")
+    assert t.toolbar == .TextOnly
+    t.take_settings("  toolbar = icon-only  \n")
+    assert t.toolbar == .IconOnly
+    provide { std.sys.Host } {
+        if std.os.target_os() == 1u8 {
+            assert settings_file("/Users/a") == "/Users/a/Library/Application Support/GroundTruth/settings" && settings_file("") == ""
+        }
+    }
+    provide { std.sys.MemFs } {
+        let path = "/home/a/Library/Application Support/GroundTruth/settings"
+        assert write_settings(path, settings_text(t))
+        let u = App.new()
+        u.read_settings(path)
+        assert u.toolbar == .IconOnly
+        // None kept, or none to keep them in: as it was.
+        let v = App.new()
+        v.read_settings("/home/b/settings")
+        v.read_settings("")
+        assert v.toolbar == .IconAndText && !write_settings("", "toolbar=icon-only\n")
+    }
+    let (o, why) = parsed(args_of([COUNTRIES, "--toolbar", "icon-only"]))
+    assert why == "" && o is .Some(o) && o.toolbar == .Some(ToolbarMode.IconOnly)
+    let (_, bad) = parsed(args_of(["--toolbar", "icons"]))
+    assert bad == "`--toolbar` is icon-and-text, icon-only or text-only, not `icons`"
+}
+
+/// The keys of the tools in the toolbar's groups, a group at a time.
+priv fn tool_keys(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in toolbar_groups(s) {
+        let keys: Vec<str> = []
+        for t in g.tools { keys.push(t.key.clone()) }
+        out.push("${g.key}: ${std.text.join(keys, " ")}")
+    }
+    out
+}
+
+test "the toolbar has Open before a map, and the tools for it after" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let none = App.new()
+        assert tool_keys(none) == ["file: open"]
+        assert toolbar_window_group(none).tools.len() == 2
+        let s = framed([COUNTRIES])
+        assert tool_keys(s) == ["file: open", "find: fit search", "view: map globe", "tools: measure table projection", "out: export png"]
+        let groups = toolbar_groups(s)
+        assert groups[2].joined && groups[2].tools[0].on && !groups[2].tools[1].on && !groups[1].joined
+        // What a tool does, and whether it shows as on, follow the window.
+        assert groups[3].tools[0].msg == Msg.Measure { on: true } && !groups[3].tools[0].on
+        let _ = sent(mut s, Msg.Measure { on: true })
+        assert toolbar_groups(s)[3].tools[0].on && toolbar_groups(s)[3].tools[0].msg == Msg.Measure { on: false }
+        assert toolbar_window_group(s).tools[0].msg == Msg.Theme { light: !s.light }
+        // A tooltip for each tool, the window's too.
+        let tips = toolbar_tips(s)
+        assert tips.len() == 12
+        let (first, says) = tips[0]
+        assert first == toolbar_id().child("file").child("open") && says == "Open files (⌘O)"
+        // The menu a right click shows picks how they are shown, and the choice is to be kept.
+        let m = toolbar_menu(s)
+        assert checked_in(m, "Icon and Text") && !checked_in(m, "Icon Only") && enabled_in(m, "Text Only")
+        let pick = sends(mut m, "Icon Only") ?? Msg.Quit
+        assert pick == Msg.Toolbar { mode: .IconOnly }
+        assert !s.settings_dirty
+        let _ = sent(mut s, pick)
+        assert s.toolbar == .IconOnly && s.settings_dirty
+        s.settings_dirty = false
+        let _ = sent(mut s, Msg.Toolbar { mode: .IconOnly })
+        assert !s.settings_dirty
+        assert labels_in(menu_bar(s), "Toolbar") == ["Icon and Text", "Icon Only", "Text Only"] && checked_in(menu_bar(s), "Icon Only")
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "toolbar" })
+        let titles: Vec<str> = []
+        for it in s.items { titles.push(it.title.clone()) }
+        assert titles == ["Toolbar: Icon and Text", "Toolbar: Text Only"]
+    }
+    // A right click on the bar, or one with ⌃, asks for the menu where it was.
+    let at = ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 52.0 }
+    let right = toolbar_input(ui.InputEvent { kind: .Down { button: .Right, clicks: 1u32 }, x: 300.0, y: 20.0, rect: at, mods: ui.Mods {}, time_ns: 0 })
+    assert right is .Send(m) && m == Msg.ToolbarMenu { x: 300.0, y: 20.0 }
+    let ctrl = toolbar_input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: 3.0, y: 4.0, rect: at, mods: ui.Mods { ctrl: true }, time_ns: 0 })
+    assert ctrl is .Send(m) && m == Msg.ToolbarMenu { x: 3.0, y: 4.0 }
+    let plain = toolbar_input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: 3.0, y: 4.0, rect: at, mods: ui.Mods {}, time_ns: 0 })
+    assert plain is .Pass
+}
+
+test "the toolbar is laid out in each mode, under the title bar's height, its tools clicked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let bar = toolbar_id()
+        for mode in toolbar_modes() {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let s = framed([COUNTRIES])
+            s.titlebar = true
+            s.toolbar = mode
+            let pics = Pictures.new()
+            settle(mut s, mut sh, mut w, mut pics)
+            let laid: u64 = 0
+            let x: f32 = 0.0
+            for (id, _) in toolbar_tips(s) {
+                if w.rect_of(id) is .Some(r) {
+                    laid += 1
+                    // Left to right, without overlapping, and within the bar.
+                    assert r.x >= x && r.w > 20.0 && r.h > 20.0 && r.y >= 0.0 && r.y + r.h <= TITLEBAR_H
+                    x = r.x + r.w
+                }
+            }
+            assert laid == 12
+            assert w.rect_of(bar) is .Some(b) && b.h == TITLEBAR_H && w.rect_of(bar.child("name")) is .Some(_)
+            // Clicking a tool does what it says: Measure, here.
+            if w.rect_of(bar.child("tools").child("measure")) is .Some(r) {
+                let cx = r.x + r.w / 2.0
+                let cy = r.y + r.h / 2.0
+                w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+                w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+            }
+            assert s.measuring
+            // A narrow window drops the title, and shows the tools as icons alone, as chosen still.
+            w.input_with(mut s, .Resize { width: 620.0, height: 600.0 }, draw, on)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert !(w.rect_of(bar.child("name")) is .Some(_)) && s.toolbar == mode
+            let measure = bar.child("tools").child("measure")
+            assert w.rect_of(measure) is .Some(r) && r.w == ICON_W && !(w.rect_of(measure.child("well")) is .Some(_))
+            assert w.rect_of(bar.child("window").child("help")) is .Some(h) && h.x + h.w <= 620.0
+        }
+    }
+}
+
 test "dragging the map pans it, and a click pins what is under it" {
     provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
         let sh = ui.Window.headless(.Dark)
@@ -715,13 +853,200 @@ test "distances and areas are measured along great circles, and the scale bar is
         assert s.measure_text() == "Click another point"
         s.measure = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)]
         assert s.measure_text() == "Distance 111 km"
-        // Three points or more enclose an area, and the perimeter closes back to the first.
         s.measure = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 1.0)]
-        assert s.measure_text() == "Distance 334 km · perimeter 445 km · area 12,364 km²"
+        assert s.measure_text() == "Distance 334 km"
         s.measuring = true
         let paths = s.measure_paths()
         assert paths.len() == 1 && paths[0].len() > 4
+        // Measuring an area, three points or more close it, and the perimeter goes back to the
+        // first; fewer say how many more it needs.
+        s.measures.area = true
+        assert s.measure_text() == "Area 12,364 km² · perimeter 445 km"
+        assert s.measure_paths()[0].len() > paths[0].len()
+        s.measure = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)]
+        assert s.measure_text() == "Click a third point to close an area"
+        s.measure = []
+        assert s.measure_text() == "Click the map to measure an area; Delete takes the last point back"
         assert s.metres_per_point() is .Some(mpp) && mpp > 1000.0
+    }
+}
+
+/// Clicks the map at longitude `lon` and latitude `lat`.
+priv fn click_at(mut s: App, lon: f64, lat: f64) {
+    let p = pane_point(s, lon, lat)
+    let _ = sent(mut s, Msg.Press { x: p.x, y: p.y })
+    let _ = sent(mut s, Msg.Release { x: p.x, y: p.y, add: false })
+}
+
+/// The points of the measurement kept at `at`.
+priv fn points_at(s: App, at: u64) -> Vec<gtx.geom.Coord> { if at < s.measures.kept.len() { s.measures.kept[at].points.clone() } else { [] } }
+
+test "a measurement is saved, picked, renamed, its points written, added and taken out, and deleted" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        s.tab = .Style
+        let _ = sent(mut s, Msg.Measure { on: true })
+        assert s.measuring && s.tab == .Inspect && !s.can_save_measure() && !enabled_in(menu_bar(s), "Save Measurement")
+        click_at(mut s, 0.0, 0.0)
+        click_at(mut s, 1.0, 0.0)
+        assert s.measure.len() == 2 && s.can_save_measure() && enabled_in(menu_bar(s), "Save Measurement")
+        // Saved, it is kept, named, and picked to look at; measuring stops.
+        let _ = sent(mut s, Msg.MeasureSave)
+        assert !s.measuring && s.measure.len() == 0 && s.measures.kept.len() == 1 && s.measures.at == .Some(0) && s.measures.dirty
+        let m = s.measures.kept[0]
+        assert m.name == "Measurement 1" && m.shown && !m.area && m.values() == "Distance 111 km" && m.short() == "111 km"
+        assert m.geometry().kind() == .LineString
+        // Renamed, and made an area of its points, which are too few for one.
+        let _ = sent(mut s, Msg.MeasureName { text: "Gulf of Guinea" })
+        let _ = sent(mut s, Msg.MeasureKind { area: true })
+        assert s.measures.kept[0].name == "Gulf of Guinea" && s.measures.kept[0].area && s.measures.kept[0].values() == "" && !s.measures.area
+        assert s.measure_text() == "“Gulf of Guinea”  ·  Click a third point to close an area"
+        // A point is added as written, latitude first.
+        let _ = sent(mut s, Msg.MeasureAddText { text: "1, 1" })
+        let _ = sent(mut s, Msg.MeasurePointAdd)
+        assert points_at(s, 0).len() == 3 && near(.Some(points_at(s, 0)[2]), .Some(gtx.geom.xy(1.0, 1.0)), 1e-9) && s.measures.adding == ""
+        assert s.measures.kept[0].short() != "" && s.measures.kept[0].geometry().kind() == .Polygon
+        // A place that cannot be read says why, and moves nothing; one that can moves the point.
+        let _ = sent(mut s, Msg.MeasurePointText { at: 1, text: "nowhere" })
+        let _ = sent(mut s, Msg.MeasurePointSet { at: 1 })
+        assert s.measures.error == "“nowhere” is not a place: write a latitude and a longitude, as 43.6532, -79.3832" && near(.Some(points_at(s, 0)[1]), .Some(gtx.geom.xy(1.0, 0.0)), 1e-6)
+        let _ = sent(mut s, Msg.MeasurePointText { at: 1, text: "0.5, 2" })
+        assert s.measures.error == ""
+        let _ = sent(mut s, Msg.MeasurePointSet { at: 1 })
+        assert near(.Some(points_at(s, 0)[1]), .Some(gtx.geom.xy(2.0, 0.5)), 1e-9) && s.measures.editing == .None
+        let _ = sent(mut s, Msg.MeasureAddText { text: "north of nowhere" })
+        let _ = sent(mut s, Msg.MeasurePointAdd)
+        assert s.measures.error != "" && points_at(s, 0).len() == 3
+        let _ = sent(mut s, Msg.MeasurePointRemove { at: 0 })
+        assert points_at(s, 0).len() == 2 && near(.Some(points_at(s, 0)[0]), .Some(gtx.geom.xy(2.0, 0.5)), 1e-9)
+        // Points are added to it with clicks too, until Done; then it is still picked.
+        let _ = sent(mut s, Msg.MeasureMore { at: 0 })
+        assert s.measuring && s.measures.at == .Some(0) && !s.can_save_measure()
+        click_at(mut s, 0.0, 1.0)
+        let _ = sent(mut s, Msg.MeasureUndo)
+        click_at(mut s, 0.0, 0.0)
+        assert points_at(s, 0).len() == 3 && near(.Some(points_at(s, 0)[2]), .Some(gtx.geom.xy(0.0, 0.0)), 1e-6) && s.measure.len() == 0
+        let _ = sent(mut s, Msg.Measure { on: false })
+        assert !s.measuring && s.measures.at == .Some(0) && points_at(s, 0).len() == 3
+        // Copied: its name, what it measures, and its points.
+        let _ = sent(mut s, Msg.MeasureCopy { at: 0 })
+        if s.copy is .Some(t) {
+            let lines = std.text.split(t, "\n")
+            assert lines.len() == 5 && lines[0] == "Gulf of Guinea" && lines[1].starts_with("Area ") && lines[2] == "0.50000, 2.00000" && lines[3] == "1.00000, 1.00000"
+        } else {
+            assert false
+        }
+        // A second, drafted while the first is shown; the first is let go.
+        let _ = sent(mut s, Msg.Measure { on: true })
+        assert s.measures.at == .None && s.measures.area == false
+        click_at(mut s, 20.0, 10.0)
+        click_at(mut s, 30.0, 10.0)
+        let _ = sent(mut s, Msg.MeasureSave)
+        assert s.measures.kept.len() == 2 && s.measures.kept[1].name == "Measurement 2" && s.measures.at == .Some(1)
+        // Hidden, it is not drawn, nor picked by a click; shown, it is.
+        let _ = sent(mut s, Msg.MeasureShow { at: 1, on: false })
+        let mid = pane_point(s, 25.0, 10.0)
+        assert s.measure_near(mid.x, mid.y) == .None && s.measures_drawn()
+        let _ = sent(mut s, Msg.MeasureShow { at: 1, on: true })
+        assert s.measure_near(mid.x, mid.y) == .Some(1)
+        let far = pane_point(s, 25.0, 30.0)
+        assert s.measure_near(far.x, far.y) == .None
+        // A click on it picks it, before the feature under it; a click elsewhere lets it go.
+        let _ = sent(mut s, Msg.MeasurePick { at: 0 })
+        click_at(mut s, 25.0, 10.0)
+        assert s.measures.at == .Some(1) && s.pinned == .None
+        click_at(mut s, -52.0, -8.0)
+        assert s.measures.at == .None && s.sel_rows.len() == 1
+        // Each is in the palette, to pick.
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "gulf of" })
+        assert s.items.len() > 0 && s.items[0].title == "Gulf of Guinea" && s.items[0].msg == Msg.MeasurePick { at: 0 }
+        let _ = sent(mut s, Msg.PaletteRun { at: 0 })
+        assert s.measures.at == .Some(0) && !s.palette
+        // Added as a layer: one feature, with its name and what it measures.
+        let _ = sent(mut s, Msg.MeasureLayer { at: 0 })
+        assert s.files.len() == 2 && s.files[1].name == "Gulf of Guinea" && s.rows_in(1) == 1
+        let l = measure_layer(s.measures.kept[0])
+        assert l.value(0, "name") == .Str("Gulf of Guinea") && l.geoms[0].kind() == .Polygon
+        assert l.value(0, "metres").as_f64() is .Some(d) && d > 100000.0 && l.value(0, "square_metres").as_f64() is .Some(a) && a > 1e9
+        assert measure_layer(s.measures.kept[1]).value(0, "square_metres") == .Null
+        // Deleted when asked twice; Escape, or Keep, keeps it.
+        let _ = sent(mut s, Msg.MeasurePick { at: 0 })
+        let _ = sent(mut s, Msg.MeasureDelete { at: 0 })
+        assert s.measures.deleting == .Some(0)
+        let _ = sent(mut s, Msg.Escape)
+        assert s.measures.deleting == .None && s.measures.at == .Some(0) && s.measures.kept.len() == 2
+        let _ = sent(mut s, Msg.MeasureDelete { at: 0 })
+        let _ = sent(mut s, Msg.MeasureConfirm { yes: false })
+        assert s.measures.kept.len() == 2
+        let _ = sent(mut s, Msg.MeasurePick { at: 1 })
+        let _ = sent(mut s, Msg.MeasureDelete { at: 0 })
+        let _ = sent(mut s, Msg.MeasureConfirm { yes: true })
+        assert s.measures.kept.len() == 1 && s.measures.kept[0].name == "Measurement 2" && s.measures.at == .Some(0)
+        // Escape lets the one picked go, and then the selection.
+        let _ = sent(mut s, Msg.Escape)
+        assert s.measures.at == .None && s.measures.kept.len() == 1
+        assert next_measure_name(s.measures.kept) == "Measurement 3"
+    }
+}
+
+test "the measurements are kept as GeoJSON, and read back" {
+    let kept: Vec<Measurement> = [
+        Measurement { name: "Across", points: [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)], shown: true, area: false },
+        Measurement { name: "Square", points: [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 1.0)], shown: false, area: true },
+        Measurement { name: "Begun", points: [gtx.geom.xy(5.0, 5.0)], shown: true, area: true },
+    ]
+    let text = measures_text(kept)
+    assert std.text.contains(text, "\"kind\":\"area\"") || std.text.contains(text, "\"kind\": \"area\"")
+    let bytes: [u8] = text
+    let back = measures_in(bytes)
+    assert back.len() == 3 && back[0] == kept[0] && back[1] == kept[1] && back[2] == kept[2]
+    // A feature without a name is named as the next would be; text that is not GeoJSON keeps none.
+    let unnamed: [u8] = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}}]}"
+    let named = measures_in(unnamed)
+    assert named.len() == 1 && named[0].name == "Measurement 1" && named[0].shown && !named[0].area
+    let junk: [u8] = "not json"
+    assert measures_in(junk).len() == 0
+    provide { std.sys.Host } {
+        if std.os.target_os() == 1u8 {
+            assert measures_file("/Users/a") == "/Users/a/Library/Application Support/GroundTruth/measurements.geojson" && measures_file("") == ""
+        }
+    }
+    provide { std.sys.MemFs } {
+        let path = "/home/a/Library/Application Support/GroundTruth/measurements.geojson"
+        assert write_measures(path, kept)
+        assert read_measures(path) == kept
+        assert read_measures("/home/b/measurements.geojson").len() == 0 && read_measures("").len() == 0
+        assert !write_measures("", kept)
+    }
+}
+
+test "the measurement options are read, and start the window measuring an area, or showing one kept" {
+    let (o, why) = parsed(args_of([COUNTRIES, "--measure", "0,0/1,0/1,1", "--measure-area", "--measurement", "2"]))
+    assert why == ""
+    if o is .Some(o) {
+        assert o.measure_area && o.measurement == 2 && o.measure.len() == 3
+    } else {
+        assert false
+    }
+    let (_, zero) = parsed(args_of(["--measurement", "0"]))
+    assert zero == "`--measurement` is a whole number from 1, not `0`"
+    let (_, half) = parsed(args_of(["--measurement", "1.5"]))
+    assert half == "`--measurement` is a whole number from 1, not `1.5`"
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let (s, said) = started(args_of([COUNTRIES, "--measure", "0,0/1,0/1,1", "--measure-area"]))
+        assert said == "" && s.measuring && s.measures.area && s.measure.len() == 3 && s.measure_text() == "Area 6,182 km² · perimeter 380 km"
+        let (_, none) = started(args_of([COUNTRIES, "--measurement", "1"]))
+        assert none == "`--measurement 1`: no measurements are kept"
+        let (o, _) = parsed(args_of([COUNTRIES, "--measurement", "2"]))
+        if o is .Some(o) {
+            let t = framed(o.files)
+            t.measures.kept = [Measurement { name: "One", points: [], shown: true, area: false }, Measurement { name: "Two", points: [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0)], shown: true, area: false }]
+            assert start(mut t, o) == "" && t.measures.at == .Some(1) && t.tab == .Inspect && !t.measuring
+            t.measures.kept = [t.measures.kept[0].clone()]
+            let (p, _) = parsed(args_of([COUNTRIES, "--measurement", "2"]))
+            if p is .Some(p) { assert start(mut t, p) == "`--measurement 2`: one measurement is kept" }
+        }
     }
 }
 
