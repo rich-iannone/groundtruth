@@ -1,0 +1,297 @@
+namespace gtx.app
+
+/// The Earth the fixtures make: Natural Earth's countries, places, lakes and rivers, without the
+/// relief.
+priv const EARTH: str = "tests/fixtures/ne"
+
+/// The app over the fixtures' Earth with `paths` open, as in a pane 760 by 520 points at two
+/// pixels a point, framed.
+priv fn over_earth(paths: [str]) -> App needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let s = App.new()
+    s.earth = Earth.load(EARTH)
+    s.pane_w = 760.0
+    s.pane_h = 520.0
+    s.ratio = 2.0
+    s.open(paths)
+    if s.map is .None { s.rebuild([], true) }
+    s.fit()
+    s
+}
+
+/// The first of the Earth's places `q` finds.
+priv fn found_place(s: App, q: str) -> Option<u64> {
+    if s.earth is .Some(e) {
+        for (_, k) in e.search(q) { return .Some(k) }
+    }
+    .None
+}
+
+/// Whether `id` lies wholly off the globe as the window draws it: the globe is centred in the
+/// pane, the Earth's radius across.
+priv fn off_the_globe(w: ui.Scene<Msg>, s: App, id: ui.Id) -> bool {
+    let r = w.rect_of(id) ?? return false
+    let (px, py) = pane_corner(w)
+    let cx = px.to_f64() + s.pane_w / 2.0
+    let cy = py.to_f64() + s.pane_h / 2.0
+    let radius = EARTH_RADIUS * s.view.scale / s.view.ratio
+    // The point of `id` nearest the globe's centre.
+    let nx = std.f64.clamp(cx, r.x.to_f64(), (r.x + r.w).to_f64())
+    let ny = std.f64.clamp(cy, r.y.to_f64(), (r.y + r.h).to_f64())
+    (nx - cx) * (nx - cx) + (ny - cy) * (ny - cy) > radius * radius
+}
+
+/// The title of the Earth's place `k`.
+priv fn title_of(s: App, k: u64) -> str { if s.earth is .Some(e) { e.places[k].title.clone() } else { "" } }
+
+test "the Earth is read, with the places it names, and the window opens onto it as the globe" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let read = Earth.load(EARTH)
+        assert read is .Some(_)
+        if read is .Some(e) {
+            let names: Vec<str> = []
+            for src in e.layers { names.push(earth_layer_of(src.name)) }
+            assert names == ["countries", "lakes", "rivers", "places"] && e.relief is .None && e.notes.len() == 0
+            // The countries, the most populous first, then the places, lakes and rivers.
+            assert e.places.len() == 177 + 243 + 24 + 13 && e.places[0].title == "China" && e.places[0].detail == "Country · Eastern Asia"
+            // Found by name, long name and code; a letter is not enough.
+            let found = e.search("brazil")
+            assert found.len() == 1 && e.places[found[0].1].title == "Brazil"
+            let code = e.search("bra")
+            assert code.len() > 0 && e.places[code[0].1].title == "Brazil"
+            assert e.search("b").len() == 0 && e.search("nowhere at all").len() == 0
+            let paris = e.search("paris")
+            assert paris.len() > 0 && e.places[paris[0].1].title == "Paris" && e.places[paris[0].1].bbox.is_empty()
+        }
+        assert Earth.load("tests/fixtures/nowhere") is .None
+        assert basemap_named("Imagery") == .Some(Basemap.Imagery) && basemap_named("none") == .Some(Basemap.Off) && basemap_named("sat") == .None
+
+        // With no file, the map is the Earth, as the globe, over the atlas's map: there is no relief.
+        let s = over_earth([])
+        assert s.map is .Some(m) && m.crs.is_geographic() == false && s.globe && s.files.len() == 0 && s.note == ""
+        assert s.base.earth == ["countries", "lakes", "rivers", "places"] && !s.base.relief
+        assert s.crs_title() == "Globe" && s.crs_now() == GLOBE_CODE && s.earth_src("countries") is .Some(_)
+        assert s.view.width == 1520 && s.view.height == 1040
+        // What the globe faces is at the pane's centre.
+        assert same_place(middle_of(s) ?? gtx.geom.xy(0.0, 0.0), s.centre, 1e-6)
+    }
+}
+
+test "the globe turns as it is dragged, and faces what the flat map showed" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let was = s.centre
+        assert s.turned == was && !s.face()
+        // A drag to the left turns the globe to face further east; up, further south.
+        s.spin(-100.0, -50.0)
+        assert s.centre.x > was.x + 5.0 && s.centre.y < was.y - 2.0 && s.turned == was
+        assert s.face() && s.turned == s.centre && !s.face()
+        assert same_place(middle_of(s) ?? gtx.geom.xy(0.0, 0.0), s.centre, 1e-6)
+        // It turns no further than the poles, and round the date line.
+        s.spin(0.0, 1.0e9)
+        assert s.centre.y == MOST_LAT
+        assert wrapped(190.0) == -170.0 && wrapped(-190.0) == 170.0 && wrapped(45.0) == 45.0 && wrapped(std.f64.NAN) == 0.0
+        assert facing_text(gtx.geom.xy(-3.25, 51.5)) == "51.5° N, 3.3° W" && facing_text(gtx.geom.xy(151.2, -33.87)) == "33.9° S, 151.2° E"
+        s.turn_to(gtx.geom.xy(-60.0, -10.0))
+        assert s.centre == gtx.geom.xy(-60.0, -10.0) && s.turned == s.centre && s.stale
+
+        // Flat, the map is centred on what the globe faced, at the zoom it was at; and back.
+        let z = s.zoom()
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        assert !s.globe && s.globe_chosen && s.crs_title() != "Globe" && close(s.zoom(), z, 1e-6)
+        assert same_place(middle_of(s) ?? gtx.geom.xy(0.0, 0.0), gtx.geom.xy(-60.0, -10.0), 1e-6)
+        s.pan(120.0, 0.0)
+        let showed = middle_of(s) ?? gtx.geom.xy(0.0, 0.0)
+        let _ = sent(mut s, Msg.GlobeView { on: true })
+        assert s.globe && same_place(s.centre, showed, 1e-6) && close(s.zoom(), z, 1e-6)
+        // No view of the map as it was is one of it now.
+        assert s.back.len() == 0 && s.ahead.len() == 0
+        // The globe is a projection to pick, too.
+        let flat = over_earth([])
+        flat.pick_crs("ESRI:54030")
+        assert !flat.globe && flat.crs_now() == "ESRI:54030" && flat.crs_error == ""
+        let found = false
+        for c in flat.crs_choices() { if c.code == GLOBE_CODE { found = true } }
+        assert found
+        flat.pick_crs(GLOBE_CODE)
+        assert flat.globe && flat.crs_now() == GLOBE_CODE && flat.crs_title() == "Globe"
+    }
+}
+
+test "a drag draws the globe turned roughly at once, and in full once it settles" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = App.new()
+        s.earth = Earth.load(EARTH)
+        s.rebuild([], true)
+        s.recent = ["/data/countries.geojson", "/data/a file with a long name.geojson"]
+        let pics = Pictures.new()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.globe && s.shown == s.view && s.shown_centre == s.centre && !s.rough && s.welcome
+        // The card over the Earth does not stop a drag.
+        let was = s.centre
+        let x = s.pane_w / 2.0
+        let y = s.pane_h / 2.0
+        pointer(mut w, mut s, 0, x, y)
+        pointer(mut w, mut s, 1, x - 40.0, y)
+        pointer(mut w, mut s, 1, x - 80.0, y)
+        assert s.moving && s.centre.x > was.x && s.turned == was
+        // As in the window: the picture is drawn roughly, at half the pixels, facing where the
+        // globe was turned to.
+        let _ = turn(mut s, mut sh, w, mut pics, false)
+        assert s.turned == s.centre && s.rough && s.shown.width == s.view.width / 2 && s.shown_centre == s.turned && !s.stale
+        // Turned roughly, too: over the imagery, only the borders, and the fixtures' Earth has none.
+        assert s.map is .Some(m) && m.is_rough() && s.drag_sources().len() == 0 && s.drag_step() > 0.0 && s.drag_step() < 1.0
+        pointer(mut w, mut s, 2, x - 80.0, y)
+        let _ = sent(mut s, Msg.Settle { gesture: s.gestures })
+        assert s.stale && !s.moving
+        for _ in 0..12 { let _ = turn(mut s, mut sh, w, mut pics, false) }
+        assert s.shown == s.view && !s.rough && s.shown_centre == s.centre && pics.map.under_way() == .None
+        assert s.map is .Some(m) && !m.is_rough()
+        // Turned not by a drag, it is drawn in full.
+        s.turn_to(gtx.geom.xy(140.0, 35.0))
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.shown == s.view && !s.rough && s.shown_centre == gtx.geom.xy(140.0, 35.0)
+        // The card goes when it is closed.
+        let card = pane_id().child("chrome").child("foot").child("welcome")
+        // It sits in the corner, clear of the globe, under the scale.
+        let scale = pane_id().child("chrome").child("foot").child("scale")
+        assert w.rect_of(card.child("recent")) is .Some(_) && off_the_globe(w, s, card) && off_the_globe(w, s, scale) && !off_the_globe(w, s, pane_id())
+        assert click_on(mut w, mut s, card.child("acts").child("hide"))
+        settle(mut s, mut sh, mut w, mut pics)
+        assert !s.welcome && w.rect_of(card) == .None
+        // Over the atlas's map, its countries and lakes are turned with a drag.
+        let _ = sent(mut s, Msg.UseBasemap { basemap: .Map })
+        assert s.drag_sources() == [earth_source("countries"), earth_source("lakes")]
+    }
+}
+
+test "going to a place by name turns the globe to it, or moves the flat map there" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let brazil = found_place(s, "brazil") ?? 0
+        let _ = sent(mut s, Msg.GoToPlace { at: brazil })
+        s.land()
+        assert s.globe && s.centre.x > -60.0 && s.centre.x < -45.0 && s.centre.y > -20.0 && s.centre.y < -5.0 && s.back.len() == 1
+        let tokyo = found_place(s, "tokyo") ?? 0
+        assert title_of(s, tokyo) == "Tokyo"
+        let _ = sent(mut s, Msg.GoToPlace { at: tokyo })
+        s.land()
+        assert close(s.centre.x, 139.75, 0.1) && close(s.centre.y, 35.68, 0.1) && close(s.zoom(), 9.0, 1e-6) && s.goto_pin is .Some(_)
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        let paris = found_place(s, "paris") ?? 0
+        let _ = sent(mut s, Msg.GoToPlace { at: paris })
+        s.land()
+        assert near(middle_of(s), .Some(gtx.geom.xy(2.33, 48.87)), 0.05)
+
+        // The palette lists the Earth's places by what is typed, and ⌘L lists them to go to.
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "nairobi" })
+        assert s.items.len() > 0 && s.items[0].kind == .Named && s.items[0].title == "Nairobi"
+        let _ = sent(mut s, Msg.PaletteRun { at: 0 })
+        s.land()
+        assert !s.palette && near(middle_of(s), .Some(gtx.geom.xy(36.81, -1.28)), 0.05)
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "lakes" })
+        let listed = false
+        for it in s.items { if it.title == "Add Natural Earth lakes to the layers" { listed = true } }
+        assert listed
+        let _ = sent(mut s, Msg.Palette { on: false })
+        let _ = sent(mut s, Msg.GoToAsk)
+        let _ = sent(mut s, Msg.Query { text: "canada" })
+        let named = false
+        for it in s.items { if it.kind == .Named && it.title == "Canada" { named = true } }
+        assert s.goto && named
+    }
+}
+
+test "the Earth's features are picked, shown, and added to the layers as files of their own" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        let at = pane_point(s, -52.0, -8.0)
+        let hit = s.hover_at(at.x, at.y)
+        assert hit is .Some(h) && s.earth_layer(h.source) == "countries" && s.file_of(h.source) == .None
+        let row = if hit is .Some(h) { h.row } else { 0 }
+        // Picked, the panel shows its fields; Escape lets it go.
+        pin_at(mut s, gtx.geom.xy(-52.0, -8.0))
+        assert s.earth_pinned() is .Some(p) && p.row == row && s.tab == .Inspect && s.sel_rows.len() == 0
+        let _ = sent(mut s, Msg.Escape)
+        assert s.earth_pinned() == .None
+        // The halo, sphere and graticule are not picked; the sea is not either.
+        assert s.hover_at(2.0, 2.0) == .None
+
+        // The menu at the pointer adds it, or all the countries, to the layers.
+        let m = context_menu(s, at.x, at.y)
+        assert enabled_in(m, "Zoom to “Brazil”") && enabled_in(m, "Add “Brazil” to the Layers") && enabled_in(m, "Add All the Countries to the Layers")
+        let add = sends(mut m, "Add “Brazil” to the Layers") ?? Msg.Quit
+        assert add == Msg.AddEarth { layer: "countries", row: .Some(row) }
+        let _ = sent(mut s, add)
+        assert s.files.len() == 1 && s.files[0].name == "Brazil" && s.files[0].path == "" && s.rows_in(0) == 1 && s.note == ""
+        // A file now, over the Earth still, and the view as it was chosen.
+        assert !s.globe && s.base.earth.len() == 4 && s.src(0) is .Some(_) && s.file_of(s.src(0) ?? 99) == .Some(0)
+        let _ = sent(mut s, Msg.AddEarth { layer: "lakes", row: .None })
+        assert s.files.len() == 2 && s.files[s.active].name == "lakes" && s.rows_in(s.active) == 24
+        // A file's feature is found before the Earth's under it.
+        let over = pane_point(s, -52.0, -8.0)
+        assert s.hover_at(over.x, over.y) is .Some(h) && s.file_of(h.source) == .Some(0)
+        // Not drawn, the Earth's layers cannot be added.
+        let _ = sent(mut s, Msg.UseBasemap { basemap: .Off })
+        assert s.base.earth.len() == 0 && s.earth_src("countries") == .None && s.files.len() == 2
+        let _ = sent(mut s, Msg.AddEarth { layer: "rivers", row: .None })
+        assert s.files.len() == 2 && s.note == "the map does not draw the Earth's rivers"
+        let _ = sent(mut s, Msg.UseBasemap { basemap: .Map })
+        assert s.base.earth.len() == 4 && s.basemap_chosen
+    }
+}
+
+test "the first file opened onto the Earth makes the globe flat, unless the globe was chosen" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        assert s.globe && s.basemap == .Imagery
+        s.open(args_of([COUNTRIES]))
+        assert !s.globe && s.basemap == .Map && s.files.len() == 1 && s.base.earth.len() == 4
+        // The globe, chosen, stays; so does the basemap.
+        let g = over_earth([])
+        let _ = sent(mut g, Msg.GlobeView { on: true })
+        let _ = sent(mut g, Msg.UseBasemap { basemap: .Imagery })
+        g.open(args_of([LAKES]))
+        assert g.globe && g.basemap == .Imagery && g.files.len() == 1 && g.crs_title() == "Globe"
+        // Over a globe, the file is faced and framed, and turned with a drag.
+        assert g.centre.x > -100.0 && g.centre.x < 60.0 && g.drag_sources() == [g.files[0].name.clone()]
+        // Without the Earth, files open as they did.
+        let plain = framed(args_of([COUNTRIES]))
+        assert !plain.globe && plain.base.earth.len() == 0 && plain.crs_title() != "Globe"
+        // The options choose the view and the basemap.
+        let (o, why) = parsed(args_of(["--globe", "--basemap", "map", COUNTRIES]))
+        assert why == "" && o is .Some(op) && op.globe == .Some(true) && op.basemap == .Some(Basemap.Map) && op.files == [COUNTRIES]
+        let (f, _) = parsed(args_of(["--flat"]))
+        assert f is .Some(op) && op.globe == .Some(false) && op.basemap == .None
+        let (_, bad) = parsed(args_of(["--basemap", "sat"]))
+        assert bad == "`--basemap` is imagery, map or none, not `sat`"
+    }
+}
+
+test "with no file open, the map of the Earth is saved as a picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            let s = App.new()
+            s.earth = provide { std.sys.Host } { Earth.load(EARTH) }
+            s.rebuild([], true)
+            let pics = Pictures.new()
+            settle(mut s, mut sh, mut w, mut pics)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("earth.png"))
+            save(mut s, .Map, pics)
+            assert s.note == "saved the map to `earth.png`"
+            let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert calls.len() == 1 && calls[0].default_name == .Some("map.png")
+            let bytes = std.sys.Fs.read("earth.png")?
+            assert bytes.len() > 1000 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+            // A layer, or a selection, needs a file.
+            save(mut s, .Layer, pics)
+            assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 1
+        }
+    }
+}
