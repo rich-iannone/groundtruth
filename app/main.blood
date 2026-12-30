@@ -23,6 +23,7 @@ options, to start the window so:
   --offline               draw the streets only from what is kept on this computer
   --download              open the sheet to download an area
   --table                 show the table
+  --health                check the top file's health, and show it in the Layer view's info
   --panel inspector|measure|style|info|tools|hidden
                           show this view in the panel at the right, or hide the panel
   --palette TEXT          open the command palette, searching for TEXT
@@ -58,6 +59,7 @@ priv struct Options {
     color_by: Option<str>
     condition: Option<str>
     table: bool
+    health: bool
     /// The view the panel at the right shows, by its name in `USAGE`.
     panel: Option<str>
     palette: Option<str>
@@ -101,7 +103,7 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, panel: .None, palette: .None, measure: [], measure_area: false, measurement: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, measure: [], measure_area: false, measurement: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
     let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--panel", "--palette", "--measure", "--measurement", "--theme", "--basemap", "--toolbar", "--large-areas"]
     let i: u64 = 0
     while i < args.len() {
@@ -178,6 +180,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.bench = true
         } else if a == "--table" {
             o.table = true
+        } else if a == "--health" {
+            o.health = true
         } else if a == "--globe" {
             o.globe = .Some(true)
         } else if a == "--flat" {
@@ -874,6 +878,12 @@ priv fn start(mut s: App, o: Options) -> str {
         if s.draft_error != "" { return "`--where`: ${s.draft_error}" }
     }
     if o.table { let _ = on(mut s, Msg.Table { on: true }, ui.Cmds.new()) }
+    // The health shows the Layer view's info, under the panel's view asked for.
+    if o.health {
+        if !open { return "`--health` needs a file" }
+        let _ = on(mut s, Msg.CheckHealth, ui.Cmds.new())
+        s.settings_dirty = false
+    }
     // The panel's view, before measuring, which shows the Measure view; as with `--toolbar`, the
     // choice is not kept.
     if o.panel is .Some(name) {
