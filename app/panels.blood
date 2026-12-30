@@ -249,6 +249,11 @@ priv fn info_line(key: str, label: str, value: str, k: Looks, mut v: ui.View<Msg
 // ---- inspecting
 
 priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
+    if s.measuring || s.measures.at is .Some(_) {
+        measure_card(s, k, mut v)
+        if s.measures.kept.len() > 0 { measure_list(s, k, mut v) }
+        return
+    }
     if s.map is .Some(m) {
         let hit = s.inspected()
         if hit is .Some(h) {
@@ -260,10 +265,140 @@ priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
                 feature_card(s, m, h, k, mut v)
             }
         } else {
-            v.text_box("hint", "Point at a feature to see its fields. Click it to select it; shift-click to add more, or take one out.", .Fill, .Hug, k.dim)
+            let hint = if s.globe { "Click a feature to see its fields; shift-click to add more, or take one out. The flat map shows them as the pointer moves." } else { "Point at a feature to see its fields. Click it to select it; shift-click to add more, or take one out." }
+            v.text_box("hint", hint, .Fill, .Hug, k.dim)
         }
         if s.sel_rows.len() > 0 { selection_card(s, k, mut v) }
+        if s.measures.kept.len() > 0 { measure_list(s, k, mut v) }
         if hit == .None { file_card(s, m, k, mut v) }
+    }
+}
+
+/// What the points `pts` measure, as the inspector lists it: a line's distance; an area's area,
+/// and the length around it. None, when they are too few.
+pub fn measure_facts(pts: [gtx.geom.Coord], area: bool) -> Vec<(str, str)> {
+    let n = pts.len()
+    if n < 2 || (area && n < 3) { return [] }
+    let (d, a) = measured(pts)
+    if !area { return [("Distance", distance_text(d))] }
+    [("Area", area_text(a)), ("Perimeter", distance_text(d + gtx.geom.haversine(pts[n - 1], pts[0])))]
+}
+
+/// The most points of a measurement the inspector lists, each to write the place of.
+priv const MOST_POINTS: u64 = 200
+
+/// The measurement being drafted, or the one kept that is picked: its name, kind and what it
+/// measures; its points, each to write the place of or take out, and one to add; and what can be
+/// done with it.
+priv fn measure_card(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let pts = s.measure_points()
+    let area = s.measure_area()
+    let picked: Option<u64> = if s.measures.at is .Some(i) { if i < s.measures.kept.len() { .Some(i) } else { .None } } else { .None }
+    if picked is .Some(i) {
+        let m = s.measures.kept[i]
+        heading("measurement", "MEASUREMENT", k, mut v)
+        v.field("name", "Name", m.name, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.MeasureName { text: t })
+        let how = if s.measuring { "Clicks on the map add points to it" } else if m.shown { "Kept, and shown on the map" } else { "Kept, and hidden from the map" }
+        v.text_box("how", how, .Fill, .Hug, k.dim)
+    } else {
+        heading("measurement", "NEW MEASUREMENT", k, mut v)
+        v.text_box("how", "Click the map to add points, or write them below. Save it to keep it.", .Fill, .Hug, k.dim)
+    }
+    v.row("kind", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 2.0 } }) { v =>
+        v.text_box("label", "Measures", .Fixed(66.0), .Hug, k.dim)
+        v.button_styled("line", "A line", if area { k.chip } else { k.chip_on }, Msg.MeasureKind { area: false })
+        v.button_styled("area", "An area", if area { k.chip_on } else { k.chip }, Msg.MeasureKind { area: true })
+    }
+    let facts = measure_facts(pts, area)
+    if facts.len() == 0 {
+        v.text_box("few", if area { "An area needs three points or more." } else { "A line needs two points or more." }, .Fill, .Hug, k.dim)
+    }
+    for (label, value) in facts { info_line(std.text.lower(label), label, value, k, mut v) }
+
+    heading("points", "POINTS  ${pts.len()}", k, mut v)
+    v.col("points", ui.Box { gap: 3.0 }) { v =>
+        let n = std.num.min(pts.len(), MOST_POINTS)
+        for i in 0..n {
+            let now = lat_lon_text(pts[i], false)
+            if s.measures.editing is .Some((j, text)) {
+                if j == i { now = text.clone() }
+            }
+            v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { v =>
+                v.text_box("n", "${i + 1}", .Fixed(20.0), .Hug, k.dim)
+                v.field("place", "Latitude, longitude", now, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.MeasurePointText { at: i, text: t })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.MeasurePointSet { at: i })
+                v.button_styled("remove", "✕", k.chip, Msg.MeasurePointRemove { at: i })
+                v.describe_click_label("Take point ${i + 1} out")
+            }
+        }
+        if pts.len() > n { v.text("more", "and ${pts.len() - n} more", k.dim) }
+        v.row("add", ui.Box { gap: 6.0, align: .Center }) { v =>
+            v.text_box("n", "+", .Fixed(20.0), .Hug, k.dim)
+            v.field("place", "Add a point: 43.6532, -79.3832", s.measures.adding, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.MeasureAddText { text: t })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.MeasurePointAdd)
+            v.button_styled("add", "Add", k.chip, Msg.MeasurePointAdd)
+        }
+    }
+    if s.measures.error != "" { v.text_box("error", s.measures.error, .Fill, .Hug, k.error) }
+    v.text_box("about", "Write a point as a latitude and a longitude, in degrees; press Return to move it there.", .Fill, .Hug, k.dim)
+
+    v.spacer("acts_gap", .Fill, .Fixed(4.0))
+    if picked is .Some(i) {
+        let m = s.measures.kept[i]
+        if s.measures.deleting == .Some(i) {
+            v.row("confirm", ui.Box { gap: 4.0, align: .Center }) { v =>
+                v.text_box("ask", "Delete “${clipped(m.name, 24)}”?", .Fill, .Hug, k.error)
+                v.button_styled("yes", "Delete", k.chip, Msg.MeasureConfirm { yes: true })
+                v.button_styled("no", "Keep", k.chip, Msg.MeasureConfirm { yes: false })
+            }
+        } else {
+            v.col("acts", ui.Box { gap: 6.0 }) { v =>
+                v.row("one", ui.Box { gap: 6.0 }) { v =>
+                    if pts.len() > 0 { v.button_styled("zoom", "Zoom to", k.chip, Msg.MeasureZoom { at: i }) }
+                    v.button_styled("show", if m.shown { "Hide" } else { "Show" }, k.chip, Msg.MeasureShow { at: i, on: !m.shown })
+                    if s.measuring {
+                        v.button_styled("done", "Done adding", k.chip_on, Msg.Measure { on: false })
+                    } else {
+                        v.button_styled("more", "Add points", k.chip, Msg.MeasureMore { at: i })
+                    }
+                }
+                v.row("two", ui.Box { gap: 6.0 }) { v =>
+                    v.button_styled("copy", "Copy", k.chip, Msg.MeasureCopy { at: i })
+                    if pts.len() > 0 { v.button_styled("layer", "Add as a layer", k.chip, Msg.MeasureLayer { at: i }) }
+                    v.space()
+                    v.button_styled("delete", "Delete", k.chip, Msg.MeasureDelete { at: i })
+                }
+            }
+        }
+    } else {
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            if s.can_save_measure() { v.button_styled("save", "Save", k.primary, Msg.MeasureSave) }
+            if pts.len() > 0 { v.button_styled("clear", "Clear", k.chip, Msg.Measure { on: true }) }
+            v.space()
+            v.button_styled("done", "Done", k.chip, Msg.Measure { on: false })
+        }
+    }
+}
+
+/// The measurements kept, each to pick, and to show on the map or hide.
+priv fn measure_list(s: App, k: Looks, mut v: ui.View<Msg>) {
+    heading("measures", "MEASUREMENTS  ${s.measures.kept.len()}", k, mut v)
+    v.col("measures", ui.Box { gap: 2.0 }) { v =>
+        for i in 0..s.measures.kept.len() {
+            let m = s.measures.kept[i]
+            let on = s.measures.at == .Some(i)
+            v.row_ix(i, ui.Box { style: if on { k.item_on } else { k.item }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }) { v =>
+                v.on_click(Msg.MeasurePick { at: i })
+                v.describe_click_label("Pick “${m.name}”")
+                v.text("mark", if m.area { "▱" } else { "⟋" }, k.dim)
+                v.col("what", ui.Box { w: .Fill, gap: 1.0 }) { v =>
+                    v.text_box("name", clipped(m.name, 30), .Fill, .Hug, if m.shown { k.body } else { k.dim })
+                    let short = m.short()
+                    v.text_box("value", if short == "" { "Too few points" } else { short }, .Fill, .Hug, k.dim)
+                }
+                v.button_styled("show", if m.shown { "Hide" } else { "Show" }, k.chip, Msg.MeasureShow { at: i, on: !m.shown })
+            }
+        }
     }
 }
 
