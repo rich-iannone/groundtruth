@@ -45,6 +45,11 @@ pub struct Looks {
     pub float_text: ui.StyleId
     pub float_dim: ui.StyleId
     pub float_chip: ui.StyleId
+    /// The buttons over the map that zoom, the lines between them, and what files dragged over
+    /// the window are shown under.
+    pub float_button: ui.StyleId
+    pub float_rule: ui.StyleId
+    pub drop: ui.StyleId
     pub scale_ink: ui.StyleId
     pub scrim: ui.StyleId
     pub clear: ui.StyleId
@@ -194,6 +199,9 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
         float_text: v.style(ui.Style { color: .Some(float_ink), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
         float_dim: v.style(ui.Style { color: .Some(ink(90, 94, 102)), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
         float_chip: v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0), radius: 4.0, bg: .Some(ink(228, 231, 236)), hover_bg: .Some(ink(214, 218, 225)), pressed_bg: .Some(ink(200, 205, 213)), color: .Some(float_ink), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+        float_button: v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.07)), pressed_bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.14)) })
+        float_rule: v.style(ui.Style { bg: .Some(ink(214, 218, 225)) })
+        drop: v.style(ui.Style { bg: .Some(ui.Color.srgb(37u8, 99u8, 235u8, 0.12)), border_w: 2.0, border: .Some(accent), radius: 10.0 })
         scale_ink: v.style(ui.Style { bg: .Some(float_ink) })
         scrim: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, p.scrim)) })
         clear: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
@@ -242,11 +250,14 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     let shift = ui.Mods { shift: true }
     let cmd = ui.Mods { cmd: true }
     let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let cmd_opt = ui.Mods { cmd: true, opt: true }
     v.key(ui.KeyIn.Escape, plain, Msg.Escape)
     v.key(ui.KeyIn.Char { ch: 111u32 }, cmd, Msg.Open)
     v.key(ui.KeyIn.Char { ch: 113u32 }, cmd, Msg.Quit)
     v.key(ui.KeyIn.Char { ch: 107u32 }, cmd, Msg.Palette { on: true })
     v.key(ui.KeyIn.Char { ch: 47u32 }, plain, Msg.Palette { on: true })
+    v.key(ui.KeyIn.Char { ch: 118u32 }, cmd, Msg.Paste)
+    v.key(ui.KeyIn.Hotkey { id: INBOX_KEY }, plain, Msg.Inbox)
     for ch in [63u32] {
         v.key(ui.KeyIn.Char { ch }, plain, Msg.Help { on: !s.help })
         v.key(ui.KeyIn.Char { ch }, shift, Msg.Help { on: !s.help })
@@ -255,13 +266,22 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, Msg.ExportLayer)
     for ch in [101u32, 69u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.ExportMap) }
     v.key(ui.KeyIn.Char { ch: 99u32 }, cmd, Msg.Copy)
+    // With ⌥, a Mac's keyboard may give "ç" for the C.
+    for ch in [99u32, 231u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.CopyImage) }
     v.key(ui.KeyIn.Char { ch: 97u32 }, cmd, Msg.SelectAll)
-    v.key(ui.KeyIn.Char { ch: 48u32 }, plain, Msg.Fit)
+    v.key(ui.KeyIn.Char { ch: 108u32 }, cmd, Msg.GoToAsk)
+    v.key(ui.KeyIn.Char { ch: 91u32 }, cmd, Msg.Back)
+    v.key(ui.KeyIn.Char { ch: 93u32 }, cmd, Msg.Forward)
+    for m in [plain, cmd] {
+        v.key(ui.KeyIn.Char { ch: 48u32 }, m, Msg.Fit)
+        v.key(ui.KeyIn.Char { ch: 45u32 }, m, Msg.Zoom { factor: 0.5 })
+    }
     for ch in [43u32, 61u32] {
         v.key(ui.KeyIn.Char { ch }, plain, Msg.Zoom { factor: 2.0 })
         v.key(ui.KeyIn.Char { ch }, shift, Msg.Zoom { factor: 2.0 })
+        v.key(ui.KeyIn.Char { ch }, cmd, Msg.Zoom { factor: 2.0 })
+        v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.Zoom { factor: 2.0 })
     }
-    v.key(ui.KeyIn.Char { ch: 45u32 }, plain, Msg.Zoom { factor: 0.5 })
     v.key(ui.KeyIn.Left, plain, Msg.Nudge { dx: 0.25, dy: 0.0 })
     v.key(ui.KeyIn.Right, plain, Msg.Nudge { dx: -0.25, dy: 0.0 })
     v.key(ui.KeyIn.Up, plain, Msg.Nudge { dx: 0.0, dy: 0.25 })
@@ -303,27 +323,105 @@ priv fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
 priv fn map_pane(s: App, k: Looks, mut v: ui.View<Msg>) {
     v.stack("map", ui.Box { style: if s.files.len() > 0 { k.paper } else { k.empty }, w: .Fill, h: .Fill }) { v =>
         if s.files.len() == 0 {
-            welcome(k, mut v)
+            welcome(s, k, mut v)
         } else {
             if !s.picture.is_none() { sheet(s, mut v) }
             if s.measuring { measure_lines(s, mut v) }
+            if s.boxing() is .Some(_) || s.goto_pin is .Some(_) { map_marks(s, mut v) }
             map_chrome(s, k, mut v)
         }
+        if s.dropping { drop_hint(k, mut v) }
     }
     v.on_input(|move e| pointer_msg(move e))
 }
 
-/// What the window shows before a file is open.
-priv fn welcome(k: Looks, mut v: ui.View<Msg>) {
+/// The most files opened lately the window lists before a file is open.
+priv const RECENT_SHOWN: u64 = 6
+
+/// What the window shows before a file is open: how to open one, and those opened lately.
+priv fn welcome(s: App, k: Looks, mut v: ui.View<Msg>) {
     v.col("hint", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { v =>
         v.text("a", "Open a file to see it on the map", k.title)
         v.text("b", "GeoJSON, shapefiles, GeoPackages, FlatGeobuf, GeoParquet, Arrow and CSV with coordinates", k.dim)
         v.spacer("gap", .Fixed(0.0), .Fixed(6.0))
         v.button_styled("open", "Open files…", k.primary, Msg.Open)
         v.spacer("gap2", .Fixed(0.0), .Fixed(6.0))
-        v.text("c", "or name them on the command line:  GroundTruth countries.geojson rivers.shp", k.dim)
+        v.text("c", "or drop them on the window, or name them on the command line:  GroundTruth countries.geojson rivers.shp", k.dim)
         v.text("d", "Press ? for the keyboard shortcuts", k.dim)
+        if s.recent.len() > 0 {
+            v.spacer("gap3", .Fixed(0.0), .Fixed(14.0))
+            v.text("recent", "OPENED LATELY", k.head)
+            v.col("recents", ui.Box { w: .Hug, gap: 0.0, align: .Center }) { v =>
+                for i in 0..std.num.min(s.recent.len(), RECENT_SHOWN) {
+                    let p = s.recent[i]
+                    let name = (try { std.path.file_name(p)? }).ok() ?? p.clone()
+                    let dir = (try { std.path.parent(p)? }).ok() ?? ""
+                    v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { v =>
+                        v.button_styled("name", name, k.name, Msg.OpenRecent { path: p.clone() })
+                        v.text("where", clipped(home_short(dir, s.home), 64), k.dim)
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Path `p` with home directory `home` in it written as "~".
+pub fn home_short(p: str, home: str) -> str {
+    if home == "" || home == "/" { return p.clone() }
+    let rest = (try { std.text.strip_prefix(p, home)? }).ok() ?? return p.clone()
+    if rest == "" || std.text.starts_with(rest, "/") { "~$rest" } else { p.clone() }
+}
+
+/// What lies over the map while files are dragged over the window.
+priv fn drop_hint(k: Looks, mut v: ui.View<Msg>) {
+    v.col("drop", ui.Box { style: k.drop, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { v =>
+        v.row("say", ui.Box { w: .Hug, style: k.float, pad: ui.Insets.xy(14.0, 8.0) }) { v =>
+            v.text("what", "Drop the files to open them", k.float_text)
+        }
+    }
+    v.decorative()
+}
+
+/// The marks drawn over the map: the box being drawn, blue to zoom to and amber to select in, and
+/// the pin at the place gone to.
+priv fn map_marks(s: App, mut v: ui.View<Msg>) {
+    let boxing = s.boxing()
+    let pin: Option<gtx.geom.Coord> = if s.goto_pin is .Some(c) { s.pane_of(c) } else { .None }
+    let white = ink(255, 255, 255)
+    v.canvas("marks", ui.Size { w: s.pane_w.to_f32(), h: s.pane_h.to_f32() }, |mut c, _| {
+        if boxing is .Some((a, b, selects)) {
+            let (r, g, bl) = if selects { (217u8, 119u8, 6u8) } else { (37u8, 99u8, 235u8) }
+            let fill = ui.Color.srgb(r, g, bl, 0.14)
+            let edge = ui.canvas.StrokeStyle { width: 1.5, ink: ink(r, g, bl) }
+            let x0 = std.f64.min(a.x, b.x).to_f32()
+            let x1 = std.f64.max(a.x, b.x).to_f32()
+            let y0 = std.f64.min(a.y, b.y).to_f32()
+            let y1 = std.f64.max(a.y, b.y).to_f32()
+            let p00 = ui.canvas.Pt.new(x0, y0)
+            let p10 = ui.canvas.Pt.new(x1, y0)
+            let p11 = ui.canvas.Pt.new(x1, y1)
+            let p01 = ui.canvas.Pt.new(x0, y1)
+            c.tri_solid(p00, p10, p11, fill, 0u32)
+            c.tri_solid(p00, p11, p01, fill, 0u32)
+            c.line(p00, p10, edge)
+            c.line(p10, p11, edge)
+            c.line(p11, p01, edge)
+            c.line(p01, p00, edge)
+        }
+        if pin is .Some(p) {
+            let x = p.x.to_f32()
+            let y = p.y.to_f32()
+            let red = ink(220, 38, 38)
+            let head = ui.canvas.Pt.new(x, y - 16.0)
+            // A pin's head, a disc, on a point at the place.
+            c.tri_solid(ui.canvas.Pt.new(x - 5.5, y - 13.0), ui.canvas.Pt.new(x + 5.5, y - 13.0), ui.canvas.Pt.new(x, y), red, 0u32)
+            c.arc(head, 3.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 7.0, ink: red })
+            c.arc(head, 7.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 1.0, ink: ink(153, 27, 27) })
+            c.arc(head, 1.25, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.5, ink: white })
+        }
+    })
+    v.decorative()
 }
 
 /// The map's picture, moved and scaled from the view it was drawn at to the one shown, with the
@@ -396,18 +494,23 @@ priv fn measure_lines(s: App, mut v: ui.View<Msg>) {
     })
 }
 
-/// What lies over the map: what is measured at its top, and the scale at its bottom left.
+/// What lies over the map: what is measured at its top left, the buttons that zoom at its top
+/// right, and the scale at its bottom left.
 priv fn map_chrome(s: App, k: Looks, mut v: ui.View<Msg>) {
     v.col("chrome", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0) }) { v =>
-        if s.measuring {
-            v.row("measured", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
-                v.text("what", s.measure_text(), k.float_text)
-                if s.measure.len() > 0 {
-                    v.button_styled("undo", "Undo", k.float_chip, Msg.MeasureUndo)
-                    v.button_styled("clear", "Clear", k.float_chip, Msg.Measure { on: true })
+        v.row("top", ui.Box { w: .Fill, gap: 8.0 }) { v =>
+            if s.measuring {
+                v.row("measured", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
+                    v.text("what", s.measure_text(), k.float_text)
+                    if s.measure.len() > 0 {
+                        v.button_styled("undo", "Undo", k.float_chip, Msg.MeasureUndo)
+                        v.button_styled("clear", "Clear", k.float_chip, Msg.Measure { on: true })
+                    }
+                    v.button_styled("done", "Done", k.float_chip, Msg.Measure { on: false })
                 }
-                v.button_styled("done", "Done", k.float_chip, Msg.Measure { on: false })
             }
+            v.space()
+            zoom_buttons(k, mut v)
         }
         v.space()
         if s.metres_per_point() is .Some(mpp) {
@@ -419,9 +522,49 @@ priv fn map_chrome(s: App, k: Looks, mut v: ui.View<Msg>) {
                 }
                 v.text("ratio", scale_text(mpp), k.float_dim)
             }
+            v.decorative()
         }
     }
-    v.decorative()
+}
+
+/// How wide and tall each button that zooms is, in points.
+priv const ZOOM_BUTTON: f32 = 30.0
+
+/// The buttons over the map that zoom in and out, and to fit the map.
+priv fn zoom_buttons(k: Looks, mut v: ui.View<Msg>) {
+    v.col("zoom", ui.Box { w: .Hug, style: k.float }) { v =>
+        zoom_button("in", "Zoom in", 0u8, k, mut v)
+        v.rect("rule", ui.Box { style: k.float_rule, w: .Fixed(ZOOM_BUTTON), h: .Fixed(1.0) })
+        zoom_button("out", "Zoom out", 1u8, k, mut v)
+        v.rect("rule2", ui.Box { style: k.float_rule, w: .Fixed(ZOOM_BUTTON), h: .Fixed(1.0) })
+        zoom_button("fit", "Zoom to fit", 2u8, k, mut v)
+    }
+}
+
+/// A button that zooms: in (`icon` 0), out (1) or to fit (2).
+priv fn zoom_button(key: str, label: str, icon: u8, k: Looks, mut v: ui.View<Msg>) {
+    let side = ZOOM_BUTTON
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { v =>
+        v.canvas("icon", ui.Size { w: side, h: side }, |mut c, _| {
+            let pen = ui.canvas.StrokeStyle { width: 1.75, ink: ink(34, 36, 40) }
+            let m = side / 2.0
+            if icon == 2u8 {
+                // Four corners of a frame.
+                let (a, b, l): (f32, f32, f32) = (m - 6.5, m + 6.5, 4.0)
+                for (x, y, dx, dy) in [(a, a, l, l), (b, a, -l, l), (a, b, l, -l), (b, b, -l, -l)] {
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx, y), pen)
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dy), pen)
+                }
+            } else {
+                c.line(ui.canvas.Pt.new(m - 6.0, m), ui.canvas.Pt.new(m + 6.0, m), pen)
+                if icon == 0u8 { c.line(ui.canvas.Pt.new(m, m - 6.0), ui.canvas.Pt.new(m, m + 6.0), pen) }
+            }
+        })
+        v.decorative()
+        let msg = if icon == 0u8 { Msg.Zoom { factor: 2.0 } } else if icon == 1u8 { Msg.Zoom { factor: 0.5 } } else { Msg.Fit }
+        v.button_box("button", "", .Fixed(side), .Fixed(side), k.float_button, msg)
+        v.describe_click_label(label)
+    }
 }
 
 /// The feature shown in the inspector: the one under the pointer, or else the one picked.
@@ -431,10 +574,11 @@ priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
     v.row("status", ui.Box { style: k.bar, gap: 16.0, align: .Center, pad: ui.Insets.xy(12.0, 3.0) }) { v =>
         if s.map is .Some(m) {
             let at: Option<gtx.geom.Coord> = if s.pointer is .Some(p) { s.lonlat_at(p.x, p.y) } else { .None }
-            let place = if at is .Some(c) { "${std.text.fmt_f64_fixed(c.x, 5)}, ${std.text.fmt_f64_fixed(c.y, 5)}" } else { "–" }
-            v.text("at", "lon, lat  $place", k.status)
+            let place = if at is .Some(c) { lat_lon_text(c, s.dms) } else { "–" }
+            // Clicking the place writes it the other way: in degrees, minutes and seconds, or not.
+            v.button_styled("at", "lat, lon  $place", k.link, Msg.Dms { on: !s.dms })
             v.text("zoom", "zoom ${std.text.fmt_f64_fixed(s.zoom(), 2)}", k.status)
-            if s.metres_per_point() is .Some(mpp) { v.text("scale", scale_text(mpp), k.status) }
+            if s.metres_per_point() is .Some(mpp) { v.button_styled("scale", scale_text(mpp), k.link, Msg.Ask { text: "1:" }) }
             v.button_styled("crs", clipped(m.crs.label(), 44), k.link, Msg.CrsPicker { on: true })
             if s.painting is .Some(share) {
                 v.text("drawn", "drawing… ${std.text.fmt_f64_fixed(100.0 * share, 0)}%", k.status)
