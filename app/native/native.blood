@@ -1,0 +1,134 @@
+/// `gtx.app.native`: what GroundTruth's window takes from the system beyond what `ui` and
+/// `ui.desktop` give it. On macOS: pinches and smart zoom on the trackpad, files dropped on the
+/// window or opened with the app from the Finder, the app's own menus in the menu bar, a menu at
+/// the pointer, the system's Recent Items, and whether it asks for less motion. Elsewhere every
+/// call does nothing and finds nothing, and the app goes on without them.
+///
+/// The C side, `native_mac.m`, only reads AppKit's events and menus; it reads no file, and the
+/// paths it hands over are opened by the app as any other.
+namespace gtx.app.native
+
+/// The C ABI of `native_abi.h`.
+pub extern service NativeSys {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn prepare() -> i32 = "blood_gtx_native_prepare"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn attach() -> i32 = "blood_gtx_native_attach"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn next(mut out: [f64]) -> u32 = "blood_gtx_native_next"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn path_len() -> u64 = "blood_gtx_native_path_len"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn take_path(mut out: [u8]) -> u64 = "blood_gtx_native_take_path"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn set_menus(wire: [u8]) -> i32 = "blood_gtx_native_set_menus"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn popup(wire: [u8], x: f64, y: f64) -> i32 = "blood_gtx_native_popup"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn note_recent(path: [u8]) -> i32 = "blood_gtx_native_note_recent"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn reduce_motion() -> u32 = "blood_gtx_native_reduce_motion"
+}
+
+/// The most bytes a path taken from the queue may have.
+pub const MAX_PATH: u64 = 65536u64
+
+/// The smallest step a pinch may zoom by, so a wild one can't turn the map inside out.
+priv const LEAST_PINCH: f64 = 0.05
+
+/// Something that happened to the window. Points are the window's, in points from its top left.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// Nothing waits.
+    None,
+    /// Fingers pinched or spread: zoom by `factor` about (`x`, `y`).
+    Pinch { factor: f64, x: f64, y: f64 },
+    /// Two fingers tapped twice at (`x`, `y`).
+    SmartZoom { x: f64, y: f64 },
+    /// The item `id` of a menu set with `set_menus` or `popup` was picked.
+    Menu { id: u32 },
+    /// Files are being dragged over (`x`, `y`).
+    DragOver { x: f64, y: f64 },
+    /// The drag left the window, or was dropped.
+    DragDone,
+    /// Files dropped or opened from the Finder wait for `take_paths`.
+    Paths,
+}
+
+/// Takes the next thing that happened to the window, or `.None`.
+pub fn next_event() -> Event needs { NativeSys } {
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let kind: u32 = NativeSys.next(mut out)
+    match kind {
+        1u32 => .Pinch { factor: std.f64.max(1.0 + out[0u64], LEAST_PINCH), x: out[1u64], y: out[2u64] },
+        2u32 => .SmartZoom { x: out[0u64], y: out[1u64] },
+        3u32 => .Menu { id: out[0u64].to_u32() },
+        4u32 => .DragOver { x: out[0u64], y: out[1u64] },
+        5u32 => .DragDone,
+        6u32 => .Paths,
+        _ => .None,
+    }
+}
+
+/// Takes the paths waiting: files dropped on the window, or opened with the app.
+pub fn take_paths() -> Vec<str> needs { NativeSys } {
+    let paths: Vec<str> = []
+    for _ in 0..1024 {
+        let n: u64 = NativeSys.path_len()
+        if n == 0u64 || n > MAX_PATH {
+            return paths
+        }
+        let raw = std.bytes.Bytes.zeroed(n)
+        let dst: [u8] = raw.slice_mut(0u64, n)
+        if NativeSys.take_path(mut dst) != n {
+            return paths
+        }
+        let path: Option<str> = (try { Option.Some(std.bytes.Bytes.into_str(move raw)?) }).ok() ?? .None
+        if path is .Some(p) {
+            paths.push(p)
+        }
+    }
+    paths
+}
+
+/// Puts the menus of `wire`, from `ui.Menu.encode`, in the menu bar. Their keys are shown but
+/// left to the window, which reads them itself. False if there is no menu bar to put them in.
+pub fn set_menus(wire: [u8]) -> bool needs { NativeSys } {
+    NativeSys.set_menus(wire) == 1i32
+}
+
+/// Shows the menu of `wire` at (`x`, `y`) in the window, until it closes. The item picked, if
+/// any, comes from `next_event` as `.Menu`. False if no menu was shown.
+pub fn popup(wire: [u8], x: f64, y: f64) -> bool needs { NativeSys } {
+    NativeSys.popup(wire, x, y) == 1i32
+}
+
+/// Adds the file at the absolute `path` to the system's Recent Items.
+pub fn note_recent(path: str) needs { NativeSys } {
+    let bytes: [u8] = path
+    let _ = NativeSys.note_recent(bytes)
+}
+
+/// Whether the system asks for less motion.
+pub fn reduce_motion() -> bool needs { NativeSys } {
+    NativeSys.reduce_motion() == 1u32
+}
+
+/// Lets the app take files the Finder opens with it. Call before the window opens.
+pub fn prepare() needs { NativeSys } {
+    let _ = NativeSys.prepare()
+}
+
+/// Listens to the window `ui` opened: its pinches, and files dragged onto it. False if no window
+/// was found, as when it is drawn offscreen.
+pub fn attach() -> bool needs { NativeSys } {
+    NativeSys.attach() == 1i32
+}
