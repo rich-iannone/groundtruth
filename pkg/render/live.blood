@@ -2470,10 +2470,60 @@ priv fn Shapes.hits(s: Shapes, r: u64, kind: LayerKind, aff: Affine, px: f64, py
     inside
 }
 
+/// How large, in projected units, the part of feature `r` that holds the projected position
+/// `at` is: of a multipolygon, the polygon there, less its holes; 0 when no part holds it.
+priv fn Shapes.area_under(s: Shapes, r: u64, at: gtx.geom.Coord) -> f64 {
+    if s.points { return 0.0 }
+    let end = s.feature_at[r + 1]
+    let k = s.feature_at[r]
+    while k < end {
+        if s.kinds[k] != RUN_POLYGON && s.kinds[k] != RUN_RING {
+            k += 1
+            continue
+        }
+        // A part: its outer ring, then the holes in it.
+        let from = k
+        k += 1
+        while k < end && s.kinds[k] == RUN_RING { k += 1 }
+        let inside = false
+        let area = 0.0
+        for q in from..k {
+            let a = s.run_at[q]
+            let b = s.run_at[q + 1]
+            if b == a { continue }
+            let twice = 0.0
+            let j = b - 1
+            for i in a..b {
+                let xi = s.xy[2 * i]
+                let yi = s.xy[2 * i + 1]
+                let xj = s.xy[2 * j]
+                let yj = s.xy[2 * j + 1]
+                if (yi > at.y) != (yj > at.y) && at.x < (xj - xi) * (at.y - yi) / (yj - yi) + xi { inside = !inside }
+                twice += xj * yi - xi * yj
+                j = i
+            }
+            area += if q == from { std.f64.abs(twice) / 2.0 } else { -std.f64.abs(twice) / 2.0 }
+        }
+        if inside { return std.f64.max(area, 0.0) }
+    }
+    0.0
+}
+
 /// The feature drawn at pixel (`px`, `py`) of view `v`: the one on top, of the layers that draw
 /// shapes (labels are not found). A circle or line is found within a pixel or two of its edge.
 pub fn LiveMap.identify(m: LiveMap, v: Viewport, px: f64, py: f64) -> Option<Hit> {
+    m.identify_passing(v, px, py, std.f64.INFINITY) { _h: Hit => false }
+}
+
+/// The feature drawn at pixel (`px`, `py`) of view `v`, as `identify` finds it, but passing over
+/// the areas of those `large` asks about whose part there is more than `most` times as large as
+/// the view: what is drawn under one is found instead. So zoomed in on a city, the country around
+/// it is passed over, and a lake in it, or a country as small, is found.
+pub fn LiveMap.identify_passing(m: LiveMap, v: Viewport, px: f64, py: f64, most: f64, large: |Hit| -> bool) -> Option<Hit> {
     let zoom = m.zoom(v)
+    // The view's area, in projected units.
+    let seen = v.width.to_f64() * v.height.to_f64() / (v.scale * v.scale)
+    let sized = most < std.f64.INFINITY && seen > 0.0
     let aff = v.affine()
     let at = v.to_map(px, py)
     let i = m.style.layers.len()
@@ -2494,7 +2544,8 @@ pub fn LiveMap.identify(m: LiveMap, v: Viewport, px: f64, py: f64) -> Option<Hit
         let found = s.last_meeting(near) { r: u64 =>
             if !m.keeps(i, l, r, zoom) { return false }
             let pa = if fixed { paint } else { paint_of(sl, l, r, zoom, v.ratio) }
-            s.hits(r, sl.kind, aff, px, py, at, reach_of(sl.kind, pa, v.ratio))
+            if !s.hits(r, sl.kind, aff, px, py, at, reach_of(sl.kind, pa, v.ratio)) { return false }
+            !(sized && sl.kind == .Fill && large(Hit { layer: i, source: j, row: r }) && s.area_under(r, at) > most * seen)
         }
         if found is .Some(r) { return .Some(Hit { layer: i, source: j, row: r }) }
     }
