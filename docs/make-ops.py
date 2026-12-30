@@ -40,6 +40,9 @@ GUIDE = {
     "doctor": ("coordinate-reference-systems", "Coordinate Reference Systems"),
     "set-crs": ("coordinate-reference-systems", "Coordinate Reference Systems"),
     "swap-xy": ("coordinate-reference-systems", "Coordinate Reference Systems"),
+    "repair": ("checking-geometry#repairing", "Repairing"),
+    "explode": ("clipping-and-simplifying#splitting-multipart-features", "Splitting Multipart Features"),
+    "calc": ("filtering-and-selecting#calculating-fields", "Calculating Fields"),
 }
 
 # How each operation treats coordinates, their units and their CRS.
@@ -101,6 +104,17 @@ NOTES = {
     "does not depend on the projection. `planar` measures in the plane of a projected CRS, in its units "
     "converted to metres, and is an error for longitude and latitude. Only x and y are measured. "
     "[Geodesic and Planar](../user-guide/measuring.qmd#geodesic-and-planar) compares the two.",
+    "repair": "Repairs are made on the layer's coordinates, whatever its CRS, and the CRS is kept. "
+    "`tolerance` is in the layer's units: by default 1e-6 in longitude and latitude, about 10 cm at the "
+    "equator, and 10 cm in a projected CRS, which is 0.1 in metres and about 0.33 in US survey feet. "
+    "Which way a ring runs is judged in the plane of the coordinates, as `validate` judges it. The "
+    "positions that are kept keep their Z and M values.",
+    "explode": "Each part keeps its coordinates as they were, Z and M values included, and the layer keeps "
+    "its CRS: nothing is moved or measured.",
+    "calc": "The expression reads the fields, so the CRS matters only to the functions that read the "
+    "geometry. In longitude and latitude, `area()` is in square metres and `length()` in metres, "
+    "measured on the sphere; in a projected CRS, they are in its units, in the plane. `x()` and `y()` "
+    "are a point's coordinates in the layer's CRS. The geometry is kept as it was.",
 }
 
 HEADER = "<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->\n"
@@ -262,7 +276,9 @@ def op_page(op, work):
     ]
     if cmd in GUIDE:
         page, title = GUIDE[cmd]
-        out += ["## See Also", "", f"- [{title}](../user-guide/{page}.qmd), in the user guide", f"- [`gtx {cmd}`]({cli_page(cmd)}), in the CLI reference", ""]
+        page, _, section = page.partition("#")
+        link = f"../user-guide/{page}.qmd" + (f"#{section}" if section else "")
+        out += ["## See Also", "", f"- [{title}]({link}), in the user guide", f"- [`gtx {cmd}`]({cli_page(cmd)}), in the CLI reference", ""]
     return "\n".join(out)
 
 

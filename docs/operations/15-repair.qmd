@@ -1,0 +1,97 @@
+---
+title: "vector.repair"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.
+
+```text
+gtx repair INPUT [OUTPUT] [--orientation rfc7946|ccw|cw|any] [--tolerance N] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `vector.repair@1` | `gtx repair` | a new layer | no | no | yes | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `orientation` | `--orientation` | one of `rfc7946`, `ccw`, `cw` or `any` | `rfc7946` | How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run. |
+| `tolerance` | `--tolerance N` | number |  | How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx repair`](../reference/cli/repair.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+Repairs are made on the layer's coordinates, whatever its CRS, and the CRS is kept. `tolerance` is in the layer's units: by default 1e-6 in longitude and latitude, about 10 cm at the equator, and 10 cm in a projected CRS, which is 0.1 in metres and about 0.33 in US survey feet. Which way a ring runs is judged in the plane of the coordinates, as `validate` judges it. The positions that are kept keep their Z and M values.
+
+## Examples
+
+Repair the countries: their rings are turned to run as RFC 7946 asks, and the spikes cut that made two of them cross themselves.
+
+```{.bash filename="Terminal"}
+gtx repair countries.geojson repaired.geojson
+```
+
+```text
+changed 177 of 177 features
+  duplicate-points: dropped 5 repeated positions
+  wrong-orientation: turned 289 rings round
+  self-intersection: cut 3 spikes
+wrote repaired.geojson (177 features)
+```
+
+Repair the lakes, dropping the positions that repeat, with their shells wound clockwise.
+
+```{.bash filename="Terminal"}
+gtx repair lakes.geojson lakes-cw.fgb --orientation cw
+```
+
+```text
+changed 14 of 24 features
+  duplicate-points: dropped 14 repeated positions
+wrote lakes-cw.fgb (24 features)
+```
+
+Its parameters, as JSON: `{"orientation":"cw"}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops repair` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vector.repair@1",
+  "description": "Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.",
+  "type": "object",
+  "properties": {
+    "orientation": {
+      "description": "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run.",
+      "type": "string",
+      "enum": [
+        "rfc7946",
+        "ccw",
+        "cw",
+        "any"
+      ],
+      "default": "rfc7946"
+    },
+    "tolerance": {
+      "description": "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut.",
+      "type": "number"
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [Repairing](../user-guide/checking-geometry.qmd#repairing), in the user guide
+- [`gtx repair`](../reference/cli/repair.qmd), in the CLI reference

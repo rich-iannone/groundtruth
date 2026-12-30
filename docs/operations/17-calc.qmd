@@ -1,0 +1,109 @@
+---
+title: "table.calculate"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Sets a field to the value of an expression for each feature, adding the field when the layer has none of that name.
+
+```text
+gtx calc INPUT [OUTPUT] --field TEXT --expr EXPR [--where EXPR] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `table.calculate@1` | `gtx calc` | a new layer | no | no | no | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `field` | `--field TEXT` | string | required | The field to set. |
+| `expr` | `--expr EXPR` | string | required | The value, such as `round(POP_EST / 1e6, 1)` or `upper(NAME)`. |
+| `where` | `--where EXPR` | string |  | A condition: only the features for which it holds are set, and the others keep their value, or have none in a new field. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx calc`](../reference/cli/calc.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+The expression reads the fields, so the CRS matters only to the functions that read the geometry. In longitude and latitude, `area()` is in square metres and `length()` in metres, measured on the sphere; in a projected CRS, they are in its units, in the plane. `x()` and `y()` are a point's coordinates in the layer's CRS. The geometry is kept as it was.
+
+## Examples
+
+Add each country's GDP per person, in dollars.
+
+```{.bash filename="Terminal"}
+gtx calc countries.geojson gdp.csv --field gdp_per_person --expr "GDP_MD * 1e6 / POP_EST"
+```
+
+```text
+added `gdp_per_person`, a float field, to 177 features
+wrote gdp.csv (177 features)
+```
+
+Its parameters, as JSON: `{"field":"gdp_per_person","expr":"GDP_MD * 1e6 / POP_EST"}`
+
+Add the cities' populations in millions, to a decimal place.
+
+```{.bash filename="Terminal"}
+gtx calc places.csv millions.csv --field millions --expr "round(pop_max / 1e6, 1)"
+```
+
+```text
+added `millions`, a float field, to 243 features
+wrote millions.csv (243 features)
+```
+
+Its parameters, as JSON: `{"field":"millions","expr":"round(pop_max / 1e6, 1)"}`
+
+Write in capitals the names of the cities of under 100,000 people, leaving the others as they are.
+
+```{.bash filename="Terminal"}
+gtx calc places.csv caps.csv --field name --expr "upper(name)" --where "pop_max < 1e5"
+```
+
+```text
+set `name`, a string field, in 29 of 243 features
+wrote caps.csv (243 features)
+```
+
+Its parameters, as JSON: `{"field":"name","expr":"upper(name)","where":"pop_max < 1e5"}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops calc` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "table.calculate@1",
+  "description": "Sets a field to the value of an expression for each feature, adding the field when the layer has none of that name.",
+  "type": "object",
+  "properties": {
+    "field": {
+      "description": "The field to set.",
+      "type": "string"
+    },
+    "expr": {
+      "description": "The value, such as `round(POP_EST / 1e6, 1)` or `upper(NAME)`.",
+      "type": "string"
+    },
+    "where": {
+      "description": "A condition: only the features for which it holds are set, and the others keep their value, or have none in a new field.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "field",
+    "expr"
+  ],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [Calculating Fields](../user-guide/filtering-and-selecting.qmd#calculating-fields), in the user guide
+- [`gtx calc`](../reference/cli/calc.qmd), in the CLI reference
