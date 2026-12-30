@@ -359,7 +359,9 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   it as on the flat map.
 - **The basemap is data.** Point at a country, a city or a shop to see its fields in the
   Inspector, click to lock it there, and **Add to the layers** opens it, or the whole of its
-  layer, as a layer of its own, to style, clip, join or export.
+  layer, as a layer of its own, to style, clip, join or export. Zoomed in, the pointer passes
+  over the countries, seas and lakes much larger than the view, so Toronto's empty streets aren't
+  "Canada"; small countries such as the Vatican are still found, and the Map menu turns it off.
 - **Move around as on any map.** Drag, pinch, double-click or ⇧-drag a box to zoom, with
   buttons over the map to zoom in, out and to fit, a scale bar, and Back and Forward (⌘[ and ⌘])
   through the views moved to.
@@ -487,7 +489,7 @@ options, to start the window so:
   --table, --panel inspector|measure|style|info|tools|hidden, --palette TEXT,
   --measure LON,LAT/..., --measure-area, --measurement N (pick the Nth
   measurement kept), --shortcuts, --toolbar icon-and-text|icon-only|text-only,
-  --theme light|dark
+  --large-areas skipped|found, --theme light|dark
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
