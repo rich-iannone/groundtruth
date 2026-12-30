@@ -163,6 +163,12 @@ pub struct Projector {
     geographic: gtx.crs.Crs
     lon0: f64
     cut: Cut
+    /// Whether the target is longitude/latitude itself, and roughly how many degrees one of its
+    /// units spans at the map's centre.
+    lonlat: bool
+    deg_per_unit: f64
+    /// The cap an azimuthal map shows, found once.
+    frame: CapFrame
 }
 
 priv fn crs_error(e: gtx.crs.Error) -> Error { Error { code: "render-crs", message: e.message.clone() } }
@@ -173,7 +179,23 @@ pub fn Projector.new(target: gtx.crs.Crs) -> Projector fails { Error } {
     geographic.method = .LonLat
     geographic.params = gtx.crs.Params.defaults()
     geographic.code = ""
-    Projector { proj, geographic, lon0: target.params.lon_0, cut: cut_for(target) }
+    let lonlat = target.is_geographic()
+    let deg_per_unit = if lonlat { 1.0 } else { target.params.to_meter * 180.0 / (std.f64.PI * target.ellipsoid.a) }
+    let cut = cut_for(target)
+    let frame = if cut is .Cap { lon, lat, radius } { cap_frame(lon, lat, radius) } else { cap_frame(0.0, 0.0, 90.0) }
+    Projector { proj, geographic, lon0: target.params.lon_0, cut, lonlat, deg_per_unit, frame }
+}
+
+/// The longitude and latitude projected to `p`, or `.None` when `p` is off the map: where the
+/// projection has no inverse, or one that does not project back to within `tol` of `p`.
+fn Projector.unproject(pr: Projector, p: gtx.geom.Coord, tol: f64) -> Option<gtx.geom.Coord> {
+    let ll = pr.proj.inverse(p.x, p.y)
+    if !ll.is_finite() { return .None }
+    // Longitude/latitude has no edge of its own, and runs on past the seam.
+    if pr.lonlat && (ll.x - pr.lon0).abs() >= 180.0 { return .None }
+    let q = pr.point(ll) ?? return .None
+    if (q.x - p.x).abs() > tol || (q.y - p.y).abs() > tol { return .None }
+    .Some(ll)
 }
 
 /// Positions from `a` (not included) to `b`, no step more than `DENSIFY` in either direction.
@@ -493,7 +515,7 @@ pub fn Projector.point(pr: Projector, c: gtx.geom.Coord) -> Option<gtx.geom.Coor
     if !c.is_finite() || c.y.abs() > 90.0 { return .None }
     let seen = match pr.cut {
         .Seam { half, lat_min, lat_max } => wrap180(c.x - pr.lon0).abs() < half - SEAM_GAP && c.y >= lat_min && c.y <= lat_max,
-        .Cap { lon, lat, radius } => cap_frame(lon, lat, radius).sees(v3(c.x, c.y)),
+        .Cap { .. } => pr.frame.sees(v3(c.x, c.y)),
     }
     if !seen { return .None }
     let q = pr.proj.forward(c.x, c.y)
