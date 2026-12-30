@@ -10,8 +10,8 @@ pub struct Error {
     pub message: str
 }
 
-/// What a parameter takes. On the command line every kind is written as text; in JSON, `Bbox`
-/// and `Fields` are arrays, `Number` a number and `Flag` a boolean.
+/// What a parameter takes. On the command line every kind is written as text; in JSON, `Bbox`,
+/// `Fields` and `Types` are arrays, `Number` a number and `Flag` a boolean.
 @derive(Eq, Show)
 pub enum Kind {
     Text
@@ -23,6 +23,8 @@ pub enum Kind {
     Bbox
     /// Field names, comma-separated.
     Fields
+    /// Geometry types, comma-separated, in any case: `Polygon,MultiPolygon`.
+    Types
     /// A condition in the expression language: `pop > 1e6 and continent = 'Asia'`.
     Expr
     /// One of a few words.
@@ -38,6 +40,7 @@ pub fn Kind.metavar(k: Kind) -> str {
         .Crs => "CRS",
         .Bbox => "MINX,MINY,MAXX,MAXY",
         .Fields => "FIELD,...",
+        .Types => "TYPE,...",
         .Expr => "EXPR",
         .Choice(words) => std.text.join(words, "|"),
     }
@@ -149,9 +152,17 @@ pub fn registry() -> Vec<Op> {
             example("Simplify the countries to a tenth of a degree.", "countries.geojson", "lighter.geojson", [("tolerance", "0.1")]),
             example("Simplify them a great deal, by Visvalingam-Whyatt, which keeps outlines smoother.", "countries.geojson", "smooth.geojson", [("tolerance", "1.5"), ("method", "visvalingam")]),
         ]),
-        op("vector.validate", "validate", .Report, "Checks every geometry against the OGC Simple Features rules and for suspect coordinates.", [], [
+        op("vector.validate", "validate", .Report, "Checks every geometry against the OGC Simple Features rules and for suspect coordinates, and, when asked, their types, orientation, precision, stacking and area of use.", [
+            param("types", .Types, false, "", "The geometry types allowed, such as `Polygon,MultiPolygon`; a feature of another type is an error."),
+            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How polygon rings should run: as RFC 7946 asks, shells counter-clockwise and holes clockwise, with a warning for those that do not; `ccw` or `cw` for shells that way and holes the other, with an error; or `any`."),
+            param("min-decimals", .Number, false, "", "The fewest decimals a feature's coordinates should have: a feature none of whose coordinates has as many is an error. 0 or less checks for whole numbers, or numbers rounded to tens, hundreds and so on."),
+            param("max-stacked", .Number, false, "", "The most features that may share a place: a point, or a geometry the same but for where its rings start and which way its lines run. More is an error; without it, features that share a place are warnings."),
+            param("stacked-decimals", .Number, false, "", "Round coordinates to this many decimals before comparing them, so that features at nearly the same place count as sharing it."),
+            param("crs-area", .Flag, false, "false", "Check that the features are within the area of use of the layer's CRS, and that a projected layer's coordinates are not degrees."),
+        ], [
             example("Check the countries, two of which cross themselves, so the exit status is 1.", "countries.geojson", "", []),
             example("Check the rivers, which are all valid.", "rivers.geojson", "", []),
+            example("Check that the cities are points with at least two decimals, no two of them at the same place.", "places.csv", "", [("types", "Point"), ("min-decimals", "2"), ("max-stacked", "1")]),
         ]),
         op("vector.centroid", "centroid", .Layer, "Replaces each geometry with its centroid.", [
             param("inside", .Flag, false, "false", "Use a point inside each polygon (its pole of inaccessibility) instead, for labels."),
@@ -175,7 +186,28 @@ pub fn registry() -> Vec<Op> {
             example("Add each river's length in kilometres.", "rivers.geojson", "rivers.csv", [("unit", "km")]),
             example("Add each country's perimeter in kilometres, as a field called `perimeter`.", "countries.geojson", "perimeters.csv", [("field", "perimeter"), ("unit", "km")]),
         ]),
+        op("crs.doctor", "doctor", .Report, "Checks that a layer's coordinates fit its CRS, and when they do not, finds the likely cause and the CRSs they would fit, with the commands that fix the layer.", [], [
+            example("Check the countries' CRS, which fits.", "countries.geojson", "", []),
+            example("Check the CRS of the cities of a CSV file, read as longitude and latitude.", "places.csv", "", []),
+        ]),
+        op("layer.set_crs", "set-crs", .Layer, "Says which CRS a layer's coordinates are in, without moving them, for data whose CRS is missing or wrong; reproject transforms them.", [
+            param("crs", .Crs, true, "", "The CRS the coordinates are in."),
+        ], [
+            example("Say that the cities are in EPSG:4326, which has the same coordinates as OGC:CRS84.", "places.csv", "places.geojson", [("crs", "EPSG:4326")]),
+            example("Say that the rivers are in Web Mercator, which they are not: set-crs warns that the coordinates look like degrees.", "rivers.geojson", "rivers-3857.fgb", [("crs", "EPSG:3857")]),
+        ]),
+        not_idempotent(op("vector.swap_xy", "swap-xy", .Layer, "Swaps the x and y of every position, for data written latitude first.", [], [
+            example("Swap the cities' x and y, which were the right way round, so swap-xy warns of the y coordinates beyond -90..90 that it makes.", "places.csv", "swapped.geojson", []),
+        ])),
     ]
+}
+
+/// `o`, which gives a different layer when run on its own output: swapping x and y twice gives
+/// the input back.
+priv fn not_idempotent(move o: Op) -> Op {
+    let out = move o
+    out.idempotent = false
+    out
 }
 
 /// The operation called `name`: its command (`clip`), id (`vector.clip`) or key
@@ -196,6 +228,9 @@ pub fn find(name: str) -> Op fails { Error } {
     fail Error { code: "op-unknown", message: "there is no operation `$name`$hint" }
 }
 
+/// The names of the geometry types, as a `Types` parameter takes them.
+priv fn type_names() -> Vec<str> { ["Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection"] }
+
 /// A parameter's default as a JSON value.
 priv fn push_default(mut out: str, p: Param) {
     match p.kind {
@@ -215,6 +250,15 @@ priv fn push_param_schema(mut out: str, p: Param) {
         .Crs => out.push(",\"type\":\"string\",\"examples\":[\"EPSG:3857\",\"OGC:CRS84\",\"+proj=ortho +lat_0=40 +lon_0=-100\"]"),
         .Bbox => out.push(",\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4"),
         .Fields => out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1"),
+        .Types => {
+            out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[")
+            let names = type_names()
+            for i in 0..names.len() {
+                if i > 0 { out.push(",") }
+                gtx.table.push_json_str(mut out, names[i])
+            }
+            out.push("]},\"minItems\":1")
+        },
         .Expr => out.push(",\"type\":\"string\""),
         .Choice(words) => {
             out.push(",\"type\":\"string\",\"enum\":[")
