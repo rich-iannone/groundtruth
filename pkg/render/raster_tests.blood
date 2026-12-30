@@ -1,0 +1,153 @@
+namespace gtx.render
+
+/// A picture of the whole world, a pixel to a degree, whose red is its column and green its row,
+/// scaled to 0 to 255.
+priv fn world_picture(name: str, width: u64, height: u64) -> Picture fails { Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(4 * width * height)
+    for y in 0..height {
+        for x in 0..width {
+            rgba.push((x * 255 / (width - 1)).to_u8())
+            rgba.push((y * 255 / (height - 1)).to_u8())
+            rgba.push(128)
+            rgba.push(255)
+        }
+    }
+    Picture.new(name, width, height, rgba.view_of())?
+}
+
+priv fn relief_style(crs: str) -> Style fails { Error } {
+    style_of(std.text.replace(r##"{"version":8,"gtx:crs":"CRS","sources":{
+        "relief":{"type":"image","url":"relief.png","coordinates":[[-180,90],[180,90],[180,-90],[-180,-90]]}},
+        "layers":[{"id":"r","type":"raster","source":"relief"}]}"##, "CRS", crs))?
+}
+
+test "image sources and raster layers are read, and say what is wrong with them" {
+    let st = relief_style("OGC:CRS84")?
+    assert st.sources.len() == 1 && st.sources[0].kind == .Image && st.sources[0].data == "relief.png"
+    assert st.sources[0].bbox == gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0)
+    assert st.layers.len() == 1 && st.layers[0].kind == .Raster && st.warnings.len() == 0
+    let paint = style_of(r##"{"version":8,"sources":{"i":{"type":"image","url":"a.png","coordinates":[[0,10],[10,10],[10,0],[0,0]]}},
+        "layers":[{"id":"r","type":"raster","source":"i","paint":{"raster-opacity":0.5,"raster-resampling":"nearest","raster-hue-rotate":30}}]}"##)?
+    assert paint.warnings == ["layer `r`: `raster-hue-rotate` is not supported yet, so it is ignored"]
+    // Pictures turned or skewed are left out.
+    let turned = style_of(r##"{"version":8,"sources":{"i":{"type":"image","url":"a.png","coordinates":[[0,10],[10,12],[10,0],[0,0]]}},
+        "layers":[{"id":"r","type":"raster","source":"i"}]}"##)?
+    assert turned.sources.len() == 0 && turned.layers.len() == 0
+    assert turned.warnings.len() == 1 && std.text.contains(turned.warnings[0], "only pictures with north up")
+    let corners = style_error(r##"{"version":8,"sources":{"i":{"type":"image","url":"a.png","coordinates":[[0,10],[10,10]]}},"layers":[]}"##)
+    assert corners.code == "style-invalid" && std.text.contains(corners.message, "must be four corners")
+    let url = style_error(r##"{"version":8,"sources":{"i":{"type":"image","coordinates":[[0,10],[10,10],[10,0],[0,0]]}},"layers":[]}"##)
+    assert url.code == "style-invalid" && std.text.contains(url.message, "`url`")
+    // A raster layer draws an image, and only a raster layer does.
+    let wrong = style_error(r##"{"version":8,"sources":{"g":{"type":"geojson","data":"g"}},"layers":[{"id":"r","type":"raster","source":"g"}]}"##)
+    assert wrong.code == "style-invalid" && std.text.contains(wrong.message, "must be an `image`")
+    let fill = style_error(r##"{"version":8,"sources":{"i":{"type":"image","url":"a.png","coordinates":[[0,10],[10,10],[10,0],[0,0]]}},"layers":[{"id":"f","type":"fill","source":"i"}]}"##)
+    assert fill.code == "style-invalid" && std.text.contains(fill.message, "only `raster` layers draw")
+}
+
+test "a picture is kept at each half size, premultiplied" {
+    let rgba: Vec<u8> = []
+    for _ in 0..256 * 128 {
+        rgba.push(200)
+        rgba.push(100)
+        rgba.push(50)
+        rgba.push(128)
+    }
+    let pic = Picture.new("p", 256, 128, rgba.view_of())?
+    assert pic.levels.len() == 3
+    assert pic.levels[1].w == 128 && pic.levels[1].h == 64 && pic.levels[2].w == 64
+    assert pic.levels[2].sx == 0.25 && pic.levels[2].sy == 0.25
+    // 200 × 128 / 255, rounded, and so on.
+    let want = (128u32 << 24) | (25u32 << 16) | (50u32 << 8) | 100
+    assert pic.levels[0].px[0] == want && pic.levels[2].px[100] == want
+    assert pic.bytes() == 4 * (256 * 128 + 128 * 64 + 64 * 32)
+    let short = try { Picture.new("p", 256, 128, rgba.slice(0, 100))? } catch { e => { assert e.code == "render-picture"; pic } }
+    assert short.width == 256
+    let bad: Vec<u8> = [1, 2, 3, 4, 5]
+    let undecoded = try { Picture.decode("relief", bad.view_of())?.width } catch { e => { assert e.code == "render-picture" && std.text.contains(e.message, "`relief`"); 0 } }
+    assert undecoded == 0
+}
+
+test "a picture is drawn in longitude/latitude where it shows each place" {
+    let m = LiveMap.open_with(relief_style("OGC:CRS84")?, [], [world_picture("relief", 360, 180)?], .None)?
+    // A pixel to a degree, the whole world: each pixel shows the picture's pixel there.
+    let v = Viewport { width: 360, height: 180, x: 0.0, y: 0.0, scale: 1.0, ratio: 1.0 }
+    let p = Painter.new()
+    let _ = m.draw(v, mut p)?
+    for (x, y) in [(0u64, 0u64), (10, 20), (180, 90), (359, 179), (200, 33)] {
+        let (r, g, b, a) = pixel_at(p, x, y)
+        assert r.to_u64() == x * 255 / 359 && g.to_u64() == y * 255 / 179 && b == 128 && a == 255
+    }
+    // Off the map, beyond 180° and 90°, nothing is drawn.
+    let wide = Viewport { width: 400, height: 200, x: 0.0, y: 0.0, scale: 1.0, ratio: 1.0 }
+    let _ = m.draw(wide, mut p)?
+    let (_, _, _, corner) = pixel_at(p, 5, 5)
+    let (_, _, _, inside) = pixel_at(p, 200, 100)
+    assert corner == 0 && inside == 255
+    // Zoomed out, a smaller size is read, which for a gradient is much the same.
+    let small = Viewport { width: 90, height: 45, x: 0.0, y: 0.0, scale: 0.25, ratio: 1.0 }
+    let _ = m.draw(small, mut p)?
+    let (r, g, _, _) = pixel_at(p, 45, 22)
+    assert (r.to_i64() - 128).abs() <= 3 && (g.to_i64() - 128).abs() <= 3
+    // A box finds nothing in a picture, and the pointer finds nothing on it.
+    assert m.identify(v, 100.0, 50.0) == .None
+    assert m.within(v, 0, 0.0, 0.0, 360.0, 180.0).len() == 0
+}
+
+test "a picture is drawn on a globe, over its side facing the view" {
+    let st = relief_style("+proj=ortho +lat_0=0 +lon_0=0 +R=6371008.8 +units=m +no_defs")?
+    let m = LiveMap.open_with(st, [], [world_picture("relief", 360, 180)?], .None)?
+    let v = m.fit(300, 300, 0.0, 1.0)?
+    let p = Painter.new()
+    let _ = m.draw(v, mut p)?
+    // The view's centre shows (0, 0), the picture's centre.
+    let (r, g, _, a) = pixel_at(p, 150, 150)
+    assert a == 255 && (r.to_i64() - 128).abs() <= 2 && (g.to_i64() - 128).abs() <= 2
+    // The corners are off the globe.
+    let (_, _, _, corner) = pixel_at(p, 2, 2)
+    assert corner == 0
+    // Each pixel on the globe shows the place under it, as far as interpolating goes.
+    let worst = 0.0
+    for y in 0u64..300 {
+        for x in 0u64..300 {
+            let (pr, pg, _, pa) = pixel_at(p, x, y)
+            if pa != 255 { continue }
+            let c = m.lonlat(v.to_map(x.to_f64() + 0.5, y.to_f64() + 0.5)) ?? continue
+            if c.x.abs() > 175.0 || c.y.abs() > 85.0 { continue }
+            let want_r = (c.x + 180.0 - 0.5) * 255.0 / 359.0
+            let want_g = (90.0 - c.y - 0.5) * 255.0 / 179.0
+            worst = std.f64.max(worst, std.f64.max((pr.to_f64() - want_r).abs(), (pg.to_f64() - want_g).abs()))
+        }
+    }
+    // A pixel's colour is within the picture's change in colour over a pixel of the map, which
+    // at the globe's edge is several of the picture's.
+    assert worst < 12.0
+}
+
+test "a picture is drawn the same in strips as whole" {
+    provide { std.tasks.PoolTasks } {
+        let st = relief_style("EPSG:8857")?
+        let m = LiveMap.open_with(st, [], [world_picture("relief", 720, 360)?], .None)?
+        let v = m.fit(500, 260, 8.0, 1.0)?
+        let p = Painter.new()
+        let _ = m.draw(v, mut p)?
+        let strips = Strips.new()
+        let _ = m.draw_strips(v, mut strips, 7)?
+        let (mean, far) = picture_gap(p.rgba, strips.rgba, 2)
+        assert mean < 0.05 && far < 0.002
+        // Taken back, the pictures go to the next map.
+        let pictures = m.take_pictures()
+        assert pictures.len() == 1 && pictures[0].name == "relief"
+        let _ = m.draw(v, mut p)?
+        let (_, _, _, a) = pixel_at(p, 250, 130)
+        assert a == 0
+    }
+}
+
+test "a map needs a picture for each image source it draws, and static maps leave them out" {
+    let st = relief_style("OGC:CRS84")?
+    let e = try { let _ = LiveMap.open_with(st, [], [world_picture("other", 36, 18)?], .None)?; "" } catch { e => e.message }
+    assert e == "source `relief` has no picture (its `url` is `relief.png`)"
+    let r = render_svg(st, [], MapOptions.defaults())?
+    assert r.warnings == ["source `relief`: pictures are drawn on live maps only, so its layers are left out"]
+}
