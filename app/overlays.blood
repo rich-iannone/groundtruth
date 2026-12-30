@@ -1,9 +1,10 @@
-/// What opens over the window: the command palette, the CRS picker and the keyboard shortcuts.
+/// What opens over the window: the command palette, the CRS picker, the sheet to download an area,
+/// and the keyboard shortcuts.
 namespace gtx.app
 
 /// What closes the box over the window called `key`.
 priv fn close_of(key: str) -> Msg {
-    if key == "palette" { Msg.Palette { on: false } } else if key == "crs" { Msg.CrsPicker { on: false } } else { Msg.Help { on: false } }
+    if key == "palette" { Msg.Palette { on: false } } else if key == "crs" { Msg.CrsPicker { on: false } } else if key == "download" { Msg.DownloadSheet { on: false } } else { Msg.Help { on: false } }
 }
 
 /// A box `w` points wide, `top` points down the window, over the rest dimmed: a click on that
@@ -119,6 +120,7 @@ pub fn shortcuts() -> Vec<(str, str)> {
         ("L", "Show or hide the labels"),
         ("P", "Change the map's projection"),
         ("⌘E", "Export the layer"),
+        ("⌘⇧D", "Download an area, to keep on this computer"),
         ("⌘⇧E", "Save the map as a picture"),
         ("?", "Show these"),
         ("⌘Q", "Quit"),
@@ -137,7 +139,8 @@ pub fn gestures() -> Vec<(str, str)> {
         ("⇧-click", "Add a feature to the selection, or take it out"),
         ("⇧-drag", "Zoom to the box drawn"),
         ("⌘-drag", "Select what the box drawn holds; with ⇧ too, add it"),
-        ("Right-click", "What may be done there: zoom, centre, copy the place, measure"),
+        ("Right-click", "What may be done there: zoom, centre, copy the place, measure, download"),
+        ("Drag, drawing an area", "Draw the box of the area to download"),
         ("Drop files", "Open them"),
     ]
 }
@@ -169,6 +172,107 @@ priv fn help_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
         v.row("acts", ui.Box { gap: 6.0 }) { v =>
             v.space()
             v.button_styled("close", if s.map is .Some(_) { "Back to the map" } else { "Close" }, k.primary, Msg.Help { on: false })
+        }
+    }
+}
+
+/// How big box `b`, in longitude and latitude, is on the ground: "about 16 km by 12 km".
+pub fn area_size_text(b: gtx.geom.Bbox) -> str {
+    if b.is_empty() { return "" }
+    let mid = (b.miny + b.maxy) / 2.0
+    let w = (b.maxx - b.minx) * 111.32 * std.f64.cos(mid * std.f64.PI / 180.0)
+    let h = (b.maxy - b.miny) * 110.57
+    "about ${km_text(w)} km by ${km_text(h)} km"
+}
+
+/// `x` km, to a tenth of one when it is under ten.
+priv fn km_text(x: f64) -> str { if x < 10.0 { std.text.fmt_f64_fixed(x, 1) } else { std.text.fmt_f64_fixed(x, 0) } }
+
+/// The sheet to download an area: where the area is, what to call it, what of it to download, and
+/// what that would take; how far the download got, and the button to stop it.
+priv fn download_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let d = s.downloads
+    let b = s.area_box()
+    modal("download", 560.0, 56.0, k, mut v) { v =>
+        v.text("title", "Download an area", k.strong)
+        v.text_box("intro", "Keep an area on this computer: OpenStreetMap's street map of it, which the map draws offline too, and Overture's places, buildings, roads and addresses in it, to open as layers.", .Fill, .Hug, k.dim)
+        heading("where_h", "AREA", k, mut v)
+        v.row("from", ui.Box { gap: 4.0, align: .Center }) { v =>
+            for (f, label) in [(AreaFrom.View, "The view"), (AreaFrom.Place, "A place"), (AreaFrom.Drawn, "A box drawn")] {
+                v.button_styled(label, label, if d.from == f { k.chip_on } else { k.chip }, Msg.AreaSource { from: f })
+            }
+            v.space()
+            v.text("size", area_size_text(b), k.dim)
+        }
+        if d.from == .Place {
+            v.field("place", "A city, a country or a sea", d.place_text, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.AreaPlace { text: t })
+            let found = s.area_places()
+            if found.len() > 0 {
+                v.col("places", ui.Box { gap: 1.0 }) { v =>
+                    for i in 0..found.len() {
+                        let at = found[i]
+                        let (title, detail) = if s.earth is .Some(e) { (e.places[at].title.clone(), e.places[at].detail.clone()) } else { ("", "") }
+                        v.row_ix(i, ui.Box { style: if d.place == .Some(at) { k.item_on } else { k.item }, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { v =>
+                            v.text_box("title", clipped(title, 40), .Fill, .Hug, k.body)
+                            v.text("detail", clipped(detail, 34), k.dim)
+                        }
+                        v.on_click(Msg.AreaPlacePick { at })
+                    }
+                }
+            } else if std.text.trim(d.place_text) != "" {
+                v.text_box("none", "The Earth names no place so. Try a city, as Toronto, or a country.", .Fill, .Hug, k.dim)
+            }
+        }
+        if d.from == .Drawn {
+            v.row("drawn", ui.Box { gap: 6.0, align: .Center }) { v =>
+                v.text_box("what", if d.drawn is .Some(_) { "The box drawn on the map" } else { "No box drawn yet" }, .Fill, .Hug, k.body)
+                v.button_styled("again", if d.drawn is .Some(_) { "Draw again" } else { "Draw a box" }, k.chip, Msg.DrawArea)
+            }
+        }
+        heading("name_h", "NAME", k, mut v)
+        v.field("name", s.area_default_title(), d.name, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.AreaName { text: t })
+        heading("what_h", "WHAT TO DOWNLOAD", k, mut v)
+        v.col("kinds", ui.Box { gap: 2.0 }) { v =>
+            for kind in area_kinds() {
+                v.row(kind.key(), ui.Box { gap: 8.0, align: .Center }) { v =>
+                    v.row("on", ui.Box { w: .Fixed(150.0) }) { v =>
+                        switch("switch", kind.title(), d.kinds.contains(kind), k, mut v) { on => Msg.AreaKindOn { kind, on } }
+                    }
+                    v.text_box("about", kind.about(), .Fill, .Hug, k.dim)
+                }
+            }
+        }
+        let e = area_estimate(b, d.kinds)
+        v.spacer("gap", .Fill, .Fixed(2.0))
+        if e.why != "" {
+            v.text_box("estimate", capital_first(e.why), .Fill, .Hug, k.error)
+        } else {
+            v.text_box("estimate", estimate_text(e, d.kinds), .Fill, .Hug, k.body)
+        }
+        v.text_box("licence", "OpenStreetMap's data is under the ODbL, to credit as © OpenStreetMap contributors; Overture's places are under CDLA Permissive 2.0. Each area keeps a README saying whose its files are.", .Fill, .Hug, k.dim)
+        if d.busy {
+            v.col("busy", ui.Box { style: k.card, gap: 6.0 }) { v =>
+                v.row("what", ui.Box { gap: 8.0, align: .Center }) { v =>
+                    v.text_box("step", "${clipped(d.busy_title, 30)}: ${d.step}", .Fill, .Hug, k.body)
+                    v.text("bytes", size_of_bytes(d.bytes), k.dim)
+                }
+                let w: f32 = 516.0
+                v.stack("bar", ui.Box { style: k.track, w: .Fixed(w), h: .Fixed(4.0) }) { v =>
+                    v.rect("done", ui.Box { style: k.progress, w: .Fixed(std.f64.clamp(d.share, 0.0, 1.0).to_f32() * w), h: .Fixed(4.0) })
+                }
+            }
+        } else if d.error != "" {
+            v.text_box("error", capital_first(d.error), .Fill, .Hug, k.error)
+        }
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.text("where", clipped(home_short(d.dir, s.home), 60), k.dim)
+            v.space()
+            v.button_styled("close", "Close", k.button, Msg.DownloadSheet { on: false })
+            if d.busy {
+                v.button_styled("cancel", "Stop", k.button, Msg.CancelDownload)
+            } else {
+                v.button_styled("download", "Download", k.primary, Msg.Download)
+            }
         }
     }
 }
