@@ -7,6 +7,7 @@ pub const VERSION: str = "0.1.0"
 priv const USAGE: str = "usage: GroundTruth [OPTIONS] [FILE...]
        GroundTruth --screenshot PNG [--size WxH] [OPTIONS] [FILE...]
        GroundTruth --bench [--live] [--size WxH] [--points N] [FILE...]
+       GroundTruth --bench --at LON,LAT,ZOOM [--live] [--size WxH] [--globe|--flat]
        GroundTruth --version
        GroundTruth --help
 
@@ -18,6 +19,9 @@ options, to start the window so:
   --color-by FIELD        colour the top file's features by this field
   --where COND            select the top file's features meeting this condition
   --pin LON,LAT           pick the feature at this longitude and latitude
+  --at LON,LAT,ZOOM       show this longitude and latitude, zoomed in to this web map zoom
+  --offline               draw the streets only from what is kept on this computer
+  --download              open the sheet to download an area
   --table                 show the table
   --tab inspect|style|tools
                           show this tab of the panel at the right
@@ -33,6 +37,12 @@ priv struct Options {
     screenshot: Option<str>
     /// The feature at this longitude and latitude is picked, once the map is drawn.
     pin: Option<gtx.geom.Coord>
+    /// The longitude and latitude shown, and the zoom.
+    at: Option<(gtx.geom.Coord, f64)>
+    /// Whether the streets are read only from what is kept on this computer.
+    offline: bool
+    /// Whether the sheet to download an area is open.
+    download: bool
     /// What the window starts showing: see `USAGE`.
     crs: Option<str>
     /// The globe, or flat; and what is drawn under the files. Either, given, is as chosen.
@@ -76,8 +86,8 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], shortcuts: false, light: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
-    let valued: Vec<str> = ["--screenshot", "--pin", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure", "--theme", "--basemap"]
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], shortcuts: false, light: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure", "--theme", "--basemap"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -113,6 +123,14 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             } else if a == "--pin" {
                 let (lon, lat) = pair(a, value, ",")?
                 o.pin = .Some(gtx.geom.xy(lon, lat))
+            } else if a == "--at" {
+                let parts = std.text.split(value, ",")
+                if parts.len() != 3 { fail Usage { message: "`--at` takes a longitude, a latitude and a zoom, as `-79.38,43.65,15`, not `$value`" } }
+                let lon = number(a, parts[0])?
+                let lat = number(a, parts[1])?
+                let zoom = number(a, parts[2])?
+                if !(std.f64.abs(lon) <= 180.0 && std.f64.abs(lat) <= 90.0 && zoom >= 0.0 && zoom <= MAX_ZOOM) { fail Usage { message: "`--at` takes a longitude, a latitude and a zoom from 0 to 22, not `$value`" } }
+                o.at = .Some((gtx.geom.xy(lon, lat), zoom))
             } else if a == "--size" {
                 let (w, h) = pair(a, value, "x")?
                 if !(w >= 400.0 && h >= 300.0 && w <= 8000.0 && h <= 8000.0) { fail Usage { message: "`--size` is from 400x300 to 8000x8000 points, not `$value`" } }
@@ -136,6 +154,10 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.globe = .Some(false)
         } else if a == "--shortcuts" {
             o.shortcuts = true
+        } else if a == "--offline" {
+            o.offline = true
+        } else if a == "--download" {
+            o.download = true
         } else if a == "--live" {
             o.live = true
         } else if a == "--version" || a == "-V" {
@@ -155,9 +177,59 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
 }
 
 /// Runs the app with the command line's arguments. It reads files on this computer only: its
-/// `gtx.vfs.Net` is `Net.Off`.
+/// `gtx.vfs.Net` is `Net.Off`. Its `http.Client` fetches public data with no credentials, each
+/// request tried again after a moment if it failed: the streets' tiles, and the areas downloaded,
+/// whose worker reads Overture's files over `gtx.net.Net.Https` from the addresses it checks.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, gtx.app.native.NativeSys } { run(std.os.args()) }
+    provide {
+        http.Client.Host,
+        http.Client.Retry(http.RetryConfig.backoff(http.BackoffOptions { attempts: 2 })),
+        http.Client.Redirects(http.RedirectConfig {}),
+        gtx.vfs.Net.Off,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        gtx.app.native.NativeSys,
+    } { run(std.os.args()) }
+}
+
+/// The channels the window talks with its workers over: the streets' tiles asked for and told
+/// of, and the areas to download, and how that goes.
+priv struct Talk {
+    asks: std.sync.Channel<StreetAsk>
+    words: std.sync.Channel<StreetWord>
+    area_asks: std.sync.Channel<AreaAsk>
+    area_words: std.sync.Channel<AreaWord>
+}
+
+/// How long a screenshot waits for the streets' tiles, in ns.
+priv const SHOT_WAIT_NS: u64 = 30000000000
+
+/// Tells the app what the streets' worker said in `words`, waiting up to `wait` ns for the first;
+/// keeps the map's streets to the view, unless a picture of it is being drawn (`drawing`); and
+/// asks the worker in `asks` for what it is to read. Whether the map changed.
+priv fn streets_step(mut app: App, asks: std.sync.Channel<StreetAsk>, words: std.sync.Channel<StreetWord>, wait: u64, drawing: bool) -> bool {
+    if wait > 0 {
+        let first = words.recv_timeout(wait)
+        if move first is .Ok(word) { app.heard(move word, std.perf.now_ns()) }
+    }
+    let said: Vec<StreetWord> = []
+    let _ = words.drain(mut said)
+    for word in move said { app.heard(move word, std.perf.now_ns()) }
+    let changed = app.streets_turn(std.perf.now_ns(), drawing)
+    for ask in move std.mem.take(mut app.streets.outbox) { let _ = asks.send(move ask) }
+    changed
+}
+
+/// Tells the app what the downloads' worker said in `words`, and asks it in `asks` what the app
+/// asked of it. Whether anything was said.
+priv fn downloads_step(mut app: App, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> bool {
+    let said: Vec<AreaWord> = []
+    let _ = words.drain(mut said)
+    let any = said.len() > 0
+    for word in move said { app.heard_area(move word) }
+    for ask in move std.mem.take(mut app.downloads.outbox) { let _ = asks.send(move ask) }
+    any
 }
 
 /// The file the files opened lately are kept in: in Application Support on a Mac, and else in
@@ -392,8 +464,9 @@ priv fn selected_color() -> gtx.render.Color { gtx.render.Color.rgb(37, 99, 235)
 /// Draws the mark again if the feature under the pointer, or the picture it goes over, changed.
 /// Whether it did.
 priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs { ui.WindowHost } {
-    // With nothing pointed at, the Earth's feature picked stays marked, as its card shows.
-    let want = if s.hover != .None { s.hover } else { s.earth_pinned() }
+    // With nothing pointed at, the Earth's or the streets' feature picked stays marked, as its
+    // card shows.
+    let want = if s.hover != .None { s.hover } else { s.base_pinned() }
     if want == s.marked && s.marked_at == s.shown { return false }
     s.marked = want
     s.marked_at = s.shown
@@ -402,7 +475,7 @@ priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs 
         if s.map is .Some(m) {
             let at = (try { m.highlight(s.shown, h, hover_color(), mut pics.mark)? }).ok() ?? .None
             if at is .Some(hl) {
-                m.labels_over(pics.map, s.shown, hl, mut pics.mark)
+                m.labels_over(mut pics.map, s.shown, hl, mut pics.mark)
                 pics.mark_image = sh.replace_image(pics.mark_image, pics.mark.rgba.view_of(), pics.mark.width, pics.mark.height)
                 let r = s.shown.ratio
                 placed = .Some(Mark { image: pics.mark_image, x: hl.left.to_f64() / r, y: hl.top.to_f64() / r, w: pics.mark.width.to_f64() / r, h: pics.mark.height.to_f64() / r })
@@ -426,7 +499,7 @@ priv fn reselect(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool need
             if s.map is .Some(m) {
                 let at = (try { m.highlight_rows(s.shown, j, s.sel_rows, selected_color(), mut pics.sel)? }).ok() ?? .None
                 if at is .Some(hl) {
-                    m.labels_over(pics.map, s.shown, hl, mut pics.sel)
+                    m.labels_over(mut pics.map, s.shown, hl, mut pics.sel)
                     pics.sel_image = sh.replace_image(pics.sel_image, pics.sel.rgba.view_of(), pics.sel.width, pics.sel.height)
                     let r = s.shown.ratio
                     placed = .Some(Mark { image: pics.sel_image, x: hl.left.to_f64() / r, y: hl.top.to_f64() / r, w: pics.sel.width.to_f64() / r, h: pics.sel.height.to_f64() / r })
@@ -464,7 +537,7 @@ priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.s
     }
     let path = picked ?? return
     if map {
-        let bytes = try { pics.map.png()? } catch {
+        let bytes = try { pics.map.credited_png(s.picture_credit(), s.view.ratio)? } catch {
             e => {
                 s.note = "cannot make the picture: ${e.message}"
                 return
@@ -629,6 +702,15 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         reveal(mut s)
         changed = true
     }
+    if s.downloads.reveal != "" {
+        let p = std.mem.take(mut s.downloads.reveal)
+        if !offscreen {
+            try { ui.desktop.reveal_file(p)? } catch {
+                e => s.note = "cannot show `${home_short(p, s.home)}` in the Finder: ${dialog_failure(e)}",
+            }
+        }
+        changed = true
+    }
     if s.recent_dirty {
         s.recent_dirty = false
         if s.recent_path != "" && !write_recent(s.recent_path, s.recent) { s.note = "cannot keep the files opened lately in `${s.recent_path}`" }
@@ -638,7 +720,7 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
 
 /// Puts the map's picture on the clipboard, and says so in `note`.
 priv fn copy_image(mut s: App, pics: Pictures) needs { ui.desktop.Host } {
-    let bytes = try { pics.map.png()? } catch {
+    let bytes = try { pics.map.credited_png(s.picture_credit(), s.view.ratio)? } catch {
         e => {
             s.note = "cannot make the picture: ${e.message}"
             return
@@ -666,7 +748,7 @@ priv fn reveal(mut s: App) needs { std.sys.Fs, ui.desktop.Host } {
 /// Whether (`x`, `y`) in the window is over the map pane, and where it is in the pane, when
 /// nothing is open over the map.
 priv fn in_pane(s: App, w: ui.Scene<Msg>, x: f64, y: f64) -> Option<gtx.geom.Coord> {
-    if s.help || s.palette || s.crs_picker { return .None }
+    if s.help || s.palette || s.crs_picker || s.downloads.sheet { return .None }
     let r = w.rect_of(pane_id()) ?? return .None
     let px = x - r.x.to_f64()
     let py = y - r.y.to_f64()
@@ -722,7 +804,7 @@ priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
             if s.file_of(h.source) is .Some(i) {
                 let _ = on(mut s, Msg.Activate { file: i }, ui.Cmds.new())
                 s.select(i, [h.row])
-            } else if s.earth_layer(h.source) != "" {
+            } else if s.is_base(h.source) {
                 s.tab = .Inspect
             }
         }
@@ -791,7 +873,7 @@ priv fn window_mode(offscreen: bool) -> ui.SurfaceMode {
 /// Whether the window's title bar lies over the bar: on a Mac's screen, but not offscreen.
 priv fn under_titlebar(offscreen: bool) -> bool { !offscreen && std.os.target_os() == 1u8 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host, gtx.app.native.NativeSys } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, http.Client, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host, gtx.app.native.NativeSys } {
     let o = try { parse(args)? } catch {
         Usage { message } => {
             std.sys.Stdio.eprintln("error: $message")
@@ -846,6 +928,9 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         app.basemap = b
         app.basemap_chosen = true
     }
+    // The streets, unless asked not to draw them, or to draw only those kept.
+    if std.sys.Env.var("GROUNDTRUTH_STREETS") == .Some("off") { app.streets.on = false }
+    if o.offline { app.set_offline(true) }
     app.open(o.files)
     if app.map is .None && app.earth is .Some(_) { app.rebuild([], true) }
     let wrong = start(mut app, o)
@@ -856,20 +941,69 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     }
     let pics = Pictures.new()
     pics.light = light
-    if o.screenshot is .Some(path) {
-        // Lay out, then size and draw the map to the pane, then the marks.
-        for round in 0..5 {
-            let _ = turn(mut app, mut sh, w, mut pics, true)
-            if round == 2 && o.pin is .Some(c) { pin_at(mut app, c) }
-            w.invalidate()
-            let kind = w.step_host_with(app, mut sh, draw)
-            if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
-        }
-        let ok = sh.screenshot(path)
-        sh.close()
-        if !ok { std.sys.Stdio.eprintln("error: cannot write `$path`") }
-        return if ok { 0 } else { 1 }
+    // The streets' worker, reading their tiles as the window asks, and the downloads', fetching
+    // the areas asked for, until the window closes.
+    let cache = tile_cache(app.home)
+    let areas = areas_dir(app.home)
+    app.downloads.dir = areas.clone()
+    if areas != "" { app.downloads.areas = list_areas(areas) }
+    if o.download { app.download_sheet(true) }
+    let code: u8 = 0
+    let asks = std.sync.Channel.unbounded<StreetAsk>()
+    let words = std.sync.Channel.unbounded<StreetWord>()
+    let talk = Talk { asks, words, area_asks: std.sync.Channel.unbounded<AreaAsk>(), area_words: std.sync.Channel.unbounded<AreaWord>() }
+    scope {
+        let worker = fork { fetch_streets(talk.asks, talk.words, cache, areas) }
+        let downloader = fork { download_areas(talk.area_asks, talk.area_words, areas, cache) }
+        code = if o.screenshot is .Some(path) { shoot(mut app, mut sh, mut w, mut pics, o, path, talk) } else { window_loop(mut app, mut sh, mut w, mut pics, talk) }
+        talk.asks.close()
+        talk.area_asks.close()
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move downloader)
     }
+    std.sync.Channel.release(move talk.asks)
+    std.sync.Channel.release(move talk.words)
+    std.sync.Channel.release(move talk.area_asks)
+    std.sync.Channel.release(move talk.area_words)
+    code
+}
+
+/// Draws the window once, offscreen, into the PNG at `path`, and closes it: laid out, then the
+/// map sized and drawn to the pane, with the streets once their tiles have come, then the marks.
+/// The exit code.
+priv fn shoot(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut pics: Pictures, o: Options, path: str, talk: Talk) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    let started = std.perf.now_ns()
+    let round: u64 = 0
+    let pinned: Option<u64> = .None
+    loop {
+        // Once the pane is laid out and the map framed in it.
+        if round == 2 {
+            if o.at is .Some((c, z)) { app.go_to_zoom(c.x, c.y, z, false) }
+        }
+        let late = std.perf.now_ns() - started > SHOT_WAIT_NS
+        if pinned == .None && round >= 4 && (!app.streets_busy() || late) {
+            if o.pin is .Some(c) { pin_at(mut app, c) }
+            pinned = .Some(round)
+        }
+        if pinned is .Some(r) {
+            if round >= r + 2 && !app.stale { break }
+        }
+        let _ = streets_step(mut app, talk.asks, talk.words, if app.streets_busy() && !late { 50000000 } else { 0 }, false)
+        let _ = downloads_step(mut app, talk.area_asks, talk.area_words)
+        let _ = turn(mut app, mut sh, w, mut pics, true)
+        w.invalidate()
+        let kind = w.step_host_with(app, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
+        round += 1
+    }
+    let ok = sh.screenshot(path)
+    sh.close()
+    if !ok { std.sys.Stdio.eprintln("error: cannot write `$path`") }
+    if ok { 0 } else { 1 }
+}
+
+/// Shows the window until it is closed, talking with the workers over `talk`. The exit code.
+priv fn window_loop(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut pics: Pictures, talk: Talk) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host, gtx.app.native.NativeSys } {
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
     let busy = true
@@ -882,8 +1016,9 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     while open {
         // Wait long for the next event when there is nothing to do, so an idle window costs
         // next to nothing.
-        // While a picture is drawn a slice at a time, wait for nothing between them.
-        let wait: u64 = if pics.map.under_way() != .None { 0 } else if busy || w.wants_frame() || pics.resized_at > 0 || app.flight != .None { 16 } else { 1000 }
+        // While a picture is drawn a slice at a time, wait for nothing between them; while the
+        // streets come, look for them often.
+        let wait: u64 = if pics.map.under_way() != .None { 0 } else if busy || w.wants_frame() || pics.resized_at > 0 || app.flight != .None { 16 } else if app.streets_busy() { 33 } else if app.downloads.busy { 100 } else { 1000 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
             sh.poll_inputs_with(wait, mut into, mut w, mut app, text, draw, on)
@@ -902,6 +1037,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         }
         take_native(mut app, w, mut bar, mut popped)
         if app.inbox.len() > 0 { w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Hotkey { id: INBOX_KEY } }, draw, on) }
+        if streets_step(mut app, talk.asks, talk.words, 0, pics.map.under_way() != .None) { w.invalidate() }
+        if downloads_step(mut app, talk.area_asks, talk.area_words) { w.invalidate() }
         if turn(mut app, mut sh, w, mut pics, false) { w.invalidate() }
         for p in app.to_note { gtx.app.native.note_recent(p) }
         app.to_note = []
