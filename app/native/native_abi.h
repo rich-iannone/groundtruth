@@ -59,6 +59,12 @@ int32_t blood_gtx_native_note_recent(const uint8_t *path, uint64_t n);
 /* 1 when the system asks for less motion. */
 uint32_t blood_gtx_native_reduce_motion(void);
 
+/* Puts the system's tooltips over parts of the window, in place of those it put there before:
+ * `rects` holds `n` numbers, four for each part (x, y, width and height, in the window's points
+ * from its top left corner), and `text` the `m` bytes of their tooltips, a line each, in UTF-8.
+ * A part whose line is empty has none. Returns 1 if they were put there. */
+int32_t blood_gtx_native_set_tips(const double *rects, uint64_t n, const uint8_t *text, uint64_t m);
+
 #ifdef __cplusplus
 }
 #endif
