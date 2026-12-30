@@ -456,6 +456,7 @@ priv enum Draws {
     Line
     Circle
     Symbol
+    Raster
 }
 
 /// What the style calls `d`.
@@ -466,6 +467,7 @@ priv fn Draws.name(d: Draws) -> str {
         .Line => "line",
         .Circle => "circle",
         .Symbol => "symbol",
+        .Raster => "raster",
     }
 }
 
@@ -507,12 +509,203 @@ priv fn push_label_layer(mut out: str, f: File, l: gtx.table.Layer, kind: str, s
     out.push("},\"paint\":{\"text-color\":\"$color\",\"text-halo-color\":\"#ffffff\",\"text-halo-width\":1.5}}")
 }
 
+/// What the map draws besides the files: the Earth under them, the world's outline and a
+/// graticule, and the globe's halo.
+@derive(Eq, Show)
+pub struct Base {
+    pub basemap: Basemap
+    /// Whether the map shows the world, so that its outline and a graticule are drawn.
+    pub world: bool
+    /// Whether the map is the globe, which a halo rings.
+    pub globe: bool
+    /// The Earth's layers among the map's sources, as their files are named.
+    pub earth: Vec<str>
+    /// Whether the relief is among them.
+    pub relief: bool
+}
+
+/// The base of a map of the files alone: of the world when `world`.
+pub fn Base.plain(world: bool) -> Base { Base { basemap: .Off, world, globe: false, earth: [], relief: false } }
+
+/// A filter for features whose field `field`, a number (0 without one), is at most the zoom plus
+/// `plus`: those to draw from that zoom on.
+priv fn from_zoom(field: str, plus: str) -> str { "[\"<=\",[\"to-number\",[\"get\",\"$field\"],0],[\"+\",[\"zoom\"],$plus]]" }
+
+/// The colours the Earth is drawn in, over the relief or as an atlas draws it.
+priv struct EarthColors {
+    space: str
+    sphere: str
+    land: str
+    coast: str
+    water: str
+    river: str
+    graticule: str
+    state: str
+    border: str
+    dot: str
+    dot_edge: str
+    text: str
+    halo: str
+    country: str
+    sea: str
+    glow: str
+}
+
+priv fn palette_for(b: Basemap, globe: bool) -> EarthColors {
+    match b {
+        .Imagery => EarthColors {
+            space: "#0b1220", sphere: "#0b2a4a", land: "#000000", coast: "#000000", water: "#000000",
+            river: "\"#9cc8ff\",\"line-opacity\":0.45", graticule: "\"#ffffff\",\"line-opacity\":0.18",
+            state: "\"#ffffff\",\"line-opacity\":0.3", border: "\"#ffffff\",\"line-opacity\":0.65",
+            dot: "#ffffff", dot_edge: "#0b1220", text: "#ffffff", halo: "#0b1220", country: "#fff4d6", sea: "#9cc8ff",
+            glow: "#7fb2ff",
+        },
+        _ => EarthColors {
+            space: if globe { "#f4f6f8" } else { "#ffffff" }, sphere: if b == .Map { "#cfe2f0" } else { "#eef4f8" },
+            land: "#f4f1ea", coast: "#b8c9d6", water: "#cfe2f0", river: "\"#9cc0dc\"",
+            graticule: if b == .Map { "\"#ffffff\",\"line-opacity\":0.7" } else { "\"#d3dee7\"" },
+            state: "\"#cfc6b6\"", border: "\"#a39684\"", dot: "#4a4a4a", dot_edge: "#ffffff", text: "#333333",
+            halo: "#ffffff", country: "#7a6a55", sea: "#4a7fb5", glow: "#8fb0cc",
+        },
+    }
+}
+
+/// The ink of the Earth's names.
+@derive(Copy, Eq)
+priv enum Ink {
+    Text
+    Country
+    Sea
+}
+
+/// A label layer of the Earth's layer `name`, in `ink`, with `filter` and `layout` (without its
+/// braces): the countries', from their label points or else their shapes, is one.
+priv fn earth_label(mut out: str, name: str, ink: Ink, filter: str, layout: str, pal: EarthColors) {
+    let id = if name == "country_points" { "countries" } else { name }
+    let color = match ink {
+        .Text => pal.text,
+        .Country => pal.country,
+        .Sea => pal.sea,
+    }
+    open_layer(mut out, "gtx-earth-$id-label", .Symbol, earth_source(name), "")
+    if filter != "" { out.push(",\"filter\":$filter") }
+    out.push(",\"layout\":{$layout},\"paint\":{\"text-color\":\"$color\",\"text-halo-color\":\"${pal.halo}\",\"text-halo-width\":1.5}}")
+}
+
+/// The Earth's layers drawn under the files: the halo, the sphere, the relief, land and water,
+/// the graticule, borders, and the dots of places, airports and peaks.
+priv fn push_earth_under(mut out: str, base: Base, pal: EarthColors) {
+    if base.world && base.globe {
+        // Each ring wider and fainter, under the sphere, so that only its outer half shows.
+        let rings: Vec<(str, str)> = [("24", "0.04"), ("14", "0.07"), ("7", "0.12"), ("3", "0.25")]
+        let n: u64 = 0
+        for (w, o) in rings {
+            n += 1
+            open_layer(mut out, "gtx-halo-$n", .Line, "gtx-sphere", "")
+            out.push(",\"gtx:pick\":false,\"paint\":{\"line-color\":\"${pal.glow}\",\"line-width\":$w,\"line-opacity\":$o}}")
+        }
+    }
+    if base.world {
+        open_layer(mut out, "gtx-sphere", .Fill, "gtx-sphere", "")
+        out.push(",\"gtx:pick\":false,\"paint\":{\"fill-color\":\"${pal.sphere}\"}}")
+    }
+    let imagery = base.basemap == .Imagery
+    if base.relief && imagery {
+        open_layer(mut out, "gtx-earth-relief", .Raster, RELIEF, "")
+        out.push(",\"paint\":{\"raster-resampling\":\"linear\"}}")
+    }
+    // Seas are found, under the land, but not drawn; over the relief, countries and lakes too.
+    if base.earth.contains("seas") {
+        open_layer(mut out, "gtx-earth-seas", .Fill, earth_source("seas"), "")
+        out.push(",\"paint\":{\"fill-color\":\"#000000\",\"fill-opacity\":0}}")
+    }
+    if base.earth.contains("countries") {
+        open_layer(mut out, "gtx-earth-countries", .Fill, earth_source("countries"), "")
+        if imagery {
+            out.push(",\"paint\":{\"fill-color\":\"#000000\",\"fill-opacity\":0}}")
+        } else {
+            out.push(",\"paint\":{\"fill-color\":\"${pal.land}\",\"fill-outline-color\":\"${pal.coast}\"}}")
+        }
+    }
+    if base.earth.contains("lakes") {
+        open_layer(mut out, "gtx-earth-lakes", .Fill, earth_source("lakes"), "")
+        out.push(",\"filter\":${from_zoom("min_zoom", "1")}")
+        if imagery {
+            out.push(",\"paint\":{\"fill-color\":\"#000000\",\"fill-opacity\":0}}")
+        } else {
+            out.push(",\"paint\":{\"fill-color\":\"${pal.water}\",\"fill-outline-color\":\"${pal.coast}\"}}")
+        }
+    }
+    if base.earth.contains("rivers") {
+        open_layer(mut out, "gtx-earth-rivers", .Line, earth_source("rivers"), "")
+        out.push(",\"filter\":${from_zoom("min_zoom", "1")},\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"},\"paint\":{\"line-color\":${pal.river},\"line-width\":[\"interpolate\",[\"linear\"],[\"zoom\"],2,0.5,8,1.5]}}")
+    }
+    if base.world {
+        open_layer(mut out, "gtx-graticule", .Line, "gtx-graticule", "")
+        out.push(",\"gtx:pick\":false,\"paint\":{\"line-color\":${pal.graticule},\"line-width\":0.5}}")
+    }
+    if base.earth.contains("states") {
+        open_layer(mut out, "gtx-earth-states", .Line, earth_source("states"), "")
+        out.push(",\"gtx:pick\":false,\"filter\":${from_zoom("MIN_ZOOM", "0")},\"paint\":{\"line-color\":${pal.state},\"line-width\":0.5}}")
+    }
+    if base.earth.contains("borders") {
+        open_layer(mut out, "gtx-earth-borders", .Line, earth_source("borders"), "")
+        out.push(",\"gtx:pick\":false,\"paint\":{\"line-color\":${pal.border},\"line-width\":[\"interpolate\",[\"linear\"],[\"zoom\"],1,0.6,6,1.2]}}")
+    }
+    // The dots of what is named from each zoom on.
+    let dots: Vec<(str, str, str, str)> = [
+        ("places", from_zoom("min_zoom", "1"), "[\"case\",[\"==\",[\"to-number\",[\"get\",\"adm0cap\"],0],1],2.6,1.9]", pal.dot.clone()),
+        ("airports", from_zoom("scalerank", "-3"), "1.8", "#8a6bbf"),
+        ("peaks", from_zoom("min_zoom", "-1"), "1.8", "#a0522d"),
+    ]
+    for (name, filter, radius, color) in dots {
+        if !base.earth.contains(name) { continue }
+        open_layer(mut out, "gtx-earth-$name", .Circle, earth_source(name), "")
+        out.push(",\"filter\":$filter,\"paint\":{\"circle-radius\":$radius,\"circle-color\":\"$color\",\"circle-stroke-width\":0.8,\"circle-stroke-color\":\"${pal.dot_edge}\"}}")
+    }
+}
+
+/// The Earth's names, placed after the files' and before one another from the last: countries
+/// first, then seas, places, waters, regions, peaks and airports.
+priv fn push_earth_labels(mut out: str, base: Base, pal: EarthColors) {
+    let point = ",\"text-variable-anchor\":[\"top\",\"right\",\"bottom\",\"left\"],\"text-radial-offset\":0.6"
+    if base.earth.contains("airports") {
+        earth_label(mut out, "airports", .Text, from_zoom("scalerank", "-3"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":9,\"text-max-width\":8$point", pal)
+    }
+    if base.earth.contains("peaks") {
+        earth_label(mut out, "peaks", .Text, from_zoom("min_zoom", "-1"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":9,\"text-max-width\":8$point", pal)
+    }
+    if base.earth.contains("regions") {
+        earth_label(mut out, "regions", .Country, from_zoom("min_zoom", "0"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":9,\"text-max-width\":8", pal)
+    }
+    if base.earth.contains("rivers") {
+        earth_label(mut out, "rivers", .Sea, from_zoom("min_label", "-1"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":9,\"text-max-width\":8", pal)
+    }
+    if base.earth.contains("lakes") {
+        earth_label(mut out, "lakes", .Sea, from_zoom("min_label", "-1"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":9,\"text-max-width\":7", pal)
+    }
+    if base.earth.contains("places") {
+        let size = "[\"case\",[\"==\",[\"to-number\",[\"get\",\"adm0cap\"],0],1],11,10]"
+        earth_label(mut out, "places", .Text, from_zoom("min_zoom", "1"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":$size,\"text-max-width\":8,\"symbol-sort-key\":[\"*\",-1,[\"to-number\",[\"get\",\"pop_max\"],0]]$point", pal)
+    }
+    if base.earth.contains("seas") {
+        earth_label(mut out, "seas", .Sea, from_zoom("min_label", "1"), "\"text-field\":[\"to-string\",[\"get\",\"name\"]],\"text-size\":10,\"text-max-width\":6,\"symbol-sort-key\":[\"to-number\",[\"get\",\"scalerank\"],9]", pal)
+    }
+    let countries = "\"text-field\":[\"to-string\",[\"get\",\"NAME\"]],\"text-transform\":\"uppercase\",\"text-size\":10,\"text-max-width\":7,\"symbol-sort-key\":[\"to-number\",[\"get\",\"LABELRANK\"],9]"
+    if base.earth.contains("country_points") {
+        earth_label(mut out, "country_points", .Country, from_zoom("MIN_LABEL", "1.5"), countries, pal)
+    } else if base.earth.contains("countries") {
+        earth_label(mut out, "countries", .Country, from_zoom("MIN_LABEL", "1.5"), countries, pal)
+    }
+}
+
 /// The map's style, with every layer shown: each file's features as its look draws them, the
-/// files drawn from the last of `order` up to the first, over the globe and a graticule when
-/// `world`; and each file's legend. `sources` holds the files' layers, by name.
-pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], world: bool) -> (gtx.render.Style, Vec<Legend>) {
+/// files drawn from the last of `order` up to the first, over what `base` draws under them; and
+/// each file's legend. `sources` holds the files' layers, by name.
+pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base: Base) -> (gtx.render.Style, Vec<Legend>) {
     let legends: Vec<Legend> = []
     for _ in files { legends.push(no_legend()) }
+    let pal = palette_for(base.basemap, base.globe)
     let out: str = "{\"version\":8,\"name\":\"GroundTruth\",\"sources\":{"
     let first = true
     for f in files {
@@ -520,19 +713,24 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], worl
         first = false
         out.push("${json_text(f.name)}:{\"type\":\"geojson\",\"data\":${json_text(f.name)}}")
     }
-    if world {
+    for name in base.earth {
+        if !first { out.push(",") }
+        first = false
+        out.push("${json_text(earth_source(name))}:{\"type\":\"geojson\",\"data\":${json_text(earth_source(name))}}")
+    }
+    if base.relief && base.basemap == .Imagery {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"$RELIEF\":{\"type\":\"image\",\"url\":\"relief.jpg\",\"coordinates\":[[-180,90],[180,90],[180,-90],[-180,-90]]}")
+    }
+    if base.world {
         if !first { out.push(",") }
         out.push("\"gtx-sphere\":{\"type\":\"gtx:sphere\"},\"gtx-graticule\":{\"type\":\"gtx:graticule\",\"step\":30}")
     }
     out.push("},\"layers\":[")
     open_layer(mut out, "background", .Background, "", "")
-    out.push(",\"paint\":{\"background-color\":\"#ffffff\"}}")
-    if world {
-        open_layer(mut out, "gtx-sphere", .Fill, "gtx-sphere", "")
-        out.push(",\"paint\":{\"fill-color\":\"#eef4f8\"}}")
-        open_layer(mut out, "gtx-graticule", .Line, "gtx-graticule", "")
-        out.push(",\"paint\":{\"line-color\":\"#d3dee7\",\"line-width\":0.5}}")
-    }
+    out.push(",\"paint\":{\"background-color\":\"${pal.space}\"}}")
+    push_earth_under(mut out, base, pal)
     let sw = swatches()
     let k = order.len()
     while k > 0 {
@@ -569,10 +767,11 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], worl
             out.push(",\"filter\":${kind_filter("Point")},\"paint\":{\"circle-radius\":${number_json(point_radius(look.size))},\"circle-color\":$point,\"circle-opacity\":$opacity,\"circle-stroke-width\":${number_json(stroke)},\"circle-stroke-color\":\"#ffffff\",\"circle-stroke-opacity\":$opacity}}")
         }
     }
-    if world {
+    if base.world && base.basemap != .Imagery {
         open_layer(mut out, "gtx-sphere-outline", .Line, "gtx-sphere", "")
-        out.push(",\"paint\":{\"line-color\":\"#9aabb8\",\"line-width\":1}}")
+        out.push(",\"gtx:pick\":false,\"paint\":{\"line-color\":\"#9aabb8\",\"line-width\":1}}")
     }
+    push_earth_labels(mut out, base, pal)
     // Labels: points, then lines, then areas on top, so that areas are labelled first.
     let kinds: Vec<(u64, str, str)> = [(2, "Point", "circle-label"), (1, "LineString", "line-label"), (0, "Polygon", "fill-label")]
     for (at, kind, suffix) in kinds {
