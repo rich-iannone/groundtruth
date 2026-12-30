@@ -16,16 +16,17 @@ pub fn App.land(mut s: App) {
     }
 }
 
+/// The view the pane is on its way to, to go back to.
+pub fn App.spot(s: App) -> Spot { Spot { view: s.target(), label: s.crs_title(), centre: s.centre } }
+
 /// Remembers the view the pane is on its way to, for Back, and forgets those Forward went on to.
 pub fn App.remember(mut s: App) {
-    let v = s.target()
-    if v.width == 0 { return }
-    let label = s.crs_title()
+    let spot = s.spot()
+    if spot.view.width == 0 { return }
     let n = s.back.len()
-    let same = n > 0 && s.back[n - 1].0 == v && s.back[n - 1].1 == label
-    if !same {
+    if !(n > 0 && s.back[n - 1] == spot) {
         if n >= MOST_BACK { let _ = s.back.try_remove(0) }
-        s.back.push((v, label))
+        s.back.push(spot)
     }
     s.ahead = []
 }
@@ -45,11 +46,13 @@ pub fn App.arrive(mut s: App, from: gtx.render.Viewport) {
     if !s.fly(from) && s.view != s.shown { s.stale = true }
 }
 
-/// Flies to the view from `from`, when the window moves so and the view has the same size as it:
-/// whether it does.
+/// Flies to the view from `from`, when the window moves so, the view has the same size as it and
+/// the globe has not turned: whether it does.
 pub fn App.fly(mut s: App, from: gtx.render.Viewport) -> bool {
     let to = s.view
     if !s.motion || from == to || from.width == 0 { return false }
+    // The picture of a globe turned since is of another map.
+    if s.globe && s.shown_centre != s.turned { return false }
     if from.width != to.width || from.height != to.height || from.ratio != to.ratio { return false }
     s.flight = .Some(Flight { from, to, start_ns: 0 })
     s.view = from
@@ -101,29 +104,34 @@ pub fn App.moved(mut s: App) {
     s.flight = .None
 }
 
-/// Goes back to the view before, or forward again, if there is one in the CRS the map is in.
+/// Goes back to the view before, or forward again, if there is one in the CRS the map is in; the
+/// globe turns back to face what it faced.
 pub fn App.history(mut s: App, back: bool) {
-    let here = s.target()
-    let label = s.crs_title()
-    let found: Option<gtx.render.Viewport> = .None
+    let here = s.spot()
+    let found: Option<Spot> = .None
     while found == .None {
         let next = (if back { s.back.try_pop() } else { s.ahead.try_pop() }) ?? break
-        if next.1 == label && next.0 != here { found = .Some(next.0) }
+        if next.label == here.label && (next.view != here.view || (s.globe && next.centre != here.centre)) { found = .Some(next) }
     }
-    let v = found ?? return
-    if here.width > 0 {
-        if back { s.ahead.push((here, label)) } else { s.back.push((here, label)) }
+    let spot = found ?? return
+    let v = spot.view
+    if here.view.width > 0 {
+        if back { s.ahead.push(here) } else { s.back.push(here) }
     }
     let from = s.view
     s.land()
+    if s.globe { s.turn_to(spot.centre) }
     // A view of a pane since resized keeps its centre and scale.
     s.view = if s.view.width > 0 { v.resized(s.view.width, s.view.height, s.view.ratio) } else { v }
     s.arrive(from)
 }
 
-/// Zooms by `factor` about (`x`, `y`), as a click, a button or a menu asks.
+/// Zooms by `factor` about (`x`, `y`), as a click, a button or a menu asks; or, on the globe, turns
+/// to face it and zooms.
 pub fn App.zoom_at(mut s: App, factor: f64, x: f64, y: f64) {
     let from = s.begin_move()
+    // The globe turns to face the point, and zooms about it there.
+    if s.globe { s.centre_at(x, y) }
     s.zoom_about(factor, x, y)
     s.arrive(from)
 }
@@ -133,7 +141,7 @@ pub fn App.zoom_box(mut s: App, x0: f64, y0: f64, x1: f64, y1: f64) {
     let bw = std.f64.max(std.f64.abs(x1 - x0), 1.0)
     let bh = std.f64.max(std.f64.abs(y1 - y0), 1.0)
     let from = s.begin_move()
-    s.pan(s.pane_w / 2.0 - (x0 + x1) / 2.0, s.pane_h / 2.0 - (y0 + y1) / 2.0)
+    s.centre_at((x0 + x1) / 2.0, (y0 + y1) / 2.0)
     s.zoom_about(std.f64.min(s.pane_w / bw, s.pane_h / bh), s.pane_w / 2.0, s.pane_h / 2.0)
     s.arrive(from)
 }
@@ -173,8 +181,22 @@ pub fn App.boxing(s: App) -> Option<(gtx.geom.Coord, gtx.geom.Coord, bool)> {
 
 /// Shows longitude `lon` and latitude `lat` at the pane's centre, zoomed in to `GOTO_ZOOM` if the
 /// view is further out, and marks it; or says why it cannot.
-pub fn App.go_to(mut s: App, lon: f64, lat: f64) {
+pub fn App.go_to(mut s: App, lon: f64, lat: f64) { s.go_to_zoom(lon, lat, GOTO_ZOOM, true) }
+
+/// Shows longitude `lon` and latitude `lat` at the pane's centre, the globe turned to face it,
+/// zoomed in to `zoom` if the view is further out, and marks it there when `pin`; or says why it
+/// cannot.
+pub fn App.go_to_zoom(mut s: App, lon: f64, lat: f64, zoom: f64, pin: bool) {
     let c = gtx.geom.xy(lon, lat)
+    if s.globe && s.view.width > 0 {
+        let from = s.begin_move()
+        s.turn_to(c)
+        let z = s.zoom()
+        if z < zoom { s.zoom_about(std.f64.exp2(zoom - z), s.pane_w / 2.0, s.pane_h / 2.0) }
+        s.goto_pin = if pin { .Some(c) } else { .None }
+        s.arrive(from)
+        return
+    }
     let at: Option<gtx.geom.Coord> = if s.forward is .Some(t) { .Some(t.apply(c)) } else { .None }
     let p = at ?? return
     if s.view.width == 0 || !(p.x.is_finite() && p.y.is_finite()) {
@@ -184,8 +206,8 @@ pub fn App.go_to(mut s: App, lon: f64, lat: f64) {
     let from = s.begin_move()
     s.view = gtx.render.Viewport { x: p.x, y: p.y, ..s.view }
     let z = s.zoom()
-    if z < GOTO_ZOOM { s.zoom_about(std.f64.exp2(GOTO_ZOOM - z), s.pane_w / 2.0, s.pane_h / 2.0) }
-    s.goto_pin = .Some(c)
+    if z < zoom { s.zoom_about(std.f64.exp2(zoom - z), s.pane_w / 2.0, s.pane_h / 2.0) }
+    s.goto_pin = if pin { .Some(c) } else { .None }
     s.arrive(from)
 }
 
