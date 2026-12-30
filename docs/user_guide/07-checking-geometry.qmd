@@ -10,7 +10,8 @@ specification, with the conventions of GeoJSON on top, and looks for coordinates
 probably mistakes. When asked, it also checks the geometry types, the way rings run, how precise
 the coordinates are, whether features are stacked at the same place, and whether they are
 within the area of use of the layer's CRS. It writes no layer. Its report goes to standard
-output, and it exits with status 1 when any geometry has an error.
+output, and it exits with status 1 when any geometry has an error. `gtx repair` then mends what
+can be mended without reshaping a geometry, as [Repairing](#repairing) shows.
 
 ## Errors and Warnings
 
@@ -213,6 +214,8 @@ In longitude and latitude, the rules check every coordinate's range anyway, so `
 only a warning saying so. A CRS with no area of use, such as one given as a PROJ string, cannot
 be checked, which is warned of too.
 
+### Reports for Scripts
+
 `--json` prints every error and warning, with no limit, as JSON. Shortened, it looks like this:
 
 ```{.bash filename="Terminal"}
@@ -236,30 +239,125 @@ The exit status alone is often enough:
 gtx validate countries.geojson > /dev/null || echo "countries.geojson has invalid geometry"
 ```
 
-## Dealing with Problems
+## Repairing
 
-GroundTruth cannot repair invalid geometry yet. What it can do:
-
-- **Set aside the invalid features.** `is_valid()` in `--where` is true for a geometry with no
-  errors, so `gtx filter broken.geojson valid.geojson --where "is_valid()"` keeps the square, the
-  clockwise square and the point. `not is_valid()` gives the features to fix in other software.
-- **Rewind polygons.** `--rewind`, on any command that writes a layer, turns shells
-  counter-clockwise and holes clockwise, which clears `wrong-orientation`:
+`gtx repair` puts right what can be mended without reshaping a geometry. It drops positions that
+are not numbers or repeat the one before, closes rings that do not end where they start, turns
+round rings that run the wrong way, drops lines and rings too small to keep, and cuts spikes,
+where a ring runs out to a point and back along itself, crossing itself as it does. On the layer of
+mistakes:
 
 ```{.bash filename="Terminal"}
-gtx filter broken.geojson valid.geojson --where "is_valid()" --rewind --quiet
+gtx repair broken.geojson repaired.geojson
+```
+
+```text
+changed 4 of 10 features
+  duplicate-points: dropped 2 repeated positions
+  ring-not-closed: closed 1 ring
+  wrong-orientation: turned 1 ring round
+  too-few-points: dropped 2 lines and rings too small to keep
+warning: 4 features are still invalid, which repair cannot mend yet (rings that cross themselves other than at a spike, or each other, and parts that overlap): feature 1 "bow tie", feature 3 "stray hole", feature 4 "crossing rings" and 1 more; `gtx validate` says why
+warning: 2 features were left empty, with nothing big enough to keep
+wrote repaired.geojson (10 features)
+```
+
+The open ring is closed, and the clockwise square turned counter-clockwise. The sliver and the
+stub have too little left once their repeated positions are dropped, so they are left empty, and
+stay in the layer with their fields. The other four need their shapes changed: the bow tie cut
+in two at its crossing, the stray hole made a polygon of its own, the crossing rings and the
+overlapping parts merged. That needs overlay operations GroundTruth does not have yet, so repair
+leaves them as they were and names them, and `validate` still finds them:
+
+```{.bash filename="Terminal"}
+gtx validate repaired.geojson
+```
+
+```text
+repaired: 10 features, 4 with errors, 3 with warnings
+errors
+  feature 1 "bow tie": self-intersection: a ring crosses or touches itself at 2.5, 0.5
+  feature 3 "stray hole": hole-outside-shell: a hole lies outside its shell at 8, 0
+  feature 4 "crossing rings": ring-crossing: two rings of a polygon cross at 11, 2
+  feature 5 "overlapping parts": parts-overlap: two polygons of a multipolygon overlap or share an edge at 15, 2
+warnings
+  empty: the geometry is empty: 2 features, the first feature 6 "sliver"
+  out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 9 "too far north"
+the CRS may be wrong: `gtx doctor` looks into it
+```
+
+Natural Earth's countries need nothing more. The two that cross themselves, the United States
+and Sudan, do so at spikes, and repair cuts them, turns every ring the way RFC 7946 asks, and drops
+five repeated positions:
+
+```{.bash filename="Terminal"}
+gtx repair countries.geojson fixed.geojson
+gtx validate fixed.geojson
+```
+
+```text
+changed 177 of 177 features
+  duplicate-points: dropped 5 repeated positions
+  wrong-orientation: turned 289 rings round
+  self-intersection: cut 3 spikes
+wrote fixed.geojson (177 features)
+fixed: 177 features, all valid
+```
+
+Nothing is moved, so an area changes only by its spikes': Sudan's by half a square kilometre, of
+1.86 million.
+
+### Choosing What Repair Does
+
+`--orientation` says which way the rings should run. `rfc7946`, the default, or `ccw`, turns
+shells counter-clockwise and holes clockwise, as GeoJSON asks. `cw` turns them the other way, as
+shapefiles store them, and `any` leaves every ring running as it was.
+
+`--tolerance` says how close a ring has to come back past itself for the place where it turns to
+be taken for a spike, in the layer's units. The default is 1e-6 in longitude and latitude, about
+10 cm, and 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut, so a
+narrow inlet that does not cross itself is left alone, however narrow.
+
+The JSON report counts each fix by the code `validate` gives the problem, and says how many
+features changed, how many were left empty and how many are still invalid:
+
+```{.bash filename="Terminal"}
+gtx repair broken.geojson repaired.geojson --json --quiet
+```
+
+```text
+{"op":"vector.repair@1","features_in":10,"features_out":10,"fixed":{"non-finite":0,"duplicate-points":2,"ring-not-closed":1,"wrong-orientation":1,"self-intersection":0,"too-few-points":2},"changed":4,"emptied":2,"still_invalid":4,"tolerance":1e-6}
+```
+
+### What Repair Leaves
+
+For what repair cannot mend yet:
+
+- **Set aside the invalid features.** `is_valid()` in `--where` is true for a geometry with no
+  errors, so `not is_valid()` gives the features to fix in other software, and this keeps the
+  square, the ring that was open, the clockwise square and the point:
+
+```{.bash filename="Terminal"}
+gtx filter repaired.geojson valid.geojson --where "is_valid() and not is_empty()"
 gtx validate valid.geojson
 ```
 
 ```text
-valid: 3 features, none with errors, 1 with warnings
+kept 4 of 10 features
+wrote valid.geojson (4 features)
+valid: 4 features, none with errors, 1 with warnings
 warnings
-  out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 2 "too far north"
+  out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 3 "too far north"
 the CRS may be wrong: `gtx doctor` looks into it
 ```
 
+- **Rewind polygons as they are written.** `--rewind`, on any command that writes a layer, turns
+  shells counter-clockwise and holes clockwise, without the other repairs.
+
 A point at latitude 95° is still a valid geometry, which is why it gets past `is_valid()`. A
-filter on `y()` finds such points: `--where "abs(y()) > 90"`.
+filter on `y()` finds such points: `--where "abs(y()) > 90"`. When a whole layer is out of
+range, the CRS is more likely to be wrong than the data, and [the CRS
+doctor](coordinate-reference-systems.qmd#the-crs-doctor) is the place to start.
 
 ## The Same Checks as Pointblank
 
