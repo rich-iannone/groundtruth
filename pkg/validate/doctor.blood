@@ -1,0 +1,519 @@
+/// The CRS doctor: whether a layer's coordinates fit its CRS, and when they do not, the likely
+/// cause (longitude and latitude swapped, degrees in a projected CRS, projected coordinates in a
+/// layer that says it is in degrees, coordinates outside the CRS's area of use) and the CRSs they
+/// would fit, with the commands that fix the layer. A few positions beyond the range of
+/// longitude and latitude, or outside the area of use, among many within it, are taken for
+/// mistakes in the data instead; and when most are within it, but too many are not for that,
+/// for data partly in another CRS, or partly wrong.
+///
+/// The doctor judges from the numbers alone, so what it finds is a guess: the CRSs it suggests
+/// are those of GroundTruth's registry that would put the coordinates within their area of use,
+/// and coordinates in a CRS that is not in the registry may fit one that is (a world CRS, say)
+/// by chance.
+namespace gtx.validate
+
+/// One way to fix what the doctor found.
+@derive(Eq, Show)
+pub struct Fix {
+    /// What it does, for people.
+    pub about: str
+    /// The `gtx` command that does it (`set-crs`), or empty when there is none.
+    pub command: str
+    /// Its parameters, named as on the command line: `("crs", "EPSG:2154")`.
+    pub params: Vec<(str, str)>
+}
+
+/// Something the doctor found. `code` is stable and kebab-case: `axes-swapped`, `degrees`,
+/// `longitudes-0-360`, `no-positions`, `not-degrees`, `null-island`, `out-of-range` or
+/// `outside-crs-area`.
+@derive(Eq, Show)
+pub struct Finding {
+    pub code: str
+    pub severity: gtx.geom.Severity
+    pub message: str
+    pub fixes: Vec<Fix>
+}
+
+/// A CRS the coordinates would fit.
+@derive(Eq, Show)
+pub struct Candidate {
+    /// Its code: `EPSG:2154`, or `EPSG:326xx` or `EPSG:327xx` for the UTM zones of a hemisphere,
+    /// which the coordinates cannot tell apart.
+    pub code: str
+    pub name: str
+    /// Where it would put the coordinates, in longitude and latitude; for UTM zones, in
+    /// longitudes from the zone's central meridian. The west edge is greater than the east when
+    /// they cross the antimeridian.
+    pub lonlat: gtx.geom.Bbox
+    /// How far from the middle of its area of use the coordinates would be, in halves of the
+    /// area's width or height: 0 in the middle, 1 at the edge.
+    pub score: f64
+    /// Whether it stands for the UTM zones of a hemisphere.
+    pub zones: bool
+}
+
+/// What the doctor found.
+@derive(Eq, Show)
+pub struct Diagnosis {
+    /// The extent of the coordinates in the layer's CRS, leaving out features at (0, 0).
+    pub extent: gtx.geom.Bbox
+    /// Where the layer's CRS puts them, in longitude and latitude, or empty when it cannot.
+    pub lonlat: gtx.geom.Bbox
+    /// Whether the coordinates fit the layer's CRS.
+    pub fits: bool
+    pub findings: Vec<Finding>
+    /// The CRSs the coordinates would fit, the likeliest first, when they do not fit the layer's
+    /// and the doctor cannot tell why.
+    pub candidates: Vec<Candidate>
+}
+
+/// Whether nothing the doctor found is an error.
+pub fn Diagnosis.ok(d: Diagnosis) -> bool {
+    for f in d.findings {
+        if f.severity == .Error { return false }
+    }
+    true
+}
+
+/// The most positions the doctor looks at, spread evenly through the layer, besides those at the
+/// edges of its extent.
+priv const MOST_SAMPLES: u64 = 4096
+
+/// Positions out of range are taken for mistakes, rather than a sign of the wrong CRS, when fewer
+/// than one in this many are.
+priv const STRAY_SHARE: u64 = 20
+
+/// The most candidates the doctor names.
+pub const MOST_CANDIDATES: u64 = 5
+
+/// The positions the doctor looks at.
+priv struct Sample {
+    pts: Vec<gtx.geom.Coord>
+    extent: gtx.geom.Bbox
+    /// The features at (0, 0), which are left out of `pts`, and whether they are all points.
+    zeros: u64
+    zero_points: bool
+    /// Whether the other features are all points.
+    points: bool
+}
+
+priv fn at_origin(g: gtx.geom.Geometry) -> bool {
+    let b = g.bbox()
+    b.minx == 0.0 && b.miny == 0.0 && b.maxx == 0.0 && b.maxy == 0.0
+}
+
+priv fn sample_of(geoms: [gtx.geom.Geometry]) -> Sample {
+    let n: u64 = 0
+    let zeros: u64 = 0
+    let zero_points = true
+    let points = true
+    for g in geoms {
+        if at_origin(g) {
+            zeros += 1
+            if g.kind() != .Point { zero_points = false }
+            continue
+        }
+        if g.kind() != .Point { points = false }
+        g.each_coord { c =>
+            if c.is_finite() { n += 1 }
+        }
+    }
+    let stride = std.num.max(1, (n + MOST_SAMPLES - 1) / MOST_SAMPLES)
+    let pts: Vec<gtx.geom.Coord> = []
+    let extent = gtx.geom.Bbox.empty()
+    let edges: Vec<gtx.geom.Coord> = []
+    let i: u64 = 0
+    for g in geoms {
+        if at_origin(g) { continue }
+        g.each_coord { c =>
+            if c.is_finite() {
+                let p = gtx.geom.xy(c.x, c.y)
+                if i % stride == 0 { pts.push(p) }
+                i += 1
+                if edges.len() == 0 {
+                    edges = [p, p, p, p]
+                } else {
+                    if p.x < edges[0].x { edges[0] = p }
+                    if p.x > edges[1].x { edges[1] = p }
+                    if p.y < edges[2].y { edges[2] = p }
+                    if p.y > edges[3].y { edges[3] = p }
+                }
+                extent = extent.add(p)
+            }
+        }
+    }
+    if stride > 1 {
+        for p in edges {
+            pts.push(p)
+        }
+    }
+    Sample { pts, extent, zeros, zero_points, points }
+}
+
+/// Where `crs` puts `pts`, in longitude and latitude, or none when it cannot put one of them
+/// there and back again.
+priv fn lonlats(pts: [gtx.geom.Coord], crs: gtx.crs.Crs) -> Option<Vec<gtx.geom.Coord>> {
+    if crs.is_geographic() { return .Some(pts.to_vec()) }
+    let p = (try { crs.projection()? }).ok() ?? (return .None)
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        out.push(lonlat_by(p, c) ?? (return .None))
+    }
+    .Some(out)
+}
+
+/// Where `p` puts `c`, in longitude and latitude, or none when it cannot put it there and back
+/// again.
+priv fn lonlat_by(p: gtx.crs.Proj, c: gtx.geom.Coord) -> Option<gtx.geom.Coord> {
+    let ll = p.inverse(c.x, c.y)
+    if !ll.is_finite() { return .None }
+    // An inverse that wraps or diverges does not come back.
+    let back = p.forward(ll.x, ll.y)
+    if !back.is_finite() || (back.x - c.x).abs() + (back.y - c.y).abs() > 1.0 + 1e-6 * (c.x.abs() + c.y.abs()) { return .None }
+    .Some(ll)
+}
+
+/// The east edge of `area`, past 180 when it crosses the antimeridian.
+priv fn east_of(area: gtx.geom.Bbox) -> f64 { if area.minx > area.maxx { area.maxx + 360.0 } else { area.maxx } }
+
+/// The box of `lonlats` when it is within `area`, give or take a degree or 5% of its size, with
+/// longitudes past 180 when the area crosses the antimeridian.
+priv fn fit_box(lonlats: [gtx.geom.Coord], area: gtx.geom.Bbox) -> Option<gtx.geom.Bbox> {
+    let wraps = area.minx > area.maxx
+    let east = east_of(area)
+    let mx = std.f64.max(1.0, 0.05 * (east - area.minx))
+    let my = std.f64.max(1.0, 0.05 * (area.maxy - area.miny))
+    let b = gtx.geom.Bbox.empty()
+    for c in lonlats {
+        let lon = if wraps && c.x < area.minx - mx { c.x + 360.0 } else { c.x }
+        b = b.add(gtx.geom.xy(lon, c.y))
+    }
+    if b.is_empty() { return .None }
+    if b.minx >= area.minx - mx && b.maxx <= east + mx && b.miny >= area.miny - my && b.maxy <= area.maxy + my { .Some(b) } else { .None }
+}
+
+priv fn score_of(b: gtx.geom.Bbox, area: gtx.geom.Bbox) -> f64 {
+    let east = east_of(area)
+    let hx = std.f64.max((east - area.minx) / 2.0, 1e-9)
+    let hy = std.f64.max((area.maxy - area.miny) / 2.0, 1e-9)
+    let dx = ((b.minx + b.maxx) / 2.0 - (area.minx + east) / 2.0).abs() / hx
+    let dy = ((b.miny + b.maxy) / 2.0 - (area.miny + area.maxy) / 2.0).abs() / hy
+    std.f64.max(dx, dy)
+}
+
+/// A box with its longitudes back in -180..180.
+priv fn unwrapped(b: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    gtx.geom.Bbox.of(wrap_lon(b.minx), b.miny, wrap_lon(b.maxx), b.maxy)
+}
+
+priv fn wrap_lon(lon: f64) -> f64 { if lon > 180.0 { lon - 360.0 } else { lon } }
+
+/// Whether `pts`, as longitude and latitude, fit `crs`: within its area of use, or within range
+/// when it has none.
+priv fn fits_area(lonlats: [gtx.geom.Coord], crs: gtx.crs.Crs) -> bool {
+    if has_area(crs) { return fit_box(lonlats, crs.area) != .None }
+    in_degree_range(gtx.geom.bbox_of(lonlats))
+}
+
+/// Whether `crs`'s area of use is the whole world in longitude.
+priv fn all_round(crs: gtx.crs.Crs) -> bool { east_of(crs.area) - crs.area.minx >= 300.0 }
+
+priv fn swapped(pts: [gtx.geom.Coord]) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        out.push(gtx.geom.xy(c.y, c.x))
+    }
+    out
+}
+
+// Candidates ------------------------------------------------------------------------------------
+
+/// A CRS the doctor tries.
+priv struct Tried {
+    crs: gtx.crs.Crs
+    /// For the UTM zones of a hemisphere: `EPSG:326xx` or `EPSG:327xx`, tried as zone 31.
+    zones: str
+    zone_name: str
+}
+
+/// The projected CRSs of the registry, once each (the first of those with the same definition),
+/// and the UTM zones of each hemisphere.
+priv fn tried() -> Vec<Tried> {
+    let out: Vec<Tried> = []
+    let seen: Vec<str> = []
+    for c in gtx.crs.Crs.listed() {
+        if c.is_geographic() { continue }
+        let p = c.proj_string()
+        if seen.contains(p) { continue }
+        seen.push(p)
+        out.push(Tried { crs: c.clone(), zones: "", zone_name: "" })
+    }
+    if (try { gtx.crs.Crs.from_code("EPSG:32631")? }).ok() is .Some(c) {
+        out.push(Tried { crs: c, zones: "EPSG:326xx", zone_name: "WGS 84 / UTM, a northern zone" })
+    }
+    if (try { gtx.crs.Crs.from_code("EPSG:32731")? }).ok() is .Some(c) {
+        out.push(Tried { crs: c, zones: "EPSG:327xx", zone_name: "WGS 84 / UTM, a southern zone" })
+    }
+    out
+}
+
+/// The order candidates are named in: CRSs of a region first, by how near the middle of their
+/// area the coordinates would be, then UTM zones, then CRSs of the world and of the polar regions
+/// in the registry's order, most used first.
+priv struct Ranked {
+    c: Candidate
+    tier: u64
+    order: u64
+}
+
+/// The CRSs other than `own` that `pts` would fit, the likeliest first.
+priv fn candidates_for(pts: [gtx.geom.Coord], own: gtx.crs.Crs) -> Vec<Candidate> {
+    let own_proj = own.proj_string()
+    let ranked: Vec<Ranked> = []
+    let all = tried()
+    for i in 0..all.len() {
+        let t = all[i]
+        if t.zones == "" && t.crs.proj_string() == own_proj { continue }
+        let ll = lonlats(pts, t.crs) ?? (continue)
+        let b = fit_box(ll, t.crs.area) ?? (continue)
+        let score = score_of(b, t.crs.area)
+        let zones = t.zones != ""
+        let tier: u64 = if zones { 1 } else if !all_round(t.crs) { 0 } else if t.crs.area.maxy - t.crs.area.miny >= 150.0 { 2 } else { 3 }
+        let lonlat = if zones {
+            let cm = (t.crs.area.minx + t.crs.area.maxx) / 2.0
+            gtx.geom.Bbox.of(b.minx - cm, b.miny, b.maxx - cm, b.maxy)
+        } else { unwrapped(b) }
+        let code = if zones { t.zones.clone() } else { t.crs.code.clone() }
+        let name = if zones { t.zone_name.clone() } else { t.crs.name.clone() }
+        ranked.push(Ranked { c: Candidate { code, name, lonlat, score, zones }, tier, order: i })
+    }
+    ranked.sort_by { a, b =>
+        if a.tier != b.tier { a.tier.cmp(b.tier) } else if a.tier == 0 { a.c.score.cmp(b.c.score).then(a.order.cmp(b.order)) } else { a.order.cmp(b.order) }
+    }
+    let out: Vec<Candidate> = []
+    for r in ranked {
+        out.push(r.c.clone())
+    }
+    out
+}
+
+// Text ------------------------------------------------------------------------------------------
+
+priv fn num(x: f64, decimals: u8) -> str {
+    let out: str = ""
+    out.push_f64_trimmed(x, decimals)
+    if out == "-0" { "0" } else { out }
+}
+
+/// `longitudes -5.1 to 9.6, latitudes 41.3 to 51.1`.
+pub fn lonlat_text(b: gtx.geom.Bbox) -> str { "longitudes ${num(b.minx, 2)} to ${num(b.maxx, 2)}, latitudes ${num(b.miny, 2)} to ${num(b.maxy, 2)}" }
+
+/// Where a candidate would put the coordinates.
+pub fn Candidate.where_text(c: Candidate) -> str {
+    if !c.zones { return lonlat_text(c.lonlat) }
+    let b = c.lonlat
+    "${side_text(b.minx)} to ${side_text(b.maxx)} of the zone's central meridian, latitudes ${num(b.miny, 2)} to ${num(b.maxy, 2)}"
+}
+
+priv fn side_text(x: f64) -> str { if x < 0.0 { "${num(-x, 2)}° west" } else { "${num(x, 2)}° east" } }
+
+/// `EPSG:2154 (RGF93 v1 / Lambert-93)`.
+pub fn Candidate.label(c: Candidate) -> str { "${c.code} (${c.name})" }
+
+/// `x runs from 1 to 2 and y from 3 to 4`.
+priv fn extent_text(b: gtx.geom.Bbox) -> str { "x runs from ${num(b.minx, 6)} to ${num(b.maxx, 6)} and y from ${num(b.miny, 6)} to ${num(b.maxy, 6)}" }
+
+priv fn set_crs(code: str, about: str) -> Fix { Fix { about: about.clone(), command: "set-crs", params: [("crs", code.clone())] } }
+
+priv fn swap_xy() -> Fix { Fix { about: "swap x and y", command: "swap-xy", params: [] } }
+
+/// The fix that sets a candidate's CRS.
+priv fn candidate_fix(c: Candidate) -> Fix {
+    if !c.zones {
+        return set_crs(c.code, "if they are in ${c.label()}, say so; no coordinate moves")
+    }
+    let range = if c.code == "EPSG:326xx" { "EPSG:32601 to EPSG:32660" } else { "EPSG:32701 to EPSG:32760" }
+    let others = if c.code == "EPSG:326xx" { "; the ETRS89 zones, EPSG:25828 to EPSG:25838, and the NAD83 ones, EPSG:26901 to EPSG:26923, differ from these by a metre or two" } else { "" }
+    set_crs(c.code, "if they are in a UTM zone, give its code in place of ${c.code}, $range$others")
+}
+
+priv fn finding(code: str, severity: gtx.geom.Severity, message: str, fixes: Vec<Fix>) -> Finding {
+    Finding { code: code.clone(), severity, message: message.clone(), fixes: fixes.clone() }
+}
+
+/// The geographic CRS on the datum of `crs`.
+priv fn lonlat_code(crs: gtx.crs.Crs) -> str {
+    let d = crs.datum
+    if d == "ETRS89" { "EPSG:4258" } else if d == "NAD83" { "EPSG:4269" } else if d == "RGF93" { "EPSG:4171" } else if d == "GDA94" { "EPSG:4283" } else if d == "NZGD2000" { "EPSG:4167" } else if d == "SWEREF99" { "EPSG:4619" } else { "OGC:CRS84" }
+}
+
+// The doctor ------------------------------------------------------------------------------------
+
+/// What the doctor finds in `l`.
+pub fn diagnose(l: gtx.table.Layer) -> Diagnosis { diagnose_in(l.geoms, l.crs) }
+
+/// Why the coordinates of `l` do not fit `crs`, or none when they do: what `set-crs` warns of.
+pub fn misfit(l: gtx.table.Layer, crs: gtx.crs.Crs) -> Option<str> {
+    let d = diagnose_in(l.geoms, crs)
+    if d.fits { return .None }
+    for f in d.findings {
+        if f.code != "null-island" { return .Some(f.message.clone()) }
+    }
+    .None
+}
+
+priv fn diagnose_in(geoms: [gtx.geom.Geometry], crs: gtx.crs.Crs) -> Diagnosis {
+    let s = sample_of(geoms)
+    let d = Diagnosis { extent: s.extent, lonlat: gtx.geom.Bbox.empty(), fits: true, findings: [], candidates: [] }
+    if s.pts.len() == 0 {
+        if s.zeros == 0 { d.findings.push(finding("no-positions", .Warning, "there are no positions to judge the CRS by", [])) }
+    } else if crs.is_geographic() {
+        diagnose_lonlat(s, crs, mut d)
+    } else {
+        diagnose_projected(s, crs, mut d)
+    }
+    if s.zeros > 0 {
+        let what = if s.zeros == 1 { "1 feature is" } else { "${s.zeros} features are" }
+        let fixes: Vec<Fix> = if s.zero_points {
+            [Fix { about: "drop them, if (0, 0) is not a real place in the data", command: "filter", params: [("where", "x() != 0 or y() != 0")] }]
+        } else { [] }
+        d.findings.push(finding("null-island", .Warning, "$what at (0, 0), where a missing location written as zeros ends up", fixes))
+    }
+    d
+}
+
+priv fn diagnose_lonlat(s: Sample, crs: gtx.crs.Crs, mut d: Diagnosis) {
+    let e = s.extent
+    if in_degree_range(e) {
+        d.lonlat = e
+        if has_area(crs) && !all_round(crs) && fit_box(s.pts, crs.area) == .None {
+            d.fits = false
+            d.findings.push(finding("outside-crs-area", .Warning, "they are outside the area of use of ${crs.label()}: ${lonlat_text(e)}", [set_crs("OGC:CRS84", "if they are on WGS 84, say so; no coordinate moves")]))
+        }
+        return
+    }
+    // A few positions out of range, among many within it, are more likely mistakes than a sign
+    // of the wrong CRS.
+    let inside: Vec<gtx.geom.Coord> = []
+    for c in s.pts {
+        if c.x.abs() <= 180.0 && c.y.abs() <= 90.0 { inside.push(c) }
+    }
+    let strays = s.pts.len() - inside.len()
+    if strays * STRAY_SHARE < s.pts.len() {
+        d.lonlat = gtx.geom.bbox_of(inside)
+        let fixes: Vec<Fix> = if s.points {
+            [Fix { about: "drop them, if they are mistakes", command: "filter", params: [("where", "abs(x()) <= 180 and abs(y()) <= 90")] }]
+        } else {
+            [Fix { about: "`gtx validate` names the features, in its out-of-range warning", command: "", params: [] }]
+        }
+        d.findings.push(finding("out-of-range", .Warning, "${few_text(strays, s.pts.len())} beyond -180..180 or -90..90, where the others are within it: ${mistake_text(strays)}", fixes))
+        if has_area(crs) && !all_round(crs) && fit_box(inside, crs.area) == .None {
+            d.fits = false
+            d.findings.push(finding("outside-crs-area", .Warning, "the others are outside the area of use of ${crs.label()}: ${lonlat_text(d.lonlat)}", [set_crs("OGC:CRS84", "if they are on WGS 84, say so; no coordinate moves")]))
+        }
+        return
+    }
+    d.fits = false
+    if e.minx >= -90.0 && e.maxx <= 90.0 && e.miny >= -180.0 && e.maxy <= 180.0 {
+        d.findings.push(finding("axes-swapped", .Error, "x and y look swapped: every x is within -90..90, as latitudes are, and y runs from ${num(e.miny, 6)} to ${num(e.maxy, 6)}, as only longitudes do", [swap_xy()]))
+        return
+    }
+    if e.minx >= -180.0 && e.maxx <= 360.0 && e.miny >= -90.0 && e.maxy <= 90.0 {
+        d.findings.push(finding("longitudes-0-360", .Warning, "the longitudes run from ${num(e.minx, 6)} to ${num(e.maxx, 6)}: they count 0 to 360 east, rather than -180 to 180", [Fix { about: "take 360 from the longitudes over 180; GroundTruth has no operation for this yet", command: "", params: [] }]))
+        return
+    }
+    if inside.len() * 2 > s.pts.len() {
+        d.lonlat = gtx.geom.bbox_of(inside)
+        d.findings.push(finding("out-of-range", .Error, "${few_text(strays, s.pts.len())} beyond -180..180 or -90..90, where the other ${inside.len()} are within it: ${mixed_text()}", [Fix { about: "`gtx validate` names the features, in its out-of-range warning", command: "", params: [] }]))
+        return
+    }
+    let found = candidates_for(s.pts, crs)
+    let message = "they are not degrees: ${extent_text(e)}, and ${crs.code} is longitude and latitude"
+    if found.len() > 0 {
+        d.findings.push(finding("not-degrees", .Error, message, [candidate_fix(found[0])]))
+        d.candidates = shortlist(found)
+        return
+    }
+    let flipped = candidates_for(swapped(s.pts), crs)
+    if flipped.len() > 0 {
+        d.findings.push(finding("not-degrees", .Error, "$message; with x and y swapped, they fit ${flipped[0].label()}", [swap_xy(), candidate_fix(flipped[0])]))
+        d.candidates = shortlist(flipped)
+        return
+    }
+    d.findings.push(finding("not-degrees", .Error, "$message, and no projected CRS that GroundTruth knows fits them; if you know theirs, give it with set-crs", []))
+}
+
+/// `1 of the 56 positions looked at is`, or `are` for more than one.
+priv fn few_text(strays: u64, n: u64) -> str {
+    if strays == 1 { "1 of the ${n} positions looked at is" } else { "$strays of the ${n} positions looked at are" }
+}
+
+priv fn mistake_text(strays: u64) -> str { "more likely ${if strays == 1 { "a mistake" } else { "mistakes" }} in the data than a wrong CRS" }
+
+priv fn mixed_text() -> str { "too many to be a few mistakes, and too few for a wrong CRS, so some of the data may be in another CRS, or wrong" }
+
+/// Where `crs` puts those of the positions it puts within its area of use, or `.None` when it has
+/// no area, or cannot place positions.
+priv fn within_area(s: Sample, crs: gtx.crs.Crs) -> Option<Vec<gtx.geom.Coord>> {
+    if !has_area(crs) { return .None }
+    let p = (try { crs.projection()? }).ok() ?? (return .None)
+    let inside: Vec<gtx.geom.Coord> = []
+    for c in s.pts {
+        if lonlat_by(p, c) is .Some(ll) && fit_box([ll], crs.area) != .None { inside.push(ll) }
+    }
+    .Some(inside)
+}
+
+/// Whether a few of the positions, among many, are outside the area of use of `crs`, where the
+/// others are within it; if so, the CRS is taken to fit, and `d` says so.
+priv fn few_outside(s: Sample, crs: gtx.crs.Crs, mut d: Diagnosis) -> bool {
+    let inside = within_area(s, crs) ?? return false
+    let strays = s.pts.len() - inside.len()
+    if strays == 0 || strays * STRAY_SHARE >= s.pts.len() { return false }
+    d.lonlat = unwrapped(fit_box(inside, crs.area) ?? gtx.geom.bbox_of(inside))
+    d.findings.push(finding("outside-crs-area", .Warning, "${few_text(strays, s.pts.len())} outside the area of use of ${crs.label()}, where the others are within it: ${mistake_text(strays)}", [Fix { about: "`gtx validate --crs-area` names the features", command: "", params: [] }]))
+    true
+}
+
+priv fn shortlist(cs: Vec<Candidate>) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for c in cs {
+        if out.len() == MOST_CANDIDATES { break }
+        out.push(c.clone())
+    }
+    out
+}
+
+priv fn diagnose_projected(s: Sample, crs: gtx.crs.Crs, mut d: Diagnosis) {
+    let e = s.extent
+    if in_degree_range(e) {
+        d.fits = false
+        let code = lonlat_code(crs)
+        d.findings.push(finding("degrees", .Error, "they look like degrees: every x is within -180..180 and every y within -90..90, where ${crs.code} is in ${units_text(crs)}", [set_crs(code, "if they are longitude and latitude, say so; no coordinate moves")]))
+        return
+    }
+    if lonlats(s.pts, crs) is .Some(ll) {
+        d.lonlat = unwrapped(fit_box(ll, crs.area) ?? gtx.geom.bbox_of(ll))
+        if fits_area(ll, crs) { return }
+    }
+    if few_outside(s, crs, mut d) { return }
+    d.fits = false
+    if lonlats(swapped(s.pts), crs) is .Some(ll) && fits_area(ll, crs) {
+        d.findings.push(finding("axes-swapped", .Error, "x and y look swapped: the other way round, they fit ${crs.label()}", [swap_xy()]))
+        return
+    }
+    if within_area(s, crs) is .Some(inside) && inside.len() * 2 > s.pts.len() {
+        let strays = s.pts.len() - inside.len()
+        d.findings.push(finding("outside-crs-area", .Error, "${few_text(strays, s.pts.len())} outside the area of use of ${crs.label()}, where the other ${inside.len()} are within it: ${mixed_text()}", [Fix { about: "`gtx validate --crs-area` names the features", command: "", params: [] }]))
+        return
+    }
+    let where = if d.lonlat.is_empty() { "it cannot place them" } else { "it puts them at ${lonlat_text(d.lonlat)}" }
+    let message = "they are outside the area of use of ${crs.label()}: $where"
+    let found = candidates_for(s.pts, crs)
+    if found.len() > 0 {
+        d.findings.push(finding("outside-crs-area", .Error, message, [candidate_fix(found[0])]))
+        d.candidates = shortlist(found)
+    } else {
+        d.findings.push(finding("outside-crs-area", .Warning, "$message, and no other CRS that GroundTruth knows fits them", []))
+    }
+}
