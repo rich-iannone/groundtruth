@@ -6,9 +6,9 @@
 - `projections`: six maps `gtx render` draws of the same layers, each in another CRS.
 - `app-globe`, `app-map` and `app-table`: GroundTruth's window, as `GroundTruth --screenshot`
   takes it, over the Earth in assets/earth.
-- `app-streets` and `app-download`: the window over downtown Toronto, with OpenStreetMap's
-  streets fetched from OpenFreeMap (so these two need the network), and the sheet that downloads
-  an area.
+- `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
+  OpenStreetMap's streets fetched from OpenFreeMap (so these need the network): a feature
+  picked, measurements kept, and the sheet that downloads an area.
 - `africa`: the map the README's tour ends with, made by the tour's own commands.
 
 Text is set as outlines of IBM Plex Sans and IBM Plex Mono, as the logo's is (brand.py), so
@@ -553,8 +553,30 @@ SHOTS = {
     "app-map": ["--crs", "EPSG:8857", "--color-by", "POP_EST", "--tab", "style", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
     "app-table": ["--where", "CONTINENT = 'Africa'", "--table", "places.geojson", "lakes.geojson", "countries.geojson"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
+    "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
     "app-download": ["--at", "-79.38,43.66,12", "--download"],
 }
+
+# The measurements app-measure shows kept: a name, a line or an area, and its longitudes and
+# latitudes.
+MEASUREMENTS = [
+    ("CN Tower to Union Station", "line", [[-79.38709, 43.64256], [-79.38390, 43.64400], [-79.38063, 43.64524]]),
+    ("Queen's Park", "area", [[-79.39208, 43.66575], [-79.39041, 43.66475], [-79.38986, 43.66195], [-79.39097, 43.66015], [-79.39291, 43.66195], [-79.39388, 43.66455]]),
+    ("Yonge, Front to Bloor", "line", [[-79.37720, 43.64685], [-79.37930, 43.65250], [-79.38075, 43.65610], [-79.38310, 43.66120], [-79.38650, 43.67090]]),
+]
+
+
+def measurements(home: Path) -> Path:
+    """Keeps MEASUREMENTS where the app reads them from, in `home`, as it keeps them; gives the
+    file they are kept in."""
+    features = []
+    for name, kind, points in MEASUREMENTS:
+        geometry = {"type": "Polygon", "coordinates": [points + [points[0]]]} if kind == "area" else {"type": "LineString", "coordinates": points}
+        features.append({"type": "Feature", "properties": {"name": name, "kind": kind, "shown": True}, "geometry": geometry})
+    kept = home / "Library" / "Application Support" / "GroundTruth" / "measurements.geojson"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+    return kept
 
 
 def screenshots(work: Path) -> list[Path]:
@@ -562,6 +584,8 @@ def screenshots(work: Path) -> list[Path]:
     # A home of its own, so that the window lists no file opened lately on this computer.
     env = {**os.environ, "HOME": str(work)}
     for name, args in SHOTS.items():
+        # Only app-measure keeps measurements; the others are of a window that has none.
+        kept = measurements(work) if name == "app-measure" else None
         for theme in ["light", "dark"]:
             png = work / f"{name}.{theme}.png"
             done = subprocess.run([str(APP), "--screenshot", str(png), "--size", "1280x800", "--theme", theme, *args], cwd=work, env=env, capture_output=True, text=True)
@@ -570,6 +594,8 @@ def screenshots(work: Path) -> list[Path]:
             webp = OUT / f"{name}.{theme}.webp"
             subprocess.run(["cwebp", "-quiet", "-q", "86", "-resize", "1600", "0", str(png), "-o", str(webp)], check=True)
             out.append(webp)
+        if kept:
+            kept.unlink()
     return out
 
 
