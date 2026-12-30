@@ -6,6 +6,9 @@
 - `projections`: six maps `gtx render` draws of the same layers, each in another CRS.
 - `app-globe`, `app-map` and `app-table`: GroundTruth's window, as `GroundTruth --screenshot`
   takes it, over the Earth in assets/earth.
+- `app-streets` and `app-download`: the window over downtown Toronto, with OpenStreetMap's
+  streets fetched from OpenFreeMap (so these two need the network), and the sheet that downloads
+  an area.
 - `africa`: the map the README's tour ends with, made by the tour's own commands.
 
 Text is set as outlines of IBM Plex Sans and IBM Plex Mono, as the logo's is (brand.py), so
@@ -549,6 +552,8 @@ SHOTS = {
     "app-globe": ["--globe", "--pin", "30,26"],
     "app-map": ["--crs", "EPSG:8857", "--color-by", "POP_EST", "--tab", "style", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
     "app-table": ["--where", "CONTINENT = 'Africa'", "--table", "places.geojson", "lakes.geojson", "countries.geojson"],
+    "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
+    "app-download": ["--at", "-79.38,43.66,12", "--download"],
 }
 
 
