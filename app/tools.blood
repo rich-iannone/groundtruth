@@ -196,11 +196,14 @@ pub struct CrsChoice {
 
 priv fn choice(title: str, code: str, about: str) -> CrsChoice { CrsChoice { title: title.clone(), code: code.clone(), about: about.clone() } }
 
-/// The CRSs the picker offers: the files' own, those for maps of the world, one looking down on
-/// the view's centre, and those listed that match what is written.
+/// What the picker's code for the globe is.
+pub const GLOBE_CODE: str = "globe"
+
+/// The CRSs the picker offers: the files' own, those for maps of the world, the globe, and those
+/// listed that match what is written.
 pub fn App.crs_choices(s: App) -> Vec<CrsChoice> {
-    // Without a CRS chosen, the map is drawn in the first file's.
-    let first = if s.layer_crs(0) is .Some(c) { c.label() } else { "the first file's" }
+    // Without a CRS chosen, the map is drawn in the first file's; with no file, in Equal Earth.
+    let first = if s.layer_crs(0) is .Some(c) { c.label() } else if s.files.len() == 0 { "Equal Earth, until a file is open" } else { "the first file's" }
     let out: Vec<CrsChoice> = [
         choice("As the data", "", first),
         choice("Longitude and latitude", "OGC:CRS84", "Plate carrée: degrees as they are"),
@@ -210,9 +213,7 @@ pub fn App.crs_choices(s: App) -> Vec<CrsChoice> {
         choice("Natural Earth", "ESRI:54077", "A compromise, rounder at the poles"),
         choice("Mollweide", "ESRI:54009", "True areas, an ellipse"),
     ]
-    if s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0) is .Some(c) {
-        out.push(choice("Globe", "+proj=ortho +lat_0=${decimals(c.y, 2)} +lon_0=${decimals(c.x, 2)}", "The earth as seen from space, over the view's centre"))
-    }
+    out.push(choice("Globe", GLOBE_CODE, "The Earth as seen from space; drag to turn it"))
     let q = std.text.lower(std.text.trim(s.crs_text))
     if q != "" {
         let found: u64 = 0
@@ -229,13 +230,26 @@ pub fn App.crs_choices(s: App) -> Vec<CrsChoice> {
 
 /// The map's CRS now, as the picker names it.
 pub fn App.crs_title(s: App) -> str {
-    if s.map is .Some(m) { return m.crs.label() }
+    if s.map is .Some(m) { return if s.globe { "Globe" } else { m.crs.label() } }
     "no CRS"
+}
+
+/// The code of the picker's choice the map is drawn in now.
+pub fn App.crs_now(s: App) -> str {
+    if s.globe { return GLOBE_CODE }
+    if s.crs is .Some(c) { c.code.clone() } else { "" }
 }
 
 /// Draws the map in the CRS `code` names, or in the files' own when it is empty; or says why it
 /// cannot.
 pub fn App.pick_crs(mut s: App, code: str) {
+    if code == GLOBE_CODE {
+        s.crs_picker = false
+        s.crs_error = ""
+        s.flight = .None
+        s.set_globe(true)
+        return
+    }
     let next: Option<gtx.crs.Crs> = if code == "" {
         .None
     } else {
@@ -248,20 +262,21 @@ pub fn App.pick_crs(mut s: App, code: str) {
         .Some(c)
     }
     if next is .Some(c) {
-        // Every file must be drawn in it, or none is.
+        // Every file must be drawn in it, or none is; the Earth is left out of a CRS it cannot be
+        // drawn in.
         if s.map is .Some(m) {
-            for src in m.sources {
-                let fits = (try {
-                    let _ = gtx.crs.Transformer.new(src.layer.crs, c)?
-                    true
-                }).ok() ?? false
-                if !fits {
-                    s.crs_error = "cannot draw `${src.name}` in ${c.label()}"
+            for i in 0..s.files.len() {
+                let j = s.src(i) ?? continue
+                if !fits_in(m.sources[j].layer.crs, c) {
+                    s.crs_error = "cannot draw `${m.sources[j].name}` in ${c.label()}"
                     return
                 }
             }
         }
     }
+    let was_globe = s.globe
+    s.globe = false
+    s.globe_chosen = true
     s.crs = next
     s.crs_picker = false
     s.crs_error = ""
@@ -269,5 +284,5 @@ pub fn App.pick_crs(mut s: App, code: str) {
     s.flight = .None
     s.back = []
     s.ahead = []
-    if s.map is .Some(_) { s.rebuild([], true) }
+    if s.map is .Some(_) { s.rebuild([], true) } else if was_globe { s.refit = true }
 }
