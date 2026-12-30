@@ -45,6 +45,10 @@ pub struct Looks {
     pub float_text: ui.StyleId
     pub float_dim: ui.StyleId
     pub float_chip: ui.StyleId
+    pub float_chip_on: ui.StyleId
+    /// How far something is done: a bar's track, and what of it is filled.
+    pub track: ui.StyleId
+    pub progress: ui.StyleId
     /// The buttons over the map that zoom, the lines between them, and what files dragged over
     /// the window are shown under.
     pub float_button: ui.StyleId
@@ -199,6 +203,9 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
         float_text: v.style(ui.Style { color: .Some(float_ink), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
         float_dim: v.style(ui.Style { color: .Some(ink(90, 94, 102)), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
         float_chip: v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0), radius: 4.0, bg: .Some(ink(228, 231, 236)), hover_bg: .Some(ink(214, 218, 225)), pressed_bg: .Some(ink(200, 205, 213)), color: .Some(float_ink), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+        float_chip_on: v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0), radius: 4.0, bg: .Some(accent), hover_bg: .Some(ink(59, 118, 245)), pressed_bg: .Some(ink(29, 78, 216)), color: .Some(white), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+        track: v.style(ui.Style { radius: 2.0, bg: .Some(p.chip) })
+        progress: v.style(ui.Style { radius: 2.0, bg: .Some(accent) })
         float_button: v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.07)), pressed_bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.14)) })
         float_rule: v.style(ui.Style { bg: .Some(ink(214, 218, 225)) })
         drop: v.style(ui.Style { bg: .Some(ui.Color.srgb(37u8, 99u8, 235u8, 0.12)), border_w: 2.0, border: .Some(accent), radius: 10.0 })
@@ -236,12 +243,13 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                     if s.table && open { table_drawer(s, k, mut v) }
                 }
                 // Before a file is open, the panel shows the Earth's feature picked.
-                if open || s.earth_pinned() is .Some(_) { side_panel(s, k, mut v) }
+                if open || s.base_pinned() is .Some(_) { side_panel(s, k, mut v) }
             }
             status_bar(s, k, mut v)
         }
         if s.palette { palette_overlay(s, k, mut v) }
         if s.crs_picker { crs_overlay(s, k, mut v) }
+        if s.downloads.sheet { download_overlay(s, k, mut v) }
         if s.help { help_overlay(s, k, mut v) }
     }
 }
@@ -270,6 +278,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 116u32 }, plain, Msg.Table { on: !s.table })
     }
     for ch in [101u32, 69u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.ExportMap) }
+    for ch in [100u32, 68u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.DownloadSheet { on: true }) }
     v.key(ui.KeyIn.Char { ch: 99u32 }, cmd, Msg.Copy)
     // With ⌥, a Mac's keyboard may give "ç" for the C.
     for ch in [99u32, 231u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.CopyImage) }
@@ -422,15 +431,16 @@ priv fn drop_hint(k: Looks, mut v: ui.View<Msg>) {
     v.decorative()
 }
 
-/// The marks drawn over the map: the box being drawn, blue to zoom to and amber to select in, and
-/// the pin at the place gone to.
+/// The marks drawn over the map: the box being drawn, blue to zoom to, amber to select in and green
+/// to download, and the pin at the place gone to.
 priv fn map_marks(s: App, mut v: ui.View<Msg>) {
     let boxing = s.boxing()
+    let area = if s.press is .Some(p) { p.how == .AreaBox } else { false }
     let pin: Option<gtx.geom.Coord> = if s.goto_pin is .Some(c) { s.pane_of(c) } else { .None }
     let white = ink(255, 255, 255)
     v.canvas("marks", ui.Size { w: s.pane_w.to_f32(), h: s.pane_h.to_f32() }, |mut c, _| {
         if boxing is .Some((a, b, selects)) {
-            let (r, g, bl) = if selects { (217u8, 119u8, 6u8) } else { (37u8, 99u8, 235u8) }
+            let (r, g, bl) = if area { (22u8, 163u8, 74u8) } else if selects { (217u8, 119u8, 6u8) } else { (37u8, 99u8, 235u8) }
             let fill = ui.Color.srgb(r, g, bl, 0.14)
             let edge = ui.canvas.StrokeStyle { width: 1.5, ink: ink(r, g, bl) }
             let x0 = std.f64.min(a.x, b.x).to_f32()
@@ -548,25 +558,48 @@ priv fn map_chrome(s: App, k: Looks, mut v: ui.View<Msg>) {
                     v.button_styled("done", "Done", k.float_chip, Msg.Measure { on: false })
                 }
             }
+            if s.downloads.drawing {
+                v.row("drawing", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
+                    v.text("what", "Drag a box over the area to download", k.float_text)
+                    v.button_styled("stop", "Cancel", k.float_chip, Msg.Escape)
+                }
+            }
             v.space()
             zoom_buttons(k, mut v)
         }
         v.space()
-        v.col("foot", ui.Box { w: .Hug, gap: 8.0 }) { v =>
-            if s.metres_per_point() is .Some(mpp) {
-                let (len, label) = scale_bar(mpp, 140.0)
-                v.row("scale", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { v =>
-                    v.col("bar", ui.Box { w: .Hug, gap: 2.0 }) { v =>
-                        v.text("label", label, k.float_dim)
-                        v.rect("ink", ui.Box { style: k.scale_ink, w: .Fixed(len.to_f32()), h: .Fixed(3.0) })
+        v.row("base", ui.Box { w: .Fill, gap: 8.0, align: .End }) { v =>
+            v.col("foot", ui.Box { w: .Hug, gap: 8.0 }) { v =>
+                if s.metres_per_point() is .Some(mpp) {
+                    let (len, label) = scale_bar(mpp, 140.0)
+                    v.row("scale", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { v =>
+                        v.col("bar", ui.Box { w: .Hug, gap: 2.0 }) { v =>
+                            v.text("label", label, k.float_dim)
+                            v.rect("ink", ui.Box { style: k.scale_ink, w: .Fixed(len.to_f32()), h: .Fixed(3.0) })
+                        }
+                        v.text("ratio", scale_text(mpp), k.float_dim)
                     }
-                    v.text("ratio", scale_text(mpp), k.float_dim)
+                    v.decorative()
                 }
-                v.decorative()
+                // Over the Earth, before a file is open, how to open one: in the corner, clear of the globe.
+                if s.files.len() == 0 && s.welcome { welcome_card(s, k, mut v) }
             }
-            // Over the Earth, before a file is open, how to open one: in the corner, clear of the globe.
-            if s.files.len() == 0 && s.welcome { welcome_card(s, k, mut v) }
+            v.space()
+            if s.base.streets { street_chip(s, k, mut v) }
         }
+    }
+}
+
+/// What lies at the map's bottom right while it draws the streets: whose they are, whether they
+/// are being fetched, and the switch to work offline.
+priv fn street_chip(s: App, k: Looks, mut v: ui.View<Msg>) {
+    if !s.streets.covering && !s.streets.offline && s.streets.fetching == 0 { return }
+    v.row("streets", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { v =>
+        if s.streets.fetching > 0 && !s.streets.offline {
+            v.text("fetching", "fetching ${grouped(s.streets.fetching)}…", k.float_dim)
+        }
+        v.text("credit", "© OpenStreetMap · OpenMapTiles · OpenFreeMap", k.float_dim)
+        v.button_styled("offline", if s.streets.offline { "Offline" } else { "Work offline" }, if s.streets.offline { k.float_chip_on } else { k.float_chip }, Msg.Offline { on: !s.streets.offline })
     }
 }
 
@@ -638,7 +671,13 @@ priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
             v.text("ready", "No map", k.status)
         }
         v.space()
-        if s.note != "" { v.text("note", clipped(s.note, 120), k.status) }
+        if s.downloads.busy { v.text("download", "downloading “${clipped(s.downloads.busy_title, 30)}”… ${std.text.fmt_f64_fixed(100.0 * s.downloads.share, 0)}%", k.status) }
+        if s.note != "" {
+            v.text("note", clipped(s.note, 120), k.status)
+        } else if s.base.streets && s.streets.problem != "" && !s.streets.offline {
+            v.text("streets", "streets: ${clipped(s.streets.problem, 80)}", k.status)
+        }
+        if s.streets.offline && s.base.streets { v.text("offline", "offline", k.status) }
         if s.base.earth.len() > 0 { v.text("credit", if s.base.relief { "Natural Earth  ·  NASA Blue Marble" } else { "Natural Earth" }, k.status) }
     }
 }
