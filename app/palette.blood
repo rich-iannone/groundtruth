@@ -1,5 +1,6 @@
 /// The command palette (⌘K): every command, file, tool and projection, the files opened lately,
-/// and the features by name, found by what is typed; and the places and scales typed, to go to.
+/// the features and the Earth's places by name, found by what is typed; and the coordinates and
+/// scales typed, to go to.
 namespace gtx.app
 
 /// What an item of the palette is.
@@ -12,6 +13,8 @@ pub enum ItemKind {
     Projection
     Feature
     Place
+    /// A place the Earth names.
+    Named
     Scale
 }
 
@@ -24,6 +27,7 @@ pub fn ItemKind.name(k: ItemKind) -> str {
         .Projection => "Projection",
         .Feature => "Feature",
         .Place => "Place",
+        .Named => "Place",
         .Scale => "Scale",
     }
 }
@@ -34,6 +38,7 @@ priv fn kind_rank(k: ItemKind) -> u64 {
         .Scale => 0,
         .Command => 0,
         .Layer => 1,
+        .Named => 1,
         .Recent => 2,
         .Tool => 3,
         .Projection => 4,
@@ -86,21 +91,36 @@ pub fn match_rank(text: str, q: str) -> Option<u64> {
 priv fn App.commands(s: App) -> Vec<Item> {
     let out: Vec<Item> = []
     let open = s.files.len() > 0
+    let has_map = s.map is .Some(_)
     out.push(item("Open files…", "⌘O", .Command, Msg.Open))
     out.push(item("Open the files on the clipboard", "⌘V", .Command, Msg.Paste))
     if s.recent.len() > 0 { out.push(item("Clear the files opened lately", "", .Command, Msg.ClearRecent)) }
-    if open {
+    if has_map {
         out.push(item("Fit the map to the window", "⌘0", .Command, Msg.Fit))
         out.push(item("Zoom in", "⌘=", .Command, Msg.Zoom { factor: 2.0 }))
         out.push(item("Zoom out", "⌘−", .Command, Msg.Zoom { factor: 0.5 }))
-        out.push(item("Go to coordinates…", "⌘L", .Command, Msg.GoToAsk))
+        out.push(item("Go to a place or coordinates…", "⌘L", .Command, Msg.GoToAsk))
         let scale = if s.metres_per_point() is .Some(mpp) { scale_text(mpp) } else { "" }
         out.push(item("Zoom to a scale…", scale, .Command, Msg.Ask { text: "1:" }))
         if s.back.len() > 0 { out.push(item("Go back to the view before", "⌘[", .Command, Msg.Back)) }
         if s.ahead.len() > 0 { out.push(item("Go forward to the next view", "⌘]", .Command, Msg.Forward)) }
-        out.push(item(if s.table { "Hide the table" } else { "Show the table" }, "T", .Command, Msg.Table { on: !s.table }))
+        out.push(item(if s.globe { "Show the map flat" } else { "Show the globe" }, "G", .Command, Msg.GlobeView { on: !s.globe }))
+        if s.earth is .Some(_) {
+            for b in [Basemap.Imagery, Basemap.Map, Basemap.Off] {
+                if b != s.basemap { out.push(item("Basemap: ${b.name()}", if b == .Imagery { "NASA Blue Marble" } else if b == .Map { "Natural Earth" } else { "the files alone" }, .Command, Msg.UseBasemap { basemap: b })) }
+            }
+        }
+        out.push(item(if s.graticule { "Hide the graticule" } else { "Show the graticule" }, "", .Command, Msg.Graticule { on: !s.graticule }))
+        if s.globe { out.push(item(if s.halo { "Hide the globe's halo" } else { "Show the globe's halo" }, "", .Command, Msg.Halo { on: !s.halo })) }
+        out.push(item(if s.labels { "Hide the labels" } else { "Show the labels" }, "L", .Command, Msg.Labels { on: !s.labels }))
         out.push(item(if s.measuring { "Stop measuring" } else { "Measure distance and area" }, "M", .Command, Msg.Measure { on: !s.measuring }))
         out.push(item("Change the map's projection…", s.crs_title(), .Command, Msg.CrsPicker { on: true }))
+        out.push(item("Save the map as a picture…", "⌘⇧E", .Command, Msg.ExportMap))
+        out.push(item("Copy the map as a picture", "⌥⌘C", .Command, Msg.CopyImage))
+        out.push(item(if s.dms { "Write coordinates in decimal degrees" } else { "Write coordinates in degrees, minutes and seconds" }, "", .Command, Msg.Dms { on: !s.dms }))
+    }
+    if open {
+        out.push(item(if s.table { "Hide the table" } else { "Show the table" }, "T", .Command, Msg.Table { on: !s.table }))
         out.push(item("Export the layer…", "⌘E", .Command, Msg.ExportLayer))
         if s.sel_rows.len() > 0 {
             out.push(item("Export the selection…", "${grouped(s.sel_rows.len())} features", .Command, Msg.ExportSelection))
@@ -109,14 +129,9 @@ priv fn App.commands(s: App) -> Vec<Item> {
         }
         out.push(item("Select all", "⌘A", .Command, Msg.SelectAll))
         out.push(item("Copy the selection", "⌘C", .Command, Msg.Copy))
-        out.push(item("Save the map as a picture…", "⌘⇧E", .Command, Msg.ExportMap))
-        out.push(item("Copy the map as a picture", "⌥⌘C", .Command, Msg.CopyImage))
         if s.active < s.files.len() && s.files[s.active].path != "" { out.push(item("Show the file in the Finder", s.files[s.active].name, .Command, Msg.ShowFile)) }
-        out.push(item(if s.dms { "Write coordinates in decimal degrees" } else { "Write coordinates in degrees, minutes and seconds" }, "", .Command, Msg.Dms { on: !s.dms }))
         out.push(item("Style the layer", "", .Command, Msg.Tab { tab: .Style }))
         out.push(item("Inspect features", "", .Command, Msg.Tab { tab: .Inspect }))
-        out.push(item(if s.globe { "Hide the globe" } else { "Show the globe" }, "", .Command, Msg.Globe { on: !s.globe }))
-        out.push(item(if s.labels { "Hide the labels" } else { "Show the labels" }, "", .Command, Msg.Labels { on: !s.labels }))
     }
     out.push(item(if s.light { "Use the dark theme" } else { "Use the light theme" }, "", .Command, Msg.Theme { light: !s.light }))
     out.push(item("Keyboard shortcuts", "?", .Command, Msg.Help { on: true }))
@@ -134,10 +149,10 @@ priv fn App.has_open(s: App, path: str) -> bool {
     false
 }
 
-/// The places and the scale what is asked writes, to go to; none before a file is open.
+/// The places and the scale what is asked writes, to go to; none without a map.
 priv fn App.places_asked(s: App) -> Vec<Item> {
     let out: Vec<Item> = []
-    if s.files.len() == 0 { return out }
+    if s.map is .None { return out }
     let places = places_in(s.query)
     for k in 0..places.len() {
         let c = places[k]
@@ -153,8 +168,15 @@ priv fn App.places_asked(s: App) -> Vec<Item> {
 /// and features. Asking where to go, only the places and the scale.
 pub fn App.palette_items(s: App) -> Vec<Item> {
     let out: Vec<Item> = s.places_asked()
-    if s.goto { return out }
     let q = std.text.lower(std.text.trim(s.query))
+    if s.goto {
+        // After the coordinates, the places the Earth names.
+        for (_, it) in move s.named_items(q) {
+            if out.len() == MOST_ITEMS { break }
+            out.push(it)
+        }
+        return out
+    }
     let found: Vec<(u64, u64, u64, Item)> = []
     let n: u64 = 0
     for it in s.commands() {
@@ -178,6 +200,18 @@ pub fn App.palette_items(s: App) -> Vec<Item> {
             n += 1
         }
     }
+    for (r, it) in move s.named_items(q) {
+        push_found(mut found, it, r, n)
+        n += 1
+    }
+    if q != "" && s.map is .Some(_) {
+        // The Earth's layers, to open as files.
+        for name in s.base.earth {
+            let title = "Add Natural Earth ${earth_title(name)} to the layers"
+            if match_rank(std.text.lower(title), q) is .Some(r) { push_found(mut found, item(title, "to style, query, clip or export", .Command, Msg.AddEarth { layer: name.clone(), row: .None }), r, n) }
+            n += 1
+        }
+    }
     if s.files.len() > 0 {
         let ops = gtx.ops.registry()
         for k in 0..ops.len() {
@@ -186,6 +220,8 @@ pub fn App.palette_items(s: App) -> Vec<Item> {
             if r != 99 { push_found(mut found, item(title, ops[k].summary, .Tool, Msg.Tool { at: k }), r, n) }
             n += 1
         }
+    }
+    if s.map is .Some(_) {
         if q != "" {
             for c in s.crs_choices() {
                 let title = "Draw in ${c.title}"
@@ -218,6 +254,17 @@ pub fn App.palette_items(s: App) -> Vec<Item> {
     for (_, _, _, it) in move found {
         if out.len() == MOST_ITEMS { break }
         out.push(it)
+    }
+    out
+}
+
+/// The places the Earth names that match `q`, in lower case, once two letters are typed: each
+/// with how well it matches, the best and most known first.
+priv fn App.named_items(s: App, q: str) -> Vec<(u64, Item)> {
+    let out: Vec<(u64, Item)> = []
+    if s.map is .None { return out }
+    if s.earth is .Some(e) {
+        for (r, k) in e.search(q) { out.push((r, item(e.places[k].title, e.places[k].detail, .Named, Msg.GoToPlace { at: k }))) }
     }
     out
 }
