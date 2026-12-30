@@ -145,11 +145,54 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
 /// Runs the app with the command line's arguments. It reads files on this computer only: its
 /// `gtx.vfs.Net` is `Net.Off`.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run(std.os.args()) }
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, gtx.app.native.NativeSys } { run(std.os.args()) }
 }
 
-/// Reads the files at `paths` and adds them to the map; those that cannot be read are named in
-/// `note`, and on standard error.
+/// The file the files opened lately are kept in: in Application Support on a Mac, and else in
+/// `XDG_STATE_HOME`, or `~/.local/state`; "" without a home to keep it in.
+priv fn recent_file(home: str) -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1u8 { return if home == "" { "" } else { "$home/Library/Application Support/GroundTruth/recent" } }
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if std.text.starts_with(state, "/") { return "$state/groundtruth/recent" }
+    if home == "" { "" } else { "$home/.local/state/groundtruth/recent" }
+}
+
+/// The files opened lately, as kept at `path`, a line each, the latest first: those still there.
+pub fn read_recent(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if path == "" { return out }
+    let text = (try { std.sys.Fs.read_text(path)? }).ok() ?? return out
+    for line in std.text.lines(text) {
+        let p = std.text.trim(line)
+        if p == "" || out.len() >= MOST_RECENT { continue }
+        let there = (try { std.sys.Fs.exists(p)? }).ok() ?? false
+        let seen = for q in out {
+            if q == p { break true }
+        } else {
+            false
+        }
+        if there && !seen { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Keeps the files opened lately, `recent`, at `path`. Whether it could.
+pub fn write_recent(path: str, recent: [str]) -> bool needs { std.sys.Fs } {
+    let dir = (try { std.path.parent(path)? }).ok() ?? return false
+    let text = ""
+    for p in recent { text = "$text$p\n" }
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads the files at `paths` and adds them to the map, and to those opened lately; those that
+/// cannot be read are named in `note`, and on standard error.
 pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     let read: Vec<(str, gtx.table.Layer)> = []
     let failed: Vec<str> = []
@@ -157,6 +200,7 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
         try {
             let r = gtx.cli.open_layer(p)?
             read.push((p.clone(), r.layer))
+            s.note_opened(p)
         } catch {
             gtx.cli.OpenError { code, message } => {
                 std.sys.Stdio.eprintln("error[$code]: $message")
@@ -440,11 +484,29 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
             changed = true
         }
     }
+    if s.pasting {
+        s.pasting = false
+        let on_it = try { ui.desktop.clipboard_read_files()? } catch {
+            e => {
+                s.note = "cannot read the clipboard: ${dialog_failure(e)}"
+                return true
+            },
+        }
+        if on_it.len() == 0 { s.note = "there are no files on the clipboard" }
+        for p in on_it { s.opening.push(p.clone()) }
+        changed = true
+    }
+    if s.opening.len() > 0 {
+        let paths = std.mem.take(mut s.opening)
+        s.open(paths)
+        changed = true
+    }
     let ratio = display_ratio(sh, offscreen)
     if w.rect_of(pane_id()) is .Some(r) {
         let pw = r.w.to_f64()
         let ph = r.h.to_f64()
         if pw != s.pane_w || ph != s.pane_h || ratio != s.ratio {
+            s.land()
             s.pane_w = pw
             s.pane_h = ph
             s.ratio = ratio
@@ -464,15 +526,19 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         }
     }
     if s.refit && s.map is .Some(_) && s.pane_w > 0.0 {
+        let from = s.fit_from.take()
         s.fit()
         pics.framed = s.view
+        if from is .Some(f) { let _ = s.fly(f) }
         changed = true
     }
+    if s.step_flight(std.perf.now_ns()) { changed = true }
     if pics.resized_at > 0 && std.perf.now_ns() - pics.resized_at >= SETTLE_MS.to_u64() * 1000000 {
         pics.resized_at = 0
         s.stale = true
     }
-    if s.stale {
+    // A flight is drawn from the picture it began with, and the picture drawn where it lands.
+    if s.stale && s.flight == .None {
         paint(mut s, mut pics, offscreen)
         changed = true
     }
@@ -495,7 +561,90 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         if !offscreen && !sh.clipboard_write(text) { s.note = "cannot put that on the clipboard" }
         changed = true
     }
+    if s.copy_image {
+        s.copy_image = false
+        copy_image(mut s, pics)
+        changed = true
+    }
+    if s.revealing {
+        s.revealing = false
+        reveal(mut s)
+        changed = true
+    }
+    if s.recent_dirty {
+        s.recent_dirty = false
+        if s.recent_path != "" && !write_recent(s.recent_path, s.recent) { s.note = "cannot keep the files opened lately in `${s.recent_path}`" }
+    }
     changed
+}
+
+/// Puts the map's picture on the clipboard, and says so in `note`.
+priv fn copy_image(mut s: App, pics: Pictures) needs { ui.desktop.Host } {
+    let bytes = try { pics.map.png()? } catch {
+        e => {
+            s.note = "cannot make the picture: ${e.message}"
+            return
+        },
+    }
+    s.note = try {
+        ui.desktop.clipboard_write_png(bytes)?
+        "copied the map as a picture"
+    } catch {
+        e => "cannot put the picture on the clipboard: ${dialog_failure(e)}",
+    }
+}
+
+/// Shows the active file in the Finder, or says why it cannot.
+priv fn reveal(mut s: App) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.active >= s.files.len() { return }
+    let p = s.files[s.active].path.clone()
+    if p == "" { return }
+    let full = (try { std.sys.Fs.resolve(p)? }).ok() ?? p.clone()
+    try { ui.desktop.reveal_file(full)? } catch {
+        e => s.note = "cannot show `$p` in the Finder: ${dialog_failure(e)}",
+    }
+}
+
+/// Whether (`x`, `y`) in the window is over the map pane, and where it is in the pane, when
+/// nothing is open over the map.
+priv fn in_pane(s: App, w: ui.Scene<Msg>, x: f64, y: f64) -> Option<gtx.geom.Coord> {
+    if s.help || s.palette || s.crs_picker { return .None }
+    let r = w.rect_of(pane_id()) ?? return .None
+    let px = x - r.x.to_f64()
+    let py = y - r.y.to_f64()
+    if px < 0.0 || py < 0.0 || px >= r.w.to_f64() || py >= r.h.to_f64() { return .None }
+    .Some(gtx.geom.xy(px, py))
+}
+
+/// Takes what the system did to the window beyond its own inputs: pinches and smart zooms over
+/// the map, the menus' items picked, and files dragged over the window, dropped on it or opened
+/// with the app. The messages wait in `inbox`; the files, in `opening`.
+priv fn take_native(mut s: App, w: ui.Scene<Msg>, mut bar: ui.Menu<Msg>, mut popped: ui.Menu<Msg>) needs { gtx.app.native.NativeSys } {
+    for _ in 0..1024 {
+        let e = gtx.app.native.next_event()
+        if e == .None { return }
+        if e == .Paths {
+            for p in gtx.app.native.take_paths() { s.inbox.push(Msg.OpenRecent { path: p.clone() }) }
+        } else {
+            take_event(mut s, w, e, mut bar, mut popped)
+        }
+    }
+}
+
+/// Puts what event `e` asks of the window in `inbox`: a pinch or a smart zoom over the map, an
+/// item of the menu bar, `bar`, or of the menu at the pointer, `popped`, or files dragged over.
+priv fn take_event(mut s: App, w: ui.Scene<Msg>, e: gtx.app.native.Event, mut bar: ui.Menu<Msg>, mut popped: ui.Menu<Msg>) {
+    match e {
+        .Pinch { factor, x, y } => if in_pane(s, w, x, y) is .Some(p) { s.inbox.push(Msg.Pinch { factor, x: p.x, y: p.y }) },
+        .SmartZoom { x, y } => if in_pane(s, w, x, y) is .Some(p) { s.inbox.push(Msg.SmartZoom { x: p.x, y: p.y }) },
+        .Menu { id } => {
+            let picked = if id >= CONTEXT_BASE { popped.take(id) } else { bar.take(id) }
+            if move picked is .Some(msg) { s.inbox.push(msg) }
+        },
+        .DragOver { .. } => if !s.dropping { s.inbox.push(Msg.Dropping { on: true }) },
+        .DragDone => s.inbox.push(Msg.Dropping { on: false }),
+        _ => {},
+    }
 }
 
 /// Picks, and selects, the feature at longitude and latitude `c`, with the pointer there.
@@ -582,7 +731,7 @@ priv fn window_mode(offscreen: bool) -> ui.SurfaceMode {
 /// Whether the window's title bar lies over the bar: on a Mac's screen, but not offscreen.
 priv fn under_titlebar(offscreen: bool) -> bool { !offscreen && std.os.target_os() == 1u8 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host, gtx.app.native.NativeSys } {
     let o = try { parse(args)? } catch {
         Usage { message } => {
             std.sys.Stdio.eprintln("error: $message")
@@ -602,6 +751,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     let offscreen = o.screenshot != .None
     // A screenshot is dark unless asked otherwise, whatever the system's appearance.
     let light = o.light ?? (if offscreen { false } else { system_light() })
+    if !offscreen { gtx.app.native.prepare() }
     let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "GroundTruth", theme_of(light), window_mode(offscreen))
     if !sh.is_open() {
         std.sys.Stdio.eprintln("error: cannot open a window")
@@ -611,6 +761,15 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     let app = App.new()
     app.titlebar = under_titlebar(offscreen)
     app.light = light
+    app.home = std.sys.Env.var("HOME") ?? ""
+    // A screenshot shows the files opened lately, but neither keeps them nor flies.
+    let kept = recent_file(app.home)
+    app.recent = read_recent(kept)
+    if !offscreen {
+        app.recent_path = kept
+        let _ = gtx.app.native.attach()
+        app.motion = !gtx.app.native.reduce_motion()
+    }
     app.open(o.files)
     let wrong = start(mut app, o)
     if wrong != "" {
@@ -638,17 +797,42 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     let text = ui.OutlineText {}
     let busy = true
     let open = true
+    // The menus in the menu bar, as last put there, and the last shown at the pointer.
+    let bar = ui.Menu.new<Msg>()
+    let bar_wire = std.bytes.Bytes.with_capacity(4096u64)
+    let wire = std.bytes.Bytes.with_capacity(4096u64)
+    let popped = ui.Menu.with_base_id<Msg>(CONTEXT_BASE)
     while open {
         // Wait long for the next event when there is nothing to do, so an idle window costs
         // next to nothing.
         // While a picture is drawn a slice at a time, wait for nothing between them.
-        let wait: u64 = if pics.map.under_way() != .None { 0 } else if busy || w.wants_frame() || pics.resized_at > 0 { 16 } else { 1000 }
+        let wait: u64 = if pics.map.under_way() != .None { 0 } else if busy || w.wants_frame() || pics.resized_at > 0 || app.flight != .None { 16 } else { 1000 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
             sh.poll_inputs_with(wait, mut into, mut w, mut app, text, draw, on)
         }
         if !open { break }
+        // A right click asks for its menu; the menu holds the pointer until it closes.
+        let asked = app.context
+        app.context = .None
+        if asked is .Some(p) {
+            if w.rect_of(pane_id()) is .Some(r) {
+                popped = context_menu(app, p.x, p.y)
+                let shown = popped.encode_bytes()
+                let _ = gtx.app.native.popup(shown.view_of(), r.x.to_f64() + p.x, r.y.to_f64() + p.y)
+            }
+            w.input_with(mut app, ui.Input.Cancel, draw, on)
+        }
+        take_native(mut app, w, mut bar, mut popped)
+        if app.inbox.len() > 0 { w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Hotkey { id: INBOX_KEY } }, draw, on) }
         if turn(mut app, mut sh, w, mut pics, false) { w.invalidate() }
+        for p in app.to_note { gtx.app.native.note_recent(p) }
+        app.to_note = []
+        let menus = menu_bar(app)
+        if !menus.matches_wire(bar_wire.view_of(), mut wire) {
+            if gtx.app.native.set_menus(wire.view_of()) { bar_wire = menus.encode_bytes() }
+        }
+        bar = menus
         let kind = w.step_host_with(app, mut sh, draw)
         busy = !(kind is ui.engine.FrameKind.Idle)
         if busy { let _ = sh.present(mut w, kind, w.wants_frame()) }
