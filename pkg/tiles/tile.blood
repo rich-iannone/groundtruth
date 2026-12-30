@@ -1,0 +1,194 @@
+/// Tiles: at zoom z, Web Mercator's square of the world cut into 2^z columns and 2^z rows, the
+/// first column at 180° W and the first row at the top, 85.05° N.
+namespace gtx.tiles
+
+/// Why tiles could not be read or written. `code` is stable and kebab-case: `tile-invalid` (bytes
+/// that are not a vector tile), `pmtiles-invalid` (not a PMTiles archive, or a damaged one),
+/// `pmtiles-unsupported` (one compressed in a way GroundTruth does not read) or `io`.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// The deepest zoom a tile may have.
+pub const MAX_ZOOM: u64 = 26
+
+/// The latitude of the top and bottom of the world in Web Mercator.
+pub const MAX_LAT: f64 = 85.0511287798066
+
+/// A tile: its zoom, its column from the west and its row from the north.
+@derive(Copy, Eq, Show)
+pub struct TileId {
+    pub z: u64
+    pub x: u64
+    pub y: u64
+}
+
+pub fn tile(z: u64, x: u64, y: u64) -> TileId { TileId { z, x, y } }
+
+/// How many tiles there are along each side at zoom `z`.
+pub fn side(z: u64) -> u64 { 1 << z }
+
+/// The column of longitude `lon` at zoom `z`, as a fraction: 0 at 180° W, 2^z at 180° E.
+pub fn column_at(lon: f64, z: u64) -> f64 { (lon + 180.0) / 360.0 * side(z).to_f64() }
+
+/// The row of latitude `lat` at zoom `z`, as a fraction: 0 at the top, 2^z at the bottom.
+pub fn row_at(lat: f64, z: u64) -> f64 {
+    let phi = std.f64.clamp(lat, -MAX_LAT, MAX_LAT) * std.f64.PI / 180.0
+    let merc = std.f64.ln(std.f64.tan(phi) + 1.0 / std.f64.cos(phi))
+    (1.0 - merc / std.f64.PI) / 2.0 * side(z).to_f64()
+}
+
+/// The longitude at column `col` (a fraction) of zoom `z`.
+pub fn lon_at(col: f64, z: u64) -> f64 { col / side(z).to_f64() * 360.0 - 180.0 }
+
+/// The latitude at row `row` (a fraction) of zoom `z`.
+pub fn lat_at(row: f64, z: u64) -> f64 {
+    let n = std.f64.PI * (1.0 - 2.0 * row / side(z).to_f64())
+    std.f64.atan(std.f64.sinh(n)) * 180.0 / std.f64.PI
+}
+
+priv fn index_at(f: f64, z: u64) -> u64 {
+    let n = side(z)
+    if !(f > 0.0) { 0 } else if f >= n.to_f64() { n - 1 } else { std.f64.floor(f).to_u64() }
+}
+
+/// The tile at zoom `z` that holds longitude `lon` and latitude `lat`; the nearest when they are
+/// off the world's square.
+pub fn TileId.at(lon: f64, lat: f64, z: u64) -> TileId { TileId { z, x: index_at(column_at(lon, z), z), y: index_at(row_at(lat, z), z) } }
+
+/// The longitude `u` of the way across tile `t`, 0 at its west edge and 1 at its east.
+pub fn TileId.lon(t: TileId, u: f64) -> f64 { lon_at(t.x.to_f64() + u, t.z) }
+
+/// The latitude `v` of the way down tile `t`, 0 at its top and 1 at its bottom.
+pub fn TileId.lat(t: TileId, v: f64) -> f64 { lat_at(t.y.to_f64() + v, t.z) }
+
+/// The longitude/latitude box tile `t` covers.
+pub fn TileId.bbox(t: TileId) -> gtx.geom.Bbox { gtx.geom.Bbox.of(t.lon(0.0), t.lat(1.0), t.lon(1.0), t.lat(0.0)) }
+
+/// The tile one zoom out that holds `t`; `t` itself at zoom 0.
+pub fn TileId.parent(t: TileId) -> TileId { if t.z == 0 { t } else { TileId { z: t.z - 1, x: t.x / 2, y: t.y / 2 } } }
+
+/// The tile at zoom `z`, at most `t`'s, that holds `t`.
+pub fn TileId.above(t: TileId, z: u64) -> TileId {
+    if z >= t.z { return t }
+    let d = t.z - z
+    TileId { z, x: t.x >> d, y: t.y >> d }
+}
+
+/// The four tiles one zoom in that `t` is cut into: north-west, north-east, south-west, south-east.
+pub fn TileId.children(t: TileId) -> Vec<TileId> {
+    let z = t.z + 1
+    [TileId { z, x: 2 * t.x, y: 2 * t.y }, TileId { z, x: 2 * t.x + 1, y: 2 * t.y }, TileId { z, x: 2 * t.x, y: 2 * t.y + 1 }, TileId { z, x: 2 * t.x + 1, y: 2 * t.y + 1 }]
+}
+
+/// Whether `t` holds `o`: is `o`, or a tile cut from it.
+pub fn TileId.holds(t: TileId, o: TileId) -> bool { o.z >= t.z && o.above(t.z) == t }
+
+/// `z/x/y`, as tile URLs write a tile.
+pub fn TileId.text(t: TileId) -> str { "${t.z}/${t.x}/${t.y}" }
+
+/// The tile written `z/x/y`.
+pub fn TileId.parse(text: str) -> Option<TileId> {
+    let parts = std.text.split(text, "/")
+    if parts.len() != 3 { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        let n = std.text.parse_u64(p) ?? (return .None)
+        nums.push(n)
+    }
+    if nums[0] > MAX_ZOOM || nums[1] >= side(nums[0]) || nums[2] >= side(nums[0]) { return .None }
+    .Some(TileId { z: nums[0], x: nums[1], y: nums[2] })
+}
+
+/// Turns the square `s` across for the Hilbert curve, as PMTiles does.
+priv fn rotated(s: u64, x: u64, y: u64, rx: u64, ry: u64) -> (u64, u64) {
+    if ry != 0 { return (x, y) }
+    if rx == 1 { (s - 1 - y, s - 1 - x) } else { (y, x) }
+}
+
+/// The tiles of every zoom before `z`: where zoom `z`'s ids start.
+priv fn ids_before(z: u64) -> u64 { ((1 << (2 * z)) - 1) / 3 }
+
+/// Tile `t`'s id in a PMTiles archive: the tiles of each zoom follow those before, in the order
+/// of a Hilbert curve. Different tiles have different ids, so it is a key for a tile.
+pub fn TileId.key(t: TileId) -> u64 {
+    let x = t.x
+    let y = t.y
+    let d: u64 = 0
+    let s = side(t.z) / 2
+    while s > 0 {
+        let rx: u64 = if (x & s) > 0 { 1 } else { 0 }
+        let ry: u64 = if (y & s) > 0 { 1 } else { 0 }
+        d += s * s * ((3 * rx) ^ ry)
+        // Only the bits below `s` matter from here on.
+        let (nx, ny) = rotated(s, x & (s - 1), y & (s - 1), rx, ry)
+        x = nx
+        y = ny
+        s = s / 2
+    }
+    ids_before(t.z) + d
+}
+
+/// The tile whose id is `key`.
+pub fn TileId.from_key(key: u64) -> TileId {
+    let z: u64 = 0
+    while z < MAX_ZOOM && ids_before(z + 1) <= key { z += 1 }
+    let t = key - ids_before(z)
+    let x: u64 = 0
+    let y: u64 = 0
+    let s: u64 = 1
+    let n = side(z)
+    while s < n {
+        let rx = (t >> 1) & 1
+        let ry = (t ^ rx) & 1
+        if ry == 0 {
+            if rx == 1 {
+                x = s - 1 - x
+                y = s - 1 - y
+            }
+            let was = x
+            x = y
+            y = was
+        }
+        x += s * rx
+        y += s * ry
+        t = t >> 2
+        s *= 2
+    }
+    TileId { z, x, y }
+}
+
+/// The columns and then the rows, first and last, of zoom `z`'s tiles that box `b` (longitude
+/// and latitude) meets; `.None` when it is empty.
+pub fn span_over(b: gtx.geom.Bbox, z: u64) -> Option<(u64, u64, u64, u64)> {
+    if b.is_empty() { return .None }
+    let x0 = index_at(column_at(std.f64.max(b.minx, -180.0), z), z)
+    let x1 = index_at(column_at(std.f64.min(b.maxx, 180.0), z), z)
+    // Rows run from the north down.
+    let y0 = index_at(row_at(b.maxy, z), z)
+    let y1 = index_at(row_at(b.miny, z), z)
+    if x1 < x0 || y1 < y0 { return .None }
+    .Some((x0, x1, y0, y1))
+}
+
+/// The tiles of zoom `z` that box `b` meets, a row at a time from the north-west.
+pub fn tiles_over(b: gtx.geom.Bbox, z: u64) -> Vec<TileId> {
+    let out: Vec<TileId> = []
+    if span_over(b, z) is .Some((x0, x1, y0, y1)) {
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 { out.push(TileId { z, x, y }) }
+        }
+    }
+    out
+}
+
+/// How many tiles of the zooms from `from` to `to` box `b` meets.
+pub fn count_over(b: gtx.geom.Bbox, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for z in from..to + 1 {
+        if span_over(b, z) is .Some((x0, x1, y0, y1)) { n += (x1 - x0 + 1) * (y1 - y0 + 1) }
+    }
+    n
+}
