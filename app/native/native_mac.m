@@ -1,12 +1,13 @@
 // `gtx.app.native` on macOS: pinches and smart zoom, files dropped on the window or opened from
-// the Finder, the app's menus in the menu bar, a menu at the pointer, Recent Items, and whether
-// the system asks for less motion.
+// the Finder, the app's menus in the menu bar, a menu at the pointer, Recent Items, tooltips over
+// the toolbar's tools, and whether the system asks for less motion.
 //
 // `ui` opens the window and pumps its events; this listens beside it. What happens is queued
 // here, on the main thread, and the app takes it with `blood_gtx_native_next` between pumps.
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 
+#include <math.h>
 #include <string.h>
 
 #include "native_abi.h"
@@ -452,4 +453,37 @@ int32_t blood_gtx_native_note_recent(const uint8_t *path, uint64_t n) {
 
 uint32_t blood_gtx_native_reduce_motion(void) {
     return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1u : 0u;
+}
+
+// ---- tooltips
+
+// The view holds a tooltip's owner weakly, so the strings it shows are held here, with the tags
+// that take them away again.
+static NSMutableArray<NSString *> *g_tips = nil;
+static NSMutableArray<NSNumber *> *g_tip_tags = nil;
+
+int32_t blood_gtx_native_set_tips(const double *rects, uint64_t n, const uint8_t *text, uint64_t m) {
+    NSView *view = g_view;
+    if (!view) return 0;
+    if ((n > 0 && !rects) || (m > 0 && !text) || m > GTX_NATIVE_MAX_WIRE || n % 4 != 0) return 0;
+    NSString *all = m == 0 ? @"" : [[NSString alloc] initWithBytes:text length:(NSUInteger)m encoding:NSUTF8StringEncoding];
+    if (!all) return 0;
+    if (!g_tips) g_tips = [NSMutableArray array];
+    if (!g_tip_tags) g_tip_tags = [NSMutableArray array];
+    for (NSNumber *tag in g_tip_tags) [view removeToolTip:(NSToolTipTag)tag.integerValue];
+    [g_tip_tags removeAllObjects];
+    [g_tips removeAllObjects];
+    NSArray<NSString *> *lines = [all componentsSeparatedByString:@"\n"];
+    uint64_t count = n / 4;
+    if ((uint64_t)lines.count < count) count = (uint64_t)lines.count;
+    for (uint64_t i = 0; i < count; i++) {
+        NSString *tip = lines[(NSUInteger)i];
+        double x = rects[4 * i], y = rects[4 * i + 1], w = rects[4 * i + 2], h = rects[4 * i + 3];
+        if (tip.length == 0 || !(w > 0.0 && h > 0.0) || !isfinite(x) || !isfinite(y)) continue;
+        NSRect r = NSMakeRect(x, view.isFlipped ? y : view.bounds.size.height - y - h, w, h);
+        NSToolTipTag tag = [view addToolTipRect:r owner:tip userData:NULL];
+        [g_tips addObject:tip];
+        [g_tip_tags addObject:@(tag)];
+    }
+    return 1;
 }
