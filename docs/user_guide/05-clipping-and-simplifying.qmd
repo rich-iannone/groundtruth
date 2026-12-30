@@ -7,7 +7,8 @@ lightbox: auto
 # Clipping and Simplifying
 
 `gtx clip` cuts a layer down to a region, and `gtx simplify` drops the detail a map or an analysis
-does not need. Both change the geometry and keep every field as it was.
+does not need. `gtx explode` splits a feature of many parts into a feature for each. All three
+change the geometry and keep every field as it was.
 
 ## Clipping to a Box
 
@@ -162,3 +163,49 @@ Taking the area as the tolerance squared is what GEOS does, and it keeps the tol
 layer's units for both methods. The lines are tested against other libraries, and match them to
 the last bit: Douglas-Peucker against GEOS's, and Visvalingam-Whyatt against the Rust `geo`
 crate's, given the tolerance squared.
+
+## Splitting Multipart Features
+
+`gtx explode` splits each multipart feature into a feature for each of its parts, with the same
+fields: a multipolygon becomes polygons, a multi-line string lines, and a multipoint points. Of
+Natural Earth's countries, 29 have more than one part: Canada has 30, with its Arctic islands, and
+Fiji three, since the antimeridian cuts one of its islands in two:
+
+```{.bash filename="Terminal"}
+gtx explode countries.geojson islands.geojson
+```
+
+```text
+split 29 multipart features, so 177 features became 288
+wrote islands.geojson (288 features)
+```
+
+`--part` adds a field that numbers each feature's parts from 1, in the order the feature has
+them, to tell one part from another. Here Japan's three parts are measured one by one:
+
+```{.bash filename="Terminal"}
+gtx explode countries.geojson --part part \
+  | gtx filter - --where "NAME = 'Japan'" \
+  | gtx calc - --field km2 --expr "round(area() / 1e6)" \
+  | gtx centroid - \
+  | gtx select - --fields NAME,part,km2 --format csv --digits 2
+```
+
+```text
+split 29 multipart features, so 177 features became 288
+kept 3 of 288 features
+added `km2`, an int field, to 3 features
+warning: centroids are found in longitude/latitude as if it were flat, which shifts them for features hundreds of kilometres across
+NAME,part,km2,longitude,latitude
+Japan,1,294322,136.88,36.02
+Japan,2,89744,142.46,43.32
+Japan,3,20354,133.49,33.61
+```
+
+Without `explode`, `area()` and [`centroid`](measuring.qmd#centroids) would give one area and one
+point for the whole of Japan.
+
+A feature of one part is left as it is, and keeps its id. The parts of one that is split have no
+id, since an id names a single feature, and a warning says so. A feature with no geometry is
+kept, with no part number. A collection's members are split in turn, so a collection of a point
+and a multipolygon becomes a point and polygons. Nothing is moved, so no tolerance is needed.
