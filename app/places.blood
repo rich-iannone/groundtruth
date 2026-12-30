@@ -1,0 +1,210 @@
+/// Places and scales as people write them: "48.8566, 2.3522", "48°51′24″N 2°21′08″E", "1:50,000";
+/// read, to go to, and written, to show and copy.
+namespace gtx.app
+
+/// What a latitude or longitude is written in: a number, perhaps with a minus sign; the side of
+/// the equator or the meridian, as 'N', 'S', 'E' or 'W'; or the comma between two of them.
+@derive(Copy, Eq, Show)
+priv enum Token {
+    Number { x: f64, minus: bool }
+    Side { c: u8 }
+    Comma
+}
+
+/// The tokens of `text`; `.None` if it has a letter that is no side of the world. Spaces, degree,
+/// minute and second marks, and the rest, only part them.
+priv fn tokens_of(text: str) -> Option<Vec<Token>> {
+    let b: [u8] = text
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let signed = (c == '-' || c == '+') && i + 1 < b.len() && (is_digit(b[i + 1]) || b[i + 1] == '.')
+        if is_digit(c) || c == '.' || signed {
+            let minus = c == '-'
+            if signed { i += 1 }
+            let digits = ""
+            let dot = false
+            while i < b.len() {
+                let d = b[i]
+                if d >= '0' && d <= '9' {
+                    std.text.push_byte(mut digits, d)
+                } else if d == '.' && !dot {
+                    dot = true
+                    std.text.push_byte(mut digits, '.')
+                } else {
+                    break
+                }
+                i += 1
+            }
+            let x = (try { std.num.parse_f64(digits)? }).ok() ?? return .None
+            out.push(.Number { x, minus })
+            continue
+        }
+        let up = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+        if up == 'N' || up == 'S' || up == 'E' || up == 'W' {
+            out.push(.Side { c: up })
+        } else if up >= 'A' && up <= 'Z' {
+            return .None
+        } else if c == ',' || c == ';' {
+            out.push(.Comma)
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A latitude or longitude read, in degrees, and the side written with it, or 0.
+@derive(Copy, Eq, Show)
+priv struct Angle {
+    deg: f64
+    side: u8
+}
+
+/// The angle `ts` write: degrees, then minutes and seconds if given, with a side before or after
+/// them, or a minus sign before.
+priv fn angle_of(ts: [Token]) -> Option<Angle> {
+    let parts: Vec<f64> = []
+    let neg = false
+    let side: u8 = 0
+    for k in 0..ts.len() {
+        match ts[k] {
+            .Number { x, minus } => {
+                if parts.len() == 3 { return .None }
+                if minus {
+                    if parts.len() > 0 { return .None }
+                    neg = true
+                }
+                parts.push(x)
+            },
+            .Side { c } => {
+                if side != 0u8 || (k != 0 && k + 1 != ts.len()) { return .None }
+                side = c
+            },
+            .Comma => return .None,
+        }
+    }
+    if parts.len() == 0 || (neg && side != 0u8) { return .None }
+    for p in 1..parts.len() {
+        if parts[p] >= 60.0 { return .None }
+    }
+    let d = parts[0] + (if parts.len() > 1 { parts[1] / 60.0 } else { 0.0 }) + (if parts.len() > 2 { parts[2] / 3600.0 } else { 0.0 })
+    .Some(Angle { deg: if neg || side == 'S' || side == 'W' { -d } else { d }, side })
+}
+
+/// `ts` cut in two angles: at the comma, or after the first side written after its numbers, or
+/// before the second written before them, or else halfway through its numbers.
+priv fn halves(ts: [Token]) -> Option<(Vec<Token>, Vec<Token>)> {
+    let commas: Vec<u64> = []
+    let sides: Vec<u64> = []
+    let numbers: u64 = 0
+    for k in 0..ts.len() {
+        match ts[k] {
+            .Comma => commas.push(k),
+            .Side { .. } => sides.push(k),
+            .Number { .. } => numbers += 1,
+        }
+    }
+    let last = if ts.len() > 0 { ts.len() - 1 } else { 0 }
+    let cut: u64 = if commas.len() > 1 {
+        return .None
+    } else if commas.len() == 1 {
+        commas[0]
+    } else if sides.len() == 2 && sides[0] == 0 {
+        sides[1]
+    } else if sides.len() >= 1 && sides[0] != 0 && sides[0] != last {
+        sides[0] + 1
+    } else {
+        if numbers < 2 || numbers % 2 != 0 { return .None }
+        // After the first half of the numbers.
+        let seen: u64 = 0
+        let at: u64 = 0
+        for k in 0..ts.len() {
+            if ts[k] is .Number { .. } { seen += 1 }
+            if seen == numbers / 2 {
+                at = k + 1
+                break
+            }
+        }
+        at
+    }
+    let a: Vec<Token> = []
+    let b: Vec<Token> = []
+    for k in 0..ts.len() {
+        if ts[k] == .Comma { continue }
+        if k < cut { a.push(ts[k]) } else { b.push(ts[k]) }
+    }
+    if a.len() == 0 || b.len() == 0 { return .None }
+    .Some((a, b))
+}
+
+priv fn in_world(lat: f64, lon: f64) -> bool { std.f64.abs(lat) <= 90.0 && std.f64.abs(lon) <= 180.0 }
+
+/// The places `text` may write, as longitude and latitude, the likeliest first: latitude then
+/// longitude, as people write them, unless sides say otherwise; then longitude then latitude, as
+/// GIS writes them, when the numbers could be either. Empty if it writes no place.
+pub fn places_in(text: str) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = []
+    let ts = tokens_of(text) ?? return out
+    let (ta, tb) = halves(ts) ?? return out
+    let a = angle_of(ta) ?? return out
+    let b = angle_of(tb) ?? return out
+    let a_lat = a.side == 'N' || a.side == 'S'
+    let a_lon = a.side == 'E' || a.side == 'W'
+    let b_lat = b.side == 'N' || b.side == 'S'
+    let b_lon = b.side == 'E' || b.side == 'W'
+    if (a_lat && b_lat) || (a_lon && b_lon) { return out }
+    if a_lon || b_lat {
+        if in_world(b.deg, a.deg) { out.push(gtx.geom.xy(a.deg, b.deg)) }
+    } else if a_lat || b_lon {
+        if in_world(a.deg, b.deg) { out.push(gtx.geom.xy(b.deg, a.deg)) }
+    } else {
+        if in_world(a.deg, b.deg) { out.push(gtx.geom.xy(b.deg, a.deg)) }
+        if a.deg != b.deg && in_world(b.deg, a.deg) { out.push(gtx.geom.xy(a.deg, b.deg)) }
+    }
+    out
+}
+
+/// The scale `text` writes, as "1:50000", "1:50,000" or "1 : 25 000": its 50,000; or `.None`.
+pub fn scale_in(text: str) -> Option<f64> {
+    let t = std.text.trim(text)
+    let b: [u8] = t
+    if b.len() < 3 || b[0] != '1' { return .None }
+    let i: u64 = 1
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    if i >= b.len() || b[i] != ':' { return .None }
+    i += 1
+    let digits = ""
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            std.text.push_byte(mut digits, c)
+        } else if !(c == ',' || c == ' ' || c == '_' || c == '\'' || (c == '.' && digits != "")) {
+            return .None
+        }
+        i += 1
+    }
+    let n = (try { std.num.parse_f64(digits)? }).ok() ?? return .None
+    if n >= 1.0 && n <= 1e10 { .Some(n) } else { .None }
+}
+
+/// Degrees `d` in degrees, minutes and seconds, to a tenth of a second, and the side it is on,
+/// `pos` or `neg`: "48°51′23.8″ N".
+pub fn dms_text(d: f64, pos: str, neg: str) -> str {
+    let tenths = std.f64.round(std.f64.abs(d) * 36000.0).to_u64()
+    let deg = tenths / 36000
+    let min = (tenths / 600) % 60
+    let sec = tenths % 600
+    let mm = if min < 10 { "0$min" } else { "$min" }
+    let ss = if sec < 100 { "0${sec / 10}.${sec % 10}" } else { "${sec / 10}.${sec % 10}" }
+    "$deg°$mm′$ss″ ${if d < 0.0 && tenths > 0 { neg } else { pos }}"
+}
+
+/// Longitude and latitude `c` as people write them, latitude first: "48.85660, 2.35220"; or in
+/// degrees, minutes and seconds, when `dms`: "48°51′23.8″ N, 2°21′07.9″ E".
+pub fn lat_lon_text(c: gtx.geom.Coord, dms: bool) -> str {
+    if dms { return "${dms_text(c.y, "N", "S")}, ${dms_text(c.x, "E", "W")}" }
+    "${std.text.fmt_f64_fixed(c.y, 5)}, ${std.text.fmt_f64_fixed(c.x, 5)}"
+}
