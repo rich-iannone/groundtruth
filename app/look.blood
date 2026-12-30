@@ -522,10 +522,12 @@ pub struct Base {
     pub earth: Vec<str>
     /// Whether the relief is among them.
     pub relief: bool
+    /// Whether the streets are drawn over the Earth, as their tiles come.
+    pub streets: bool
 }
 
 /// The base of a map of the files alone: of the world when `world`.
-pub fn Base.plain(world: bool) -> Base { Base { basemap: .Off, world, globe: false, earth: [], relief: false } }
+pub fn Base.plain(world: bool) -> Base { Base { basemap: .Off, world, globe: false, earth: [], relief: false, streets: false } }
 
 /// A filter for features whose field `field`, a number (0 without one), is at most the zoom plus
 /// `plus`: those to draw from that zoom on.
@@ -723,6 +725,13 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
         first = false
         out.push("\"$RELIEF\":{\"type\":\"image\",\"url\":\"relief.jpg\",\"coordinates\":[[-180,90],[180,90],[180,-90],[-180,-90]]}")
     }
+    if base.streets {
+        for name in street_sources() {
+            if !first { out.push(",") }
+            first = false
+            out.push("${json_text(name)}:{\"type\":\"geojson\",\"data\":${json_text(name)}}")
+        }
+    }
     if base.world {
         if !first { out.push(",") }
         out.push("\"gtx-sphere\":{\"type\":\"gtx:sphere\"},\"gtx-graticule\":{\"type\":\"gtx:graticule\",\"step\":30}")
@@ -731,6 +740,7 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
     open_layer(mut out, "background", .Background, "", "")
     out.push(",\"paint\":{\"background-color\":\"${pal.space}\"}}")
     push_earth_under(mut out, base, pal)
+    if base.streets { push_streets_under(mut out, base.basemap == .Imagery) }
     let sw = swatches()
     let k = order.len()
     while k > 0 {
@@ -771,6 +781,7 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
         open_layer(mut out, "gtx-sphere-outline", .Line, "gtx-sphere", "")
         out.push(",\"gtx:pick\":false,\"paint\":{\"line-color\":\"#9aabb8\",\"line-width\":1}}")
     }
+    if base.streets { push_streets_labels(mut out, base.basemap == .Imagery) }
     push_earth_labels(mut out, base, pal)
     // Labels: points, then lines, then areas on top, so that areas are labelled first.
     let kinds: Vec<(u64, str, str)> = [(2, "Point", "circle-label"), (1, "LineString", "line-label"), (0, "Polygon", "fill-label")]
