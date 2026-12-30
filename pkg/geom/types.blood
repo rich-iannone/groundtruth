@@ -278,6 +278,22 @@ pub fn Geometry.num_parts(g: Geometry) -> u64 {
     }
 }
 
+/// The geometry's parts, each a geometry of one: a multipolygon's polygons, the parts of a
+/// collection's members in turn, or the geometry itself when it is a single one. Empty parts are
+/// left out, so an empty geometry has none.
+pub fn Geometry.singles(move g: Geometry) -> Vec<Geometry> {
+    let out: Vec<Geometry> = []
+    match move g {
+        .Empty => {},
+        .MultiPoint(pts) => for c in pts { out.push(.Point(c)) },
+        .MultiLineString(lines) => for l in move lines { if l.len() > 0 { out.push(.LineString(l)) } },
+        .MultiPolygon(polys) => for p in move polys { if p.len() > 0 { out.push(.Polygon(p)) } },
+        .Collection(parts) => for p in move parts { for s in move p.singles() { out.push(s) } },
+        single => if !single.is_empty() { out.push(single) },
+    }
+    out
+}
+
 priv fn count_nested(xs: Vec<Vec<Coord>>) -> u64 {
     let n: u64 = 0
     for x in xs {
@@ -429,4 +445,18 @@ test "collection dimension is its highest part" {
     assert g.dimension() == 1
     assert Geometry.Collection([]).dimension() == -1
     assert Geometry.Empty.is_empty()
+}
+
+test "a geometry's single parts" {
+    let a = xy(0.0, 0.0)
+    let b = xy(1.0, 0.0)
+    let c = xy(1.0, 1.0)
+    let tri: Vec<Coord> = [a, b, c, a]
+    assert Geometry.Point(a).singles() == [Geometry.Point(a)]
+    assert Geometry.MultiPoint([a, b]).singles() == [Geometry.Point(a), Geometry.Point(b)]
+    assert Geometry.MultiPolygon([[tri.clone()], [], [tri.clone()]]).singles().len() == 2
+    let mixed = Geometry.Collection([Geometry.MultiLineString([[a, b], [b, c]]), .Empty, Geometry.Polygon([tri.clone()])])
+    assert mixed.singles() == [Geometry.LineString([a, b]), Geometry.LineString([b, c]), Geometry.Polygon([tri])]
+    assert Geometry.Empty.singles().len() == 0
+    assert Geometry.LineString([]).singles().len() == 0
 }

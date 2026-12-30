@@ -613,6 +613,115 @@ pub fn Geometry.label_point(g: Geometry, precision: f64) -> Option<Coord> {
     }
 }
 
+/// Where one mark stands for the whole of `g`, as a map's sized circles do: a point's own place;
+/// the middle of several points; halfway along the longest line; or the pole of inaccessibility
+/// of the largest polygon, to within a hundredth of its size. A collection's is that of its parts
+/// of the highest dimension. `.None` when `g` has no position.
+pub fn Geometry.anchor(g: Geometry) -> Option<Coord> {
+    let found: Option<Coord> = match g {
+        .Empty => .None,
+        .Point(c) => .Some(c),
+        .MultiPoint(pts) => {
+            let sx = 0.0
+            let sy = 0.0
+            for c in pts {
+                sx += c.x
+                sy += c.y
+            }
+            let n = pts.len().to_f64()
+            if pts.len() == 0 { .None } else { .Some(xy(sx / n, sy / n)) }
+        },
+        .LineString(pts) => halfway(pts),
+        .MultiLineString(lines) => {
+            let best: Option<u64> = .None
+            let most = -1.0
+            for i in 0..lines.len() {
+                let d = path_length(lines[i])
+                if lines[i].len() > 0 && d > most {
+                    most = d
+                    best = .Some(i)
+                }
+            }
+            if best is .Some(i) { halfway(lines[i]) } else { .None }
+        },
+        .Polygon(rings) => inmost(rings),
+        .MultiPolygon(polys) => {
+            let best: Option<u64> = .None
+            let most = -1.0
+            for i in 0..polys.len() {
+                let a = polygon_area(polys[i])
+                if polys[i].len() > 0 && a > most {
+                    most = a
+                    best = .Some(i)
+                }
+            }
+            if best is .Some(i) { inmost(polys[i]) } else { .None }
+        },
+        .Collection(_) => {
+            let d = g.dimension()
+            let pts: Vec<Coord> = []
+            let lines: Vec<Vec<Coord>> = []
+            let polys: Vec<Vec<Vec<Coord>>> = []
+            for s in move g.clone().singles() {
+                match move s {
+                    .Point(c) => pts.push(c),
+                    .LineString(l) => lines.push(l),
+                    .Polygon(p) => polys.push(p),
+                    _ => {},
+                }
+            }
+            if d == 2 { Geometry.MultiPolygon(polys).anchor() } else if d == 1 { Geometry.MultiLineString(lines).anchor() } else { Geometry.MultiPoint(pts).anchor() }
+        },
+    }
+    if found is .Some(c) {
+        if c.is_finite() { return .Some(c.keep(.XY)) }
+    }
+    .None
+}
+
+/// The point halfway along a line, by its length in the plane.
+priv fn halfway(pts: [Coord]) -> Option<Coord> {
+    if pts.len() == 0 { return .None }
+    let half = path_length(pts) / 2.0
+    let gone = 0.0
+    for i in 1..pts.len() {
+        let d = std.f64.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+        if d > 0.0 && gone + d >= half { return .Some(pts[i - 1].lerp(pts[i], (half - gone) / d)) }
+        gone += d
+    }
+    .Some(pts[0])
+}
+
+/// The pole of inaccessibility of a polygon, to within a hundredth of its size.
+priv fn inmost(rings: [Vec<Coord>]) -> Option<Coord> {
+    if rings.len() == 0 { return .None }
+    let b = bbox_of(rings[0])
+    if b.is_empty() { return .None }
+    .Some(polylabel(rings, std.f64.max(std.f64.max(b.width(), b.height()) / 100.0, 1e-12)))
+}
+
+test "a geometry's anchor" {
+    assert Geometry.Point(xyz(1.0, 2.0, 3.0)).anchor() == .Some(xy(1.0, 2.0))
+    assert Geometry.MultiPoint([xy(0.0, 0.0), xy(4.0, 2.0)]).anchor() == .Some(xy(2.0, 1.0))
+    // Halfway along the longer line, by length.
+    let lines = Geometry.MultiLineString([[xy(0.0, 0.0), xy(1.0, 0.0)], [xy(10.0, 0.0), xy(10.0, 2.0), xy(14.0, 2.0)]])
+    assert lines.anchor() == .Some(xy(11.0, 2.0))
+    // The middle of an L is in its wider arm, inside it, where its centroid is not.
+    let ell: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 2.0), xy(2.0, 2.0), xy(2.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let c = Geometry.Polygon([ell.clone()]).anchor() ?? xy(-1.0, -1.0)
+    assert c.x >= 0.0 && c.x <= 10.0 && c.y >= 0.0 && c.y <= 2.0 || c.x >= 0.0 && c.x <= 2.0 && c.y >= 0.0 && c.y <= 10.0
+    // The largest polygon of several, and the areas of a collection before its points.
+    let small: Vec<Coord> = [xy(20.0, 20.0), xy(21.0, 20.0), xy(21.0, 21.0), xy(20.0, 21.0), xy(20.0, 20.0)]
+    let big: Vec<Coord> = [xy(0.0, 0.0), xy(4.0, 0.0), xy(4.0, 4.0), xy(0.0, 4.0), xy(0.0, 0.0)]
+    let a = Geometry.MultiPolygon([[small.clone()], [big.clone()]]).anchor() ?? xy(-1.0, -1.0)
+    assert (a.x - 2.0).abs() < 0.1 && (a.y - 2.0).abs() < 0.1
+    let mixed = Geometry.Collection([Geometry.Point(xy(50.0, 50.0)), Geometry.Polygon([big])])
+    let m = mixed.anchor() ?? xy(-1.0, -1.0)
+    assert (m.x - 2.0).abs() < 0.1 && (m.y - 2.0).abs() < 0.1
+    assert Geometry.Empty.anchor() == .None && Geometry.LineString([]).anchor() == .None
+    assert Geometry.Point(xy(std.f64.NAN, 0.0)).anchor() == .None
+}
+
 // Clipping: Sutherland-Hodgman for rings, Liang-Barsky for lines. Both are exact inside the
 // rectangle; a clipped ring may gain degenerate edges along the rectangle's border, so clip to
 // a rectangle a little larger than what is shown.
