@@ -1,6 +1,6 @@
 /// `GroundTruth --bench`: how fast the app reads, draws and shows its files, for spike S1 (ADR
-/// 0001). It writes what it measured to standard output as JSON. The window it measures frames in
-/// is offscreen, unless `--live`.
+/// 0001), or, with none, the Earth and the globe. It writes what it measured to standard output as
+/// JSON. The window it measures frames in is offscreen, unless `--live`.
 namespace gtx.app
 
 /// The picture the redraws are timed at: 1440p, as 1280 by 720 points at two pixels a point.
@@ -256,7 +256,153 @@ priv fn measure_map(mut m: gtx.render.LiveMap, mut redraws: Vec<str>, mut by_str
     ""
 }
 
-priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+/// How many steps of a drag the globe is turned through, each drawn roughly, and how often one is
+/// drawn in full too.
+priv const TURNS: u64 = 40
+priv const FULL_EVERY: u64 = 8
+
+/// `GroundTruth --bench` with no files: how fast the Earth is read, the map opened onto it as the
+/// globe, the globe turned roughly as a drag turns it, a step at a time, and drawn at each roughly,
+/// at half the pixels, as the drag does; turned and drawn in full as it settles; and the Earth
+/// drawn flat. Why it could not, or "".
+priv fn bench_earth() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net } {
+    let started = std.perf.now_ns()
+    let dir = earth_dir() ?? {
+        std.sys.Stdio.eprintln("error: nothing to measure: name files, or `--points N`; there is no Earth either")
+        return 2
+    }
+    let t_load = std.perf.now_ns()
+    let read = Earth.load(dir)
+    let load_ms = ms_since(t_load)
+    let rss_read = std.perf.rss_bytes()
+    let e = read ?? {
+        std.sys.Stdio.eprintln("error: cannot read the Earth in `$dir`")
+        return 1
+    }
+    let layers: Vec<str> = []
+    let features: u64 = 0
+    let coords: u64 = 0
+    for src in e.layers {
+        let c = coords_of(src.layer)
+        layers.push(object([("name", quoted(earth_layer_of(src.name))), ("features", "${src.layer.len()}"), ("coords", "$c")]))
+        features += src.layer.len()
+        coords += c
+    }
+    let places = e.places.len()
+    let app = App.new()
+    app.earth = .Some(e)
+    let t_open = std.perf.now_ns()
+    app.rebuild([], true)
+    let open_ms = ms_since(t_open)
+    if app.map is .None {
+        std.sys.Stdio.eprintln("error: ${app.note}")
+        return 1
+    }
+    let fitted: Option<gtx.render.Viewport> = if app.map is .Some(m) { (try { Option.Some(m.fit(BENCH_W, BENCH_H, FIT_PADDING * BENCH_RATIO, BENCH_RATIO)?) }).ok() ?? .None } else { .None }
+    let v = fitted ?? {
+        std.sys.Stdio.eprintln("error: cannot frame the globe")
+        return 1
+    }
+    app.view = v
+    let rough = v.resized(BENCH_W / 2, BENCH_H / 2, BENCH_RATIO / 2.0)
+    let strips = gtx.render.Strips.new()
+    let turns: Vec<f64> = []
+    let roughs: Vec<f64> = []
+    let steps: Vec<f64> = []
+    let fulls: Vec<f64> = []
+    let settles: Vec<f64> = []
+    let drawn = gtx.render.Drawing { features: 0, positions: 0, labels: 0, crowded: 0 }
+    let failed = ""
+    // A drag across the globe, eastward and wavering, 12 points a step.
+    for i in 0..TURNS {
+        app.spin(-12.0, if i % 10 < 5 { 2.0 } else { -2.0 })
+        let t0 = std.perf.now_ns()
+        let _ = app.face_roughly()
+        let turned = ms_since(t0)
+        turns.push(turned)
+        if app.map is .Some(m) {
+            let t1 = std.perf.now_ns()
+            failed = try {
+                let _ = m.draw_strips(rough, mut strips, strips_for())?
+                ""
+            } catch {
+                e => e.message.clone(),
+            }
+            let r = ms_since(t1)
+            roughs.push(r)
+            steps.push(turned + r)
+        }
+        if failed != "" { break }
+        if i % FULL_EVERY != 0 { continue }
+        // As the drag settles: turned in full, and drawn so.
+        let t2 = std.perf.now_ns()
+        let _ = app.face_in_full()
+        let refaced = ms_since(t2)
+        if app.map is .Some(m) {
+            let t3 = std.perf.now_ns()
+            drawn = try { m.draw_strips(v, mut strips, strips_for())? } catch {
+                e => {
+                    failed = e.message.clone()
+                    drawn
+                },
+            }
+            let d = ms_since(t3)
+            fulls.push(d)
+            settles.push(refaced + d)
+        }
+        if failed != "" { break }
+    }
+    if failed != "" {
+        std.sys.Stdio.eprintln("error: $failed")
+        return 1
+    }
+    let rss_globe = std.perf.rss_bytes()
+    // The Earth flat, as the first file opened onto it leaves it.
+    let t_flat = std.perf.now_ns()
+    app.set_globe(false)
+    let flat_open_ms = ms_since(t_flat)
+    let flats: Vec<f64> = []
+    let flat_view: Option<gtx.render.Viewport> = if app.map is .Some(m) { (try { Option.Some(m.fit(BENCH_W, BENCH_H, FIT_PADDING * BENCH_RATIO, BENCH_RATIO)?) }).ok() ?? .None } else { .None }
+    if flat_view is .Some(fv) {
+        if app.map is .Some(m) {
+            for _ in 0..DRAWS {
+                let t0 = std.perf.now_ns()
+                let _ = (try { Option.Some(m.draw_strips(fv, mut strips, strips_for())?) }).ok()
+                flats.push(ms_since(t0))
+            }
+        }
+    }
+    let out = object([
+        ("app", quoted(VERSION)),
+        ("earth", quoted(dir)),
+        ("layers", array(layers)),
+        ("features", "$features"),
+        ("coords", "$coords"),
+        ("places", "$places"),
+        ("load_ms", num(load_ms)),
+        ("open_ms", num(open_ms)),
+        ("redraw_size", quoted("$BENCH_W x $BENCH_H pixels")),
+        ("rough_size", quoted("${rough.width} x ${rough.height} pixels")),
+        ("workers", "${std.tasks.Tasks.width()}"),
+        ("features_drawn", "${drawn.features}"),
+        ("labels_placed", "${drawn.labels}"),
+        ("turn", spread_json(spread(turns))),
+        ("rough", spread_json(spread(roughs))),
+        ("drag_step", spread_json(spread(steps))),
+        ("full", spread_json(spread(fulls))),
+        ("settle", spread_json(spread(settles))),
+        ("flat_open_ms", num(flat_open_ms)),
+        ("flat", spread_json(spread(flats))),
+        ("rss_read", bytes_json(rss_read)),
+        ("rss_globe", bytes_json(rss_globe)),
+        ("peak_rss", bytes_json(std.perf.peak_rss_bytes())),
+        ("total_ms", num(ms_since(started))),
+    ])
+    if wrote("$out\n") { 0 } else { 1 }
+}
+
+priv fn bench(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
+    if o.files.len() == 0 && o.points == 0 { return bench_earth() }
     let started = std.perf.now_ns()
     // Reading.
     let files: Vec<str> = []
@@ -281,10 +427,6 @@ priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock
         let ms = ms_since(t0)
         files.push(object([("path", quoted("random")), ("features", "${l.len()}"), ("coords", "${coords_of(l)}"), ("read_ms", num(ms))]))
         read.push(("random", l))
-    }
-    if read.len() == 0 {
-        std.sys.Stdio.eprintln("error: nothing to measure: name files, or `--points N`")
-        return 2
     }
     let rss_read = std.perf.rss_bytes()
     let app = App.new()
