@@ -82,6 +82,17 @@ priv fn read_arg(o: Op, p: Param, text: str) -> Arg fails { Error } {
             if names.len() == 0 { fail bad("$what needs at least one field name") }
             .Fields(names)
         },
+        .Types => {
+            let names: Vec<str> = []
+            for part in std.text.split(text, ",") {
+                let n = std.text.trim(part)
+                if n == "" { continue }
+                let k = gtx.validate.kind_named(n) ?? fail bad("$what: `$n` is not a geometry type; they are ${std.text.join(type_names(), ", ")}")
+                if !names.contains(k.name()) { names.push(k.name()) }
+            }
+            if names.len() == 0 { fail bad("$what needs at least one geometry type") }
+            .Fields(names)
+        },
         .Choice(words) => {
             let t = std.text.trim(text)
             if !words.contains(t) {
@@ -185,7 +196,10 @@ pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcom
     if c == "select" { return select(o, input, a)? }
     if c == "clip" { return clip(o, input, a)? }
     if c == "simplify" { return simplify(o, input, a)? }
-    if c == "validate" { return validate(o, input) }
+    if c == "validate" { return validate(o, input, a)? }
+    if c == "doctor" { return doctor(o, input) }
+    if c == "set-crs" { return set_crs(o, move input, a)? }
+    if c == "swap-xy" { return swap_xy(o, move input) }
     if c == "centroid" { return centroid(o, input, a) }
     if c == "area" || c == "length" { return measure(o, input, a)? }
     fail Error { code: "op-unknown", message: "`${o.key()}` is registered but cannot run yet" }
@@ -462,8 +476,69 @@ priv fn feature_label(l: gtx.table.Layer, row: u64) -> str {
     out
 }
 
-priv fn validate(o: Op, l: gtx.table.Layer) -> Outcome {
-    let opts = gtx.geom.ValidOptions { geographic: l.crs.is_geographic() }
+/// A whole-number parameter, when it is given.
+priv fn whole_arg(o: Op, a: Args, name: str) -> Option<i64> fails { Error } {
+    if arg(a, name) is .Number(x) {
+        if x != x.trunc() || x.abs() > 1e9 { fail bad("`${o.command}` `$name` must be a whole number, not ${shown(x, 6)}") }
+        return .Some(x.to_i64())
+    }
+    .None
+}
+
+/// The checks the parameters of `validate` ask for.
+priv fn checks_of(o: Op, a: Args) -> gtx.validate.Checks fails { Error } {
+    let c = gtx.validate.Checks.defaults()
+    c.orientation = gtx.validate.Orientation.parse(text_arg(a, "orientation")) ?? .Rfc7946
+    if arg(a, "types") is .Fields(names) {
+        for n in names {
+            if gtx.validate.kind_named(n) is .Some(k) { c.types.push(k) }
+        }
+    }
+    let decimals_limit: i64 = 15
+    if whole_arg(o, a, "min-decimals")? is .Some(d) {
+        if d.abs() > decimals_limit { fail bad("`${o.command}` `min-decimals` is from -$decimals_limit to $decimals_limit, not $d") }
+        c.min_decimals = .Some(d)
+    }
+    if whole_arg(o, a, "max-stacked")? is .Some(n) {
+        if n < 1 { fail bad("`${o.command}` `max-stacked` is at least 1, not $n") }
+        c.max_stacked = .Some(n.to_u64())
+    }
+    if whole_arg(o, a, "stacked-decimals")? is .Some(d) {
+        if d.abs() > decimals_limit { fail bad("`${o.command}` `stacked-decimals` is from -$decimals_limit to $decimals_limit, not $d") }
+        c.stacked_decimals = .Some(d)
+    }
+    c.crs_area = arg(a, "crs-area") == .Flag(true)
+    c
+}
+
+/// `[x,y]`.
+priv fn push_json_xy(mut out: str, c: gtx.geom.Coord) {
+    out.push("[")
+    push_json_num(mut out, c.x)
+    out.push(",")
+    push_json_num(mut out, c.y)
+    out.push("]")
+}
+
+/// The most places shared by features that `validate` describes.
+priv const MOST_STACKS_SHOWN: u64 = 5
+
+/// The features of a stack, for people: `feature 0 "Ava", feature 3 and 4 more`.
+priv fn stack_rows_text(l: gtx.table.Layer, rows: [u64]) -> str {
+    let most: u64 = 3
+    let names: Vec<str> = []
+    for i in 0..std.num.min(rows.len(), most) { names.push(feature_label(l, rows[i])) }
+    let out = std.text.join(names, ", ")
+    if rows.len() > most { out.push(" and ${rows.len() - most} more") }
+    out
+}
+
+/// The codes of issues that a wrong CRS can cause, which `gtx doctor` looks into.
+priv fn crs_issue(code: str) -> bool { code == "out-of-range" || code == "degrees" || code == "outside-crs-area" }
+
+priv fn validate(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let checks = checks_of(o, a)?
+    let found = gtx.validate.check(l, checks)
     let r = report_start(o)
     r.push(",\"features\":${l.len()},\"issues\":[")
     let with_errors: u64 = 0
@@ -473,12 +548,12 @@ priv fn validate(o: Op, l: gtx.table.Layer) -> Outcome {
     let warn_codes: Vec<str> = []
     let warn_messages: Vec<str> = []
     let warn_rows: Vec<Vec<u64>> = []
+    let crs_suspect = false
     let first = true
     for row in 0..l.len() {
-        let issues = l.geoms[row].validate(opts)
         let has_error = false
         let has_warning = false
-        for is in issues {
+        for is in found.issues[row] {
             if !first { r.push(",") }
             first = false
             r.push("{\"feature\":$row,\"id\":")
@@ -488,16 +563,9 @@ priv fn validate(o: Op, l: gtx.table.Layer) -> Outcome {
             r.push(",\"severity\":\"${is.severity.name()}\",\"message\":")
             gtx.table.push_json_str(mut r, is.message)
             r.push(",\"at\":")
-            if is.at is .Some(c) {
-                r.push("[")
-                push_json_num(mut r, c.x)
-                r.push(",")
-                push_json_num(mut r, c.y)
-                r.push("]")
-            } else {
-                r.push("null")
-            }
+            if is.at is .Some(c) { push_json_xy(mut r, c) } else { r.push("null") }
             r.push("}")
+            if crs_issue(is.code) { crs_suspect = true }
             if is.severity == .Error {
                 has_error = true
                 let at = if is.at is .Some(c) { " at ${shown(c.x, 6)}, ${shown(c.y, 6)}" } else { "" }
@@ -519,7 +587,41 @@ priv fn validate(o: Op, l: gtx.table.Layer) -> Outcome {
         if has_error { with_errors += 1 }
         if has_warning { with_warnings += 1 }
     }
-    r.push("],\"with_errors\":$with_errors,\"with_warnings\":$with_warnings,\"valid\":${with_errors == 0}}")
+    r.push("],\"with_errors\":$with_errors,\"with_warnings\":$with_warnings,\"valid\":${with_errors == 0}")
+    let stacked_features: u64 = 0
+    for s in found.stacks { stacked_features += s.rows.len() }
+    if found.stacks.len() > 0 {
+        r.push(",\"stacked\":{\"features\":$stacked_features,\"places\":${found.stacks.len()},\"most\":[")
+        for i in 0..std.num.min(found.stacks.len(), MOST_STACKS_SHOWN) {
+            let s = found.stacks[i]
+            if i > 0 { r.push(",") }
+            r.push("{\"features\":${s.rows.len()},\"kind\":")
+            gtx.table.push_json_str(mut r, s.kind.name())
+            r.push(",\"at\":")
+            push_json_xy(mut r, s.at)
+            r.push(",\"rows\":[")
+            for j in 0..s.rows.len() {
+                if j > 0 { r.push(",") }
+                r.push("${s.rows[j]}")
+            }
+            r.push("]}")
+        }
+        r.push("]}")
+    }
+    let warnings: Vec<str> = []
+    match found.crs_area {
+        .NotAsked => {},
+        .Geographic => {
+            r.push(",\"crs_area\":\"geographic\"")
+            warnings.push("the CRS's area of use is not checked: ${l.crs.code} is longitude and latitude, whose ranges every coordinate is checked against anyway")
+        },
+        .Unknown => {
+            r.push(",\"crs_area\":\"unknown\"")
+            warnings.push("the CRS's area of use is not checked: ${l.crs.label()} has none that GroundTruth knows")
+        },
+        .Checked(_) => r.push(",\"crs_area\":\"checked\""),
+    }
+    r.push("}")
     let t = "${l.name}: ${plural(l.len(), "feature", "features")}"
     if with_errors == 0 && with_warnings == 0 {
         t.push(", all valid\n")
@@ -542,8 +644,169 @@ priv fn validate(o: Op, l: gtx.table.Layer) -> Outcome {
             t.push("  ${warn_codes[j]}: ${warn_messages[j]}: $which\n")
         }
     }
+    if found.stacks.len() > 0 {
+        let places = plural(found.stacks.len(), "place", "places")
+        t.push("stacked: $stacked_features features share $places\n")
+        let digits: u8 = if l.crs.is_geographic() { 6 } else { 2 }
+        for i in 0..std.num.min(found.stacks.len(), MOST_STACKS_SHOWN) {
+            let s = found.stacks[i]
+            let where = if s.kind == .Point { "at" } else { "with the same ${s.kind.name()}, from" }
+            t.push("  ${s.rows.len()} $where ${shown(s.at.x, digits)}, ${shown(s.at.y, digits)}: ${stack_rows_text(l, s.rows)}\n")
+        }
+        if found.stacks.len() > MOST_STACKS_SHOWN { t.push("  and ${plural(found.stacks.len() - MOST_STACKS_SHOWN, "more place", "more places")} (`--json` lists every feature)\n") }
+    }
+    if crs_suspect { t.push("the CRS may be wrong: `gtx doctor` looks into it\n") }
+    Outcome { layer: l.clone(), report: r, text: t, warnings, ok: with_errors == 0 }
+}
+
+// ---- doctor
+
+priv fn doctor(o: Op, l: gtx.table.Layer) -> Outcome {
+    let d = gtx.validate.diagnose(l)
+    let geographic = l.crs.is_geographic()
+    let r = report_start(o)
+    r.push(",\"features\":${l.len()},\"crs\":")
+    gtx.table.push_json_str(mut r, l.crs.code)
+    r.push(",\"label\":")
+    gtx.table.push_json_str(mut r, l.crs.label())
+    r.push(",\"extent\":")
+    push_json_box(mut r, d.extent)
+    r.push(",\"lonlat\":")
+    push_json_box(mut r, d.lonlat)
+    r.push(",\"fits\":${d.fits},\"findings\":[")
+    for i in 0..d.findings.len() {
+        let f = d.findings[i]
+        if i > 0 { r.push(",") }
+        r.push("{\"code\":")
+        gtx.table.push_json_str(mut r, f.code)
+        r.push(",\"severity\":\"${f.severity.name()}\",\"message\":")
+        gtx.table.push_json_str(mut r, f.message)
+        r.push(",\"fixes\":[")
+        for j in 0..f.fixes.len() {
+            let x = f.fixes[j]
+            if j > 0 { r.push(",") }
+            r.push("{\"about\":")
+            gtx.table.push_json_str(mut r, x.about)
+            r.push(",\"command\":")
+            if x.command == "" { r.push("null") } else { gtx.table.push_json_str(mut r, x.command) }
+            r.push(",\"params\":{")
+            for k in 0..x.params.len() {
+                if k > 0 { r.push(",") }
+                gtx.table.push_json_str(mut r, x.params[k].0)
+                r.push(":")
+                gtx.table.push_json_str(mut r, x.params[k].1)
+            }
+            r.push("}}")
+        }
+        r.push("]}")
+    }
+    r.push("],\"candidates\":[")
+    for i in 0..d.candidates.len() {
+        let c = d.candidates[i]
+        if i > 0 { r.push(",") }
+        r.push("{\"crs\":")
+        gtx.table.push_json_str(mut r, c.code)
+        r.push(",\"name\":")
+        gtx.table.push_json_str(mut r, c.name)
+        r.push(",\"lonlat\":")
+        push_json_box(mut r, c.lonlat)
+        r.push(",\"zones\":${c.zones},\"score\":")
+        push_json_num(mut r, std.f64.round(c.score * 1000.0) / 1000.0)
+        r.push("}")
+    }
+    r.push("],\"ok\":${d.ok()}}")
+    // Text.
+    let t = "${l.name}: "
+    if d.fits {
+        t.push("the coordinates fit ${l.crs.label()}")
+        if !d.lonlat.is_empty() { t.push(": ${gtx.validate.lonlat_text(d.lonlat)}") }
+        t.push("\n")
+    } else {
+        t.push("the coordinates do not fit ${l.crs.label()}\n")
+    }
+    let digits: u8 = if geographic { 6 } else { 2 }
+    if !d.fits && !d.extent.is_empty() {
+        t.push("  extent  ${shown(d.extent.minx, digits)}, ${shown(d.extent.miny, digits)}, ${shown(d.extent.maxx, digits)}, ${shown(d.extent.maxy, digits)}\n")
+    }
+    for f in d.findings {
+        t.push("${f.code} (${f.severity.name()}): ${f.message}\n")
+        for x in f.fixes {
+            t.push("  fix: ${x.about}\n")
+            if x.command != "" { t.push("    ${fix_line(x)}\n") }
+        }
+    }
+    if d.candidates.len() > 0 {
+        t.push("they would fit, judged by the numbers alone, the likeliest first\n")
+        for c in d.candidates {
+            t.push("  ${c.label()}: ${c.where_text()}\n")
+        }
+    }
     let empty: Vec<str> = []
-    Outcome { layer: l.clone(), report: r, text: t, warnings: empty, ok: with_errors == 0 }
+    Outcome { layer: l.clone(), report: r, text: t, warnings: empty, ok: d.ok() }
+}
+
+/// `[minx,miny,maxx,maxy]`, or null for an empty box.
+priv fn push_json_box(mut out: str, b: gtx.geom.Bbox) {
+    if b.is_empty() {
+        out.push("null")
+        return
+    }
+    out.push("[")
+    push_json_num(mut out, b.minx)
+    out.push(",")
+    push_json_num(mut out, b.miny)
+    out.push(",")
+    push_json_num(mut out, b.maxx)
+    out.push(",")
+    push_json_num(mut out, b.maxy)
+    out.push("]")
+}
+
+/// The command line of a fix: `gtx set-crs INPUT OUTPUT --crs EPSG:2154`.
+priv fn fix_line(x: gtx.validate.Fix) -> str {
+    let out = "gtx ${x.command} INPUT OUTPUT"
+    for (name, value) in x.params { out.push(" --$name ${shown_word(value)}") }
+    out
+}
+
+// ---- set-crs
+
+priv fn set_crs(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let to = crs_arg(a, "crs") ?? fail Error { code: "param-missing", message: "`${o.command}` needs `crs`" }
+    let was = l.crs.clone()
+    let warnings: Vec<str> = []
+    if gtx.validate.misfit(l, to) is .Some(why) { warnings.push("the coordinates may not be in ${to.code}: $why") }
+    let n = l.len()
+    let out = move l
+    out.crs = to.clone()
+    let text = if was == to { "the CRS was already ${to.label()}\n" } else { "the CRS is now ${to.label()}; it was ${was.label()}, and no coordinate moved\n" }
+    let extra: str = ",\"crs\":"
+    gtx.table.push_json_str(mut extra, to.code)
+    extra.push(",\"was\":")
+    gtx.table.push_json_str(mut extra, was.code)
+    counted_outcome(o, n, move out, extra, text, warnings)
+}
+
+// ---- swap-xy
+
+priv fn swap_xy(o: Op, move l: gtx.table.Layer) -> Outcome {
+    let n = l.len()
+    let out = move l
+    let positions: u64 = 0
+    let beyond: u64 = 0
+    for i in 0..out.geoms.len() {
+        let g = out.geoms[i].map_coords { c => gtx.geom.Coord { x: c.y, y: c.x, z: c.z, m: c.m } }
+        positions += g.num_coords()
+        let b = g.bbox()
+        if !b.is_empty() && (b.miny < -90.0 || b.maxy > 90.0) { beyond += 1 }
+        out.geoms[i] = g
+    }
+    let warnings: Vec<str> = []
+    if out.crs.is_geographic() && beyond > 0 {
+        warnings.push("${plural(beyond, "feature has", "features have")} a y beyond -90..90, which no latitude is: were x and y the right way round?")
+    }
+    let text = "swapped x and y in ${plural(positions, "position", "positions")}\n"
+    counted_outcome(o, n, move out, ",\"positions\":$positions", text, warnings)
 }
 
 // ---- centroid
