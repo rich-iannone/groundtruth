@@ -278,10 +278,14 @@ test "simplify drops positions and warns about tolerances in degrees" {
 }
 
 test "validate finds errors and sums up warnings" {
-    let t = towns()
-    let ok = run("validate", t.clone(), [])?
-    assert ok.ok && ok.text == "towns: 4 features, all valid\n"
+    let ok = run("validate", shapes(), [])?
+    assert ok.ok && ok.text == "shapes: 2 features, all valid\n"
     assert std.text.contains(ok.report, "\"issues\":[],\"with_errors\":0,\"with_warnings\":0,\"valid\":true}")
+    // Three of the towns are at (0, 0), and so at the same place.
+    let t = run("validate", towns(), [])?
+    assert t.ok
+    assert t.text == "towns: 4 features, none with errors, 3 with warnings\nwarnings\n  null-island: the geometry is at (0, 0), where a missing location written as zeros ends up: 3 features, the first feature 0 \"Ava\"\n  stacked: another feature is at the same place: 3 features, the first feature 0 \"Ava\"\nstacked: 3 features share 1 place\n  3 at 0, 0: feature 0 \"Ava\", feature 1 \"Bo\", feature 2 \"Cy\"\n"
+    assert std.text.contains(t.report, ",\"valid\":true,\"stacked\":{\"features\":3,\"places\":1,\"most\":[{\"features\":3,\"kind\":\"Point\",\"at\":[0,0],\"rows\":[0,1,2]}]}}")
     let b = gtx.table.Builder.new("bad", gtx.crs.Crs.wgs84())
     let bowtie: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(0.0, 0.0)]
     b.push(.Polygon([bowtie]), .Str("b1"), [prop("name", .Str("bowtie"))])
@@ -307,6 +311,95 @@ test "validate finds errors and sums up warnings" {
         let checked = run("validate", europe.layer, [])?
         assert checked.ok && std.text.contains(checked.text, " features, none with errors, ")
     }
+}
+
+test "validate checks what it is asked to" {
+    let three = run("validate", towns(), [("max-stacked", "3")])?
+    assert three.ok && !std.text.contains(three.report, "\"stacked\"")
+    let two = run("validate", towns(), [("max-stacked", "2")])?
+    assert !two.ok
+    assert std.text.contains(two.text, "towns: 4 features, 3 with errors, 3 with warnings\nerrors\n  feature 0 \"Ava\": stacked: more than 2 features are at the same place at 0, 0\n")
+    let typed = run("validate", shapes(), [("types", "polygon,MultiPolygon")])?
+    assert !typed.ok
+    assert std.text.contains(typed.text, "  feature 1 (id 2) \"line\": wrong-type: it is a LineString, where Polygon or MultiPolygon was asked for\n")
+    let precise = run("validate", towns(), [("min-decimals", "1")])?
+    assert !precise.ok && std.text.contains(precise.text, "too-few-decimals: every coordinate is a whole number, and at least 1 decimal was asked for")
+    assert run("validate", shapes(), [("orientation", "cw")])?.ok == false
+    assert run("validate", shapes(), [("orientation", "any")])?.ok
+    // Longitude and latitude have no area of use to check against.
+    let area = run("validate", shapes(), [("crs-area", "")])?
+    assert std.text.contains(area.report, ",\"crs_area\":\"geographic\"}")
+    assert area.warnings.len() == 1 && area.warnings[0].starts_with("the CRS's area of use is not checked")
+    let b = gtx.table.Builder.new("paris", gtx.crs.Crs.parse("EPSG:2154")?)
+    b.push(.Point(gtx.geom.xy(2.35, 48.85)), .Null, [])
+    let paris = run("validate", b.finish(), [("crs-area", "true")])?
+    assert !paris.ok
+    assert std.text.contains(paris.text, "degrees: its coordinates are all within -180..180 and -90..90, as degrees are, where EPSG:2154 is in metres")
+    assert paris.text.ends_with("the CRS may be wrong: `gtx doctor` looks into it\n")
+    assert std.text.contains(paris.report, ",\"crs_area\":\"checked\"}")
+    assert op_error("validate", shapes(), [("types", "circle")]).message == "`validate` `types`: `circle` is not a geometry type; they are Point, MultiPoint, LineString, MultiLineString, Polygon, MultiPolygon, GeometryCollection"
+    assert op_error("validate", shapes(), [("min-decimals", "1.5")]).message == "`validate` `min-decimals` must be a whole number, not 1.5"
+    assert op_error("validate", shapes(), [("max-stacked", "0")]).message == "`validate` `max-stacked` is at least 1, not 0"
+    assert op_error("validate", shapes(), [("orientation", "clockwise")]).code == "param-invalid"
+}
+
+/// Points of Paris and Marseille in Lambert-93, in a layer that says it is in `crs`.
+priv fn lambert(crs: str) -> gtx.table.Layer fails { gtx.crs.Error } {
+    let p = gtx.crs.Crs.parse("EPSG:2154")?.projection()?
+    let b = gtx.table.Builder.new("cities", gtx.crs.Crs.parse(crs)?)
+    b.push(.Point(p.forward(2.35, 48.85)), .Null, [prop("name", .Str("Paris"))])
+    b.push(.Point(p.forward(5.37, 43.3)), .Null, [prop("name", .Str("Marseille"))])
+    b.finish()
+}
+
+test "the doctor, set-crs and swap-xy" {
+    let fine = run("doctor", shapes(), [])?
+    assert fine.ok
+    assert fine.text == "shapes: the coordinates fit OGC:CRS84 (WGS 84 (CRS84)): longitudes 0 to 1, latitudes 0 to 1\n"
+    assert std.text.contains(fine.report, "\"fits\":true,\"findings\":[],\"candidates\":[],\"ok\":true}")
+    // Lambert-93 coordinates, in a layer that says it is in degrees.
+    let wrong = lambert("OGC:CRS84")?
+    let d = run("doctor", wrong.clone(), [])?
+    assert !d.ok
+    assert std.text.contains(d.text, "cities: the coordinates do not fit OGC:CRS84 (WGS 84 (CRS84))\n")
+    assert std.text.contains(d.text, "\n    gtx set-crs INPUT OUTPUT --crs EPSG:2154\n")
+    assert std.text.contains(d.text, "\n  EPSG:2154 (RGF93 v1 / Lambert-93): longitudes 2.35 to 5.37, latitudes 43.3 to 48.85\n")
+    let j = std.json.Value.parse(d.report)?
+    assert j.get("findings")?.at(0)?.get("code")?.as_str() == .Some("not-degrees")
+    assert j.get("findings")?.at(0)?.get("fixes")?.at(0)?.get("params")?.get("crs")?.as_str() == .Some("EPSG:2154")
+    assert j.get("candidates")?.at(0)?.get("crs")?.as_str() == .Some("EPSG:2154")
+    // Saying so moves nothing, and leaves nothing for the doctor to find.
+    let set = run("set-crs", wrong.clone(), [("crs", "EPSG:2154")])?
+    assert set.layer.crs.code == "EPSG:2154"
+    assert set.layer.geoms == wrong.geoms
+    assert set.warnings.len() == 0
+    assert set.text == "the CRS is now EPSG:2154 (RGF93 v1 / Lambert-93); it was OGC:CRS84 (WGS 84 (CRS84)), and no coordinate moved\n"
+    assert std.text.contains(set.report, ",\"crs\":\"EPSG:2154\",\"was\":\"OGC:CRS84\"}")
+    assert run("doctor", set.layer, [])?.ok
+    // Saying something wrong is warned of.
+    let degrees = run("set-crs", shapes(), [("crs", "EPSG:3857")])?
+    assert degrees.warnings == ["the coordinates may not be in EPSG:3857: they look like degrees: every x is within -180..180 and every y within -90..90, where EPSG:3857 is in metres"]
+    assert op_error("set-crs", shapes(), []).code == "param-missing"
+    // Latitude first.
+    let b = gtx.table.Builder.new("flipped", gtx.crs.Crs.wgs84())
+    b.push(.Point(gtx.geom.xy(48.85, 2.35)), .Null, [])
+    b.push(.LineString([gtx.geom.xy(40.4, -3.7), gtx.geom.xy(41.4, -120.0)]), .Null, [])
+    let flipped = b.finish()
+    let f = run("doctor", flipped.clone(), [])?
+    assert !f.ok && std.text.contains(f.text, "axes-swapped (error): x and y look swapped")
+    assert std.text.contains(f.text, "\n    gtx swap-xy INPUT OUTPUT\n")
+    let s = run("swap-xy", flipped.clone(), [])?
+    assert s.layer.geoms[0] == .Point(gtx.geom.xy(2.35, 48.85))
+    assert s.text == "swapped x and y in 3 positions\n"
+    assert std.text.contains(s.report, ",\"positions\":3}")
+    assert s.warnings.len() == 0
+    assert run("doctor", s.layer, [])?.ok
+    // Swapping what was the right way round.
+    let again = run("swap-xy", towns(), [])?
+    assert again.warnings.len() == 0
+    let far = run("swap-xy", lambert("OGC:CRS84")?, [])?
+    assert far.warnings == ["2 features have a y beyond -90..90, which no latitude is: were x and y the right way round?"]
+    assert !find("swap-xy")?.idempotent
 }
 
 test "centroids, and points inside for labels" {
