@@ -4,7 +4,8 @@
   `gtx reproject` that makes it types in. The coordinates are gtx's own: the layers are
   simplified, filtered and reprojected by the gtx in build/, and only scaled to fit here.
 - `projections`: six maps `gtx render` draws of the same layers, each in another CRS.
-- `app-map` and `app-table`: GroundTruth's window, as `GroundTruth --screenshot` takes it.
+- `app-globe`, `app-map` and `app-table`: GroundTruth's window, as `GroundTruth --screenshot`
+  takes it, over the Earth in assets/earth.
 - `africa`: the map the README's tour ends with, made by the tour's own commands.
 
 Text is set as outlines of IBM Plex Sans and IBM Plex Mono, as the logo's is (brand.py), so
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -544,6 +546,7 @@ def tour(work: Path) -> Path:
 
 
 SHOTS = {
+    "app-globe": ["--globe", "--pin", "30,26"],
     "app-map": ["--crs", "EPSG:8857", "--color-by", "POP_EST", "--tab", "style", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
     "app-table": ["--where", "CONTINENT = 'Africa'", "--table", "places.geojson", "lakes.geojson", "countries.geojson"],
 }
@@ -551,10 +554,12 @@ SHOTS = {
 
 def screenshots(work: Path) -> list[Path]:
     out = []
+    # A home of its own, so that the window lists no file opened lately on this computer.
+    env = {**os.environ, "HOME": str(work)}
     for name, args in SHOTS.items():
         for theme in ["light", "dark"]:
             png = work / f"{name}.{theme}.png"
-            done = subprocess.run([str(APP), "--screenshot", str(png), "--size", "1280x800", "--theme", theme, *args], cwd=work, capture_output=True, text=True)
+            done = subprocess.run([str(APP), "--screenshot", str(png), "--size", "1280x800", "--theme", theme, *args], cwd=work, env=env, capture_output=True, text=True)
             if done.returncode != 0:
                 sys.exit(f"GroundTruth {name} failed:\n{done.stderr}")
             webp = OUT / f"{name}.{theme}.webp"
