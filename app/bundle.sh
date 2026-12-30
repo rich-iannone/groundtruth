@@ -49,6 +49,13 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp build/GroundTruth "$app/Contents/MacOS/GroundTruth"
 cp assets/app/GroundTruth.icns "$app/Contents/Resources/GroundTruth.icns"
+# The Earth the app opens onto, kept in assets/earth (tools/earth/make_earth.py made it). Without
+# it the app opens onto an empty map, as before.
+if [[ -d assets/earth ]]; then
+  cp -R assets/earth "$app/Contents/Resources/earth"
+else
+  echo "note: assets/earth is missing, so the app has no Earth; make it with \`python3 tools/earth/make_earth.py\`" >&2
+fi
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
