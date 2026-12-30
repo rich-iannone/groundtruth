@@ -368,11 +368,12 @@ web
   features  243
   geometry  Point 243
   crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
-  extent    -19505463.96099, -5055517.546331, 19950305.885718, 9386287.864039
+  extent    -19505464.07231, -5056691.030649, 19950305.885718, 9387963.778833
 ```
 
-`gtx validate` warns that every point is out of range, too. `--from` says what the coordinates
-really are, so the layer can be converted to longitude and latitude:
+`gtx validate` warns that every point is out of range, too, and `gtx doctor` works out why, as
+[the next section](#the-crs-doctor) shows. `--from` says what the coordinates really are, so
+the layer can be converted to longitude and latitude:
 
 ```{.bash filename="Terminal"}
 gtx reproject web.geojson places-again.geojson --from EPSG:3857 --to OGC:CRS84
@@ -382,5 +383,172 @@ gtx reproject web.geojson places-again.geojson --from EPSG:3857 --to OGC:CRS84
 wrote places-again.geojson (243 features)
 ```
 
-To keep the coordinates as they are and only record their CRS, use `gtx convert web.geojson
-web-labelled.geojson --input-crs EPSG:3857`, which writes a `crs` member.
+To keep the coordinates as they are and only record their CRS, use `gtx set-crs`, which
+[Setting the CRS](#setting-the-crs) describes.
+
+## The CRS Doctor
+
+`gtx doctor` checks that a layer's coordinates fit its CRS: that they are degrees when the CRS
+is longitude and latitude, and that they are within the CRS's area of use. When they do not
+fit, it works out the likely cause, and gives the command that fixes it:
+
+```{.bash filename="Terminal"}
+gtx doctor web.geojson
+```
+
+```text
+web: the coordinates do not fit OGC:CRS84 (WGS 84 (CRS84))
+  extent  -19505464.07231, -5056691.030649, 19950305.885718, 9387963.778833
+not-degrees (error): they are not degrees: x runs from -19505464.07231 to 19950305.885718 and y from -5056691.030649 to 9387963.778833, and OGC:CRS84 is longitude and latitude
+  fix: if they are in EPSG:3857 (WGS 84 / Pseudo-Mercator), say so; no coordinate moves
+    gtx set-crs INPUT OUTPUT --crs EPSG:3857
+they would fit, judged by the numbers alone, the likeliest first
+  EPSG:3857 (WGS 84 / Pseudo-Mercator): longitudes -175.22 to 179.22, latitudes -41.3 to 64.15
+  EPSG:3395 (WGS 84 / World Mercator): longitudes -175.22 to 179.22, latitudes -41.49 to 64.3
+  EPSG:4087 (WGS 84 / World Equidistant Cylindrical): longitudes -175.22 to 179.22, latitudes -45.65 to 84.5
+```
+
+The doctor has nothing but the numbers to go on, so what it finds is a guess. The CRSs it
+suggests are those of the registry that would put the coordinates within their area of use.
+CRSs of a region come first, by how near the middle of it the coordinates would be, then the
+UTM zones, then CRSs of the world, the most used first, which is why Web Mercator leads here.
+Coordinates in a CRS that is not in the registry may fit one that is by chance, so check a
+suggestion against what you know of the data. A layer that fits says so, with where its
+coordinates are:
+
+```{.bash filename="Terminal"}
+gtx doctor countries.geojson
+```
+
+```text
+countries: the coordinates fit OGC:CRS84 (WGS 84 (CRS84)): longitudes -180 to 180, latitudes -90 to 83.65
+```
+
+The doctor looks at up to 4,096 positions, spread evenly through the layer, and at those at the
+edges of its extent. It leaves out features at (0, 0), where a missing location written as
+zeros ends up, and warns of them. It exits with status 1 when it finds an error. `--json`
+prints its report as JSON: whether the coordinates `fits`, each finding's `code`, `severity`,
+`message` and `fixes`, and the `candidates`, each with the longitudes and latitudes it would put
+the coordinates at and a `score`, 0 when they would be in the middle of its area of use and 1 at
+the edge.
+
+What it can find:
+
+| Code | Severity | What it means | The fix it gives |
+|------|----------|---------------|------------------|
+| `axes-swapped` | error | x and y are the wrong way round: latitude first, or northing first | `gtx swap-xy` |
+| `not-degrees` | error | the CRS is longitude and latitude, but the coordinates are too big for degrees | `gtx set-crs` to the likeliest CRS |
+| `degrees` | error | the CRS is projected, but the coordinates look like degrees | `gtx set-crs` to longitude and latitude on the CRS's datum |
+| `outside-crs-area` | error or warning | the coordinates are outside the CRS's area of use | `gtx set-crs` to the likeliest CRS |
+| `longitudes-0-360` | warning | the longitudes count 0 to 360 east, rather than -180 to 180 | none yet |
+| `out-of-range` | warning or error | some positions are beyond the range of degrees, where most are within it | `gtx filter`, for a few points |
+| `null-island` | warning | features at (0, 0) | `gtx filter`, for points |
+| `no-positions` | warning | the layer has no positions to judge the CRS by | none |
+
+`outside-crs-area` is a warning when the coordinates are degrees in a geographic CRS of a
+region, such as ETRS89's, as they are right all the same; when no other CRS fits them either;
+and when only a few positions are outside the area of use. `out-of-range` is an error when there
+are too many strays to be a few mistakes, as the next section explains.
+
+### A Few Strays
+
+One position out of range among many within it is more likely a mistake in the data than a
+sign of the wrong CRS. When fewer than one in twenty positions are out of range, the doctor
+takes the CRS to fit, judges it by the others, and warns of the strays. The broken layer of
+[Checking Geometry](checking-geometry.qmd#a-layer-of-mistakes) has one point at latitude 95:
+
+```{.bash filename="Terminal"}
+gtx doctor broken.geojson
+```
+
+```text
+broken: the coordinates fit OGC:CRS84 (WGS 84 (CRS84)): longitudes 0 to 23, latitudes 0 to 3
+out-of-range (warning): 1 of the 56 positions looked at is beyond -180..180 or -90..90, where the others are within it: more likely a mistake in the data than a wrong CRS
+  fix: `gtx validate` names the features, in its out-of-range warning
+```
+
+A projected layer with a few positions outside the CRS's area of use is judged the same way.
+When there are more strays than that, but most positions still fit, the doctor cannot tell a
+mistake from data partly in another CRS, and says so. Here are towns in Lambert-93, with
+Reykjavik, far outside France, and Marseille, written in degrees by mistake:
+
+```{.bash filename="Terminal"}
+gtx doctor l93.csv --input-crs EPSG:2154
+```
+
+```text
+l93: the coordinates do not fit EPSG:2154 (RGF93 v1 / Lambert-93)
+  extent  -560606, 43.3, 842667, 8798451
+outside-crs-area (error): 2 of the 5 positions looked at are outside the area of use of EPSG:2154 (RGF93 v1 / Lambert-93), where the other 3 are within it: too many to be a few mistakes, and too few for a wrong CRS, so some of the data may be in another CRS, or wrong
+  fix: `gtx validate --crs-area` names the features
+```
+
+The doctor judges the layer as a whole. `gtx validate --crs-area` judges each feature, so it
+finds these two, as [The Area of Use](checking-geometry.qmd#the-area-of-use) in Checking Geometry
+shows.
+
+### Setting the CRS
+
+`gtx set-crs` says which CRS a layer's coordinates are in, without moving them. It is the fix
+for a layer whose CRS is missing or wrong, where `reproject` transforms coordinates from one
+CRS to another:
+
+```{.bash filename="Terminal"}
+gtx set-crs web.geojson web-3857.fgb --crs EPSG:3857
+gtx doctor web-3857.fgb
+```
+
+```text
+the CRS is now EPSG:3857 (WGS 84 / Pseudo-Mercator); it was OGC:CRS84 (WGS 84 (CRS84)), and no coordinate moved
+wrote web-3857.fgb (243 features)
+web-3857: the coordinates fit EPSG:3857 (WGS 84 / Pseudo-Mercator): longitudes -175.22 to 179.22, latitudes -41.3 to 64.15
+```
+
+When the coordinates do not fit the CRS given, `set-crs` sets it anyway, and warns with what
+the doctor would find:
+
+```{.bash filename="Terminal"}
+gtx set-crs places.csv places-3857.fgb --crs EPSG:3857
+```
+
+```text
+the CRS is now EPSG:3857 (WGS 84 / Pseudo-Mercator); it was OGC:CRS84 (WGS 84 (CRS84)), and no coordinate moved
+warning: the coordinates may not be in EPSG:3857: they look like degrees: every x is within -180..180 and every y within -90..90, where EPSG:3857 is in metres
+wrote places-3857.fgb (243 features)
+```
+
+`gtx convert --input-crs` does the same, as `--input-crs` says what the coordinates already
+mean. `set-crs` also says what it did, warns when the coordinates do not fit, and is a tool in
+the desktop app.
+
+### Swapping x and y
+
+Some software writes latitude before longitude, and some CRSs, EPSG:4326 among them, are
+officially defined that way. A file with them swapped puts Paris in the Indian Ocean, and puts
+places beyond 90° east or west of Greenwich nowhere at all. `gtx swap-xy` swaps them back:
+
+```{.bash filename="Terminal"}
+gtx swap-xy places.csv swapped.geojson
+gtx doctor swapped.geojson
+```
+
+```text
+swapped x and y in 243 positions
+warning: 50 features have a y beyond -90..90, which no latitude is: were x and y the right way round?
+wrote swapped.geojson (243 features)
+swapped: the coordinates do not fit OGC:CRS84 (WGS 84 (CRS84))
+  extent  -41.299988, -175.220565, 64.150024, 179.216647
+axes-swapped (error): x and y look swapped: every x is within -90..90, as latitudes are, and y runs from -175.220565 to 179.216647, as only longitudes do
+  fix: swap x and y
+    gtx swap-xy INPUT OUTPUT
+```
+
+`places.csv` was right, so swapping it made it wrong, and a layer in longitude and latitude that
+ends up with latitudes beyond 90 gets the warning. `gtx swap-xy swapped.geojson
+unswapped.geojson` puts it right again. z and m values stay as they are, and so does the CRS.
+Swapping mirrors every shape, so polygon rings run the other way afterwards: add `--rewind`
+when the orientation matters.
+
+A CSV file whose latitude column comes first needs no swapping, as the columns are found by
+their names. Swapping is for coordinates that are themselves written latitude first, as some
+software writes them for EPSG:4326, following the axis order of its definition.
