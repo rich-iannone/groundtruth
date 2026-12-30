@@ -375,9 +375,64 @@ priv fn Shapes.geometry(s: Shapes, r: u64) -> gtx.geom.Geometry {
     if parts.len() == 0 { .Empty } else { .Collection(parts) }
 }
 
-/// The features of `l`, projected, with the outlines of its polygons when `outlines`. Returns
-/// them and the warnings from converting them to the map's longitude/latitude.
-priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool) -> (Shapes, Vec<str>) fails { Error } {
+/// `g` without the positions of its lines and rings closer than `step`, in its units, to the one
+/// kept before them: a line keeps its ends and a ring its first position, closed; one left with
+/// fewer than two positions, or four for a ring, is kept whole.
+priv fn thinned(g: gtx.geom.Geometry, step: f64) -> gtx.geom.Geometry {
+    match g {
+        .LineString(pts) => .LineString(thinned_path(pts, step, 2)),
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<gtx.geom.Coord>> = []
+            for l in lines { out.push(thinned_path(l, step, 2)) }
+            .MultiLineString(out)
+        },
+        .Polygon(rings) => .Polygon(thinned_rings(rings, step)),
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+            for rings in polys { out.push(thinned_rings(rings, step)) }
+            .MultiPolygon(out)
+        },
+        .Collection(parts) => {
+            let out: Vec<gtx.geom.Geometry> = []
+            for part in parts { out.push(thinned(part, step)) }
+            .Collection(out)
+        },
+        _ => g.clone(),
+    }
+}
+
+priv fn thinned_rings(rings: [Vec<gtx.geom.Coord>], step: f64) -> Vec<Vec<gtx.geom.Coord>> {
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    for r in rings { out.push(thinned_path(r, step, 4)) }
+    out
+}
+
+/// The first and last of `pts`, and those between farther than `step` from the one kept before
+/// them; all of them when fewer than `least` would be kept.
+priv fn thinned_path(pts: [gtx.geom.Coord], step: f64, least: u64) -> Vec<gtx.geom.Coord> {
+    let n = pts.len()
+    if n <= least { return pts.to_vec() }
+    let d2 = step * step
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(n)
+    let last = pts[0]
+    out.push(last)
+    for i in 1..n - 1 {
+        let dx = pts[i].x - last.x
+        let dy = pts[i].y - last.y
+        if dx * dx + dy * dy >= d2 {
+            last = pts[i]
+            out.push(last)
+        }
+    }
+    out.push(pts[n - 1])
+    if out.len() < least { pts.to_vec() } else { out }
+}
+
+/// The features of `l`, projected, with the outlines of its polygons when `outlines`, and without
+/// the positions of its lines and rings closer than `step` degrees to the one kept before them
+/// when `step` is more than 0. Returns them and the warnings from converting them to the map's
+/// longitude/latitude.
+priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool, step: f64) -> (Shapes, Vec<str>) fails { Error } {
     let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
     let points = l.len() > 0 && for g in l.geoms {
         if !(g is .Point(_) || g is .Empty) { break false }
@@ -397,13 +452,40 @@ priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool) -> (Sh
             }
             continue
         }
-        let wgs = t.apply_geometry(g)
+        let wgs = if step > 0.0 { thinned(t.apply_geometry(g), step) } else { t.apply_geometry(g) }
         s.add(pr.geometry(wgs))
         if outlines {
             let lines: Vec<Vec<gtx.geom.Coord>> = []
             outline_lines(pr, wgs, mut lines)
             for ln in lines { s.run(ln, RUN_OUTLINE) }
         }
+        s.end_feature()
+    }
+    s.index()
+    (s, t.warnings.clone())
+}
+
+/// `project_shapes`, with the features of lines and polygons projected by all the workers at once.
+priv fn project_shapes_at_once(l: gtx.table.Layer, pr: Projector, outlines: bool, step: f64) -> (Shapes, Vec<str>) needs { std.tasks.Tasks } fails { Error } {
+    let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
+    let points = l.len() > 0 && for g in l.geoms {
+        if !(g is .Point(_) || g is .Empty) { break false }
+    } else {
+        true
+    }
+    if points || l.len() < 64 { return project_shapes(l, pr, outlines, step)? }
+    let rows: Vec<u64> = Vec.with_capacity(l.len())
+    for r in 0..l.len() { rows.push(r) }
+    let made = std.tasks.par_map_dynamic<u64, (gtx.geom.Geometry, Vec<Vec<gtx.geom.Coord>>)>(rows, 4) { r: u64 =>
+        let wgs = if step > 0.0 { thinned(t.apply_geometry(l.geoms[r]), step) } else { t.apply_geometry(l.geoms[r]) }
+        let lines: Vec<Vec<gtx.geom.Coord>> = []
+        if outlines { outline_lines(pr, wgs, mut lines) }
+        (pr.geometry(wgs), lines)
+    }
+    let s = Shapes.new(false, l.len())
+    for (g, lines) in move made {
+        s.add(g)
+        for ln in lines { s.run(ln, RUN_OUTLINE) }
         s.end_feature()
     }
     s.index()
@@ -439,7 +521,7 @@ pub struct Viewport {
     pub ratio: f64
 }
 
-priv fn Viewport.affine(v: Viewport) -> Affine {
+fn Viewport.affine(v: Viewport) -> Affine {
     Affine { s: v.scale, ox: v.width.to_f64() / 2.0 - v.x * v.scale, oy: v.height.to_f64() / 2.0 + v.y * v.scale }
 }
 
@@ -791,6 +873,8 @@ pub struct Painter {
     dense: u64
     /// The built-in font's outlines, by slot, read when first drawn.
     glyphs: Vec<svg.PathBuf>
+    /// The places a picture is drawn from, found at a grid of pixels.
+    nodes: Vec<f64>
 }
 
 pub fn Painter.new() -> Painter {
@@ -810,6 +894,7 @@ pub fn Painter.new() -> Painter {
         under: Under.new(0, 0)
         dense: DENSE_DOTS
         glyphs
+        nodes: []
     }
 }
 
@@ -1086,12 +1171,27 @@ pub struct LiveMap {
     outlined: Vec<bool>
     /// What reading and projecting the sources found, for the warnings of each style after.
     read_notes: Vec<str>
+    /// The pictures given for `image` sources, and for each source, the one it draws.
+    pictures: Vec<Picture>
+    picture_of: Vec<Option<u64>>
+    /// What projects longitude/latitude onto the map.
+    pr: Projector
+    /// Whether the map was last projected roughly, by `reproject_roughly`, and for each source,
+    /// whether it was left in the CRS before.
+    rough: bool
+    left: Vec<bool>
 }
 
 /// Reads and projects the sources of `style`, given their data in `sources` by name as for
 /// `render_png`, to draw in `crs` (or, without one, the style's `gtx:crs`, then the CRS of the
 /// first source drawn).
 pub fn LiveMap.open(style: Style, move sources: Vec<Source>, crs: Option<gtx.crs.Crs>) -> LiveMap fails { Error } {
+    LiveMap.open_with(style, move sources, [], crs)?
+}
+
+/// Opens a map as `open` does, with `pictures` for the style's `image` sources, by name. The
+/// map keeps them all, those it draws and those it does not, until `take_pictures`.
+pub fn LiveMap.open_with(style: Style, move sources: Vec<Source>, move pictures: Vec<Picture>, crs: Option<gtx.crs.Crs>) -> LiveMap fails { Error } {
     let warnings: Vec<str> = style.warnings.clone()
     let used = used_sources(style)
     // Read the data first: the first source's CRS may be the map's.
@@ -1116,6 +1216,7 @@ pub fn LiveMap.open(style: Style, move sources: Vec<Source>, crs: Option<gtx.crs
     let kinds: Vec<SourceKind> = []
     let shapes: Vec<Shapes> = []
     let source_notes: Vec<(str, Vec<str>)> = []
+    let picture_at: Vec<(u64, u64)> = []
     let extent = gtx.geom.Bbox.empty()
     for i in 0..style.sources.len() {
         let spec = style.sources[i]
@@ -1129,22 +1230,32 @@ pub fn LiveMap.open(style: Style, move sources: Vec<Source>, crs: Option<gtx.crs
                 }
                 let k = at ?? continue
                 let layer = std.mem.replace(mut loaded[k], lone_layer("", target))
-                let (sh, notes) = project_shapes(layer, pr, wants_outlines(style, spec.name))?
+                let (sh, notes) = project_shapes(layer, pr, wants_outlines(style, spec.name), 0.0)?
                 for w in notes { source_note(mut source_notes, w, spec.name) }
                 (layer, sh)
             },
             .Sphere => (lone_layer(spec.name, pr.geographic), sphere_shapes(pr)),
             .Graticule => {
                 let layer = pr.graticule(spec.name, spec.step)
-                let (sh, _) = project_shapes(layer, pr, false)?
+                let (sh, _) = project_shapes(layer, pr, false, 0.0)?
                 (layer, sh)
             },
+            .Image => {
+                let k = if picture_named(pictures, spec.name) is .Some(k) { k } else {
+                    fail Error { code: "render-source", message: "source `${spec.name}` has no picture (its `url` is `${spec.data}`)" }
+                }
+                pictures[k].bbox = spec.bbox
+                picture_at.push((drawn.len(), k))
+                (lone_layer(spec.name, pr.geographic), Shapes.new(false, 0))
+            },
         }
-        if spec.kind != .Graticule { extent = extent.union(sh.extent()) }
+        if spec.kind != .Graticule && spec.kind != .Image { extent = extent.union(sh.extent()) }
         drawn.push(Source { name: spec.name.clone(), layer })
         kinds.push(spec.kind)
         shapes.push(sh)
     }
+    let picture_of: Vec<Option<u64>> = Vec.filled(drawn.len(), .None)
+    for (j, k) in picture_at { picture_of[j] = .Some(k) }
     let read_notes: Vec<str> = []
     for (w, names) in source_notes { note(mut read_notes, "${sources_text(names)}: $w") }
     for w in read_notes { note(mut warnings, w.clone()) }
@@ -1152,7 +1263,23 @@ pub fn LiveMap.open(style: Style, move sources: Vec<Source>, crs: Option<gtx.crs
     let outlined: Vec<bool> = []
     for j in 0..drawn.len() { outlined.push(kinds[j] == .GeoJson && wants_outlines(style, drawn[j].name)) }
     let (source_of, keep, zoomed) = bind(style, drawn, mut warnings)?
-    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank: lone_layer("", pr.geographic), outlined, read_notes }
+    let blank = lone_layer("", pr.geographic)
+    let left: Vec<bool> = Vec.filled(drawn.len(), false)
+    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank, outlined, read_notes, pictures, picture_of, pr, rough: false, left }
+}
+
+/// Where the picture for source `name` is among `pictures`.
+priv fn picture_named(pictures: [Picture], name: str) -> Option<u64> {
+    for k in 0..pictures.len() {
+        if pictures[k].name == name { return .Some(k) }
+    }
+    .None
+}
+
+/// The pictures the map was given, which it no longer draws; to open the next map with.
+pub fn LiveMap.take_pictures(mut m: LiveMap) -> Vec<Picture> {
+    for j in 0..m.picture_of.len() { m.picture_of[j] = .None }
+    std.mem.take(mut m.pictures)
 }
 
 /// For each of `style`'s layers: the source of `drawn` it draws, which features its `gtx:where`
@@ -1212,15 +1339,150 @@ pub fn LiveMap.restyle(mut m: LiveMap, style: Style) fails { Error } {
     for j in 0..m.sources.len() {
         if m.kinds[j] != .GeoJson || m.outlined[j] || !wants_outlines(style, m.sources[j].name) { continue }
         let pr = Projector.new(m.crs)?
-        let (sh, _) = project_shapes(m.sources[j].layer, pr, true)?
+        let (sh, _) = project_shapes(m.sources[j].layer, pr, true, 0.0)?
         m.shapes[j] = sh
         m.outlined[j] = true
+    }
+    for spec in style.sources {
+        if spec.kind != .Image { continue }
+        for j in 0..m.sources.len() {
+            if m.sources[j].name != spec.name { continue }
+            if m.picture_of[j] is .Some(k) { m.pictures[k].bbox = spec.bbox }
+        }
     }
     m.style = style.clone()
     m.warnings = warnings
     m.source_of = source_of
     m.keep = keep
     m.zoomed = zoomed
+}
+
+/// Draws the map in `crs` from now on, with the same style: its sources projected again, its
+/// spheres and graticules made anew, and what `fit` frames found again. As a globe turns, this
+/// is what each turn costs. The map is left as it was when it cannot be drawn in `crs`.
+pub fn LiveMap.reproject(mut m: LiveMap, crs: gtx.crs.Crs) fails { Error } {
+    let pr = Projector.new(crs)?
+    let projected: Vec<Option<(Shapes, Vec<str>)>> = []
+    for j in 0..m.sources.len() { projected.push(if m.kinds[j] == .GeoJson { .Some(project_shapes(m.sources[j].layer, pr, m.outlined[j], 0.0)?) } else { .None }) }
+    m.reprojected(crs, move pr, move projected, false)?
+}
+
+/// `reproject`, with the features projected by all the workers at once: as a globe is dragged.
+pub fn LiveMap.reproject_at_once(mut m: LiveMap, crs: gtx.crs.Crs) needs { std.tasks.Tasks } fails { Error } {
+    let pr = Projector.new(crs)?
+    let projected: Vec<Option<(Shapes, Vec<str>)>> = []
+    for j in 0..m.sources.len() { projected.push(if m.kinds[j] == .GeoJson { .Some(project_shapes_at_once(m.sources[j].layer, pr, m.outlined[j], 0.0)?) } else { .None }) }
+    m.reprojected(crs, move pr, move projected, false)?
+}
+
+/// `reproject_at_once`, roughly, as a globe is dragged: only the sources named in `only` are
+/// projected, without the positions of their lines and rings closer than `step` degrees to the
+/// one kept before them. Until the map is projected in full again, the other sources are neither
+/// drawn nor found, and no labels are placed.
+pub fn LiveMap.reproject_roughly(mut m: LiveMap, crs: gtx.crs.Crs, only: [str], step: f64) needs { std.tasks.Tasks } fails { Error } {
+    let pr = Projector.new(crs)?
+    let projected: Vec<Option<(Shapes, Vec<str>)>> = []
+    for j in 0..m.sources.len() {
+        let named = for name in only {
+            if name == m.sources[j].name { break true }
+        } else {
+            false
+        }
+        let turned = m.kinds[j] == .GeoJson && named
+        projected.push(if turned { .Some(project_shapes_at_once(m.sources[j].layer, pr, m.outlined[j], step)?) } else { .None })
+    }
+    m.reprojected(crs, move pr, move projected, true)?
+}
+
+/// Whether the map was last projected roughly, by `reproject_roughly`.
+pub fn LiveMap.is_rough(m: LiveMap) -> bool { m.rough }
+
+/// Whether source `j` is in the map's CRS: not left as it was by `reproject_roughly`.
+priv fn LiveMap.current(m: LiveMap, j: u64) -> bool { j < m.shapes.len() && !m.left[j] }
+
+/// Draws the map in `crs`, by `pr`, from now on, its sources of features as `projected`. When
+/// `rough`, the sources of features not projected are left as they were.
+priv fn LiveMap.reprojected(mut m: LiveMap, crs: gtx.crs.Crs, move pr: Projector, move projected: Vec<Option<(Shapes, Vec<str>)>>, rough: bool) fails { Error } {
+    let back = try { gtx.crs.Transformer.new(crs, gtx.crs.Crs.wgs84())? } catch { e => fail crs_error(e) }
+    let shapes: Vec<Shapes> = []
+    let left: Vec<bool> = Vec.filled(m.sources.len(), false)
+    let made: Vec<(u64, gtx.table.Layer)> = []
+    let source_notes: Vec<(str, Vec<str>)> = []
+    let extent = gtx.geom.Bbox.empty()
+    let j: u64 = 0
+    for done in move projected {
+        let name = m.sources[j].name
+        let sh = match m.kinds[j] {
+            .GeoJson => {
+                if rough && done is .None {
+                    left[j] = true
+                    shapes.push(Shapes.new(false, 0))
+                    j += 1
+                    continue
+                }
+                let (sh, notes) = done ?? fail Error { code: "render-source", message: "source `$name` was not projected" }
+                for w in notes { source_note(mut source_notes, w, name) }
+                sh
+            },
+            .Sphere => {
+                made.push((j, lone_layer(name, pr.geographic)))
+                sphere_shapes(pr)
+            },
+            .Graticule => {
+                let step = for spec in m.style.sources {
+                    if spec.name == name { break spec.step }
+                } else {
+                    10.0
+                }
+                let layer = pr.graticule(name, step)
+                let (sh, _) = project_shapes(layer, pr, false, 0.0)?
+                made.push((j, layer))
+                sh
+            },
+            .Image => {
+                made.push((j, lone_layer(name, pr.geographic)))
+                Shapes.new(false, 0)
+            },
+        }
+        if m.kinds[j] != .Graticule && m.kinds[j] != .Image { extent = extent.union(sh.extent()) }
+        shapes.push(sh)
+        j += 1
+    }
+    let frame = data_frame(extent, crs, pr)?
+    let read_notes: Vec<str> = []
+    for (w, names) in source_notes { note(mut read_notes, "${sources_text(names)}: $w") }
+    // The layers made anew replace the old, and the style is bound to them.
+    let old: Vec<(u64, gtx.table.Layer)> = []
+    for (j, layer) in move made { old.push((j, std.mem.replace(mut m.sources[j].layer, layer))) }
+    let warnings: Vec<str> = m.style.warnings.clone()
+    for w in read_notes { note(mut warnings, w.clone()) }
+    let bound = try { bind(m.style, m.sources, mut warnings)? } catch {
+        e => {
+            for (j, layer) in move old { m.sources[j].layer = layer }
+            fail e
+        },
+    }
+    let (source_of, keep, zoomed) = bound
+    // The sources left keep their shapes until they are projected again; the map, what it warned
+    // of when it was last projected in full.
+    for k in 0..left.len() {
+        if left[k] { std.mem.swap(mut shapes[k], mut m.shapes[k]) }
+    }
+    if !rough {
+        m.warnings = warnings
+        m.read_notes = read_notes
+    }
+    m.crs = crs.clone()
+    m.extent = frame
+    m.shapes = shapes
+    m.rough = rough
+    m.left = left
+    m.source_of = source_of
+    m.keep = keep
+    m.zoomed = zoomed
+    m.back = back
+    m.blank = lone_layer("", pr.geographic)
+    m.pr = pr
 }
 
 /// The web map zoom a view is drawn at, as `render` finds it for zoom-dependent styles.
@@ -1253,7 +1515,7 @@ pub fn LiveMap.fit_box(m: LiveMap, b: gtx.geom.Bbox, width: u64, height: u64, pa
 /// The view that frames features `rows` of source `j`, as `fit` frames the whole map; `.None`
 /// when none of them has a place on the map.
 pub fn LiveMap.fit_rows(m: LiveMap, j: u64, rows: [u64], width: u64, height: u64, padding: f64, ratio: f64) -> Option<Viewport> fails { Error } {
-    if j >= m.shapes.len() { return .None }
+    if !m.current(j) { return .None }
     let s = m.shapes[j]
     let b = gtx.geom.Bbox.empty()
     for r in rows {
@@ -1261,6 +1523,17 @@ pub fn LiveMap.fit_rows(m: LiveMap, j: u64, rows: [u64], width: u64, height: u64
     }
     if b.is_empty() { return .None }
     .Some(m.framing(b, width, height, padding, ratio)?)
+}
+
+/// The view that frames the features of sources `js`, as `fit` frames the whole map (limited, as
+/// it is, to the CRS's area of use); `.None` when none of them has a place on the map.
+pub fn LiveMap.fit_sources(m: LiveMap, js: [u64], width: u64, height: u64, padding: f64, ratio: f64) -> Option<Viewport> fails { Error } {
+    let b = gtx.geom.Bbox.empty()
+    for j in js {
+        if m.current(j) && m.kinds[j] == .GeoJson { b = b.union(m.shapes[j].extent()) }
+    }
+    if b.is_empty() { return .None }
+    .Some(m.framing(data_frame(b, m.crs, m.pr)?, width, height, padding, ratio)?)
 }
 
 /// The longitude/latitude box around source `j`'s features, for framing them with `fit_box`;
@@ -1276,7 +1549,9 @@ pub fn LiveMap.lonlat(m: LiveMap, c: gtx.geom.Coord) -> Option<gtx.geom.Coord> {
 /// Whether style layer `i` draws at `zoom`.
 priv fn LiveMap.drawable(m: LiveMap, i: u64, zoom: f64) -> bool {
     let sl = m.style.layers[i]
-    sl.visible && zoom >= sl.minzoom && zoom < sl.maxzoom && (sl.kind == .Background || m.source_of[i] != .None)
+    if !sl.visible || zoom < sl.minzoom || zoom >= sl.maxzoom { return false }
+    if sl.kind == .Background { return true }
+    if m.source_of[i] is .Some(j) { m.current(j) } else { false }
 }
 
 /// Whether style layer `i` draws feature `r` of `l` at `zoom`.
@@ -1328,7 +1603,7 @@ priv fn LiveMap.frame(m: LiveMap, v: Viewport) -> Frame {
 /// The features of symbol layer `li` to label in frame `f`, and its source; `.None` when it
 /// draws nothing there, and no rows when it is crowded.
 priv fn LiveMap.label_rows(m: LiveMap, li: u64, f: Frame) -> Option<(u64, Vec<u64>)> {
-    if m.style.layers[li].kind != .Symbol || !m.drawable(li, f.zoom) { return .None }
+    if m.rough || m.style.layers[li].kind != .Symbol || !m.drawable(li, f.zoom) { return .None }
     let j = m.source_of[li] ?? (return .None)
     .Some((j, m.rows_in(li, j, f.seen, f.zoom)))
 }
@@ -1441,6 +1716,11 @@ priv fn LiveMap.draw_rows(m: LiveMap, v: Viewport, top: u64, height: u64, labels
             continue
         }
         let j = m.source_of[i] ?? continue
+        if sl.kind == .Raster {
+            let k = m.picture_of[j] ?? continue
+            m.pictures[k].paint(raster_paint(sl, m.blank, zoom), m.pr, v, top, mut p)
+            continue
+        }
         let s = m.shapes[j]
         let l = m.sources[j].layer
         let rows = m.rows_in(i, j, seen, zoom)
@@ -1739,7 +2019,7 @@ pub fn LiveMap.identify(m: LiveMap, v: Viewport, px: f64, py: f64) -> Option<Hit
     while i > 0 {
         i -= 1
         let sl = m.style.layers[i]
-        if sl.kind == .Background || sl.kind == .Symbol || !m.drawable(i, zoom) { continue }
+        if sl.kind == .Background || sl.kind == .Symbol || sl.kind == .Raster || !sl.pickable || !m.drawable(i, zoom) { continue }
         let j = m.source_of[i] ?? continue
         let s = m.shapes[j]
         let l = m.sources[j].layer
@@ -1814,7 +2094,7 @@ priv fn Shapes.meets_box(s: Shapes, r: u64, b: gtx.geom.Bbox) -> bool {
 /// box touches (labels are not found).
 pub fn LiveMap.within(m: LiveMap, v: Viewport, j: u64, x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<u64> {
     let out: Vec<u64> = []
-    if j >= m.shapes.len() { return out }
+    if !m.current(j) { return out }
     let zoom = m.zoom(v)
     let lo = v.to_map(std.f64.min(x0, x1), std.f64.max(y0, y1))
     let hi = v.to_map(std.f64.max(x0, x1), std.f64.min(y0, y1))
@@ -1822,7 +2102,7 @@ pub fn LiveMap.within(m: LiveMap, v: Viewport, j: u64, x0: f64, y0: f64, x1: f64
     let s = m.shapes[j]
     for i in 0..m.style.layers.len() {
         let sl = m.style.layers[i]
-        if sl.kind == .Background || sl.kind == .Symbol || m.source_of[i] != .Some(j) || !m.drawable(i, zoom) { continue }
+        if sl.kind == .Background || sl.kind == .Symbol || sl.kind == .Raster || !sl.pickable || m.source_of[i] != .Some(j) || !m.drawable(i, zoom) { continue }
         for r in m.rows_in(i, j, b, zoom) {
             if s.meets_box(r, b) { out.push(r) }
         }
@@ -1926,7 +2206,7 @@ pub fn LiveMap.highlight_rows(m: LiveMap, v: Viewport, j: u64, rows: [u64], colo
 }
 
 priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer: Option<u64>, color: Color, mut p: Painter) -> Option<Highlight> fails { Error } {
-    if j >= m.shapes.len() { return .None }
+    if !m.current(j) { return .None }
     let s = m.shapes[j]
     let zoom = m.zoom(v)
     let aff = v.affine()
