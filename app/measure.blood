@@ -62,35 +62,53 @@ pub fn area_text(m2: f64) -> str {
     "${grouped(std.f64.round(km2).to_u64())} km²"
 }
 
-/// What has been measured, to show over the map.
-pub fn App.measure_text(s: App) -> str {
-    let n = s.measure.len()
-    if n == 0 { return "Click the map to measure; Delete takes the last point back" }
-    let (d, a) = measured(s.measure)
-    if n == 1 { return "Click another point" }
-    if n == 2 { return "Distance ${distance_text(d)}" }
-    let (closing, _) = measured([s.measure[n - 1], s.measure[0]])
-    "Distance ${distance_text(d)} · perimeter ${distance_text(d + closing)} · area ${area_text(a)}"
+/// What points `pts` measure, as a person reads it: the distance along them, or the area they
+/// close and its perimeter, when `area`; "" when they are too few for it.
+pub fn measure_values(pts: [gtx.geom.Coord], area: bool) -> str {
+    let n = pts.len()
+    if n < 2 || (area && n < 3) { return "" }
+    let (d, a) = measured(pts)
+    if !area { return "Distance ${distance_text(d)}" }
+    let (closing, _) = measured([pts[n - 1], pts[0]])
+    "Area ${area_text(a)} · perimeter ${distance_text(d + closing)}"
 }
 
-/// The pane's points along the measured legs, a list for each piece of them drawn unbroken; the
-/// last leg runs on to the pointer when it is over the map.
-pub fn App.measure_paths(s: App) -> Vec<Vec<gtx.geom.Coord>> {
-    let pts: Vec<gtx.geom.Coord> = s.measure.clone()
-    if s.measuring && s.press == .None {
-        if s.pointer is .Some(p) {
-            if pts.len() > 0 {
-                if s.lonlat_at(p.x, p.y) is .Some(c) { pts.push(c) }
-            }
-        }
+/// What is being measured, to show over the map: its values, or what to click for them; and
+/// its name, when it is one of those kept.
+pub fn App.measure_text(s: App) -> str {
+    let pts = s.measure_points()
+    let area = s.measure_area()
+    let n = pts.len()
+    let said = measure_values(pts, area)
+    let what = if said != "" {
+        said
+    } else if n == 0 {
+        if area { "Click the map to measure an area; Delete takes the last point back" } else { "Click the map to measure; Delete takes the last point back" }
+    } else if !area {
+        "Click another point"
+    } else if n == 1 {
+        "Click two more points to close an area"
+    } else {
+        "Click a third point to close an area"
     }
+    if s.measures.at is .Some(i) {
+        if i < s.measures.kept.len() { return "“${clipped(s.measures.kept[i].name, 32)}”  ·  $what" }
+    }
+    what
+}
+
+/// The pane's points along the legs through `pts`, a list for each piece of them drawn
+/// unbroken; back to the first, when `closed`.
+pub fn App.paths_of(s: App, pts: [gtx.geom.Coord], closed: bool) -> Vec<Vec<gtx.geom.Coord>> {
+    let through: Vec<gtx.geom.Coord> = pts.to_vec()
+    if closed && through.len() > 2 { through.push(through[0]) }
     let out: Vec<Vec<gtx.geom.Coord>> = []
-    if pts.len() < 2 { return out }
-    let legs = pts.len() - 1
+    if through.len() < 2 { return out }
+    let legs = through.len() - 1
     let steps = std.num.max(1, std.num.min(32, 160 / legs))
     let piece: Vec<gtx.geom.Coord> = []
-    for i in 1..pts.len() {
-        let line = great_circle(pts[i - 1], pts[i], steps)
+    for i in 1..through.len() {
+        let line = great_circle(through[i - 1], through[i], steps)
         for k in 0..line.len() {
             if k == 0 && i > 1 { continue }
             if s.pane_of(line[k]) is .Some(q) {
@@ -109,6 +127,18 @@ pub fn App.measure_paths(s: App) -> Vec<Vec<gtx.geom.Coord>> {
     }
     if piece.len() > 1 { out.push(piece) }
     out
+}
+
+/// The pane's points along what is being measured, as `App.paths_of` gives them: while measuring,
+/// the last leg runs on to the pointer when it is over the map, and an area closes.
+pub fn App.measure_paths(s: App) -> Vec<Vec<gtx.geom.Coord>> {
+    let pts = s.measure_points()
+    if s.measuring && s.press == .None && pts.len() > 0 {
+        if s.pointer is .Some(p) {
+            if s.lonlat_at(p.x, p.y) is .Some(c) { pts.push(c) }
+        }
+    }
+    s.paths_of(pts, s.measure_area())
 }
 
 /// The metres a point of the pane spans at its centre, along the ground.
@@ -143,4 +173,277 @@ pub fn scale_text(mpp: f64) -> str {
     let n = mpp / POINT_METRES
     let round = if n >= 1e6 { std.f64.round(n / 1e5) * 1e5 } else if n >= 1e4 { std.f64.round(n / 1e3) * 1e3 } else { std.f64.round(n / 10.0) * 10.0 }
     "1:${grouped(round.to_u64())}"
+}
+
+// ---- measurements kept
+
+/// A measurement kept: its name, its points, whether it is drawn on the map, and whether it
+/// measures the area its points close rather than the length along them.
+@derive(Eq, Show)
+pub struct Measurement {
+    pub name: str
+    pub points: Vec<gtx.geom.Coord>
+    pub shown: bool
+    pub area: bool
+}
+
+/// What the measurement measures, as a person reads it.
+pub fn Measurement.values(m: Measurement) -> str { measure_values(m.points, m.area) }
+
+/// What the measurement measures, short: its length, or its area.
+pub fn Measurement.short(m: Measurement) -> str {
+    let n = m.points.len()
+    if n < 2 || (m.area && n < 3) { return "" }
+    let (d, a) = measured(m.points)
+    if m.area { area_text(a) } else { distance_text(d) }
+}
+
+/// The measurement as a geometry: the area it closes, or the line along it; a point, or
+/// nothing, when it has too few points for those.
+pub fn Measurement.geometry(m: Measurement) -> gtx.geom.Geometry {
+    let n = m.points.len()
+    if m.area && n >= 3 {
+        let ring = m.points.clone()
+        ring.push(m.points[0])
+        return .Polygon([ring])
+    }
+    if n >= 2 { return .LineString(m.points.clone()) }
+    if n == 1 { return .Point(m.points[0]) }
+    .Empty
+}
+
+/// The points of geometry `g`, as a measurement keeps them: an area's ring without its last.
+priv fn points_of(g: gtx.geom.Geometry) -> Vec<gtx.geom.Coord> {
+    match g {
+        .Point(c) => [c],
+        .MultiPoint(cs) => cs.clone(),
+        .LineString(cs) => cs.clone(),
+        .Polygon(rings) => {
+            if rings.len() == 0 { return [] }
+            let ring = rings[0].clone()
+            if ring.len() > 1 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+            ring
+        },
+        _ => [],
+    }
+}
+
+/// What the window knows of the measurements kept, and of the one being measured or looked at.
+@derive(Eq, Show)
+pub struct Measures {
+    /// Those kept, in the order they were saved.
+    pub kept: Vec<Measurement>
+    /// The one kept that is picked: to look at in the inspector, and that clicks add points to
+    /// while measuring. Without one, the clicks draft a new one, in `App.measure`.
+    pub at: Option<u64>
+    /// Whether the draft measures the area its points close.
+    pub area: bool
+    /// The point whose place is being written, and what is written; what is written for a point
+    /// to add; why a place written could not be taken.
+    pub editing: Option<(u64, str)>
+    pub adding: str
+    pub error: str
+    /// The one asked to be deleted.
+    pub deleting: Option<u64>
+    /// The file they are kept in ("" when they are not), and whether it is to be written again.
+    pub path: str
+    pub dirty: bool
+}
+
+pub fn Measures.new() -> Measures {
+    Measures { kept: [], at: .None, area: false, editing: .None, adding: "", error: "", deleting: .None, path: "", dirty: false }
+}
+
+/// The points being measured: those of the measurement picked, or of the draft.
+pub fn App.measure_points(s: App) -> Vec<gtx.geom.Coord> {
+    if s.measures.at is .Some(i) {
+        if i < s.measures.kept.len() { return s.measures.kept[i].points.clone() }
+    }
+    s.measure.clone()
+}
+
+/// Whether what is being measured is an area.
+pub fn App.measure_area(s: App) -> bool {
+    if s.measures.at is .Some(i) {
+        if i < s.measures.kept.len() { return s.measures.kept[i].area }
+    }
+    s.measures.area
+}
+
+/// Puts `pts` in place of the points being measured, and keeps them, if they are of a
+/// measurement kept.
+pub fn App.set_measure_points(mut s: App, move pts: Vec<gtx.geom.Coord>) {
+    s.measures.editing = .None
+    s.measures.error = ""
+    if s.measures.at is .Some(i) {
+        if i < s.measures.kept.len() {
+            s.measures.kept[i].points = pts
+            s.measures.dirty = true
+            return
+        }
+    }
+    s.measure = pts
+}
+
+/// Whether the draft can be saved: it measures something.
+pub fn App.can_save_measure(s: App) -> bool { s.measuring && s.measures.at == .None && measure_values(s.measure, s.measures.area) != "" }
+
+/// The name for the next measurement saved: "Measurement 1", or the first after it no other has.
+pub fn next_measure_name(kept: [Measurement]) -> str {
+    let n = kept.len() + 1
+    loop {
+        let name = "Measurement $n"
+        let taken = for m in kept {
+            if m.name == name { break true }
+        } else {
+            false
+        }
+        if !taken { return name }
+        n += 1
+    }
+}
+
+/// Saves the draft as the last of the measurements kept, and picks it, to name and look at in
+/// the inspector; measuring stops.
+pub fn App.save_measure(mut s: App) {
+    if !s.can_save_measure() { return }
+    s.measures.kept.push(Measurement { name: next_measure_name(s.measures.kept), points: s.measure.clone(), shown: true, area: s.measures.area })
+    s.measures.dirty = true
+    s.measure = []
+    s.measures.editing = .None
+    s.measures.error = ""
+    s.measuring = false
+    s.measures.at = .Some(s.measures.kept.len() - 1)
+    s.tab = .Inspect
+}
+
+/// The measurement kept at `at` as text to copy: its name, what it measures, and its points.
+pub fn App.measure_copy_text(s: App, at: u64) -> str {
+    if at >= s.measures.kept.len() { return "" }
+    let m = s.measures.kept[at]
+    let lines: Vec<str> = [m.name.clone()]
+    let said = m.values()
+    if said != "" { lines.push(said) }
+    for c in m.points { lines.push(lat_lon_text(c, s.dms)) }
+    std.text.join(lines, "\n")
+}
+
+/// The measurement kept at `at` as a layer of one feature, with its name and what it measures,
+/// in metres: to style, export or run tools on as any.
+pub fn measure_layer(m: Measurement) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new(m.name.clone(), gtx.crs.Crs.wgs84())
+    l.geoms.push(m.geometry())
+    l.ids.push(.Null)
+    let (d, a) = measured(m.points)
+    let n = m.points.len()
+    let length = if m.area && n >= 3 { d + gtx.geom.haversine(m.points[n - 1], m.points[0]) } else { d }
+    let fields: Vec<(str, gtx.table.Value)> = [("name", .Str(m.name.clone())), ("metres", .Float(length))]
+    if m.area && n >= 3 { fields.push(("square_metres", .Float(a))) }
+    for (name, value) in fields {
+        let _ = (try { l.add_column(name.clone(), [value.clone()])? }).ok()
+    }
+    l
+}
+
+/// The measurement kept nearest (`x`, `y`) in the pane, of those drawn, if it is within reach of
+/// a click.
+pub fn App.measure_near(s: App, x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let reach = MEASURE_REACH
+    for i in 0..s.measures.kept.len() {
+        let m = s.measures.kept[i]
+        if !m.shown { continue }
+        for path in s.paths_of(m.points, m.area) {
+            for k in 1..path.len() {
+                let d = to_segment(x, y, path[k - 1], path[k])
+                if d < reach {
+                    reach = d
+                    best = .Some(i)
+                }
+            }
+        }
+    }
+    best
+}
+
+/// How near a click is to a measurement kept to pick it, in points.
+pub const MEASURE_REACH: f64 = 6.0
+
+/// How far (`x`, `y`) is from the segment from `a` to `b`.
+priv fn to_segment(x: f64, y: f64, a: gtx.geom.Coord, b: gtx.geom.Coord) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    let t = if len2 > 0.0 { std.f64.clamp(((x - a.x) * dx + (y - a.y) * dy) / len2, 0.0, 1.0) } else { 0.0 }
+    std.f64.hypot(x - (a.x + t * dx), y - (a.y + t * dy))
+}
+
+/// The file the measurements are kept in: in Application Support on a Mac, and else in
+/// `XDG_DATA_HOME`, or `~/.local/share`; "" without a home.
+pub fn measures_file(home: str) -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1u8 { return if home == "" { "" } else { "$home/Library/Application Support/GroundTruth/measurements.geojson" } }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if std.text.starts_with(data, "/") { return "$data/groundtruth/measurements.geojson" }
+    if home == "" { "" } else { "$home/.local/share/groundtruth/measurements.geojson" }
+}
+
+/// The measurements kept, as GeoJSON: a feature each, with its name, its kind, whether it is
+/// shown, and what it measures in metres.
+pub fn measures_text(kept: [Measurement]) -> str {
+    let l = gtx.table.Layer.new("measurements", gtx.crs.Crs.wgs84())
+    let names: Vec<gtx.table.Value> = []
+    let kinds: Vec<gtx.table.Value> = []
+    let shown: Vec<gtx.table.Value> = []
+    let metres: Vec<gtx.table.Value> = []
+    for m in kept {
+        l.geoms.push(m.geometry())
+        l.ids.push(.Null)
+        names.push(.Str(m.name.clone()))
+        kinds.push(.Str(if m.area { "area" } else { "line" }))
+        shown.push(.Bool(m.shown))
+        let one = measure_layer(m)
+        metres.push(one.value(0, "metres"))
+    }
+    let _ = (try {
+        l.add_column("name", names)?
+        l.add_column("kind", kinds)?
+        l.add_column("shown", shown)?
+        l.add_column("metres", metres)?
+    }).ok()
+    gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions.defaults())
+}
+
+/// The measurements GeoJSON `text` keeps, as `measures_text` writes them; none if it cannot be
+/// read. A feature without a name is named as the next would be.
+pub fn measures_in(text: [u8]) -> Vec<Measurement> {
+    let out: Vec<Measurement> = []
+    let read = (try { gtx.io.geojson.read(text, "measurements")? }).ok() ?? return out
+    let l = read.layer
+    for i in 0..l.len() {
+        let name = if l.value(i, "name") is .Str(t) { t.clone() } else { "" }
+        let area = l.value(i, "kind") == .Str("area")
+        let shown = l.value(i, "shown") != .Bool(false)
+        out.push(Measurement { name: if name == "" { next_measure_name(out) } else { name }, points: points_of(l.geoms[i]), shown, area })
+    }
+    out
+}
+
+/// The measurements kept at `path`; none if there are none, or they cannot be read.
+pub fn read_measures(path: str) -> Vec<Measurement> needs { std.sys.Fs } {
+    if path == "" { return [] }
+    let bytes = (try { std.sys.Fs.read(path)? }).ok() ?? return []
+    measures_in(bytes)
+}
+
+/// Keeps the measurements `kept` at `path`. Whether it could.
+pub fn write_measures(path: str, kept: [Measurement]) -> bool needs { std.sys.Fs } {
+    let dir = (try { std.path.parent(path)? }).ok() ?? return false
+    let bytes: [u8] = measures_text(kept)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
