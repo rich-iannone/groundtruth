@@ -19,6 +19,7 @@ priv fn layers_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
             v.col("rows", ui.Box { gap: 4.0 }) { v =>
                 for i in s.order { layer_row(s, k, i, mut v) }
             }
+            if s.map is .Some(_) { bookmark_list(s, k, mut v) }
             if s.base.earth.len() > 0 { earth_list(s, k, mut v) }
             if s.base.streets { street_list(s, k, mut v) }
             if s.earth is .Some(_) { area_list(s, k, mut v) }
@@ -154,6 +155,51 @@ priv fn area_list(s: App, k: Looks, mut v: ui.View<Msg>) {
     }
 }
 
+/// The bookmarks, each to go to, rename or delete; and one to add for the view shown.
+priv fn bookmark_list(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let b = s.bookmarks
+    v.col("bookmarks", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.row("head", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.button_box("toggle", "${if b.open { "▾" } else { "▸" }}  BOOKMARKS  ${b.kept.len()}", .Fill, .Hug, k.link, Msg.BookmarkList { on: !b.open })
+            v.button_styled("add", "+ Add", k.chip, Msg.AddBookmark)
+            v.describe_click_label("Bookmark this view")
+        }
+        if !b.open { return }
+        if b.kept.len() == 0 {
+            v.text_box("none", "None yet. Bookmark a view to come back to it: ⌘D, or right-click the map.", .Fill, .Hug, k.dim)
+        }
+        for at in 0..b.kept.len() {
+            let m = b.kept[at]
+            let written: Option<str> = if b.renaming is .Some((i, text)) { if i == at { .Some(text.clone()) } else { .None } } else { .None }
+            v.col_ix(at, ui.Box { gap: 2.0, pad: ui.Insets.xy(4.0, 3.0) }) { v =>
+                if written is .Some(text) {
+                    v.row("rename", ui.Box { gap: 4.0, align: .Center }) { v =>
+                        v.field("name", m.name, text, ui.FieldSpec { h: .Fixed(26.0), style: k.field }, |move t| Msg.BookmarkText { text: t })
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.BookmarkNamed)
+                        v.button_styled("done", "Done", k.chip, Msg.BookmarkNamed)
+                    }
+                } else {
+                    v.button_box("name", clipped(m.name, 28), .Fill, .Hug, k.name, Msg.GoToBookmark { at })
+                }
+                v.text_box("about", m.about(s.dms), .Fill, .Hug, k.dim)
+                if b.deleting == .Some(at) {
+                    v.row("confirm", ui.Box { gap: 4.0, align: .Center }) { v =>
+                        v.text_box("ask", "Delete it?", .Fill, .Hug, k.error)
+                        v.button_styled("yes", "Delete", k.chip, Msg.BookmarkConfirm { yes: true })
+                        v.button_styled("no", "Keep", k.chip, Msg.BookmarkConfirm { yes: false })
+                    }
+                } else if written == .None {
+                    v.row("acts", ui.Box { gap: 4.0 }) { v =>
+                        v.button_styled("go", "Go to", k.chip, Msg.GoToBookmark { at })
+                        v.button_styled("rename", "Rename", k.chip, Msg.RenameBookmark { at })
+                        v.button_styled("delete", "Delete", k.chip, Msg.DeleteBookmark { at })
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `text` with its first letter a capital.
 pub fn capital_first(text: str) -> str {
     if text == "" { return "" }
@@ -206,6 +252,21 @@ priv fn legend_lines(s: App, k: Looks, i: u64, most: u64, indent: f32, mut v: ui
             }
         }
         if lg.entries.len() > n { v.text("more", "and ${lg.entries.len() - n} more", k.dim) }
+        if lg.bubbles.len() > 0 {
+            v.text_box("sized", "sized by ${clipped(lg.sized, 30)}", .Fill, .Hug, k.dim)
+            // Each circle centred in a column as wide as the largest.
+            let wide = (lg.bubbles[0].radius * 2.0 + 2.0).to_f32()
+            for b in 0..lg.bubbles.len() {
+                v.row_ix(100 + b, ui.Box { gap: 6.0, align: .Center }) { v =>
+                    v.row("at", ui.Box { w: .Fixed(wide), align: .Center, justify: .Center }) { v =>
+                        let d = (lg.bubbles[b].radius * 2.0).to_f32()
+                        let st = v.style(ui.Style { bg: .Some(color_of(lg.bubble)), radius: d / 2.0, border_w: 1.0, border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.9)) })
+                        v.rect("circle", ui.Box { style: st, w: .Fixed(d), h: .Fixed(d) })
+                    }
+                    v.text_box("label", lg.bubbles[b].label, .Fill, .Hug, k.dim)
+                }
+            }
+        }
     }
 }
 
@@ -666,6 +727,23 @@ priv fn style_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
             }
         }
     }
+    heading("size_h", "SIZE", k, mut v)
+    v.row("size_by", ui.Box { gap: 8.0, align: .Center }) { v =>
+        v.text_box("label", "Size by", .Fixed(72.0), .Hug, k.dim)
+        v.button_box("pick", if look.size_by == "" { "No circles  ▾" } else { "${clipped(look.size_by, 24)}  ▾" }, .Fill, .Hug, k.button, Msg.Picking { picking: .SizeBy })
+    }
+    if s.picking == .SizeBy { field_picker(s, k, .SizeBy, mut v) }
+    if look.size_by != "" {
+        let names = largest_names()
+        v.row("largest", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.text_box("label", "Largest", .Fixed(72.0), .Hug, k.dim)
+            for i in 0..names.len() {
+                v.button_styled("l$i", names[i], if look.largest == i { k.chip_on } else { k.chip }, Msg.Largest { largest: i })
+            }
+        }
+        let under = if f.kinds[0] { " The areas are drawn in one colour under them." } else { "" }
+        v.text_box("about_size", "A circle at the middle of each feature, its area in proportion to the number.$under", .Fill, .Hug, k.dim)
+    }
     heading("legend_h", "LEGEND", k, mut v)
     legend_lines(s, k, s.active, 12, 0.0, mut v)
 
@@ -716,6 +794,15 @@ pub fn App.field_is_numeric(s: App, i: u64, name: str) -> bool {
     false
 }
 
+/// What picking field `name` for `picking` asks.
+priv fn picked_field(picking: Picking, name: str) -> Msg {
+    match picking {
+        .ColorBy => Msg.ColorBy { field: name.clone() },
+        .SizeBy => Msg.SizeBy { field: name.clone() },
+        _ => Msg.LabelBy { field: name.clone() },
+    }
+}
+
 /// The active file's fields to choose from, for `picking`, those matching what is typed.
 priv fn field_picker(s: App, k: Looks, picking: Picking, mut v: ui.View<Msg>) {
     let j = s.src(s.active) ?? return
@@ -728,22 +815,27 @@ priv fn field_picker(s: App, k: Looks, picking: Picking, mut v: ui.View<Msg>) {
             }
             if picking == .ColorBy {
                 v.button_box("one", "One colour", .Fill, .Hug, k.name, Msg.ColorBy { field: "" })
+            } else if picking == .SizeBy {
+                v.button_box("one", "No circles", .Fill, .Hug, k.name, Msg.SizeBy { field: "" })
             } else {
                 v.button_box("auto", "Automatic: a name, when there is one", .Fill, .Hug, k.name, Msg.LabelBy { field: "" })
                 v.button_box("none", "None", .Fill, .Hug, k.name, Msg.LabelBy { field: NO_LABELS })
             }
+            // Sizes are of numbers only.
+            let numbers = picking == .SizeBy
             let shown: u64 = 0
             for c in 0..l.fields.len() {
                 let name = l.fields[c].name
+                if numbers && !l.fields[c].kind.is_numeric() { continue }
                 if q != "" && !std.text.contains(std.text.lower(name), q) { continue }
                 if shown == 60 { break }
                 shown += 1
                 v.row_ix(c, ui.Box { gap: 6.0, align: .Center }) { v =>
-                    v.button_box("name", clipped(name, 30), .Fill, .Hug, k.name, if picking == .ColorBy { Msg.ColorBy { field: name.clone() } } else { Msg.LabelBy { field: name.clone() } })
+                    v.button_box("name", clipped(name, 30), .Fill, .Hug, k.name, picked_field(picking, name))
                     v.text("kind", l.fields[c].kind.name(), k.dim)
                 }
             }
-            if shown == 0 { v.text("nothing", "No field matches", k.dim) }
+            if shown == 0 { v.text("nothing", if numbers && q == "" { "No field holds numbers" } else { "No field matches" }, k.dim) }
         }
     }
 }
@@ -787,7 +879,9 @@ priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
                     }
                 },
                 _ => {
-                    v.field("value", param.name, now, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.ToolArg { param: p, value: t })
+                    // An expression is written as code is.
+                    let font: Option<ui.Font> = if param.kind == .Expr { .Some(ui.Font.sized(12.0, ui.FACE_MONO)) } else { .None }
+                    v.field("value", param.name, now, ui.FieldSpec { h: .Fixed(28.0), style: k.field, font }, |move t| Msg.ToolArg { param: p, value: t })
                     v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RunTool)
                     if param.kind == .Bbox { v.button_styled("view", "Use the view", k.chip, Msg.UseView { param: p }) }
                 },

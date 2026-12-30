@@ -1,0 +1,149 @@
+namespace gtx.app
+
+/// Whether `a` is within `tol` degrees of longitude `lon` and latitude `lat`.
+priv fn at_near(a: Option<gtx.geom.Coord>, lon: f64, lat: f64, tol: f64) -> bool {
+    let c = a ?? return false
+    std.f64.abs(c.x - lon) < tol && std.f64.abs(c.y - lat) < tol
+}
+
+test "the bookmarks are kept as GeoJSON, and read back" {
+    let kept: Vec<Bookmark> = [
+        Bookmark { name: "Toronto", at: gtx.geom.xy(-79.38, 43.65), zoom: 11.5, globe: false },
+        Bookmark { name: "The Pacific", at: gtx.geom.xy(-160.0, 0.0), zoom: 2.0, globe: true },
+    ]
+    let text = bookmarks_text(kept)
+    assert std.text.contains(text, "\"view\":\"globe\"") || std.text.contains(text, "\"view\": \"globe\"")
+    let bytes: [u8] = text
+    let back = bookmarks_in(bytes)
+    assert back == kept
+    // A point without a name is named as the next would be, and one without a zoom shows the
+    // whole Earth; a feature that is not a point is passed over, and text that is not GeoJSON
+    // keeps none.
+    let odd: [u8] = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"  \"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[10,20]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"Line\",\"zoom\":3},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"Far\",\"zoom\":99,\"view\":\"map\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[1,2]}}]}"
+    let read = bookmarks_in(odd)
+    assert read.len() == 2 && read[0] == Bookmark { name: "Bookmark 1", at: gtx.geom.xy(10.0, 20.0), zoom: 0.0, globe: false }
+    assert read[1].name == "Far" && read[1].zoom == MAX_ZOOM && !read[1].globe
+    let junk: [u8] = "not json"
+    assert bookmarks_in(junk).len() == 0
+    assert next_bookmark_name([]) == "Bookmark 1" && next_bookmark_name([Bookmark { name: "Bookmark 2", at: gtx.geom.xy(0.0, 0.0), zoom: 1.0, globe: true }]) == "Bookmark 3"
+    assert kept[0].about(false) == "Map  ·  zoom 11.5  ·  43.65, -79.38" && kept[1].about(false) == "Globe  ·  zoom 2  ·  0.00, -160.00"
+    provide { std.sys.Host } {
+        if std.os.target_os() == 1u8 {
+            assert bookmarks_file("/Users/a") == "/Users/a/Library/Application Support/GroundTruth/bookmarks.geojson" && bookmarks_file("") == ""
+        }
+    }
+    provide { std.sys.MemFs } {
+        let path = "/home/a/Library/Application Support/GroundTruth/bookmarks.geojson"
+        assert write_bookmarks(path, kept)
+        assert read_bookmarks(path) == kept
+        assert read_bookmarks("/home/b/bookmarks.geojson").len() == 0 && read_bookmarks("").len() == 0
+        assert !write_bookmarks("", kept)
+    }
+}
+
+test "a bookmark keeps the view, on the globe or flat, and goes back to it at its zoom" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        assert s.globe && s.bookmarks.kept.len() == 0
+        // Kept on the globe, and named as the next would be until a name is written.
+        s.go_to_zoom(-79.38, 43.65, 6.0, false)
+        assert sent(mut s, Msg.AddBookmark) == 1
+        assert s.bookmarks.kept.len() == 1 && s.bookmarks.dirty && s.bookmarks.renaming == .Some((0, ""))
+        let b = s.bookmarks.kept[0]
+        assert b.name == "Bookmark 1" && b.globe && std.f64.abs(b.zoom - 6.0) < 1e-6 && at_near(.Some(b.at), -79.38, 43.65, 1e-4)
+        let _ = sent(mut s, Msg.BookmarkText { text: "Toronto" })
+        let _ = sent(mut s, Msg.BookmarkNamed)
+        assert s.bookmarks.kept[0].name == "Toronto" && s.bookmarks.renaming == .None
+        // Kept flat; with nothing written, it keeps the name it was given.
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        s.go_to_zoom(2.35, 48.86, 8.0, false)
+        let _ = sent(mut s, Msg.AddBookmark)
+        let _ = sent(mut s, Msg.BookmarkNamed)
+        let flat = s.bookmarks.kept[1]
+        assert flat.name == "Bookmark 2" && !flat.globe && std.f64.abs(flat.zoom - 8.0) < 1e-6 && at_near(.Some(flat.at), 2.35, 48.86, 1e-4)
+        // Going to one shows the globe or the map as it was, at its zoom, out as well as in.
+        s.fit()
+        let _ = sent(mut s, Msg.GoToBookmark { at: 0 })
+        assert s.globe && std.f64.abs(s.zoom() - 6.0) < 1e-6 && at_near(middle_of(s), -79.38, 43.65, 1e-3)
+        let _ = sent(mut s, Msg.GoToBookmark { at: 1 })
+        assert !s.globe && std.f64.abs(s.zoom() - 8.0) < 1e-6 && at_near(middle_of(s), 2.35, 48.86, 1e-3)
+        let _ = sent(mut s, Msg.Zoom { factor: 8.0 })
+        assert s.zoom() > 10.0
+        let _ = sent(mut s, Msg.GoToBookmark { at: 1 })
+        assert std.f64.abs(s.zoom() - 8.0) < 1e-6 && s.back.len() > 0
+        let _ = sent(mut s, Msg.Back)
+        assert s.zoom() > 10.0
+        // Renamed, or not, with Escape; a name written with spaces about it is kept without them.
+        assert sent(mut s, Msg.RenameBookmark { at: 0 }) == 1 && s.bookmarks.renaming == .Some((0, "Toronto"))
+        let _ = sent(mut s, Msg.BookmarkText { text: "Elsewhere" })
+        let _ = sent(mut s, Msg.Escape)
+        assert s.bookmarks.renaming == .None && s.bookmarks.kept[0].name == "Toronto"
+        let _ = sent(mut s, Msg.RenameBookmark { at: 0 })
+        let _ = sent(mut s, Msg.BookmarkText { text: "  Lake Ontario " })
+        let _ = sent(mut s, Msg.BookmarkNamed)
+        assert s.bookmarks.kept[0].name == "Lake Ontario"
+        // The palette lists them, to go to, and offers to keep the view.
+        let titles: Vec<str> = []
+        for it in s.palette_items() { titles.push(it.title.clone()) }
+        assert titles.contains("Bookmark this view") && titles.contains("Lake Ontario") && titles.contains("Bookmark 2")
+        // Deleted once asked twice; Escape, or Keep, keeps it.
+        let _ = sent(mut s, Msg.DeleteBookmark { at: 0 })
+        assert s.bookmarks.deleting == .Some(0)
+        let _ = sent(mut s, Msg.Escape)
+        assert s.bookmarks.deleting == .None
+        let _ = sent(mut s, Msg.DeleteBookmark { at: 0 })
+        let _ = sent(mut s, Msg.BookmarkConfirm { yes: false })
+        assert s.bookmarks.kept.len() == 2
+        s.bookmarks.dirty = false
+        let _ = sent(mut s, Msg.DeleteBookmark { at: 0 })
+        let _ = sent(mut s, Msg.BookmarkConfirm { yes: true })
+        assert s.bookmarks.kept.len() == 1 && s.bookmarks.kept[0].name == "Bookmark 2" && s.bookmarks.dirty && s.bookmarks.deleting == .None
+        // One not there is not gone to, renamed or deleted.
+        let _ = sent(mut s, Msg.GoToBookmark { at: 5 })
+        let _ = sent(mut s, Msg.RenameBookmark { at: 5 })
+        let _ = sent(mut s, Msg.DeleteBookmark { at: 5 })
+        assert s.bookmarks.renaming == .None && s.bookmarks.deleting == .None && s.bookmarks.kept.len() == 1
+    }
+}
+
+test "⌘D keeps the view as a bookmark in the window, its name written in the layers panel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = App.new()
+        let pics = Pictures.new()
+        s.open(args_of([COUNTRIES]))
+        settle(mut s, mut sh, mut w, mut pics)
+        let head = ui.key("root").child("main").child("body").child("layers").child("list").child("bookmarks").child("head")
+        assert w.rect_of(head) is .Some(_) && w.rect_of(bookmark_field_id(0)) == .None
+        key(mut w, mut s, ui.KeyIn.Char { ch: 100u32 }, ui.Mods { cmd: true })
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.bookmarks.kept.len() == 1 && s.bookmarks.renaming == .Some((0, ""))
+        assert w.rect_of(bookmark_field_id(0)) is .Some(_) && w.focused() == bookmark_field_id(0)
+        key(mut w, mut s, ui.KeyIn.Enter, ui.Mods {})
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.bookmarks.renaming == .None && s.bookmarks.kept[0].name == "Bookmark 1" && w.rect_of(bookmark_field_id(0)) == .None
+    }
+}
+
+test "the bookmark option starts the window at one of those kept" {
+    let (o, why) = parsed(args_of([COUNTRIES, "--bookmark", "2"]))
+    assert why == ""
+    if o is .Some(o) { assert o.bookmark == 2 } else { assert false }
+    let (_, zero) = parsed(args_of(["--bookmark", "0"]))
+    assert zero == "`--bookmark` is a whole number from 1, not `0`"
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let (_, none) = started(args_of([COUNTRIES, "--bookmark", "1"]))
+        assert none == "`--bookmark 1`: no bookmarks are kept"
+        let (o, _) = parsed(args_of([COUNTRIES, "--bookmark", "2"]))
+        if o is .Some(o) {
+            let t = framed(o.files)
+            t.bookmarks.kept = [Bookmark { name: "One", at: gtx.geom.xy(0.0, 0.0), zoom: 2.0, globe: false }]
+            assert start(mut t, o) == "`--bookmark 2`: one bookmark is kept"
+            t.bookmarks.kept.push(Bookmark { name: "Two", at: gtx.geom.xy(10.0, 50.0), zoom: 5.0, globe: false })
+            assert start(mut t, o) == "" && t.bookmarks.going == .Some(1)
+        } else {
+            assert false
+        }
+    }
+}

@@ -369,3 +369,101 @@ test "with no file open, the map of the Earth is saved as a picture" {
         }
     }
 }
+
+test "the Earth's layers, once added, are repaired, split into parts and given fields calculated" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.AddEarth { layer: "countries", row: .None })
+        assert s.files.len() == 1 && s.files[0].name == "countries" && s.rows_in(0) == 177
+        // Repaired, the countries are all valid.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("repair") })
+        assert s.tool_command() == ("gtx repair countries.geojson countries-repair.geojson", "")
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 2 && s.files[1].name == "countries-repair" && s.tool_text.starts_with("changed 177 of 177 features\n")
+        assert !std.text.contains(s.tool_text, "still invalid")
+        // Split, each island is a feature of its own, numbered among its country's parts.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("explode") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "part" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 3 && s.rows_in(2) == 288 && s.files[2].summary == "288 areas"
+        assert s.field_is_numeric(2, "part")
+        // A condition written in the Style view starts the calculation's `where`, not its expression.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.WhereText { text: "CONTINENT = 'Africa'" })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("calc") })
+        assert s.tool_args == ["", "", "CONTINENT = 'Africa'"] && s.tool_command().1 == "`field` is needed"
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "millions" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "round(POP_EST / 1e6, 1)" })
+        assert s.tool_command() == ("gtx calc countries.geojson countries-calc.geojson --field millions --expr \"round(POP_EST / 1e6, 1)\" --where \"CONTINENT = 'Africa'\"", "")
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 4 && s.files[3].name == "countries-calc"
+        assert s.tool_text.starts_with("added `millions`, a float field, to 51 of 177 features\n") && s.field_is_numeric(3, "millions")
+        // A mistake in the expression is said where it is.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("calc") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "x" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "NOPE * 2" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert std.text.contains(s.tool_error, "NOPE") && s.files.len() == 4
+    }
+}
+
+/// The row of `layer`'s feature whose field `field` is `value`.
+priv fn row_named(l: gtx.table.Layer, field: str, value: str) -> Option<u64> {
+    let c = l.field_index(field) ?? return .None
+    for r in 0..l.len() {
+        if l.columns[c][r].to_text() == value { return .Some(r) }
+    }
+    .None
+}
+
+test "the Earth's countries and places, once added, are sized by a field, with circles at their middles" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.AddEarth { layer: "countries", row: .None })
+        let _ = sent(mut s, Msg.Picking { picking: .SizeBy })
+        assert s.picking == .SizeBy
+        let _ = sent(mut s, Msg.SizeBy { field: "POP_EST" })
+        assert s.picking == .Nothing && s.files[0].look.size_by == "POP_EST"
+        // The legend has circles for the largest number and a quarter and a sixteenth of it, about.
+        let lg = s.legends[0]
+        assert lg.sized == "POP_EST" && lg.bubble == "#9b9481" && lg.entries == [Entry { color: "#e6e2d3", label: "177 areas" }]
+        assert lg.bubbles.len() == 3 && lg.bubbles[0] == Bubble { radius: 20.0, label: "1.4B" } && lg.bubbles[1].label == "300M" && lg.bubbles[2].label == "90M"
+        assert std.f64.abs(lg.bubbles[1].radius - 20.0 * std.f64.sqrt(3e8 / 1397715000.0)) < 1e-9
+        if s.map is .Some(m) {
+            let sized = for l in m.style.layers {
+                if l.id == "countries-sized" { break l.centered && l.kind == .Circle }
+            } else {
+                false
+            }
+            assert sized
+            // China's circle is found at its middle, over China and its neighbours.
+            let j = s.src(0) ?? 0
+            let l = m.sources[j].layer
+            let china = row_named(l, "NAME", "China") ?? 0
+            let at = l.geoms[china].anchor() ?? gtx.geom.xy(0.0, 0.0)
+            let p = pane_point(s, at.x, at.y)
+            let hit = s.find(p.x, p.y)
+            assert hit is .Some(h) && h.row == china && m.style.layers[h.layer].id == "countries-sized"
+        }
+        // Coloured by a field, the areas are drawn in one colour, and the circles in the colours.
+        let _ = sent(mut s, Msg.ColorBy { field: "CONTINENT" })
+        assert s.legends[0].bubble == SIZED_GREY && s.legends[0].title == "CONTINENT" && s.legends[0].bubbles.len() == 3
+        let _ = sent(mut s, Msg.Largest { largest: 2 })
+        assert s.legends[0].bubbles[0].radius == 30.0
+        // A field of text sizes nothing; nor does none.
+        let _ = sent(mut s, Msg.SizeBy { field: "NAME" })
+        assert s.legends[0].bubbles.len() == 0
+        let _ = sent(mut s, Msg.SizeBy { field: "" })
+        assert s.files[0].look.size_by == "" && s.legends[0].sized == ""
+        if s.map is .Some(m) {
+            for l in m.style.layers { assert l.id != "countries-sized" }
+        }
+        // The places, sized by how many live there: those with no number keep their dots.
+        let _ = sent(mut s, Msg.AddEarth { layer: "places", row: .None })
+        assert s.files.len() == 2 && s.active == 1
+        let _ = sent(mut s, Msg.SizeBy { field: "pop_max" })
+        assert s.legends[1].sized == "pop_max" && s.legends[1].bubble == "#c0392b" && s.legends[1].bubbles.len() == 3
+    }
+}

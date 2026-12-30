@@ -40,12 +40,24 @@ pub struct Look {
     pub label: str
     /// The condition the features drawn meet; empty for all.
     pub filter: str
+    /// The field of numbers that sizes a circle at the middle of each feature; empty for none.
+    pub size_by: str
+    /// How big the largest of those circles is, from `largest_names`.
+    pub largest: u64
 }
 
 /// The label field that means no labels.
 pub const NO_LABELS: str = "-"
 
 pub fn size_names() -> Vec<str> { ["Fine", "Normal", "Bold", "Heavy"] }
+
+pub fn largest_names() -> Vec<str> { ["Small", "Medium", "Large"] }
+
+/// The radius of the largest circle `largest` names, in points.
+pub fn largest_radius(largest: u64) -> f64 {
+    let radii: Vec<f64> = [12.0, 20.0, 30.0]
+    radii[std.num.min(largest, 2)]
+}
 
 priv fn line_width(size: u64) -> f64 {
     let widths: Vec<f64> = [0.5, 1.0, 2.0, 3.5]
@@ -114,13 +126,16 @@ priv fn categories() -> Vec<str> { ["#0072b2", "#e69f00", "#009e73", "#cc79a7", 
 pub const OTHER: str = "#c8c8c8"
 pub const NO_DATA: str = "#eeeeee"
 
+/// The colour a legend's circles are shown in when the features are coloured by a field.
+pub const SIZED_GREY: str = "#8a9099"
+
 /// The most classes numbers are split into.
 pub const MOST_CLASSES: u64 = 7
 
 /// The look a file starts with: water in blue, areas in sand, lines in blue and points in red.
 pub fn Look.for_file(name: str, kinds: [bool]) -> Look {
     let s = if kinds[0] { if waterish(name) { WATER } else { SAND } } else if kinds[1] { WATER } else { RED }
-    Look { swatch: s, opacity: 1.0, size: 1, by: "", classes: 5, method: .Quantile, ramp: 0, label: "", filter: "" }
+    Look { swatch: s, opacity: 1.0, size: 1, by: "", classes: 5, method: .Quantile, ramp: 0, label: "", filter: "", size_by: "", largest: 1 }
 }
 
 /// Whether a name says it is water, so its areas are drawn as water.
@@ -341,12 +356,24 @@ pub struct Entry {
     pub label: str
 }
 
-/// What the colours of a file's features mean.
+/// A circle of a legend: its radius, in points, and the number it stands for.
+@derive(Eq, Show)
+pub struct Bubble {
+    pub radius: f64
+    pub label: str
+}
+
+/// What the colours of a file's features mean, and the sizes of their circles.
 @derive(Eq, Show)
 pub struct Legend {
     /// The field coloured by; empty for one colour.
     pub title: str
     pub entries: Vec<Entry>
+    /// The field sized by, empty for none; the colour its circles are shown in here; and circles
+    /// for a few of its numbers, the largest first.
+    pub sized: str = ""
+    pub bubble: str = ""
+    pub bubbles: Vec<Bubble> = []
 }
 
 pub fn no_legend() -> Legend { Legend { title: "", entries: [] } }
@@ -432,6 +459,41 @@ priv fn coloring(l: gtx.table.Layer, look: Look) -> Option<Coloring> {
     }
     if none > 0 || xs.len() < l.len() { entries.push(Entry { color: NO_DATA, label: "No value" }) }
     .Some(Coloring { json, legend: Legend { title: look.by.clone(), entries } })
+}
+
+/// How a file's features are sized: the largest of their numbers, whatever its sign, which the
+/// largest circle stands for; and circles for it and a few numbers less, for the legend.
+priv struct Sizing {
+    most: f64
+    bubbles: Vec<Bubble>
+}
+
+/// `x`, above 0, to one figure, or two when the first is 1: 3,520 is 4,000 and 1,520 is 1,500.
+priv fn rounded_figure(x: f64) -> f64 {
+    let p = std.f64.pow(10.0, std.f64.floor(std.f64.ln(x) / std.f64.ln(10.0)))
+    let d = x / p
+    if d < 2.0 { std.f64.round(d * 10.0) * p / 10.0 } else { std.f64.round(d) * p }
+}
+
+/// The sizing of `l`'s features by field `look.size_by`, or `.None` when it has no such field of
+/// numbers, or its numbers are all 0. A circle's area is in proportion to its number, so that a
+/// number a quarter of the largest has a circle half as wide.
+priv fn sizing(l: gtx.table.Layer, look: Look) -> Option<Sizing> {
+    let col = l.field_index(look.size_by) ?? return .None
+    if !l.fields[col].kind.is_numeric() { return .None }
+    let most: f64 = 0.0
+    for v in l.columns[col] {
+        if v.as_f64() is .Some(x) { if x.is_finite() { most = std.f64.max(most, std.f64.abs(x)) } }
+    }
+    if !(most > 0.0) { return .None }
+    let r = largest_radius(look.largest)
+    let bubbles: Vec<Bubble> = [Bubble { radius: r, label: short_number(most) }]
+    let parts: Vec<f64> = [4.0, 16.0]
+    for part in parts {
+        let x = rounded_figure(most / part)
+        bubbles.push(Bubble { radius: r * std.f64.sqrt(x / most), label: short_number(x) })
+    }
+    .Some(Sizing { most, bubbles })
 }
 
 // ---- the style
@@ -760,21 +822,38 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
             let color = if f.kinds[0] { s.fill.clone() } else { s.strong.clone() }
             legends[i] = Legend { title: "", entries: [Entry { color, label: f.summary.clone() }] }
         }
+        let sized: Option<Sizing> = if look.size_by != "" { sizing(l, look) } else { .None }
+        let get = "[\"get\",${json_text(look.size_by)}]"
+        let numbered = "[\"==\",[\"typeof\",$get],\"number\"]"
         let any = f.kinds[0] || f.kinds[1] || f.kinds[2]
         if f.kinds[0] {
-            let edge = if by is .Some(_) { "#ffffff" } else { s.edge.clone() }
+            // Sized, the areas are drawn in one colour, and their circles in the colours.
+            let area = if sized is .Some(_) { "\"${s.fill}\"" } else { fill.clone() }
+            let edge = if by is .Some(_) && sized is .None { "#ffffff" } else { s.edge.clone() }
             open_layer(mut out, "${f.name}-fill", .Fill, f.name, look.filter)
-            out.push(",\"filter\":${kind_filter("Polygon")},\"paint\":{\"fill-color\":$fill,\"fill-opacity\":$opacity,\"fill-outline-color\":\"$edge\"}}")
+            out.push(",\"filter\":${kind_filter("Polygon")},\"paint\":{\"fill-color\":$area,\"fill-opacity\":$opacity,\"fill-outline-color\":\"$edge\"}}")
         }
         if f.kinds[1] {
             open_layer(mut out, "${f.name}-line", .Line, f.name, look.filter)
             out.push(",\"filter\":${kind_filter("LineString")},\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"},\"paint\":{\"line-color\":$line,\"line-width\":${number_json(line_width(look.size))},\"line-opacity\":$opacity}}")
         }
         // A file with nothing to draw still has a layer, so that the map keeps its features.
+        // Sized, its points are drawn so only where they have no number to size them by.
         if f.kinds[2] || !any {
             let stroke = if look.size == 0 { 0.5 } else { 1.0 }
+            let only = if sized is .Some(_) { "[\"all\",${kind_filter("Point")},[\"!\",$numbered]]" } else { kind_filter("Point") }
             open_layer(mut out, "${f.name}-circle", .Circle, f.name, look.filter)
-            out.push(",\"filter\":${kind_filter("Point")},\"paint\":{\"circle-radius\":${number_json(point_radius(look.size))},\"circle-color\":$point,\"circle-opacity\":$opacity,\"circle-stroke-width\":${number_json(stroke)},\"circle-stroke-color\":\"#ffffff\",\"circle-stroke-opacity\":$opacity}}")
+            out.push(",\"filter\":$only,\"paint\":{\"circle-radius\":${number_json(point_radius(look.size))},\"circle-color\":$point,\"circle-opacity\":$opacity,\"circle-stroke-width\":${number_json(stroke)},\"circle-stroke-color\":\"#ffffff\",\"circle-stroke-opacity\":$opacity}}")
+        }
+        // A circle at the middle of each feature with a number, the largest drawn first.
+        if sized is .Some(z) {
+            let size = "[\"abs\",$get]"
+            let r = number_json(largest_radius(look.largest))
+            open_layer(mut out, "${f.name}-sized", .Circle, f.name, look.filter)
+            out.push(",\"gtx:placement\":\"center\",\"filter\":$numbered,\"layout\":{\"circle-sort-key\":[\"-\",$size]},\"paint\":{\"circle-radius\":[\"*\",$r,[\"sqrt\",[\"/\",$size,${number_json(z.most)}]]],\"circle-color\":$point,\"circle-opacity\":${number_json(look.opacity * 0.8)},\"circle-stroke-width\":1,\"circle-stroke-color\":\"#ffffff\",\"circle-stroke-opacity\":$opacity}}")
+            legends[i].sized = look.size_by.clone()
+            legends[i].bubble = if by is .Some(_) { SIZED_GREY } else { s.strong.clone() }
+            legends[i].bubbles = z.bubbles.clone()
         }
     }
     if base.world && base.basemap != .Imagery {

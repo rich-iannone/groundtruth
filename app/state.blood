@@ -160,6 +160,7 @@ pub enum LayerPart {
 pub enum Picking {
     Nothing
     ColorBy
+    SizeBy
     LabelBy
 }
 
@@ -230,6 +231,20 @@ pub enum Msg {
     CancelDownload
     /// Lists the areas downloaded in the layers panel, or not.
     AreaList { on: bool }
+    /// Keeps the view shown as a bookmark, and has its name written.
+    AddBookmark
+    /// Of the bookmarks, by where they are listed: shows one, begins renaming one, or asks
+    /// whether to delete one.
+    GoToBookmark { at: u64 }
+    RenameBookmark { at: u64 }
+    DeleteBookmark { at: u64 }
+    /// What is written for the name of the bookmark being renamed; names it so.
+    BookmarkText { text: str }
+    BookmarkNamed
+    /// Deletes the bookmark asked about, or not.
+    BookmarkConfirm { yes: bool }
+    /// Lists the bookmarks in the layers panel, or not.
+    BookmarkList { on: bool }
     /// Of the areas downloaded, by where they are listed: frames one, opens its files as layers,
     /// shows it in the Finder, or asks whether to delete it.
     GoToArea { at: u64 }
@@ -319,6 +334,8 @@ pub enum Msg {
     Classes { classes: u64 }
     Method { method: Classify }
     Ramp { ramp: u64 }
+    SizeBy { field: str }
+    Largest { largest: u64 }
     LabelBy { field: str }
 
     // Conditions: drawing only the features meeting one, or selecting them.
@@ -567,6 +584,9 @@ pub struct App {
     pub measure: Vec<gtx.geom.Coord>
     pub measures: Measures
 
+    /// The views kept as bookmarks.
+    pub bookmarks: Bookmarks
+
     /// The tool chosen, by its place in `gtx.ops.registry()`, its parameters as written, whether
     /// it runs on the selection only, and what running it said.
     pub tool: u64
@@ -738,6 +758,7 @@ pub fn App.new() -> App {
         measuring: false
         measure: []
         measures: Measures.new()
+        bookmarks: Bookmarks.new()
         tool: 0
         tool_args: tool_defaults(0)
         tool_selected: false
@@ -1723,6 +1744,10 @@ priv fn App.escape(mut s: App) {
         s.stop_drawing()
     } else if s.downloads.deleting is .Some(_) {
         s.downloads.deleting = .None
+    } else if s.bookmarks.deleting is .Some(_) {
+        s.bookmarks.deleting = .None
+    } else if s.bookmarks.renaming is .Some(_) {
+        s.bookmarks.renaming = .None
     } else if s.downloads.sheet {
         s.download_sheet(false)
     } else if s.help {
@@ -1831,6 +1856,21 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Download => s.start_download(),
         .CancelDownload => s.cancel_download(),
         .AreaList { on } => s.downloads.list_open = on,
+        .AddBookmark => s.add_bookmark(mut cmds),
+        .GoToBookmark { at } => s.go_to_bookmark(at),
+        .RenameBookmark { at } => s.rename_bookmark(at, mut cmds),
+        .DeleteBookmark { at } => {
+            if at < s.bookmarks.kept.len() {
+                s.bookmarks.deleting = .Some(at)
+                s.bookmarks.renaming = .None
+            }
+        },
+        .BookmarkText { text } => {
+            if s.bookmarks.renaming is .Some((at, _)) { s.bookmarks.renaming = .Some((at, text)) }
+        },
+        .BookmarkNamed => s.bookmark_named(),
+        .BookmarkConfirm { yes } => s.bookmark_confirm(yes),
+        .BookmarkList { on } => s.bookmarks.open = on,
         .GoToArea { at } => s.go_to_area(at),
         .OpenArea { at } => s.open_area(at),
         .RevealArea { at } => s.reveal_area(at),
@@ -2031,6 +2071,11 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Classes { classes } => s.relook(|mut l| l.classes = classes),
         .Method { method } => s.relook(|mut l| l.method = method),
         .Ramp { ramp } => s.relook(|mut l| l.ramp = ramp),
+        .SizeBy { field } => {
+            s.picking = .Nothing
+            s.relook(|mut l| l.size_by = field.clone())
+        },
+        .Largest { largest } => s.relook(|mut l| l.largest = largest),
         .LabelBy { field } => {
             s.picking = .Nothing
             s.relook(|mut l| l.label = field.clone())

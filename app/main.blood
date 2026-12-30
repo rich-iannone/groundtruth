@@ -17,6 +17,7 @@ options, to start the window so:
   --basemap imagery|map|none
                           draw this under the files: the Blue Marble, an atlas's map, or nothing
   --color-by FIELD        colour the top file's features by this field
+  --size-by FIELD         size circles at the middles of the top file's features by this field
   --where COND            select the top file's features meeting this condition
   --pin LON,LAT           pick the feature at this longitude and latitude
   --at LON,LAT,ZOOM       show this longitude and latitude, zoomed in to this web map zoom
@@ -30,6 +31,7 @@ options, to start the window so:
   --measure LON,LAT/...   measure along these points
   --measure-area          measure the area those points close
   --measurement N         pick the Nth of the measurements kept, to show in the Measure view
+  --bookmark N            show the Nth of the bookmarks kept
   --shortcuts             show the keyboard shortcuts
   --toolbar icon-and-text|icon-only|text-only
                           show the toolbar's tools so, without keeping the choice
@@ -57,6 +59,7 @@ priv struct Options {
     globe: Option<bool>
     basemap: Option<Basemap>
     color_by: Option<str>
+    size_by: Option<str>
     condition: Option<str>
     table: bool
     health: bool
@@ -67,6 +70,8 @@ priv struct Options {
     measure_area: bool
     /// The measurement kept to pick, from 1; 0 for none.
     measurement: u64
+    /// The bookmark kept to show, from 1; 0 for none.
+    bookmark: u64
     shortcuts: bool
     /// The light theme, or the dark; without one, the system's.
     light: Option<bool>
@@ -103,8 +108,8 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, measure: [], measure_area: false, measurement: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
-    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--panel", "--palette", "--measure", "--measurement", "--theme", "--basemap", "--toolbar", "--large-areas"]
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--size-by", "--where", "--panel", "--palette", "--measure", "--measurement", "--bookmark", "--theme", "--basemap", "--toolbar", "--large-areas"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -122,6 +127,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                 o.crs = .Some(value.clone())
             } else if a == "--color-by" {
                 o.color_by = .Some(value.clone())
+            } else if a == "--size-by" {
+                o.size_by = .Some(value.clone())
             } else if a == "--where" {
                 o.condition = .Some(value.clone())
             } else if a == "--palette" {
@@ -152,6 +159,10 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                 let n = number(a, value)?
                 if !(n >= 1.0 && n <= 1000000.0 && std.f64.round(n) == n) { fail Usage { message: "`--measurement` is a whole number from 1, not `$value`" } }
                 o.measurement = n.to_u64()
+            } else if a == "--bookmark" {
+                let n = number(a, value)?
+                if !(n >= 1.0 && n <= 1000000.0 && std.f64.round(n) == n) { fail Usage { message: "`--bookmark` is a whole number from 1, not `$value`" } }
+                o.bookmark = n.to_u64()
             } else if a == "--pin" {
                 let (lon, lat) = pair(a, value, ",")?
                 o.pin = .Some(gtx.geom.xy(lon, lat))
@@ -685,6 +696,14 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         if from is .Some(f) { let _ = s.fly(f) }
         changed = true
     }
+    // The bookmark the window starts at, once the map is framed in the pane.
+    if s.bookmarks.going is .Some(at) {
+        if !s.refit && s.view.width > 0 {
+            s.bookmarks.going = .None
+            s.go_to_bookmark(at)
+            changed = true
+        }
+    }
     if s.step_flight(std.perf.now_ns()) { changed = true }
     // The globe turned: its sources projected to face where it now does, roughly and drawn so at
     // once as it is dragged, or else in full.
@@ -756,6 +775,10 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
     if s.measures.dirty {
         s.measures.dirty = false
         if s.measures.path != "" && !write_measures(s.measures.path, s.measures.kept) { s.note = "cannot keep the measurements in `${home_short(s.measures.path, s.home)}`" }
+    }
+    if s.bookmarks.dirty {
+        s.bookmarks.dirty = false
+        if s.bookmarks.path != "" && !write_bookmarks(s.bookmarks.path, s.bookmarks.kept) { s.note = "cannot keep the bookmarks in `${home_short(s.bookmarks.path, s.home)}`" }
     }
     changed
 }
@@ -871,6 +894,14 @@ priv fn start(mut s: App, o: Options) -> str {
         if !has { return "`--color-by`: `${s.files[top].name}` has no field `$field`" }
         let _ = on(mut s, Msg.ColorBy { field: field.clone() }, ui.Cmds.new())
     }
+    if o.size_by is .Some(field) {
+        if !open { return "`--size-by` needs a file" }
+        if !s.field_is_numeric(top, field) {
+            let has = if s.src(top) is .Some(j) { if s.map is .Some(m) { m.sources[j].layer.field_index(field) != .None } else { false } } else { false }
+            return if has { "`--size-by`: `$field` of `${s.files[top].name}` does not hold numbers" } else { "`--size-by`: `${s.files[top].name}` has no field `$field`" }
+        }
+        let _ = on(mut s, Msg.SizeBy { field: field.clone() }, ui.Cmds.new())
+    }
     if o.condition is .Some(cond) {
         if !open { return "`--where` needs a file" }
         let _ = on(mut s, Msg.WhereText { text: cond.clone() }, ui.Cmds.new())
@@ -901,6 +932,11 @@ priv fn start(mut s: App, o: Options) -> str {
         let n = s.measures.kept.len()
         if o.measurement > n { return "`--measurement ${o.measurement}`: ${if n == 0 { "no measurements are kept" } else if n == 1 { "one measurement is kept" } else { "$n measurements are kept" }}" }
         let _ = on(mut s, Msg.MeasurePick { at: o.measurement - 1 }, ui.Cmds.new())
+    }
+    if o.bookmark > 0 {
+        let n = s.bookmarks.kept.len()
+        if o.bookmark > n { return "`--bookmark ${o.bookmark}`: ${if n == 0 { "no bookmarks are kept" } else if n == 1 { "one bookmark is kept" } else { "$n bookmarks are kept" }}" }
+        s.bookmarks.going = .Some(o.bookmark - 1)
     }
     if o.palette is .Some(text) {
         let _ = on(mut s, Msg.Palette { on: true }, ui.Cmds.new())
@@ -965,15 +1001,19 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     app.titlebar = under_titlebar(offscreen)
     app.light = light
     app.home = std.sys.Env.var("HOME") ?? ""
-    // A screenshot shows the files opened lately and the measurements kept, but keeps neither,
-    // nor flies; it shows the toolbar as it is first, or as asked, whatever was chosen.
+    // A screenshot shows the files opened lately, the measurements kept and the bookmarks, but
+    // keeps none of them, nor flies; it shows the toolbar as it is first, or as asked, whatever
+    // was chosen.
     let kept = recent_file(app.home)
     app.recent = read_recent(kept)
     let measures = measures_file(app.home)
     if measures != "" { app.measures.kept = read_measures(measures) }
+    let bookmarks = bookmarks_file(app.home)
+    if bookmarks != "" { app.bookmarks.kept = read_bookmarks(bookmarks) }
     if !offscreen {
         app.recent_path = kept
         app.measures.path = measures
+        app.bookmarks.path = bookmarks
         app.settings_path = settings_file(app.home)
         app.read_settings(app.settings_path)
         let _ = gtx.app.native.attach()

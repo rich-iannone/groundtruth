@@ -835,12 +835,20 @@ test "the Layer view checks a file's health when asked, and opens the tools that
             assert s.side && s.tab == .Layer && s.layer_part == .Info && s.files[1].health.len() == 0
             let h = s.files[0].health
             assert h.len() == 3
-            assert h[0] == HealthLine { about: "Geometry", found: "2 of 177 invalid: self-intersection", bad: true }
+            assert h[0].about == "Geometry" && h[0].found == "2 of 177 invalid: self-intersection" && h[0].bad
             assert h[1] == HealthLine { about: "Warnings", found: "177 with wrong-orientation, duplicate-points", bad: false }
             assert h[2] == HealthLine { about: "CRS", found: "Fits OGC:CRS84 (WGS 84 (CRS84))", bad: false }
+            assert h[0].fix is .Some(x) && x.command == "repair" && x.params.len() == 0 && h[1].fix == .None
             // The full report runs in the Tools view.
             let _ = sent(mut s, Msg.ToolFor { command: "validate", params: [], run: true })
             assert s.tab == .Tools && s.tool == tool_at("validate") && s.tool_text.starts_with("countries: 177 features, 2 with errors")
+            // Repairing is offered for the errors, and mends them.
+            let _ = sent(mut s, Msg.ToolFor { command: "repair", params: [], run: true })
+            assert s.tool == tool_at("repair") && s.files.len() == 3 && s.files[2].name == "countries-repair" && s.tool_text.starts_with("changed 177 of 177 features")
+            let _ = sent(mut s, Msg.CheckHealth)
+            assert s.files[2].health[0].found == "All 177 valid" && s.files[2].health[0].fix == .None && s.files[2].health[1].about == "CRS"
+            let _ = sent(mut s, Msg.Remove { file: 2 })
+            assert s.files.len() == 2
             // Swapped coordinates, and the tool that swaps them back, ready to run.
             let _ = sent(mut s, Msg.Activate { file: 1 })
             let _ = sent(mut s, Msg.CheckHealth)
@@ -1305,6 +1313,12 @@ test "the options start the window so, or say what is wrong with them" {
         assert crs.starts_with("`--crs`: ")
         let (_, none) = started(args_of(["--color-by", "NAME"]))
         assert none == "`--color-by` needs a file"
+        let (sized, ok) = started(args_of([COUNTRIES, "--size-by", "POP_EST"]))
+        assert ok == "" && sized.files[0].look.size_by == "POP_EST" && sized.legends[0].bubbles.len() == 3
+        let (_, words) = started(args_of([COUNTRIES, "--size-by", "NAME"]))
+        assert words == "`--size-by`: `NAME` of `countries` does not hold numbers"
+        let (_, missing) = started(args_of([COUNTRIES, "--size-by", "NOPE"]))
+        assert missing == "`--size-by`: `countries` has no field `NOPE`"
     }
 }
 

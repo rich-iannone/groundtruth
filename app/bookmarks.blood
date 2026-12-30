@@ -1,0 +1,203 @@
+/// Bookmarks: views kept by name to come back to, each where the map was centred, how far in,
+/// and whether it was the globe; kept from one run to the next.
+namespace gtx.app
+
+/// A view kept: its name, the longitude and latitude at its middle, its web map zoom, and
+/// whether it shows the globe.
+@derive(Eq, Show)
+pub struct Bookmark {
+    pub name: str
+    pub at: gtx.geom.Coord
+    pub zoom: f64
+    pub globe: bool
+}
+
+/// What the bookmark shows, short, as the layers panel lists it: "Globe · zoom 4.5 · 43.65,
+/// -79.38".
+pub fn Bookmark.about(b: Bookmark, dms: bool) -> str {
+    let place = if dms { lat_lon_text(b.at, true) } else { "${std.text.fmt_f64_fixed(b.at.y, 2)}, ${std.text.fmt_f64_fixed(b.at.x, 2)}" }
+    "${if b.globe { "Globe" } else { "Map" }}  ·  zoom ${trimmed(std.text.fmt_f64_fixed(b.zoom, 1))}  ·  $place"
+}
+
+/// What the window knows of the bookmarks.
+@derive(Eq, Show)
+pub struct Bookmarks {
+    /// Those kept, in the order they were added.
+    pub kept: Vec<Bookmark>
+    /// The one being renamed, and the name written for it so far.
+    pub renaming: Option<(u64, str)>
+    /// The one asked to be deleted.
+    pub deleting: Option<u64>
+    /// Whether the layers panel lists them.
+    pub open: bool
+    /// The one to show once the map is framed in the pane, as the window starts.
+    pub going: Option<u64>
+    /// The file they are kept in ("" when they are not), and whether it is to be written again.
+    pub path: str
+    pub dirty: bool
+}
+
+pub fn Bookmarks.new() -> Bookmarks { Bookmarks { kept: [], renaming: .None, deleting: .None, open: true, going: .None, path: "", dirty: false } }
+
+/// The name for the next bookmark: "Bookmark 1", or the first after it no other has.
+pub fn next_bookmark_name(kept: [Bookmark]) -> str {
+    let n = kept.len() + 1
+    loop {
+        let name = "Bookmark $n"
+        let taken = for b in kept {
+            if b.name == name { break true }
+        } else {
+            false
+        }
+        if !taken { return name }
+        n += 1
+    }
+}
+
+/// The text field a bookmark's name is written in, while it is renamed.
+pub fn bookmark_field_id(at: u64) -> ui.Id { ui.key("root").child("main").child("body").child("layers").child("list").child("bookmarks").index(at).child("rename").child("name") }
+
+/// Keeps the view shown as the last of the bookmarks, named as the next would be, and has its
+/// name written: Return keeps that one. Or says why it cannot.
+pub fn App.add_bookmark(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    if s.map is .None || s.view.width == 0 { return }
+    s.land()
+    let middle = s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0)
+    if middle == .None && s.globe { middle = .Some(s.centre) }
+    if middle == .None {
+        s.note = "cannot keep a bookmark here: the middle of the view is off the map"
+        return
+    }
+    let c = middle ?? return
+    let at = gtx.geom.xy(wrapped(c.x), std.f64.clamp(c.y, -90.0, 90.0))
+    let name = next_bookmark_name(s.bookmarks.kept)
+    s.bookmarks.kept.push(Bookmark { name: name.clone(), at, zoom: s.zoom(), globe: s.globe })
+    s.bookmarks.dirty = true
+    s.bookmarks.open = true
+    s.bookmarks.deleting = .None
+    let n = s.bookmarks.kept.len() - 1
+    s.bookmarks.renaming = .Some((n, ""))
+    s.note = "bookmarked this view as “$name”"
+    cmds.focus(bookmark_field_id(n))
+}
+
+/// Shows the bookmark kept at `at`: the globe or the flat map, as it was, its middle at the
+/// pane's, at its zoom; or says why it cannot.
+pub fn App.go_to_bookmark(mut s: App, at: u64) {
+    if at >= s.bookmarks.kept.len() || s.map is .None { return }
+    let b = s.bookmarks.kept[at].clone()
+    if b.globe != s.globe { s.set_globe(b.globe) }
+    if s.view.width == 0 { return }
+    let flat: Option<gtx.geom.Coord> = if s.globe { .None } else if s.forward is .Some(t) { .Some(t.apply(b.at)) } else { .None }
+    let shown = if flat is .Some(p) { p.x.is_finite() && p.y.is_finite() } else { s.globe }
+    if !shown {
+        s.note = "cannot show “${b.name}” on the map in ${s.crs_title()}"
+        return
+    }
+    let from = s.begin_move()
+    if flat is .Some(p) { s.view = gtx.render.Viewport { x: p.x, y: p.y, ..s.view } } else { s.turn_to(b.at) }
+    s.zoom_about(std.f64.exp2(b.zoom - s.zoom()), s.pane_w / 2.0, s.pane_h / 2.0)
+    s.goto_pin = .None
+    s.arrive(from)
+}
+
+/// Begins renaming the bookmark kept at `at`, its name as it is to change.
+pub fn App.rename_bookmark(mut s: App, at: u64, mut cmds: ui.Cmds<Msg>) {
+    if at >= s.bookmarks.kept.len() { return }
+    s.bookmarks.renaming = .Some((at, s.bookmarks.kept[at].name.clone()))
+    s.bookmarks.deleting = .None
+    cmds.focus(bookmark_field_id(at))
+}
+
+/// Names the bookmark being renamed as written, unless nothing is; it is no longer renamed.
+pub fn App.bookmark_named(mut s: App) {
+    if s.bookmarks.renaming is .Some((at, text)) {
+        let name = std.text.trim(text)
+        if at < s.bookmarks.kept.len() && name != "" && name != s.bookmarks.kept[at].name {
+            s.bookmarks.kept[at].name = name.clone()
+            s.bookmarks.dirty = true
+        }
+    }
+    s.bookmarks.renaming = .None
+}
+
+/// Deletes the bookmark asked about, or keeps it.
+pub fn App.bookmark_confirm(mut s: App, yes: bool) {
+    if s.bookmarks.deleting is .Some(at) {
+        if yes && at < s.bookmarks.kept.len() {
+            let _ = (try { s.bookmarks.kept.remove(at)? }).ok()
+            s.bookmarks.dirty = true
+            s.bookmarks.renaming = .None
+        }
+    }
+    s.bookmarks.deleting = .None
+}
+
+/// The file the bookmarks are kept in: in Application Support on a Mac, and else in
+/// `XDG_DATA_HOME`, or `~/.local/share`; "" without a home.
+pub fn bookmarks_file(home: str) -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1u8 { return if home == "" { "" } else { "$home/Library/Application Support/GroundTruth/bookmarks.geojson" } }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if std.text.starts_with(data, "/") { return "$data/groundtruth/bookmarks.geojson" }
+    if home == "" { "" } else { "$home/.local/share/groundtruth/bookmarks.geojson" }
+}
+
+/// The bookmarks kept, as GeoJSON: a point each at its middle, with its name, its zoom, and
+/// whether it shows the globe or the map.
+pub fn bookmarks_text(kept: [Bookmark]) -> str {
+    let l = gtx.table.Layer.new("bookmarks", gtx.crs.Crs.wgs84())
+    let names: Vec<gtx.table.Value> = []
+    let zooms: Vec<gtx.table.Value> = []
+    let views: Vec<gtx.table.Value> = []
+    for b in kept {
+        l.geoms.push(gtx.geom.Geometry.Point(b.at))
+        l.ids.push(.Null)
+        names.push(.Str(b.name.clone()))
+        zooms.push(.Float(b.zoom))
+        views.push(.Str(if b.globe { "globe" } else { "map" }))
+    }
+    let _ = (try {
+        l.add_column("name", names)?
+        l.add_column("zoom", zooms)?
+        l.add_column("view", views)?
+    }).ok()
+    gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions.defaults())
+}
+
+/// The bookmarks GeoJSON `text` keeps, as `bookmarks_text` writes them; none if it cannot be
+/// read. A feature that is not a point is passed over; one without a name is named as the next
+/// would be, and one without a zoom shows the whole Earth.
+pub fn bookmarks_in(text: [u8]) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    let read = (try { gtx.io.geojson.read(text, "bookmarks")? }).ok() ?? return out
+    let l = read.layer
+    for i in 0..l.len() {
+        let at = if l.geoms[i] is .Point(c) { c } else { continue }
+        if !(at.x.is_finite() && at.y.is_finite()) { continue }
+        let name = if l.value(i, "name") is .Str(t) { std.text.trim(t) } else { "" }
+        let zoom = l.value(i, "zoom").as_f64() ?? 0.0
+        let globe = l.value(i, "view") == .Str("globe")
+        out.push(Bookmark { name: if name == "" { next_bookmark_name(out) } else { name }, at, zoom: if zoom.is_finite() { std.f64.clamp(zoom, 0.0, MAX_ZOOM) } else { 0.0 }, globe })
+    }
+    out
+}
+
+/// The bookmarks kept at `path`; none if there are none, or they cannot be read.
+pub fn read_bookmarks(path: str) -> Vec<Bookmark> needs { std.sys.Fs } {
+    if path == "" { return [] }
+    let bytes = (try { std.sys.Fs.read(path)? }).ok() ?? return []
+    bookmarks_in(bytes)
+}
+
+/// Keeps the bookmarks `kept` at `path`. Whether it could.
+pub fn write_bookmarks(path: str, kept: [Bookmark]) -> bool needs { std.sys.Fs } {
+    let dir = (try { std.path.parent(path)? }).ok() ?? return false
+    let bytes: [u8] = bookmarks_text(kept)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
