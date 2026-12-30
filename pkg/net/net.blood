@@ -1,0 +1,195 @@
+/// GroundTruth's network: `Net.Https`, through which `gtx.vfs` reads remote files a range of bytes
+/// at a time, and `fetch_all`, which fetches what is wanted whole, as tiles are. Both send what
+/// GroundTruth is, and no credentials: Blood's TLS, which they use, is for public data only until
+/// it has been audited.
+namespace gtx.net
+
+/// What GroundTruth calls itself to the servers it asks: its name, version and where it comes
+/// from, as tile servers ask of the programs they serve.
+pub const USER_AGENT: str = "GroundTruth/0.1.0 (+https://github.com/rich-iannone/groundtruth)"
+
+/// The longest one range may take: five minutes, for a slow server or a large range.
+priv fn range_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 300_000, idle_ms: 30_000 }
+}
+
+/// The longest one whole fetch may take: a minute, since what is fetched whole is small.
+priv fn whole_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 60_000, idle_ms: 20_000 }
+}
+
+/// The most bytes one answer may hold: a server that ignores `Range` sends the whole file.
+priv const MAX_ANSWER: u64 = 268435456
+
+/// How many requests for ranges run at once.
+priv const IN_FLIGHT: u64 = 6
+
+/// A request for the bytes of `s`, sent as they are: not compressed, so that the byte offsets
+/// are the file's.
+priv fn range_request(url: str, s: gtx.vfs.Span) -> http.ClientRequest fails { gtx.vfs.Error } {
+    let last = s.at + std.num.max(s.len, 1) - 1
+    try {
+        http.ClientRequest.get(url)
+            .with_header("Range", "bytes=${s.at}-$last")?
+            .with_header("Accept-Encoding", "identity")?
+            .with_header("User-Agent", USER_AGENT)?
+            .with_timeout(range_timeout())
+            .with_max_response_bytes(MAX_ANSWER)
+    } catch {
+        _ => fail gtx.vfs.Error { code: "vfs-url", message: "cannot read `$url`: it cannot be put in a request" },
+    }
+}
+
+/// Where a `Content-Range` value, `bytes A-B/N` or `bytes */N`, puts the bytes (`A`, or 0) and
+/// how many the whole has (`N`).
+pub fn content_range(v: str) -> Option<(u64, u64)> {
+    let t = std.text.trim(v)
+    if !t.starts_with("bytes ") { return .None }
+    let rest = std.text.trim(t[6..t.len()])
+    let slash = (try { std.text.find(rest, "/")? }).ok() ?? (return .None)
+    let size = (try { std.num.parse_u64(rest[slash + 1..rest.len()])? }).ok() ?? (return .None)
+    let range = rest[0..slash]
+    if range == "*" { return .Some((0, size)) }
+    let dash = (try { std.text.find(range, "-")? }).ok() ?? (return .None)
+    let at = (try { std.num.parse_u64(range[0..dash])? }).ok() ?? (return .None)
+    .Some((at, size))
+}
+
+priv fn reply_error(url: str, message: str) -> gtx.vfs.Error {
+    gtx.vfs.Error { code: "net-reply", message: "cannot read `$url`: $message" }
+}
+
+/// Why an answer of `status` holds nothing to read, as `gtx.vfs` codes it.
+priv fn status_error(url: str, status: u16) -> gtx.vfs.Error {
+    if status == 404 || status == 410 {
+        return gtx.vfs.Error { code: "net-not-found", message: "cannot read `$url`: there is nothing there (HTTP $status)" }
+    }
+    if status == 401 || status == 403 {
+        return gtx.vfs.Error { code: "net-denied", message: "cannot read `$url`: it is not public (HTTP $status), and GroundTruth sends no credentials" }
+    }
+    gtx.vfs.Error { code: "net-status", message: "cannot read `$url`: the server answered HTTP $status" }
+}
+
+/// What an answer to a request for `s` holds.
+priv fn answer(url: str, s: gtx.vfs.Span, r: http.ClientResponse) -> gtx.vfs.Got fails { gtx.vfs.Error } {
+    let status = r.status
+    if r.header("Content-Encoding") is .Some(e) {
+        if e != "identity" { fail reply_error(url, "the server sent it compressed (`$e`), though it was asked not to") }
+    }
+    if status == 206 || status == 416 {
+        let c = content_range(r.header("Content-Range") ?? "")
+        if c is .Some(range) {
+            if status == 416 { return gtx.vfs.Got { at: s.at, bytes: [], size: range.1 } }
+            return gtx.vfs.Got { at: range.0, bytes: r.bytes().to_vec(), size: range.1 }
+        }
+        fail reply_error(url, "the server sent part of it without saying which part")
+    }
+    if status == 200 {
+        let b = r.bytes().to_vec()
+        let n = b.len()
+        return gtx.vfs.Got { at: 0, bytes: b, size: n }
+    }
+    fail status_error(url, status)
+}
+
+/// Why a request failed, without the method and URL that `describe` puts first.
+priv fn why_failed(url: str, e: http.ClientError) -> str {
+    let d = e.describe()
+    let prefix = "GET $url: "
+    if d.starts_with(prefix) { d[prefix.len()..d.len()].clone() } else { d }
+}
+
+/// The network over HTTPS: each span is a `Range` request, sent together.
+pub layer Net.Https: gtx.vfs.Net needs { http.Client } {
+    fn get(url: str, spans: [gtx.vfs.Span]) -> Vec<gtx.vfs.Got> fails { gtx.vfs.Error } {
+        let reqs: Vec<http.ClientRequest> = []
+        for s in spans { reqs.push(range_request(url, s)?) }
+        let results = http.Client.execute_all(reqs, IN_FLIGHT)
+        let out: Vec<gtx.vfs.Got> = []
+        for i in 0..results.len() {
+            let res = results[i]
+            if res is .Ok(r) { out.push(answer(url, spans[i], r)?) }
+            if res is .Err(e) { fail gtx.vfs.Error { code: "net-fetch", message: "cannot read `$url`: ${why_failed(url, e)}" } }
+        }
+        out
+    }
+}
+
+/// How what is fetched whole is to come: as it is, or packed with gzip when the server can, to
+/// be unpacked by whoever reads it.
+@derive(Copy, Eq, Show)
+pub enum Packing {
+    Plain
+    Gzip
+}
+
+/// What fetching one URL whole found.
+pub struct Fetched {
+    pub url: str
+    /// The HTTP status, or 0 when no answer came.
+    pub status: u16
+    /// What the answer held, packed as the server sent it.
+    pub bytes: Vec<u8>
+    /// Why there is nothing to read; "" when the answer is the resource (HTTP 200).
+    pub error: str
+    /// The code `gtx.vfs` gives that: `net-not-found`, `net-denied`, `net-status` or `net-fetch`.
+    pub code: str
+}
+
+/// Whether `f` is the resource asked for.
+pub fn Fetched.ok(f: Fetched) -> bool { f.error == "" }
+
+/// Fetches each of `urls` whole, `in_flight` at a time (at least one), each answer at most
+/// `most` bytes; in order, whether each came or not. With `packing` `.Gzip`, the bytes may be
+/// gzip's, as the server sent them.
+pub fn fetch_all(urls: [str], packing: Packing, in_flight: u64, most: u64) -> Vec<Fetched> needs { http.Client } {
+    let out: Vec<Fetched> = []
+    let reqs: Vec<http.ClientRequest> = []
+    let at: Vec<u64> = []
+    for i in 0..urls.len() {
+        let url = urls[i]
+        let made = try {
+            Option.Some(http.ClientRequest.get(url)
+                .with_header("Accept-Encoding", if packing == .Gzip { "gzip" } else { "identity" })?
+                .with_header("User-Agent", USER_AGENT)?
+                .with_timeout(whole_timeout())
+                .with_max_response_bytes(most))
+        } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option<http.ClientRequest>.None,
+        }
+        out.push(Fetched { url: url.clone(), status: 0, bytes: [], error: "cannot read `$url`: it cannot be put in a request", code: "net-fetch" })
+        if move made is .Some(r) {
+            reqs.push(r)
+            at.push(i)
+        }
+    }
+    if reqs.len() == 0 { return out }
+    let results = http.Client.execute_all(reqs, std.num.max(in_flight, 1))
+    let k: u64 = 0
+    for res in move results {
+        let i = at[k]
+        k += 1
+        match move res {
+            .Ok(r) => {
+                out[i].status = r.status
+                if r.status == 200 {
+                    let enc = r.header("Content-Encoding") ?? "identity"
+                    if enc != "identity" && enc != "gzip" {
+                        out[i].error = "the server sent it packed as `$enc`"
+                        out[i].code = "net-reply"
+                    } else {
+                        out[i].bytes = std.mem.take(mut r.body)
+                        out[i].error = ""
+                        out[i].code = ""
+                    }
+                } else {
+                    let e = status_error(urls[i], r.status)
+                    out[i].error = e.message
+                    out[i].code = e.code
+                }
+            },
+            .Err(e) => out[i].error = "cannot read `${urls[i]}`: ${why_failed(urls[i], e)}",
+        }
+    }
+    out
+}
