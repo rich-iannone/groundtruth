@@ -4,7 +4,8 @@
 #
 # The app is the binary `blood build gtx.app.main` makes, in a bundle with assets/app's icon and
 # an Info.plist. It is signed ad hoc, which is enough to run it on the Mac that built it; to give it
-# to others it needs a Developer ID signature and notarizing.
+# to others, app/dmg.sh makes a disk image of it, signed with a Developer ID and notarized if it is
+# given them. app/install.sh installs it.
 #
 # Files given with `open build/GroundTruth.app --args FILE...` open with it, as do those opened
 # with it from the Finder or dropped on its icon. The Info.plist names the kinds of file it reads,
