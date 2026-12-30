@@ -1,6 +1,7 @@
 /// The toolbar: its tools in groups, each with an SF Symbol, a name and a tooltip; shown as icons
 /// over their names, as Pages has them, as icons alone in rounded groups, as Sketch has them, or
-/// as buttons of text. A right click on the bar picks which, and the choice is kept.
+/// as buttons of text. A right click on the bar picks which, and the choice is kept. At its far
+/// right are the views of the panel at the right, picked one at a time, as Keynote has them.
 namespace gtx.app
 
 /// How the toolbar shows its tools.
@@ -53,12 +54,14 @@ pub struct Tool {
 }
 
 /// Tools that go together, drawn side by side; `joined` when they are the halves of one choice, as
-/// the map flat and the globe.
+/// the map flat and the globe; `views` when they pick the view of the panel at the right, the
+/// one on drawn as picked rather than lit.
 @derive(Eq, Show)
 pub struct ToolGroup {
     pub key: str
     pub tools: Vec<Tool>
     pub joined: bool
+    pub views: bool = false
 }
 
 /// The toolbar's groups at its left, for the window as it is now: before a map, only Open.
@@ -83,7 +86,7 @@ pub fn toolbar_groups(s: App) -> Vec<ToolGroup> {
         ]
         joined: true
     })
-    let tools: Vec<Tool> = [Tool { key: "measure", label: "Measure", text: "Measure", symbol: "ruler", tip: "Measure distances and areas (M)", on: s.measuring, msg: Msg.Measure { on: !s.measuring } }]
+    let tools: Vec<Tool> = []
     if open { tools.push(Tool { key: "table", label: "Table", text: "Table", symbol: "tablecells", tip: "Show the attribute table (T)", on: s.table, msg: Msg.Table { on: !s.table } }) }
     if s.earth is .Some(_) { tools.push(Tool { key: "download", label: "Download", text: "Download…", symbol: "arrow.down.circle", tip: "Download an area for use offline (⇧⌘D)", on: s.downloads.sheet, msg: Msg.DownloadSheet { on: !s.downloads.sheet } }) }
     tools.push(Tool { key: "projection", label: "Projection", text: "Projection…", symbol: "skew", tip: "Choose the map's projection (P)", on: s.crs_picker, msg: Msg.CrsPicker { on: !s.crs_picker } })
@@ -105,6 +108,26 @@ pub fn toolbar_window_group(s: App) -> ToolGroup {
     }
 }
 
+/// The group at the toolbar's far right: the views of the panel at the right, the Layer view and
+/// Tools only with a file open; none before a map. Picking the view shown hides the panel.
+pub fn toolbar_views_group(s: App) -> ToolGroup {
+    let tools: Vec<Tool> = []
+    if s.map is .Some(_) {
+        let views: Vec<(Tab, str, str, str, str)> = [
+            (Tab.Inspect, "inspector", "Inspector", "info.circle", "The Inspector: what is under the pointer, or locked there by a click (⌘1)"),
+            (Tab.Measure, "measure", "Measure", "ruler", "Measure distances and areas, and see those kept (M, ⌘2)"),
+        ]
+        if s.files.len() > 0 {
+            views.push((Tab.Layer, "layer", "Layer", "square.3.layers.3d", "Style the active layer, and see what it holds (⌘3)"))
+            views.push((Tab.Tools, "tools", "Tools", "hammer", "Run operations on the active layer (⌘4)"))
+        }
+        for (tab, key, label, symbol, tip) in views {
+            tools.push(Tool { key: key.clone(), label: label.clone(), text: label.clone(), symbol: symbol.clone(), tip: tip.clone(), on: s.side && s.tab == tab, msg: Msg.Panel { tab } })
+        }
+    }
+    ToolGroup { key: "views", tools, joined: true, views: true }
+}
+
 /// The id of the toolbar.
 pub fn toolbar_id() -> ui.Id { ui.key("root").child("main").child("bar") }
 
@@ -113,6 +136,7 @@ pub fn toolbar_tips(s: App) -> Vec<(ui.Id, str)> {
     let out: Vec<(ui.Id, str)> = []
     let groups = toolbar_groups(s)
     groups.push(toolbar_window_group(s))
+    groups.push(toolbar_views_group(s))
     for g in groups {
         for t in g.tools { out.push((toolbar_id().child(g.key).child(t.key), t.tip.clone())) }
     }
@@ -204,9 +228,14 @@ priv fn groups_w(mode: ToolbarMode, groups: [ToolGroup], mut v: ui.View<Msg>) ->
     w
 }
 
-/// How wide the toolbar is drawn in `mode`, from `left`, without its title.
-priv fn bar_w(mode: ToolbarMode, groups: [ToolGroup], right: ToolGroup, left: f32, mut v: ui.View<Msg>) -> f32 {
-    left + 12.0 + groups_w(mode, groups, mut v) + group_gap(mode) + groups_w(mode, [right.clone()], mut v)
+/// How wide the toolbar is drawn in `mode`, from `left`, without its title: `right` are the
+/// groups at its right, of which those without tools are not drawn.
+priv fn bar_w(mode: ToolbarMode, groups: [ToolGroup], right: [ToolGroup], left: f32, mut v: ui.View<Msg>) -> f32 {
+    let w = left + 12.0 + groups_w(mode, groups, mut v)
+    for g in right {
+        if g.tools.len() > 0 { w += group_gap(mode) + groups_w(mode, [g.clone()], mut v) }
+    }
+    w
 }
 
 /// The toolbar, in the mode chosen; as icons alone in a window too narrow for it so, and with
@@ -215,8 +244,12 @@ pub fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
     let left: f32 = if s.titlebar { BUTTONS_W } else { 12.0 }
     let least: f32 = if s.titlebar { TITLEBAR_H } else { 0.0 }
     let groups = toolbar_groups(s)
-    let right = toolbar_window_group(s)
+    let right: Vec<ToolGroup> = [toolbar_window_group(s), toolbar_views_group(s)]
     let mode = if s.toolbar != .IconOnly && v.width() < bar_w(s.toolbar, groups, right, left, mut v) { ToolbarMode.IconOnly } else { s.toolbar }
+    // Too narrow for icons alone, the bar leaves to the menus the theme and the shortcuts, and
+    // then the saves.
+    if v.width() < bar_w(mode, groups, right, left, mut v) { right = [toolbar_views_group(s)] }
+    if v.width() < bar_w(mode, groups, right, left, mut v) && groups.len() > 0 && groups[groups.len() - 1].key == "out" { let _ = (try { groups.pop()? }).ok() }
     let pad_y: f32 = if mode == .IconAndText { 4.0 } else { 7.0 }
     let need = bar_w(mode, groups, right, left, mut v)
     let titled = v.width() - need >= v.measure_text("GroundTruth", ui.Font.sized(14.0, ui.FACE_SEMIBOLD)) + TITLE_GAP + 8.0
@@ -227,28 +260,35 @@ pub fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
         }
         for g in groups { tool_group(mode, g, k, mut v) }
         v.space()
-        tool_group(mode, right, k, mut v)
+        for g in right {
+            if g.tools.len() > 0 { tool_group(mode, g, k, mut v) }
+        }
     }
     v.on_input(|move e| toolbar_input(move e))
 }
 
-/// The tools of group `g`, in a row of their own; in a pill, when shown as icons alone.
+/// The tools of group `g`, in a row of their own; in a pill, when shown as icons alone, or as
+/// text when they are the views. The view picked is drawn as a segment raised from the pill, or,
+/// over its name, on a ground of grey, as Keynote has it.
 priv fn tool_group(mode: ToolbarMode, g: ToolGroup, k: Looks, mut v: ui.View<Msg>) {
-    let style = if mode == .IconOnly { k.tool_pill } else { ui.StyleId.none() }
-    let pad = if mode == .IconOnly { ui.Insets.all(2.0) } else { ui.Insets.zero() }
+    let pilled = mode == .IconOnly || (g.views && mode == .TextOnly)
+    let style = if pilled { k.tool_pill } else { ui.StyleId.none() }
+    let pad = if pilled { ui.Insets.all(2.0) } else { ui.Insets.zero() }
     v.row(g.key, ui.Box { style, w: .Hug, h: .Hug, gap: tool_gap(mode, g.joined), align: .Center, pad }) { v =>
         for t in g.tools {
             match mode {
-                .IconAndText => icon_and_text(t, tool_w(mode, t, mut v), k, mut v),
+                .IconAndText => icon_and_text(t, g.views, tool_w(mode, t, mut v), k, mut v),
                 .IconOnly => {
-                    v.col(t.key, ui.Box { style: if t.on { k.tool_icon_on } else { k.tool_icon }, w: .Fixed(ICON_W), h: .Fixed(ICON_H), align: .Center, justify: .Center }) { v =>
+                    let st = if g.views { if t.on { k.view_seg_on } else { k.tool_icon } } else if t.on { k.tool_icon_on } else { k.tool_icon }
+                    v.col(t.key, ui.Box { style: st, w: .Fixed(ICON_W), h: .Fixed(ICON_H), align: .Center, justify: .Center }) { v =>
                         v.on_click(t.msg.clone())
                         v.describe_click_label(t.tip)
-                        glyph(t, k, mut v)
+                        glyph(t, g.views, k, mut v)
                     }
                 },
                 .TextOnly => {
-                    v.button_styled(t.key, t.text, if t.on { k.button_on } else { k.button }, t.msg.clone())
+                    let st = if g.views { if t.on { k.tab_on } else { k.tab } } else if t.on { k.button_on } else { k.button }
+                    v.button_styled(t.key, t.text, st, t.msg.clone())
                     v.describe_click_label(t.tip)
                 },
             }
@@ -257,25 +297,28 @@ priv fn tool_group(mode: ToolbarMode, g: ToolGroup, k: Looks, mut v: ui.View<Msg
 }
 
 /// Tool `t` as an icon in a well, over its name, `w` points wide: as one control, lit as a whole
-/// when pointed at.
-priv fn icon_and_text(t: Tool, w: f32, k: Looks, mut v: ui.View<Msg>) {
-    v.col(t.key, ui.Box { w: .Fixed(w), h: .Hug, gap: 1.0, align: .Center }) { v =>
+/// when pointed at. A view's ground, picked, takes in its name too.
+priv fn icon_and_text(t: Tool, view: bool, w: f32, k: Looks, mut v: ui.View<Msg>) {
+    let st = if !view { ui.StyleId.none() } else if t.on { k.view_on } else { k.view }
+    v.col(t.key, ui.Box { style: st, w: .Fixed(w), h: .Hug, gap: 1.0, align: .Center, pad: if view { ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 } } else { ui.Insets.zero() } }) { v =>
         v.on_click(t.msg.clone())
         v.describe_click_label(t.tip)
-        v.col("well", ui.Box { style: if t.on { k.tool_well_on } else { k.tool_well }, w: .Fixed(WELL_W), h: .Fixed(WELL_H), align: .Center, justify: .Center }) { v =>
-            glyph(t, k, mut v)
+        let well = if view { ui.StyleId.none() } else if t.on { k.tool_well_on } else { k.tool_well }
+        v.col("well", ui.Box { style: well, w: .Fixed(WELL_W), h: .Fixed(WELL_H), align: .Center, justify: .Center }) { v =>
+            glyph(t, view, k, mut v)
         }
-        v.text("label", t.label, if t.on { k.tool_label_on } else { k.tool_label })
+        v.text("label", t.label, if t.on { if view { k.view_label_on } else { k.tool_label_on } } else { k.tool_label })
     }
 }
 
-/// Tool `t`'s SF Symbol, inked as the tool is.
-priv fn glyph(t: Tool, k: Looks, mut v: ui.View<Msg>) {
-    v.icon_styled("icon", t.symbol, ui.Size { w: GLYPH, h: GLYPH }, ui.IconSpec { kind: ui.IconKind.Symbol, weight: 1u8, pt_size: ICON_PT, tint: ui.IconTint.StyleInk }, if t.on { k.tool_glyph_on } else { k.tool_glyph })
+/// Tool `t`'s SF Symbol, inked as the tool is; a view's, in the text's ink either way.
+priv fn glyph(t: Tool, view: bool, k: Looks, mut v: ui.View<Msg>) {
+    v.icon_styled("icon", t.symbol, ui.Size { w: GLYPH, h: GLYPH }, ui.IconSpec { kind: ui.IconKind.Symbol, weight: 1u8, pt_size: ICON_PT, tint: ui.IconTint.StyleInk }, if t.on && !view { k.tool_glyph_on } else { k.tool_glyph })
 }
 
-/// The settings kept between runs, a `key=value` a line: how the toolbar shows its tools.
-pub fn settings_text(s: App) -> str { "toolbar=${s.toolbar.word()}\n" }
+/// The settings kept between runs, a `key=value` a line: how the toolbar shows its tools, and
+/// whether the panel at the right is shown.
+pub fn settings_text(s: App) -> str { "toolbar=${s.toolbar.word()}\npanel=${if s.side { "shown" } else { "hidden" }}\n" }
 
 /// Takes the settings of `text`, as `settings_text` writes them; lines it does not know, or whose
 /// values it does not, are passed over.
@@ -283,8 +326,12 @@ pub fn App.take_settings(mut s: App, text: str) {
     for line in std.text.lines(text) {
         let parts = std.text.split(std.text.trim(line), "=")
         if parts.len() != 2 { continue }
-        if std.text.trim(parts[0]) == "toolbar" {
-            if toolbar_mode_named(std.text.trim(parts[1])) is .Some(m) { s.toolbar = m }
+        let key = std.text.trim(parts[0])
+        let value = std.text.trim(parts[1])
+        if key == "toolbar" {
+            if toolbar_mode_named(value) is .Some(m) { s.toolbar = m }
+        } else if key == "panel" {
+            if value == "shown" { s.side = true } else if value == "hidden" { s.side = false }
         }
     }
 }
