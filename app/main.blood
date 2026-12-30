@@ -27,7 +27,11 @@ options, to start the window so:
                           show this tab of the panel at the right
   --palette TEXT          open the command palette, searching for TEXT
   --measure LON,LAT/...   measure along these points
+  --measure-area          measure the area those points close
+  --measurement N         pick the Nth of the measurements kept, to show in the inspector
   --shortcuts             show the keyboard shortcuts
+  --toolbar icon-and-text|icon-only|text-only
+                          show the toolbar's tools so, without keeping the choice
   --theme light|dark      show the window in this theme; on a Mac, it starts as the system's"
 
 /// How the app is to run, from its arguments.
@@ -54,9 +58,14 @@ priv struct Options {
     tab: Option<Tab>
     palette: Option<str>
     measure: Vec<gtx.geom.Coord>
+    measure_area: bool
+    /// The measurement kept to pick, from 1; 0 for none.
+    measurement: u64
     shortcuts: bool
     /// The light theme, or the dark; without one, the system's.
     light: Option<bool>
+    /// How the toolbar shows its tools; without one, as last chosen.
+    toolbar: Option<ToolbarMode>
     /// Measures the app instead (see bench.blood), in a window shown when `live`.
     bench: bool
     live: bool
@@ -86,8 +95,8 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], shortcuts: false, light: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
-    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure", "--theme", "--basemap"]
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], measure_area: false, measurement: 0, shortcuts: false, light: .None, toolbar: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure", "--measurement", "--theme", "--basemap", "--toolbar"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -111,6 +120,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                 o.palette = .Some(value.clone())
             } else if a == "--theme" {
                 o.light = .Some(if value == "light" { true } else if value == "dark" { false } else { fail Usage { message: "`--theme` is light or dark, not `$value`" } })
+            } else if a == "--toolbar" {
+                o.toolbar = .Some(toolbar_mode_named(value) ?? fail Usage { message: "`--toolbar` is icon-and-text, icon-only or text-only, not `$value`" })
             } else if a == "--basemap" {
                 o.basemap = .Some(basemap_named(value) ?? fail Usage { message: "`--basemap` is imagery, map or none, not `$value`" })
             } else if a == "--tab" {
@@ -120,6 +131,10 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                     let (lon, lat) = pair(a, part, ",")?
                     o.measure.push(gtx.geom.xy(lon, lat))
                 }
+            } else if a == "--measurement" {
+                let n = number(a, value)?
+                if !(n >= 1.0 && n <= 1000000.0 && std.f64.round(n) == n) { fail Usage { message: "`--measurement` is a whole number from 1, not `$value`" } }
+                o.measurement = n.to_u64()
             } else if a == "--pin" {
                 let (lon, lat) = pair(a, value, ",")?
                 o.pin = .Some(gtx.geom.xy(lon, lat))
@@ -154,6 +169,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.globe = .Some(false)
         } else if a == "--shortcuts" {
             o.shortcuts = true
+        } else if a == "--measure-area" {
+            o.measure_area = true
         } else if a == "--offline" {
             o.offline = true
         } else if a == "--download" {
@@ -715,6 +732,14 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         s.recent_dirty = false
         if s.recent_path != "" && !write_recent(s.recent_path, s.recent) { s.note = "cannot keep the files opened lately in `${s.recent_path}`" }
     }
+    if s.settings_dirty {
+        s.settings_dirty = false
+        if s.settings_path != "" && !write_settings(s.settings_path, settings_text(s)) { s.note = "cannot keep the settings in `${s.settings_path}`" }
+    }
+    if s.measures.dirty {
+        s.measures.dirty = false
+        if s.measures.path != "" && !write_measures(s.measures.path, s.measures.kept) { s.note = "cannot keep the measurements in `${home_short(s.measures.path, s.home)}`" }
+    }
     changed
 }
 
@@ -835,12 +860,19 @@ priv fn start(mut s: App, o: Options) -> str {
         let _ = on(mut s, Msg.SelectWhere, ui.Cmds.new())
         if s.draft_error != "" { return "`--where`: ${s.draft_error}" }
     }
-    if o.tab is .Some(t) { let _ = on(mut s, Msg.Tab { tab: t }, ui.Cmds.new()) }
     if o.table { let _ = on(mut s, Msg.Table { on: true }, ui.Cmds.new()) }
-    if o.measure.len() > 0 {
+    if o.measure.len() > 0 || o.measure_area {
         let _ = on(mut s, Msg.Measure { on: true }, ui.Cmds.new())
+        let _ = on(mut s, Msg.MeasureKind { area: o.measure_area }, ui.Cmds.new())
         s.measure = o.measure.clone()
     }
+    if o.measurement > 0 {
+        let n = s.measures.kept.len()
+        if o.measurement > n { return "`--measurement ${o.measurement}`: ${if n == 0 { "no measurements are kept" } else if n == 1 { "one measurement is kept" } else { "$n measurements are kept" }}" }
+        let _ = on(mut s, Msg.MeasurePick { at: o.measurement - 1 }, ui.Cmds.new())
+    }
+    // After measuring, which shows the inspector.
+    if o.tab is .Some(t) { let _ = on(mut s, Msg.Tab { tab: t }, ui.Cmds.new()) }
     if o.palette is .Some(text) {
         let _ = on(mut s, Msg.Palette { on: true }, ui.Cmds.new())
         let _ = on(mut s, Msg.Query { text: text.clone() }, ui.Cmds.new())
@@ -904,11 +936,17 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     app.titlebar = under_titlebar(offscreen)
     app.light = light
     app.home = std.sys.Env.var("HOME") ?? ""
-    // A screenshot shows the files opened lately, but neither keeps them nor flies.
+    // A screenshot shows the files opened lately and the measurements kept, but keeps neither,
+    // nor flies; it shows the toolbar as it is first, or as asked, whatever was chosen.
     let kept = recent_file(app.home)
     app.recent = read_recent(kept)
+    let measures = measures_file(app.home)
+    if measures != "" { app.measures.kept = read_measures(measures) }
     if !offscreen {
         app.recent_path = kept
+        app.measures.path = measures
+        app.settings_path = settings_file(app.home)
+        app.read_settings(app.settings_path)
         let _ = gtx.app.native.attach()
         app.motion = !gtx.app.native.reduce_motion()
     }
@@ -920,6 +958,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
             app.earth = .Some(e)
         }
     }
+    if o.toolbar is .Some(m) { app.toolbar = m }
     if o.globe is .Some(g) {
         app.globe = g
         app.globe_chosen = true
@@ -1013,6 +1052,9 @@ priv fn window_loop(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut p
     let bar_wire = std.bytes.Bytes.with_capacity(4096u64)
     let wire = std.bytes.Bytes.with_capacity(4096u64)
     let popped = ui.Menu.with_base_id<Msg>(CONTEXT_BASE)
+    // The tooltips as last put over the toolbar.
+    let tip_rects: Vec<f64> = []
+    let tip_lines = ""
     while open {
         // Wait long for the next event when there is nothing to do, so an idle window costs
         // next to nothing.
@@ -1035,6 +1077,17 @@ priv fn window_loop(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut p
             }
             w.input_with(mut app, ui.Input.Cancel, draw, on)
         }
+        // And on the toolbar, how it shows its tools.
+        let asked_bar = app.bar_menu
+        app.bar_menu = .None
+        if asked_bar is .Some(p) {
+            if w.rect_of(toolbar_id()) is .Some(r) {
+                popped = toolbar_menu(app)
+                let shown = popped.encode_bytes()
+                let _ = gtx.app.native.popup(shown.view_of(), r.x.to_f64() + p.x, r.y.to_f64() + p.y)
+            }
+            w.input_with(mut app, ui.Input.Cancel, draw, on)
+        }
         take_native(mut app, w, mut bar, mut popped)
         if app.inbox.len() > 0 { w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Hotkey { id: INBOX_KEY } }, draw, on) }
         if streets_step(mut app, talk.asks, talk.words, 0, pics.map.under_way() != .None) { w.invalidate() }
@@ -1050,7 +1103,32 @@ priv fn window_loop(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut p
         let kind = w.step_host_with(app, mut sh, draw)
         busy = !(kind is ui.engine.FrameKind.Idle)
         if busy { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        // The tools' tooltips, where they are now laid out.
+        let (rects, lines) = tips_of(app, w)
+        if rects != tip_rects || lines != tip_lines {
+            if gtx.app.native.set_tips(rects.view_of(), lines) {
+                tip_rects = rects
+                tip_lines = lines
+            }
+        }
     }
     sh.close()
     0
+}
+
+/// The toolbar's tooltips as `gtx.app.native.set_tips` takes them: four numbers for each tool laid
+/// out, its rectangle in the window, and their lines.
+priv fn tips_of(s: App, w: ui.Scene<Msg>) -> (Vec<f64>, str) {
+    let rects: Vec<f64> = []
+    let lines: Vec<str> = []
+    for (id, tip) in toolbar_tips(s) {
+        if w.rect_of(id) is .Some(r) {
+            rects.push(r.x.to_f64())
+            rects.push(r.y.to_f64())
+            rects.push(r.w.to_f64())
+            rects.push(r.h.to_f64())
+            lines.push(tip.clone())
+        }
+    }
+    (rects, std.text.join(lines, "\n"))
 }
