@@ -454,3 +454,121 @@ test "area and length are measured on the globe or in the plane" {
         assert num(std.json.Value.parse(rivers.report)?, "total") > 30000.0
     }
 }
+
+/// A clockwise square that does not close, with a position repeated, and a polygon whose ring
+/// runs out to a spike and crosses itself coming back.
+priv fn faulty() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("faulty", gtx.crs.Crs.wgs84())
+    let open: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(1.0, 0.0)]
+    b.push(.Polygon([open]), .Int(1), [prop("name", .Str("open"))])
+    let spiked: Vec<gtx.geom.Coord> = [
+        gtx.geom.xy(0.0, 0.0), gtx.geom.xy(10.0, 0.0), gtx.geom.xy(10.0, 10.0), gtx.geom.xy(5.0, 10.0), gtx.geom.xy(5.0, 2.0),
+        gtx.geom.xy(5.0000001, 9.0), gtx.geom.xy(0.0, 10.0), gtx.geom.xy(0.0, 0.0),
+    ]
+    b.push(.Polygon([spiked]), .Int(2), [prop("name", .Str("spiked"))])
+    let bowtie: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(2.0, 2.0), gtx.geom.xy(2.0, 0.0), gtx.geom.xy(0.0, 2.0), gtx.geom.xy(0.0, 0.0)]
+    b.push(.Polygon([bowtie]), .Int(3), [prop("name", .Str("bowtie"))])
+    b.push(.LineString([gtx.geom.xy(3.0, 3.0), gtx.geom.xy(3.0, 3.0)]), .Int(4), [prop("name", .Str("dot"))])
+    b.finish()
+}
+
+test "repair mends what it can and says what it cannot" {
+    let r = run("repair", faulty(), [])?
+    let j = std.json.Value.parse(r.report)?
+    let fixed = j.get("fixed")?
+    assert num(fixed, "duplicate-points") == 2.0 && num(fixed, "ring-not-closed") == 1.0
+    assert num(fixed, "wrong-orientation") == 1.0 && num(fixed, "self-intersection") == 1.0 && num(fixed, "too-few-points") == 1.0
+    assert num(j, "changed") == 3.0 && num(j, "emptied") == 1.0 && num(j, "still_invalid") == 1.0
+    assert r.text == "changed 3 of 4 features\n  duplicate-points: dropped 2 repeated positions\n  ring-not-closed: closed 1 ring\n  wrong-orientation: turned 1 ring round\n  self-intersection: cut 1 spike\n  too-few-points: dropped 1 line or ring too small to keep\n"
+    assert r.warnings.len() == 2
+    assert r.warnings[0].starts_with("1 feature is still invalid, which repair cannot mend yet") && std.text.contains(r.warnings[0], "feature 2 (id 3) \"bowtie\"")
+    assert r.warnings[1] == "1 feature was left empty, with nothing big enough to keep"
+    let check = gtx.geom.ValidOptions { geographic: true }
+    assert r.layer.geoms[0].is_valid(check) && r.layer.geoms[1].is_valid(check) && r.layer.geoms[3] == .Empty
+    assert r.layer.ids == faulty().ids
+    // What it made, it leaves as it is.
+    let again = run("repair", r.layer.clone(), [])?
+    assert num(std.json.Value.parse(again.report)?, "changed") == 0.0 && again.layer == r.layer
+    // Rings are wound as asked, or left as they run.
+    let cw = run("repair", r.layer.clone(), [("orientation", "cw")])?
+    assert num(std.json.Value.parse(cw.report)?.get("fixed")?, "wrong-orientation") == 2.0
+    assert run("repair", cw.layer.clone(), [("orientation", "any")])?.layer == cw.layer
+    // A spike is cut only within the tolerance.
+    let tight = run("repair", faulty(), [("tolerance", "1e-9")])?
+    assert num(std.json.Value.parse(tight.report)?.get("fixed")?, "self-intersection") == 0.0
+    assert op_error("repair", faulty(), [("tolerance", "-1")]).message == "`repair` `tolerance` cannot be negative"
+    assert find("repair")?.idempotent
+    provide { std.sys.Host } {
+        // The two countries that cross themselves do so at spikes.
+        let countries = run("repair", ne("countries")?, [])?
+        let cj = std.json.Value.parse(countries.report)?
+        assert num(cj, "still_invalid") == 0.0 && num(cj.get("fixed")?, "self-intersection") == 3.0
+        let v = run("validate", countries.layer, [])?
+        assert v.ok && std.text.contains(v.text, "177 features, all valid")
+    }
+}
+
+test "explode makes a feature of each part" {
+    let b = gtx.table.Builder.new("parts", gtx.crs.Crs.wgs84())
+    let a = gtx.geom.xy(0.0, 0.0)
+    let c = gtx.geom.xy(1.0, 1.0)
+    b.push(.MultiPoint([a, c]), .Int(7), [prop("name", .Str("pair"))])
+    b.push(.Point(a), .Int(8), [prop("name", .Str("one"))])
+    b.push(.MultiPolygon([[square()]]), .Int(9), [prop("name", .Str("single"))])
+    b.push(.Empty, .Null, [prop("name", .Str("none"))])
+    b.push(.Collection([.Point(c), .MultiLineString([[a, c], [c, a]])]), .Null, [prop("name", .Str("mixed"))])
+    let r = run("explode", b.finish(), [("part", "part")])?
+    let l = r.layer
+    assert l.len() == 8
+    assert r.text == "split 2 multipart features, so 5 features became 8\n"
+    assert std.text.contains(r.report, "\"features_in\":5,\"features_out\":8,\"split\":2")
+    assert l.geoms[0] == .Point(a) && l.geoms[1] == .Point(c) && l.geoms[3] == .Polygon([square()])
+    assert l.geoms[4] == .Empty && l.geoms[7] == .LineString([c, a])
+    let names: Vec<str> = []
+    for i in 0..l.len() { names.push(l.value(i, "name").to_text()) }
+    assert names == ["pair", "pair", "one", "single", "none", "mixed", "mixed", "mixed"]
+    let parts: Vec<gtx.table.Value> = [.Int(1), .Int(2), .Int(1), .Int(1), .Null, .Int(1), .Int(2), .Int(3)]
+    assert l.columns[1] == parts
+    // A feature left whole keeps its id, even when its type changes; parts have none.
+    let ids: Vec<gtx.table.Value> = [.Null, .Null, .Int(8), .Int(9), .Null, .Null, .Null, .Null]
+    assert l.ids == ids
+    assert r.warnings == ["the parts of 1 feature with an id have none, since an id names one feature"]
+    assert op_error("explode", towns(), [("part", "name")]).code == "field-exists"
+    // A layer with nothing to split says so.
+    assert run("explode", towns(), [])?.text == "split nothing: none of the 4 features has more than one part\n"
+    provide { std.sys.Host } {
+        let countries = run("explode", ne("countries")?, [])?
+        assert countries.layer.len() == 288 && countries.layer.kind_counts().len() == 1
+    }
+}
+
+test "calc sets a field from an expression" {
+    let t = towns()
+    let r = run("calc", t.clone(), [("field", "thousands"), ("expr", "pop / 1000")])?
+    assert r.layer.fields.len() == 4 && r.layer.fields[3].name == "thousands" && r.layer.fields[3].kind == .Float
+    assert r.layer.value(0, "thousands") == .Float(5.0)
+    assert r.text == "added `thousands`, a float field, to 4 features\n" && r.warnings.len() == 0
+    assert std.text.contains(r.report, "\"field\":\"thousands\",\"added\":true,\"set\":4,\"nulls\":0,\"type\":\"float\"")
+    // An existing field is set where the condition holds, from the values it had.
+    let up = run("calc", t.clone(), [("field", "name"), ("expr", "upper(name) || '!'"), ("where", "pop > 600")])?
+    assert up.layer.fields.len() == 3
+    assert up.layer.value(0, "name") == .Str("AVA!") && up.layer.value(1, "name") == .Str("Bo") && up.layer.value(3, "name") == .Str("DI!")
+    assert up.text == "set `name`, a string field, in 2 of 4 features\n"
+    // A new field has no value where the condition does not hold, and its type can change.
+    let flag = run("calc", t.clone(), [("field", "big"), ("expr", "pop >= 800"), ("where", "kind = 'town'")])?
+    let big: Vec<gtx.table.Value> = [.Null, .Bool(false), .Null, .Bool(true)]
+    assert flag.layer.columns[3] == big && flag.layer.fields[3].kind == .Bool
+    let retyped = run("calc", t.clone(), [("field", "pop"), ("expr", "pop * 1.5")])?
+    assert retyped.layer.fields[2].kind == .Float && retyped.layer.value(1, "pop") == .Float(750.0)
+    let nulls = run("calc", t.clone(), [("field", "per"), ("expr", "1000 / (pop - 500)")])?
+    assert nulls.warnings.len() == 1 && nulls.warnings[0].starts_with("1 feature has no value for `per`")
+    let whole = run("calc", t.clone(), [("field", "hundreds"), ("expr", "round(pop / 100)")])?
+    assert whole.text == "added `hundreds`, an int field, to 4 features\n"
+    // Mistakes.
+    assert op_error("calc", t, [("field", "x"), ("expr", "popp + 1")]).code == "calc-expr"
+    assert op_error("calc", t, [("field", "x"), ("expr", "1"), ("where", "pop")]).code == "calc-where"
+    assert op_error("calc", t, [("field", ""), ("expr", "1")]).message == "`calc` `field` cannot be empty"
+    let case = op_error("calc", t, [("field", "Name"), ("expr", "1")])
+    assert case.code == "field-case" && case.message.starts_with("`towns` has a field `name`")
+    assert !find("calc")?.idempotent
+}

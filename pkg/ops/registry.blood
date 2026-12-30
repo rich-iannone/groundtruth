@@ -25,7 +25,8 @@ pub enum Kind {
     Fields
     /// Geometry types, comma-separated, in any case: `Polygon,MultiPolygon`.
     Types
-    /// A condition in the expression language: `pop > 1e6 and continent = 'Asia'`.
+    /// An expression in the expression language: a value, such as `round(pop / 1e6, 1)`, or a
+    /// condition, such as `pop > 1e6 and continent = 'Asia'`.
     Expr
     /// One of a few words.
     Choice(Vec<str>)
@@ -199,11 +200,33 @@ pub fn registry() -> Vec<Op> {
         not_idempotent(op("vector.swap_xy", "swap-xy", .Layer, "Swaps the x and y of every position, for data written latitude first.", [], [
             example("Swap the cities' x and y, which were the right way round, so swap-xy warns of the y coordinates beyond -90..90 that it makes.", "places.csv", "swapped.geojson", []),
         ])),
+        op("vector.repair", "repair", .Layer, "Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.", [
+            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
+            param("tolerance", .Number, false, "", "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut."),
+        ], [
+            example("Repair the countries: their rings are turned to run as RFC 7946 asks, and the spikes cut that made two of them cross themselves.", "countries.geojson", "repaired.geojson", []),
+            example("Repair the lakes, dropping the positions that repeat, with their shells wound clockwise.", "lakes.geojson", "lakes-cw.fgb", [("orientation", "cw")]),
+        ]),
+        op("vector.explode", "explode", .Layer, "Splits each multipart feature into a feature for each part, with the same fields.", [
+            param("part", .Text, false, "", "A field to add, numbering each feature's parts from 1."),
+        ], [
+            example("Split the countries into their mainlands and islands, a feature each.", "countries.geojson", "islands.geojson", []),
+            example("Split them, numbering each country's parts in a field called `part`.", "countries.geojson", "parts.fgb", [("part", "part")]),
+        ]),
+        not_idempotent(op("table.calculate", "calc", .Layer, "Sets a field to the value of an expression for each feature, adding the field when the layer has none of that name.", [
+            param("field", .Text, true, "", "The field to set."),
+            param("expr", .Expr, true, "", "The value, such as `round(POP_EST / 1e6, 1)` or `upper(NAME)`."),
+            param("where", .Expr, false, "", "A condition: only the features for which it holds are set, and the others keep their value, or have none in a new field."),
+        ], [
+            example("Add each country's GDP per person, in dollars.", "countries.geojson", "gdp.csv", [("field", "gdp_per_person"), ("expr", "GDP_MD * 1e6 / POP_EST")]),
+            example("Add the cities' populations in millions, to a decimal place.", "places.csv", "millions.csv", [("field", "millions"), ("expr", "round(pop_max / 1e6, 1)")]),
+            example("Write in capitals the names of the cities of under 100,000 people, leaving the others as they are.", "places.csv", "caps.csv", [("field", "name"), ("expr", "upper(name)"), ("where", "pop_max < 1e5")]),
+        ])),
     ]
 }
 
-/// `o`, which gives a different layer when run on its own output: swapping x and y twice gives
-/// the input back.
+/// `o`, which can give a different layer when run on its own output: swapping x and y twice gives
+/// the input back, and a field calculated from itself changes again.
 priv fn not_idempotent(move o: Op) -> Op {
     let out = move o
     out.idempotent = false

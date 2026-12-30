@@ -202,6 +202,9 @@ pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcom
     if c == "swap-xy" { return swap_xy(o, move input) }
     if c == "centroid" { return centroid(o, input, a) }
     if c == "area" || c == "length" { return measure(o, input, a)? }
+    if c == "repair" { return repair(o, move input, a)? }
+    if c == "explode" { return explode(o, move input, a)? }
+    if c == "calc" { return calc(o, input, a)? }
     fail Error { code: "op-unknown", message: "`${o.key()}` is registered but cannot run yet" }
 }
 
@@ -883,4 +886,203 @@ priv fn measure(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
     push_json_num(mut extra, total)
     let text = "added `$field` ($unit, $method); the total is ${shown(total, 2)} $unit\n"
     layer_outcome(o, l, out, extra, text, [])
+}
+
+// ---- repair
+
+/// The most features still invalid after `repair` that its warning names.
+priv const MOST_INVALID_NAMED: u64 = 3
+
+priv fn repair(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let orientation = text_arg(a, "orientation")
+    let winding: gtx.geom.Winding = if orientation == "cw" { .Cw } else if orientation == "any" { .Keep } else { .Ccw }
+    let geographic = l.crs.is_geographic()
+    let tol = if arg(a, "tolerance") is .Number(x) { x } else if geographic { 1e-6 } else { 0.1 / l.crs.params.to_meter }
+    if tol < 0.0 { fail bad("`${o.command}` `tolerance` cannot be negative") }
+    let options = gtx.geom.RepairOptions { winding, tolerance: tol }
+    let check = gtx.geom.ValidOptions { geographic }
+    let n = l.len()
+    let out = move l
+    let done = gtx.geom.Repairs {}
+    let changed: u64 = 0
+    let emptied: u64 = 0
+    let invalid: Vec<u64> = []
+    for i in 0..n {
+        let before = done.total()
+        let g = out.geoms[i].repair(options, mut done)
+        if done.total() != before {
+            changed += 1
+            if g.is_empty() { emptied += 1 }
+        }
+        if !g.is_valid(check) { invalid.push(i) }
+        out.geoms[i] = g
+    }
+    let fixes: Vec<(str, u64, str)> = [
+        ("non-finite", done.non_finite, "dropped ${plural(done.non_finite, "position that was not a number", "positions that were not numbers")}"),
+        ("duplicate-points", done.repeats, "dropped ${plural(done.repeats, "repeated position", "repeated positions")}"),
+        ("ring-not-closed", done.closed, "closed ${plural(done.closed, "ring", "rings")}"),
+        ("wrong-orientation", done.rewound, "turned ${plural(done.rewound, "ring", "rings")} round"),
+        ("self-intersection", done.spikes, "cut ${plural(done.spikes, "spike", "spikes")}"),
+        ("too-few-points", done.dropped, "dropped ${plural(done.dropped, "line or ring", "lines and rings")} too small to keep"),
+    ]
+    let extra: str = ",\"fixed\":{"
+    let text = "changed ${changed} of ${plural(n, "feature", "features")}\n"
+    for i in 0..fixes.len() {
+        let (code, count, what) = fixes[i]
+        if i > 0 { extra.push(",") }
+        extra.push("\"$code\":$count")
+        if count > 0 { text.push("  $code: $what\n") }
+    }
+    extra.push("},\"changed\":$changed,\"emptied\":$emptied,\"still_invalid\":${invalid.len()},\"tolerance\":")
+    push_json_num(mut extra, tol)
+    let warnings: Vec<str> = []
+    if invalid.len() > 0 {
+        let names: Vec<str> = []
+        for i in 0..std.num.min(invalid.len(), MOST_INVALID_NAMED) { names.push(feature_label(out, invalid[i])) }
+        let which = std.text.join(names, ", ")
+        if invalid.len() > MOST_INVALID_NAMED { which.push(" and ${invalid.len() - MOST_INVALID_NAMED} more") }
+        let are = if invalid.len() == 1 { "is" } else { "are" }
+        warnings.push("${plural(invalid.len(), "feature", "features")} $are still invalid, which repair cannot mend yet (rings that cross themselves other than at a spike, or each other, and parts that overlap): $which; `gtx validate` says why")
+    }
+    if emptied > 0 {
+        let were = if emptied == 1 { "was" } else { "were" }
+        warnings.push("${plural(emptied, "feature", "features")} $were left empty, with nothing big enough to keep")
+    }
+    counted_outcome(o, n, move out, extra, text, warnings)
+}
+
+// ---- explode
+
+priv fn explode(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let part = text_arg(a, "part")
+    if part != "" && l.field_index(part) != .None { fail Error { code: "field-exists", message: "`${l.name}` already has a field `$part`; name another with `part`" } }
+    let n = l.len()
+    let src = move l
+    let rows: Vec<u64> = []
+    let geoms: Vec<gtx.geom.Geometry> = []
+    let ids: Vec<gtx.table.Value> = []
+    let numbers: Vec<gtx.table.Value> = []
+    let split: u64 = 0
+    let unnamed: u64 = 0
+    let row: u64 = 0
+    for g in move std.mem.take(mut src.geoms) {
+        let k = g.kind()
+        if k == .Empty || k == .Point || k == .LineString || k == .Polygon {
+            rows.push(row)
+            numbers.push(if g.is_empty() { .Null } else { .Int(1) })
+            geoms.push(g)
+            ids.push(src.ids[row].clone())
+            row += 1
+            continue
+        }
+        let parts = (move g).singles()
+        if parts.len() > 1 {
+            split += 1
+            if !src.ids[row].is_null() { unnamed += 1 }
+        }
+        if parts.len() == 0 {
+            rows.push(row)
+            numbers.push(.Null)
+            geoms.push(.Empty)
+            ids.push(src.ids[row].clone())
+        }
+        let number: i64 = 0
+        let many = parts.len() > 1
+        for p in move parts {
+            number += 1
+            rows.push(row)
+            numbers.push(.Int(number))
+            geoms.push(p)
+            ids.push(if many { .Null } else { src.ids[row].clone() })
+        }
+        row += 1
+    }
+    let out = gtx.table.Layer.new(src.name.clone(), src.crs.clone())
+    out.fields = src.fields.clone()
+    out.dims = src.dims
+    for c in 0..src.columns.len() {
+        let col: Vec<gtx.table.Value> = Vec.with_capacity(rows.len())
+        for r in rows { col.push(src.columns[c][r].clone()) }
+        out.columns.push(col)
+    }
+    out.geoms = geoms
+    out.ids = ids
+    if part != "" {
+        try { out.add_column(part.clone(), numbers)? } catch { gtx.table.Error { message, .. } => fail Error { code: "field-exists", message } }
+    }
+    let warnings: Vec<str> = []
+    if unnamed > 0 {
+        warnings.push("the parts of ${plural(unnamed, "feature", "features")} with an id have none, since an id names one feature")
+    }
+    let none = if n == 0 { "there are no features" } else if n == 1 { "the feature has one part" } else { "none of the $n features has more than one part" }
+    let text = if split == 0 { "split nothing: $none\n" } else { "split ${plural(split, "multipart feature", "multipart features")}, so ${plural(n, "feature", "features")} became ${out.len()}\n" }
+    counted_outcome(o, n, move out, ",\"split\":$split", text, warnings)
+}
+
+// ---- calc
+
+priv fn calc(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let field = text_arg(a, "field")
+    let source = text_arg(a, "expr")
+    let condition = text_arg(a, "where")
+    if field == "" { fail bad("`${o.command}` `field` cannot be empty") }
+    let col = l.field_index(field)
+    if col == .None {
+        for f in l.fields {
+            if std.text.lower(f.name) == std.text.lower(field) {
+                fail Error { code: "field-case", message: "`${l.name}` has a field `${f.name}`, and a field whose name differs only in case cannot sit beside it in GeoPackage, shapefile or SQL; set `${f.name}`, or name another" }
+            }
+        }
+    }
+    let e = try { gtx.expr.Expr.compile(source, l)? } catch {
+        gtx.expr.Error { code, message, at, len } => fail Error { code: "calc-expr", message: gtx.expr.Error { code, message, at, len }.show(source) }
+    }
+    let cond: Option<gtx.expr.Expr> = .None
+    if condition != "" {
+        cond = .Some(try { gtx.expr.Expr.condition(condition, l)? } catch {
+            gtx.expr.Error { code, message, at, len } => fail Error { code: "calc-where", message: gtx.expr.Error { code, message, at, len }.show(condition) }
+        })
+    }
+    let values: Vec<gtx.table.Value> = Vec.with_capacity(l.len())
+    let set: u64 = 0
+    let nulls: u64 = 0
+    for row in 0..l.len() {
+        let pick = if cond is .Some(c) { c.holds(l, row) } else { true }
+        if !pick {
+            values.push(if col is .Some(c) { l.columns[c][row].clone() } else { .Null })
+            continue
+        }
+        let v = e.eval(l, row)
+        set += 1
+        if v.is_null() { nulls += 1 }
+        values.push(v)
+    }
+    let kind: gtx.table.FieldType = .Null
+    for v in values { kind = kind.widen(v.kind()) }
+    if set > 0 { kind = kind.widen(e.kind) }
+    let out = l.clone()
+    if col is .Some(c) {
+        if kind == .Null { kind = l.fields[c].kind }
+        out.fields[c].kind = kind
+        out.columns[c] = values
+    } else {
+        out.fields.push(gtx.table.Field { name: field.clone(), kind })
+        out.columns.push(values)
+    }
+    let added = col == .None
+    let type_name = kind.name()
+    let extra: str = ",\"field\":"
+    gtx.table.push_json_str(mut extra, field)
+    extra.push(",\"added\":$added,\"set\":$set,\"nulls\":$nulls,\"type\":\"$type_name\"")
+    let verb = if added { "added" } else { "set" }
+    let into = if added { "to" } else { "in" }
+    let which = if set == l.len() { plural(set, "feature", "features") } else { "$set of ${plural(l.len(), "feature", "features")}" }
+    let article = if type_name == "int" { "an" } else { "a" }
+    let text = "$verb `$field`, $article $type_name field, $into $which\n"
+    let warnings: Vec<str> = []
+    if nulls > 0 {
+        let has = if nulls == 1 { "has" } else { "have" }
+        warnings.push("${plural(nulls, "feature", "features")} $has no value for `$field`: the expression is null for them, from a field with none, a division by zero or a function with no answer")
+    }
+    layer_outcome(o, l, out, extra, text, warnings)
 }
