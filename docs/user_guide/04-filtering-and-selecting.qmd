@@ -6,7 +6,9 @@ guide-section: "Working with Layers"
 # Filtering and Selecting
 
 `gtx filter` keeps the features for which a condition holds, and `gtx select` keeps the fields you
-name. Between them they cut a layer down to the rows and columns a task needs.
+name. Between them they cut a layer down to the rows and columns a task needs. `gtx calc` works
+out a field from the others, in the same language as the conditions, as
+[Calculating Fields](#calculating-fields) shows.
 
 ## Filtering
 
@@ -225,3 +227,90 @@ Ethiopia,112078730,39.55,8.65
 [`centroid`](measuring.qmd#centroids) turns each country into a point, so the CSV has a pair of
 coordinates per row rather than a column of polygons in WKT. The first two lines are the
 summaries and warnings of `filter` and `centroid`, on standard error.
+
+## Calculating Fields
+
+`gtx calc` sets a field to the value of an expression for each feature. The expression is
+written as a `--where` condition is, with the same values, operators and functions, and a field
+the layer doesn't have is added after the others:
+
+```{.bash filename="Terminal"}
+gtx calc countries.geojson gdp.geojson --field gdp_per_person --expr "round(GDP_MD * 1e6 / POP_EST)"
+```
+
+```text
+added `gdp_per_person`, an int field, to 177 features
+wrote gdp.geojson (177 features)
+```
+
+The field's type comes from the expression: a whole number from `round(x)`, a float from `/`,
+text from `||` or `upper()`, and a boolean from a comparison. The new field can be used at once,
+further down a pipe:
+
+```{.bash filename="Terminal"}
+gtx calc places.csv --field millions --expr "round(pop_max / 1e6, 1)" \
+  | gtx filter - --where "millions >= 15" \
+  | gtx select - --fields name,millions --format csv --digits 2
+```
+
+```text
+added `millions`, a float field, to 243 features
+kept 6 of 243 features
+name,millions,longitude,latitude
+New York,19.0,-73.98,40.75
+Mexico City,19.0,-99.13,19.44
+Shanghai,15.0,121.43,31.22
+Tokyo,35.7,139.75,35.69
+Mumbai,19.0,72.86,19.02
+São Paulo,18.8,-46.63,-23.56
+```
+
+The functions of the geometry work too, so this gives each country's area in square kilometres,
+measured on the globe:
+
+```{.bash filename="Terminal"}
+gtx calc countries.geojson km2.geojson --field km2 --expr "round(area() / 1e6)"
+```
+
+[`gtx area`](measuring.qmd#areas) measures areas with more choice: in hectares, or in the plane of
+a projected CRS.
+
+### Some Features Only
+
+`--where` sets the field only for the features for which a condition holds. The others keep the
+value they had, or, in a new field, have none. Two commands in a pipe then give every place a
+size:
+
+```{.bash filename="Terminal"}
+gtx calc places.csv --field size --expr "'city'" --where "pop_max >= 1e6" \
+  | gtx calc - sized.csv --field size --expr "'town'" --where "size is null"
+```
+
+```text
+added `size`, a string field, to 137 of 243 features
+set `size`, a string field, in 106 of 243 features
+wrote sized.csv (243 features)
+```
+
+The expression is worked out for each feature from the values it had before, so
+`--field pop_max --expr "pop_max * 2"` doubles each population once. Setting a field the layer
+has can change its type, as `pop_max * 1.5` makes the whole numbers of `pop_max` floats. Where the
+expression is null, from a field with no value, a division by zero or a function with no answer,
+the field has no value, and a warning says how many features that is.
+
+### Names of Fields
+
+`--field` names the field exactly, case included, unlike the names in an expression. A new field
+whose name differs from one the layer has only in case is refused, since GeoPackage, shapefiles
+and SQL cannot keep the two apart:
+
+```{.bash filename="Terminal"}
+gtx calc countries.geojson --field name --expr "upper(NAME)"
+```
+
+```text
+error[field-case]: `countries` has a field `NAME`, and a field whose name differs only in case cannot sit beside it in GeoPackage, shapefile or SQL; set `NAME`, or name another
+```
+
+An expression that can't be read stops the command with status 2, as [Mistakes](#mistakes)
+shows for `--where`, with the error code `calc-expr`, or `calc-where` for the condition.
