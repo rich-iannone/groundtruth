@@ -235,7 +235,8 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                     map_pane(s, k, mut v)
                     if s.table && open { table_drawer(s, k, mut v) }
                 }
-                if open { side_panel(s, k, mut v) }
+                // Before a file is open, the panel shows the Earth's feature picked.
+                if open || s.earth_pinned() is .Some(_) { side_panel(s, k, mut v) }
             }
             status_bar(s, k, mut v)
         }
@@ -262,13 +263,16 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch }, plain, Msg.Help { on: !s.help })
         v.key(ui.KeyIn.Char { ch }, shift, Msg.Help { on: !s.help })
     }
-    if s.files.len() == 0 { return }
-    v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, Msg.ExportLayer)
+    if s.map is .None { return }
+    if s.files.len() > 0 {
+        v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, Msg.ExportLayer)
+        v.key(ui.KeyIn.Char { ch: 97u32 }, cmd, Msg.SelectAll)
+        v.key(ui.KeyIn.Char { ch: 116u32 }, plain, Msg.Table { on: !s.table })
+    }
     for ch in [101u32, 69u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.ExportMap) }
     v.key(ui.KeyIn.Char { ch: 99u32 }, cmd, Msg.Copy)
     // With ⌥, a Mac's keyboard may give "ç" for the C.
     for ch in [99u32, 231u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.CopyImage) }
-    v.key(ui.KeyIn.Char { ch: 97u32 }, cmd, Msg.SelectAll)
     v.key(ui.KeyIn.Char { ch: 108u32 }, cmd, Msg.GoToAsk)
     v.key(ui.KeyIn.Char { ch: 91u32 }, cmd, Msg.Back)
     v.key(ui.KeyIn.Char { ch: 93u32 }, cmd, Msg.Forward)
@@ -286,7 +290,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Right, plain, Msg.Nudge { dx: -0.25, dy: 0.0 })
     v.key(ui.KeyIn.Up, plain, Msg.Nudge { dx: 0.0, dy: 0.25 })
     v.key(ui.KeyIn.Down, plain, Msg.Nudge { dx: 0.0, dy: -0.25 })
-    v.key(ui.KeyIn.Char { ch: 116u32 }, plain, Msg.Table { on: !s.table })
+    v.key(ui.KeyIn.Char { ch: 103u32 }, plain, Msg.GlobeView { on: !s.globe })
     v.key(ui.KeyIn.Char { ch: 109u32 }, plain, Msg.Measure { on: !s.measuring })
     v.key(ui.KeyIn.Char { ch: 108u32 }, plain, Msg.Labels { on: !s.labels })
     v.key(ui.KeyIn.Char { ch: 112u32 }, plain, Msg.CrsPicker { on: true })
@@ -303,15 +307,22 @@ priv fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
         v.text("name", "GroundTruth", k.title)
         v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
         v.button_styled("open", "Open…", k.button, Msg.Open)
-        if s.files.len() > 0 {
+        if s.map is .Some(_) {
+            let open = s.files.len() > 0
             v.button_styled("fit", "Fit", k.button, Msg.Fit)
             v.button_styled("search", "Search  ⌘K", k.button, Msg.Palette { on: true })
             v.spacer("gap2", .Fixed(6.0), .Fixed(0.0))
-            v.button_styled("measure", "Measure", if s.measuring { k.button_on } else { k.button }, Msg.Measure { on: !s.measuring })
-            v.button_styled("table", "Table", if s.table { k.button_on } else { k.button }, Msg.Table { on: !s.table })
-            v.button_styled("projection", "Projection…", k.button, Msg.CrsPicker { on: true })
+            // The map flat, or the globe: two halves of one control.
+            v.row("view", ui.Box { gap: 0.0 }) { v =>
+                v.button_styled("map", "Map", if s.globe { k.button } else { k.button_on }, Msg.GlobeView { on: false })
+                v.button_styled("globe", "Globe", if s.globe { k.button_on } else { k.button }, Msg.GlobeView { on: true })
+            }
             v.spacer("gap3", .Fixed(6.0), .Fixed(0.0))
-            v.button_styled("export", "Export…", k.button, Msg.ExportLayer)
+            v.button_styled("measure", "Measure", if s.measuring { k.button_on } else { k.button }, Msg.Measure { on: !s.measuring })
+            if open { v.button_styled("table", "Table", if s.table { k.button_on } else { k.button }, Msg.Table { on: !s.table }) }
+            v.button_styled("projection", "Projection…", k.button, Msg.CrsPicker { on: true })
+            v.spacer("gap4", .Fixed(6.0), .Fixed(0.0))
+            if open { v.button_styled("export", "Export…", k.button, Msg.ExportLayer) }
             v.button_styled("png", "Save PNG…", k.button, Msg.ExportMap)
         }
         v.space()
@@ -321,8 +332,9 @@ priv fn toolbar(s: App, k: Looks, mut v: ui.View<Msg>) {
 }
 
 priv fn map_pane(s: App, k: Looks, mut v: ui.View<Msg>) {
-    v.stack("map", ui.Box { style: if s.files.len() > 0 { k.paper } else { k.empty }, w: .Fill, h: .Fill }) { v =>
-        if s.files.len() == 0 {
+    let has_map = s.map is .Some(_)
+    v.stack("map", ui.Box { style: if has_map { k.paper } else { k.empty }, w: .Fill, h: .Fill }) { v =>
+        if !has_map {
             welcome(s, k, mut v)
         } else {
             if !s.picture.is_none() { sheet(s, mut v) }
@@ -360,6 +372,33 @@ priv fn welcome(s: App, k: Looks, mut v: ui.View<Msg>) {
                         v.button_styled("name", name, k.name, Msg.OpenRecent { path: p.clone() })
                         v.text("where", clipped(home_short(dir, s.home), 64), k.dim)
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The files `welcome_card` offers to open again, at most.
+priv const RECENT_CARD: u64 = 2
+
+/// What lies over the Earth before a file is open, small enough to sit in the corner clear of the
+/// globe: how to open one, the files opened lately, and how to go somewhere.
+priv fn welcome_card(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("welcome", ui.Box { w: .Hug, style: k.float, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0) }) { v =>
+        v.text("a", "Open a file to see it over the Earth", k.float_text)
+        v.row("acts", ui.Box { gap: 6.0, align: .Center }) { v =>
+            v.button_styled("open", "Open…", k.primary, Msg.Open)
+            v.button_styled("go", "Go to a place  ⌘L", k.float_chip, Msg.GoToAsk)
+            v.button_styled("hide", "✕", k.float_chip, Msg.Welcome { on: false })
+        }
+        let n = std.num.min(s.recent.len(), RECENT_CARD)
+        if n > 0 {
+            v.row("recent", ui.Box { gap: 6.0, align: .Center }) { v =>
+                v.text("label", "Recent", k.float_dim)
+                for i in 0..n {
+                    let p = s.recent[i]
+                    let name = (try { std.path.file_name(p)? }).ok() ?? p.clone()
+                    v.button_styled("r$i", clipped(name, 14), k.float_chip, Msg.OpenRecent { path: p.clone() })
                 }
             }
         }
@@ -513,16 +552,20 @@ priv fn map_chrome(s: App, k: Looks, mut v: ui.View<Msg>) {
             zoom_buttons(k, mut v)
         }
         v.space()
-        if s.metres_per_point() is .Some(mpp) {
-            let (len, label) = scale_bar(mpp, 140.0)
-            v.row("scale", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { v =>
-                v.col("bar", ui.Box { w: .Hug, gap: 2.0 }) { v =>
-                    v.text("label", label, k.float_dim)
-                    v.rect("ink", ui.Box { style: k.scale_ink, w: .Fixed(len.to_f32()), h: .Fixed(3.0) })
+        v.col("foot", ui.Box { w: .Hug, gap: 8.0 }) { v =>
+            if s.metres_per_point() is .Some(mpp) {
+                let (len, label) = scale_bar(mpp, 140.0)
+                v.row("scale", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { v =>
+                    v.col("bar", ui.Box { w: .Hug, gap: 2.0 }) { v =>
+                        v.text("label", label, k.float_dim)
+                        v.rect("ink", ui.Box { style: k.scale_ink, w: .Fixed(len.to_f32()), h: .Fixed(3.0) })
+                    }
+                    v.text("ratio", scale_text(mpp), k.float_dim)
                 }
-                v.text("ratio", scale_text(mpp), k.float_dim)
+                v.decorative()
             }
-            v.decorative()
+            // Over the Earth, before a file is open, how to open one: in the corner, clear of the globe.
+            if s.files.len() == 0 && s.welcome { welcome_card(s, k, mut v) }
         }
     }
 }
@@ -579,7 +622,7 @@ priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
             v.button_styled("at", "lat, lon  $place", k.link, Msg.Dms { on: !s.dms })
             v.text("zoom", "zoom ${std.text.fmt_f64_fixed(s.zoom(), 2)}", k.status)
             if s.metres_per_point() is .Some(mpp) { v.button_styled("scale", scale_text(mpp), k.link, Msg.Ask { text: "1:" }) }
-            v.button_styled("crs", clipped(m.crs.label(), 44), k.link, Msg.CrsPicker { on: true })
+            v.button_styled("crs", clipped(if s.globe { "Globe, facing ${if s.dms { lat_lon_text(s.centre, true) } else { facing_text(s.centre) }}" } else { m.crs.label() }, 44), k.link, Msg.CrsPicker { on: true })
             if s.painting is .Some(share) {
                 v.text("drawn", "drawing… ${std.text.fmt_f64_fixed(100.0 * share, 0)}%", k.status)
             } else {
@@ -596,6 +639,7 @@ priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
         }
         v.space()
         if s.note != "" { v.text("note", clipped(s.note, 120), k.status) }
+        if s.base.earth.len() > 0 { v.text("credit", if s.base.relief { "Natural Earth  ·  NASA Blue Marble" } else { "Natural Earth" }, k.status) }
     }
 }
 
