@@ -123,6 +123,11 @@ pub fn App.drag_sources(s: App) -> Vec<str> {
     for name in shown {
         if s.base.earth.contains(name) { out.push(earth_source(name)) }
     }
+    // Of the streets, their land, water and roads.
+    if s.streets.covering {
+        out.push(STREETS_LAND.clone())
+        for name in ["water", "landcover", "park", "transportation", "boundary"] { out.push(street_source(name)) }
+    }
     out
 }
 
@@ -189,7 +194,22 @@ priv fn App.faced(mut s: App, failed: str) -> bool {
 /// Turns the globe to face longitude and latitude `c`, and has the picture drawn again.
 pub fn App.turn_to(mut s: App, c: gtx.geom.Coord) {
     s.centre = gtx.geom.xy(wrapped(c.x), std.f64.clamp(c.y, -MOST_LAT, MOST_LAT))
+    s.view = s.centred(s.view)
     if s.face() { s.stale = true }
+}
+
+/// The zoom from which the globe is dragged and zoomed as if flat, and turned to face what the
+/// view is at once the drag settles: where so little of it shows that it is all but flat.
+pub const FLAT_DRAG_ZOOM: f64 = 9.0
+
+/// Turns the globe to face what is at the middle of the view, dragged as if flat: the picture
+/// shown moved with it, so that it stays where it is until the globe is drawn so.
+pub fn App.recentre(mut s: App) {
+    if !s.globe || (s.view.x == 0.0 && s.view.y == 0.0) || s.view.width == 0 { return }
+    let c = s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0) ?? return
+    s.shown = gtx.render.Viewport { x: s.shown.x - s.view.x, y: s.shown.y - s.view.y, ..s.shown }
+    s.view = s.centred(s.view)
+    s.centre = gtx.geom.xy(wrapped(c.x), std.f64.clamp(c.y, -MOST_LAT, MOST_LAT))
 }
 
 /// Shows the map as the globe, or flat, at the zoom it is at: the globe faces what the flat map
@@ -315,9 +335,31 @@ pub fn App.go_to_place(mut s: App, at: u64) {
     s.arrive(from)
 }
 
+/// The zoom a point of the streets is shown at, gone to: a street's.
+pub const STREET_POINT_ZOOM: f64 = 17.0
+
 /// Frames feature `row` of the map's source `j`: an Earth's country by its main lands, leaving far
-/// islands and territories out, and a point at a town's zoom.
+/// islands and territories out, a point at a town's zoom, and a point of the streets at a
+/// street's.
+/// Frames `b`, of longitudes and latitudes, as a move to go back from; a point is zoomed in to,
+/// to see the streets about it.
+pub fn App.frame_lonlat(mut s: App, b: gtx.geom.Bbox) {
+    if b.is_empty() { return }
+    if b.width() == 0.0 && b.height() == 0.0 {
+        s.go_to_zoom(b.minx, b.miny, std.f64.max(s.zoom(), STREET_POINT_ZOOM), false)
+        return
+    }
+    let from = s.begin_move()
+    let _ = s.frame_box(b, 48.0)
+    s.arrive(from)
+}
+
 pub fn App.frame_feature(mut s: App, j: u64, row: u64) {
+    if s.street_layer(j) != "" {
+        let at: Option<gtx.geom.Bbox> = if s.map is .Some(m) { if row < m.sources[j].layer.len() { .Some(m.sources[j].layer.geoms[row].bbox()) } else { .None } } else { .None }
+        s.frame_lonlat(at ?? return)
+        return
+    }
     if s.earth_layer(j) == "" {
         let from = s.begin_move()
         let _ = s.frame_source_rows(j, [row])
@@ -352,17 +394,21 @@ pub fn App.centre_at(mut s: App, x: f64, y: f64) {
     }
 }
 
-/// The feature to mark under (`x`, `y`) in the pane: a file's, or, with no file open, the Earth's.
+/// The feature to mark under (`x`, `y`) in the pane: a file's, or the streets'; or, with no file
+/// open, the Earth's.
 pub fn App.hover_at(s: App, x: f64, y: f64) -> Option<gtx.render.Hit> {
     let hit = s.find(x, y) ?? return .None
-    if s.files.len() > 0 && s.file_of(hit.source) == .None { return .None }
+    if s.files.len() > 0 && s.file_of(hit.source) == .None && s.street_layer(hit.source) == "" { return .None }
     .Some(hit)
 }
 
-/// The Earth's feature picked, if it is the Earth's.
-pub fn App.earth_pinned(s: App) -> Option<gtx.render.Hit> {
+/// Whether source `j` of the map is the map's own, not a file's: the Earth's or the streets'.
+pub fn App.is_base(s: App, j: u64) -> bool { s.earth_layer(j) != "" || s.street_layer(j) != "" }
+
+/// The feature picked, if it is the map's own: the Earth's or the streets'.
+pub fn App.base_pinned(s: App) -> Option<gtx.render.Hit> {
     if s.pinned is .Some(h) {
-        if s.earth_layer(h.source) != "" { return .Some(h) }
+        if s.is_base(h.source) { return .Some(h) }
     }
     .None
 }
