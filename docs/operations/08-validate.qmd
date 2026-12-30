@@ -4,10 +4,10 @@ title: "vector.validate"
 
 <!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
 
-Checks every geometry against the OGC Simple Features rules and for suspect coordinates.
+Checks every geometry against the OGC Simple Features rules and for suspect coordinates, and, when asked, their types, orientation, precision, stacking and area of use.
 
 ```text
-gtx validate INPUT [OPTIONS]
+gtx validate INPUT [--types TYPE,...] [--orientation rfc7946|ccw|cw|any] [--min-decimals N] [--max-stacked N] [--stacked-decimals N] [--crs-area] [OPTIONS]
 ```
 
 | Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
@@ -16,13 +16,22 @@ gtx validate INPUT [OPTIONS]
 
 ## Parameters
 
-`validate` takes no parameters.
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `types` | `--types TYPE,...` | strings |  | The geometry types allowed, such as `Polygon,MultiPolygon`; a feature of another type is an error. |
+| `orientation` | `--orientation` | one of `rfc7946`, `ccw`, `cw` or `any` | `rfc7946` | How polygon rings should run: as RFC 7946 asks, shells counter-clockwise and holes clockwise, with a warning for those that do not; `ccw` or `cw` for shells that way and holes the other, with an error; or `any`. |
+| `min-decimals` | `--min-decimals N` | number |  | The fewest decimals a feature's coordinates should have: a feature none of whose coordinates has as many is an error. 0 or less checks for whole numbers, or numbers rounded to tens, hundreds and so on. |
+| `max-stacked` | `--max-stacked N` | number |  | The most features that may share a place: a point, or a geometry the same but for where its rings start and which way its lines run. More is an error; without it, features that share a place are warnings. |
+| `stacked-decimals` | `--stacked-decimals N` | number |  | Round coordinates to this many decimals before comparing them, so that features at nearly the same place count as sharing it. |
+| `crs-area` | `--crs-area` | boolean | `false` | Check that the features are within the area of use of the layer's CRS, and that a projected layer's coordinates are not degrees. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
 
 Every operation also takes the options for reading its INPUT, such as `--input-crs`, which are not parameters. [`gtx validate`](../reference/cli/validate.qmd) in the CLI reference lists them.
 
 ## Units and CRS
 
-The rules are checked in the layer's coordinates, whatever its CRS. In longitude and latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 is reported as `out-of-range`.
+The rules are checked in the layer's coordinates, whatever its CRS. In longitude and latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 is reported as `out-of-range`. `crs-area` checks each feature against the area of use of the layer's CRS, and that a projected layer's coordinates are not degrees; when it finds either, or anything out of range, the report ends by suggesting `gtx doctor`.
 
 ## Examples
 
@@ -55,6 +64,18 @@ gtx validate rivers.geojson
 rivers: 13 features, all valid
 ```
 
+Check that the cities are points with at least two decimals, no two of them at the same place.
+
+```{.bash filename="Terminal"}
+gtx validate places.csv --types Point --min-decimals 2 --max-stacked 1
+```
+
+```text
+places: 243 features, all valid
+```
+
+Its parameters, as JSON: `{"types":["Point"],"min-decimals":2,"max-stacked":1}`
+
 ## JSON Schema
 
 The parameters as [JSON Schema](https://json-schema.org), as `gtx ops validate` gives them in `params`:
@@ -63,9 +84,55 @@ The parameters as [JSON Schema](https://json-schema.org), as `gtx ops validate` 
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "vector.validate@1",
-  "description": "Checks every geometry against the OGC Simple Features rules and for suspect coordinates.",
+  "description": "Checks every geometry against the OGC Simple Features rules and for suspect coordinates, and, when asked, their types, orientation, precision, stacking and area of use.",
   "type": "object",
-  "properties": {},
+  "properties": {
+    "types": {
+      "description": "The geometry types allowed, such as `Polygon,MultiPolygon`; a feature of another type is an error.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "Point",
+          "MultiPoint",
+          "LineString",
+          "MultiLineString",
+          "Polygon",
+          "MultiPolygon",
+          "GeometryCollection"
+        ]
+      },
+      "minItems": 1
+    },
+    "orientation": {
+      "description": "How polygon rings should run: as RFC 7946 asks, shells counter-clockwise and holes clockwise, with a warning for those that do not; `ccw` or `cw` for shells that way and holes the other, with an error; or `any`.",
+      "type": "string",
+      "enum": [
+        "rfc7946",
+        "ccw",
+        "cw",
+        "any"
+      ],
+      "default": "rfc7946"
+    },
+    "min-decimals": {
+      "description": "The fewest decimals a feature's coordinates should have: a feature none of whose coordinates has as many is an error. 0 or less checks for whole numbers, or numbers rounded to tens, hundreds and so on.",
+      "type": "number"
+    },
+    "max-stacked": {
+      "description": "The most features that may share a place: a point, or a geometry the same but for where its rings start and which way its lines run. More is an error; without it, features that share a place are warnings.",
+      "type": "number"
+    },
+    "stacked-decimals": {
+      "description": "Round coordinates to this many decimals before comparing them, so that features at nearly the same place count as sharing it.",
+      "type": "number"
+    },
+    "crs-area": {
+      "description": "Check that the features are within the area of use of the layer's CRS, and that a projected layer's coordinates are not degrees.",
+      "type": "boolean",
+      "default": false
+    }
+  },
   "required": [],
   "additionalProperties": false
 }
