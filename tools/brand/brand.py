@@ -441,22 +441,22 @@ def social_card(w: Outlines) -> str:
     words, _ = w.paths([("Ground", INK_DARK), ("Truth", TEAL_DARK)], 96 + size + 40, 150 + size / 2 + 33, 66)
     parts.append(words)
     lines = [
-        ("A fast, single-binary GIS for people and for agents.", 40, INK_DARK, 1.0),
-        ("Open, check, transform and map geodata, with every step recorded.", 28, INK_DARK, 0.72),
+        ("A fast, dependency-free GIS", 40, INK_DARK, 1.0),
+        ("for the desktop and the command line, for people and for agents.", 28, INK_DARK, 0.72),
     ]
     y = 400
     for text, cap_px, colour, opacity in lines:
         body, _ = w.paths([(text, colour)], 100, y, cap_px * 0.7)
         parts.append(f'<g opacity="{opacity}">{body}</g>')
         y += cap_px * 1.55
-    chips = ["gtx, the command line", "GroundTruth, the app", "a replayable op log", "10 formats, both ways"]
+    chips = ["GroundTruth, the app", "gtx, the command line", "a replayable op log", "10 formats, both ways"]
     x = 100
     for chip in chips:
         body, cw = w.paths([(chip, SAND)], x + 18, 560, 15)
         parts.append(f'<rect x="{x}" y="535" width="{cw + 36:.0f}" height="36" rx="18" fill="{SAND}" fill-opacity="0.10" stroke="{SAND}" stroke-opacity="0.28"/>')
         parts.append(body)
         x += cw + 36 + 14
-    return svg(width, height, "".join(parts), "GroundTruth: a fast, single-binary GIS for people and for agents")
+    return svg(width, height, "".join(parts), "GroundTruth: a fast, dependency-free GIS for the desktop and the command line")
 
 
 # Rendering
