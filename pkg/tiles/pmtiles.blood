@@ -1,0 +1,381 @@
+/// PMTiles (version 3): tiles in one file, found by id through directories of entries, so that
+/// a tile is one read from a file, or one range request from a server.
+///
+/// The file is a header of 127 bytes, the root directory, the metadata (JSON), the leaf
+/// directories and then the tiles. A directory's entries each name a run of tiles with the same
+/// bytes, or (with a run of 0) a leaf directory holding the entries of those ids on.
+namespace gtx.tiles
+
+priv fn invalid(what: str) -> Error { Error { code: "pmtiles-invalid", message: "the archive is damaged: $what" } }
+
+/// How a PMTiles archive packs its directories, metadata or tiles.
+pub const PACKED_UNKNOWN: u64 = 0
+pub const PACKED_NONE: u64 = 1
+pub const PACKED_GZIP: u64 = 2
+
+/// A tile type: Mapbox vector tiles.
+pub const TYPE_MVT: u64 = 1
+
+/// The bytes of the header and how many of the first bytes hold the root directory.
+pub const HEADER_LEN: u64 = 127
+pub const FIRST_READ: u64 = 16384
+
+/// The most bytes a directory or the metadata is unpacked to.
+priv const MAX_DIRECTORY_BYTES: u64 = 67108864
+
+/// What a PMTiles archive's header says.
+@derive(Eq, Show)
+pub struct Header {
+    pub root_at: u64
+    pub root_len: u64
+    pub meta_at: u64
+    pub meta_len: u64
+    pub leaves_at: u64
+    pub leaves_len: u64
+    pub data_at: u64
+    pub data_len: u64
+    /// How many tiles the archive answers for, how many entries say so, and how many different
+    /// tiles there are; 0 when not known.
+    pub addressed: u64
+    pub entries: u64
+    pub contents: u64
+    pub clustered: bool
+    /// How the directories and metadata, and the tiles, are packed (`PACKED_*`).
+    pub internal: u64
+    pub tile_packing: u64
+    pub tile_type: u64
+    pub min_zoom: u64
+    pub max_zoom: u64
+    /// The longitude/latitude box the tiles cover, and where and at what zoom to look first.
+    pub bounds: gtx.geom.Bbox
+    pub center_zoom: u64
+    pub center_lon: f64
+    pub center_lat: f64
+}
+
+/// A directory entry: from tile id `key`, `run` tiles whose bytes are `length` bytes from
+/// `offset` (in the tiles), or, when `run` is 0, a leaf directory there (in the leaves).
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub key: u64
+    pub offset: u64
+    pub length: u64
+    pub run: u64
+}
+
+/// The degrees, in ten-millionths, of the four bytes at `at`.
+priv fn e7(b: [u8], at: u64) -> f64 {
+    let u = le_bits(b, at, at + 4)
+    let n: i64 = if u >= 0x80000000 { u.to_i64() - 4294967296 } else { u.to_i64() }
+    n.to_f64() / 10000000.0
+}
+
+/// The header in the first bytes of an archive, `b`.
+pub fn read_header(b: [u8]) -> Header fails { Error } {
+    if b.len() < HEADER_LEN { fail invalid("it is shorter than a header") }
+    if std.text.from_utf8_lossy(b[0..7]) != "PMTiles" { fail invalid("it does not start with `PMTiles`") }
+    if b[7] != 3u8 { fail Error { code: "pmtiles-unsupported", message: "the archive is PMTiles version ${b[7]}; GroundTruth reads version 3" } }
+    let r = std.bytes.Reader.new(b)
+    let n: Vec<u64> = []
+    r.seek(8) ?? fail invalid("the header is short")
+    for _ in 0..11 { n.push(r.u64_le() ?? fail invalid("the header is short")) }
+    let h = Header {
+        root_at: n[0], root_len: n[1], meta_at: n[2], meta_len: n[3], leaves_at: n[4], leaves_len: n[5], data_at: n[6], data_len: n[7], addressed: n[8], entries: n[9], contents: n[10],
+        clustered: b[96] == 1u8,
+        internal: b[97].to_u64(),
+        tile_packing: b[98].to_u64(),
+        tile_type: b[99].to_u64(),
+        min_zoom: b[100].to_u64(),
+        max_zoom: b[101].to_u64(),
+        bounds: gtx.geom.Bbox.of(e7(b, 102), e7(b, 106), e7(b, 110), e7(b, 114)),
+        center_zoom: b[118].to_u64(),
+        center_lon: e7(b, 119),
+        center_lat: e7(b, 123),
+    }
+    if h.internal != PACKED_NONE && h.internal != PACKED_GZIP {
+        fail Error { code: "pmtiles-unsupported", message: "the archive's directories are packed in a way GroundTruth does not read (${packing_name(h.internal)})" }
+    }
+    h
+}
+
+/// The name of packing `p`.
+pub fn packing_name(p: u64) -> str {
+    if p == PACKED_NONE { "none" } else if p == PACKED_GZIP { "gzip" } else if p == 3 { "brotli" } else if p == 4 { "zstd" } else { "unknown" }
+}
+
+priv fn unpack(b: [u8], packing: u64) -> Vec<u8> fails { Error } {
+    if packing == PACKED_NONE { return b.to_vec() }
+    try { std.compress.gzip.decompress(b, MAX_DIRECTORY_BYTES)? } catch {
+        _ => fail invalid("a directory's gzip packing is damaged"),
+    }
+}
+
+priv fn dir_varint(b: [u8], mut at: u64) -> u64 fails { Error } {
+    try { pb_varint(b, mut at, b.len())? } catch {
+        _ => fail invalid("a directory ends inside a number"),
+    }
+}
+
+/// The entries of directory `b` (unpacked), in order of id.
+pub fn read_directory(b: [u8]) -> Vec<Entry> fails { Error } {
+    let at: u64 = 0
+    let n = dir_varint(b, mut at)?
+    // Each entry takes at least four bytes, so a count past that is damage, not a big directory.
+    if n > b.len() { fail invalid("a directory has more entries than bytes") }
+    let out: Vec<Entry> = Vec.with_capacity(n)
+    let key: u64 = 0
+    for _ in 0..n {
+        key += dir_varint(b, mut at)?
+        out.push(Entry { key, offset: 0, length: 0, run: 0 })
+    }
+    for i in 0..n { out[i].run = dir_varint(b, mut at)? }
+    for i in 0..n { out[i].length = dir_varint(b, mut at)? }
+    for i in 0..n {
+        let v = dir_varint(b, mut at)?
+        out[i].offset = if v == 0 && i > 0 { out[i - 1].offset + out[i - 1].length } else if v == 0 { fail invalid("the first entry of a directory follows nothing") } else { v - 1 }
+    }
+    out
+}
+
+/// The entry of `entries` that answers for tile id `key`: the run holding it, or the leaf
+/// directory that may.
+pub fn find_entry(entries: [Entry], key: u64) -> Option<Entry> {
+    // The last entry whose id is at most `key`.
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if entries[mid].key <= key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let e = entries[lo - 1]
+    if e.run == 0 || key - e.key < e.run { .Some(e) } else { .None }
+}
+
+/// An open archive: its header, metadata and root directory, with the leaf directories read so
+/// far. Its tiles are read through a `gtx.vfs.Source`.
+pub struct Archive {
+    pub header: Header
+    /// The metadata, as JSON text.
+    pub metadata: str
+    root: Vec<Entry>
+    leaves: Vec<(u64, Vec<Entry>)>
+}
+
+priv fn source_read(at: u64, len: u64) -> Vec<u8> needs { gtx.vfs.Source } fails { Error } {
+    try { gtx.vfs.read_span(at, len)? } catch {
+        gtx.vfs.Error { code, message } => fail Error { code: if code == "vfs-range" { "pmtiles-invalid" } else { "io" }, message },
+    }
+}
+
+/// The archive the source holds.
+pub fn Archive.open() -> Archive needs { gtx.vfs.Source } fails { Error } {
+    let size = gtx.vfs.Source.size()
+    let first = source_read(0, std.num.min(size, FIRST_READ))?
+    let h = read_header(first)?
+    let root_bytes = if h.root_at + h.root_len <= first.len() { first[h.root_at..h.root_at + h.root_len].to_vec() } else { source_read(h.root_at, h.root_len)? }
+    let root = read_directory(unpack(root_bytes, h.internal)?)?
+    let metadata = if h.meta_len == 0 { "{}" } else { std.text.from_utf8_lossy(unpack(source_read(h.meta_at, h.meta_len)?, h.internal)?) }
+    Archive { header: h, metadata, root, leaves: [] }
+}
+
+/// The leaf directory at `offset` in the leaves, read once and kept.
+priv fn Archive.leaf(mut a: Archive, e: Entry) -> Vec<Entry> needs { gtx.vfs.Source } fails { Error } {
+    for (at, entries) in a.leaves {
+        if at == e.offset { return entries.clone() }
+    }
+    let entries = read_directory(unpack(source_read(a.header.leaves_at + e.offset, e.length)?, a.header.internal)?)?
+    // A view needs one or two: start again rather than keep them all.
+    if a.leaves.len() >= 64 { a.leaves = [] }
+    a.leaves.push((e.offset, entries.clone()))
+    entries
+}
+
+/// Where tile `t`'s bytes are in the source: their offset and length; `.None` when the archive
+/// does not have it.
+pub fn Archive.locate(mut a: Archive, t: TileId) -> Option<(u64, u64)> needs { gtx.vfs.Source } fails { Error } {
+    let key = t.key()
+    let dir = a.root.clone()
+    for _ in 0..4 {
+        let e = find_entry(dir, key) ?? (return .None)
+        if e.run > 0 { return .Some((a.header.data_at + e.offset, e.length)) }
+        dir = a.leaf(e)?
+    }
+    fail invalid("its directories are nested more than four deep")
+}
+
+/// Tile `t`, unpacked; `.None` when the archive does not have it.
+pub fn Archive.tile(mut a: Archive, t: TileId) -> Option<Vec<u8>> needs { gtx.vfs.Source } fails { Error } {
+    let (at, len) = a.locate(t)? ?? (return .None)
+    let b = source_read(at, len)?
+    if a.header.tile_packing == PACKED_NONE { return .Some(b) }
+    if a.header.tile_packing != PACKED_GZIP {
+        fail Error { code: "pmtiles-unsupported", message: "the archive's tiles are packed in a way GroundTruth does not read (${packing_name(a.header.tile_packing)})" }
+    }
+    .Some(unpacked(b)?)
+}
+
+/// Every tile id the archive has entries for, with the leaf directories read: for a list of what
+/// an archive holds.
+pub fn Archive.entries(mut a: Archive) -> Vec<Entry> needs { gtx.vfs.Source } fails { Error } {
+    let out: Vec<Entry> = []
+    let todo: Vec<(Entry, u64)> = []
+    for e in a.root { todo.push((e, 0)) }
+    todo.reverse()
+    while todo.try_pop() is .Some((e, depth)) {
+        if e.run > 0 {
+            out.push(e)
+            continue
+        }
+        if depth >= 3 { fail invalid("its directories are nested more than four deep") }
+        let leaf = a.leaf(e)?
+        let i = leaf.len()
+        while i > 0 {
+            i -= 1
+            todo.push((leaf[i], depth + 1))
+        }
+    }
+    out
+}
+
+// Writing.
+
+/// What to say of an archive being written, besides its tiles.
+@derive(Eq, Show)
+pub struct About {
+    pub min_zoom: u64
+    pub max_zoom: u64
+    pub bounds: gtx.geom.Bbox
+    pub center_zoom: u64
+    pub center_lon: f64
+    pub center_lat: f64
+    /// The metadata, as JSON text: `name`, `attribution`, `vector_layers` and the like.
+    pub metadata: str
+}
+
+priv fn push_varint(mut w: std.bytes.Writer, v: u64) {
+    let n = v
+    while n >= 0x80 {
+        w.push_u8((n & 0x7F).to_u8() | 0x80u8)
+        n = n >> 7
+    }
+    w.push_u8(n.to_u8())
+}
+
+/// Directory `entries`, as PMTiles writes one (unpacked).
+pub fn write_directory(entries: [Entry]) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(entries.len() * 6 + 8)
+    push_varint(mut w, entries.len())
+    let last: u64 = 0
+    for e in entries {
+        push_varint(mut w, e.key - last)
+        last = e.key
+    }
+    for e in entries { push_varint(mut w, e.run) }
+    for e in entries { push_varint(mut w, e.length) }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if i > 0 && e.offset == entries[i - 1].offset + entries[i - 1].length { push_varint(mut w, 0) } else { push_varint(mut w, e.offset + 1) }
+    }
+    w.into_vec()
+}
+
+priv fn push_e7(mut w: std.bytes.Writer, deg: f64) {
+    let n = std.f64.round(deg * 10000000.0).to_i64()
+    let u: u64 = if n < 0 { (n + 4294967296).to_u64() } else { n.to_u64() }
+    w.push_u32_le(u.to_u32())
+}
+
+/// The root directory, packed, and the leaves after it, for `entries`: the root alone when it
+/// fits in the archive's first read, else leaves of more and more entries until the root of
+/// them does.
+priv fn directories(entries: [Entry]) -> (Vec<u8>, Vec<u8>) {
+    let root = std.compress.gzip.compress(write_directory(entries))
+    if root.len() <= FIRST_READ - HEADER_LEN { return (root, []) }
+    let per: u64 = 4096
+    loop {
+        let leaves = std.bytes.Writer.new()
+        let tops: Vec<Entry> = []
+        let i: u64 = 0
+        while i < entries.len() {
+            let j = std.num.min(i + per, entries.len())
+            let leaf = std.compress.gzip.compress(write_directory(entries[i..j]))
+            tops.push(Entry { key: entries[i].key, offset: leaves.len(), length: leaf.len(), run: 0 })
+            leaves.push_bytes(leaf)
+            i = j
+        }
+        let top = std.compress.gzip.compress(write_directory(tops))
+        if top.len() <= FIRST_READ - HEADER_LEN { return (top, leaves.into_vec()) }
+        per *= 2
+    }
+}
+
+/// A PMTiles archive of `tiles` (each tile and its bytes as they are to be kept, gzip packed),
+/// with what `about` says. Tiles with the same bytes are kept once.
+pub fn write_archive(tiles: [(TileId, Vec<u8>)], about: About) -> Vec<u8> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..tiles.len() {
+        let (t, _) = tiles[i]
+        order.push((t.key(), i))
+    }
+    order.sort_by_key { e => e.0 }
+    let data = std.bytes.Writer.new()
+    let seen: Map<Vec<u8>, (u64, u64)> = Map.new()
+    let entries: Vec<Entry> = []
+    let addressed: u64 = 0
+    for (key, i) in order {
+        if entries.len() > 0 && entries[entries.len() - 1].key == key { continue }
+        let (_, bytes) = tiles[i]
+        let digest = std.hash.blake3(bytes).to_vec()
+        let (offset, length) = if seen.lookup(digest) is .Some(at) {
+            at
+        } else {
+            let at = (data.len(), bytes.len())
+            data.push_bytes(bytes)
+            seen.insert(digest, at)
+            at
+        }
+        addressed += 1
+        let n = entries.len()
+        if n > 0 && entries[n - 1].offset == offset && entries[n - 1].key + entries[n - 1].run == key {
+            entries[n - 1].run += 1
+            continue
+        }
+        entries.push(Entry { key, offset, length, run: 1 })
+    }
+    let (root, leaves) = directories(entries)
+    let meta = std.compress.gzip.compress(std.bytes.of_str(about.metadata))
+    let root_at = HEADER_LEN
+    let meta_at = root_at + root.len()
+    let leaves_at = meta_at + meta.len()
+    let data_at = leaves_at + leaves.len()
+    let w = std.bytes.Writer.with_capacity(data_at + data.len())
+    w.push_bytes(std.bytes.of_str("PMTiles"))
+    w.push_u8(3)
+    for v in [root_at, root.len(), meta_at, meta.len(), leaves_at, leaves.len(), data_at, data.len(), addressed, entries.len(), seen.len()] { w.push_u64_le(v) }
+    w.push_u8(1)
+    w.push_u8(PACKED_GZIP.to_u8())
+    w.push_u8(PACKED_GZIP.to_u8())
+    w.push_u8(TYPE_MVT.to_u8())
+    w.push_u8(about.min_zoom.to_u8())
+    w.push_u8(about.max_zoom.to_u8())
+    let b = about.bounds
+    push_e7(mut w, b.minx)
+    push_e7(mut w, b.miny)
+    push_e7(mut w, b.maxx)
+    push_e7(mut w, b.maxy)
+    w.push_u8(about.center_zoom.to_u8())
+    push_e7(mut w, about.center_lon)
+    push_e7(mut w, about.center_lat)
+    w.push_bytes(root)
+    w.push_bytes(meta)
+    w.push_bytes(leaves)
+    w.push_bytes(data.into_vec())
+    w.into_vec()
+}
+
+/// `bytes` gzip packed, as archives keep tiles: as they are when they already are.
+pub fn packed(bytes: [u8]) -> Vec<u8> {
+    if bytes.len() >= 2 && bytes[0] == 0x1Fu8 && bytes[1] == 0x8Bu8 { return bytes.to_vec() }
+    std.compress.gzip.compress(bytes)
+}
