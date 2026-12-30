@@ -143,7 +143,7 @@ specification puts them:
 | `fill` | polygons | `fill-color`, `fill-opacity`, `fill-outline-color` | |
 | `line` | lines, and the edges of polygons | `line-color`, `line-width`, `line-opacity`, `line-dasharray` | `line-cap`, `line-join`, `line-miter-limit` |
 | `circle` | points | `circle-radius`, `circle-color`, `circle-opacity`, `circle-stroke-width`, `circle-stroke-color`, `circle-stroke-opacity` | |
-| `symbol` | labels | `text-color`, `text-opacity`, `text-halo-color`, `text-halo-width` | `text-field`, `text-size`, and more, as below |
+| `symbol` | labels and icons | `text-color`, `text-opacity`, `text-halo-color`, `text-halo-width`, `icon-color`, `icon-opacity`, `icon-halo-color`, `icon-halo-width` | `text-field`, `text-size`, `icon-image`, and more, as below |
 
 Every type also takes `visibility`, `visible` or `none`, in `layout`. Sizes are in pixels,
 except that `text-offset`, `text-radial-offset`, `text-max-width` and `text-line-height` are in
@@ -151,6 +151,11 @@ ems, multiples of the text size. A property that is not set has the specificatio
 black for colours, for instance, and 1 pixel for `line-width`. `fill-outline-color` draws a
 1-pixel edge around each polygon. A map with no `background` layer is transparent where nothing
 else is drawn.
+
+`line-dasharray` gives the lengths of a line's dashes and the gaps between them, in multiples
+of its width: `[2, 1]` draws dashes twice as long as the line is wide. SVG output and the app
+draw the dashes; PNG output draws the line solid, and says so. The app also draws a pattern
+solid when it has no gaps or repeats in less than 2 pixels, too fine to see.
 
 A layer can also have:
 
@@ -176,8 +181,11 @@ A `symbol` layer labels features with its `text-field`. That is an expression, s
 
 - **Points** are labelled at each point, moved by `text-anchor`, `text-offset` and
   `text-radial-offset`. `text-variable-anchor` gives anchors to try in turn, until one fits.
-- **Lines** are labelled at the middle of their longest part. Labels along lines are not drawn
-  yet, so `symbol-placement` `line` gets a warning and a label at the middle.
+- **Lines** are labelled at the middle of their longest part. With `symbol-placement` `line`,
+  the label is turned to follow the line, at its middle or a quarter of the way from either
+  end, wherever it fits and the line is straight enough. With `symbol-spacing`, a line at least
+  twice that long is labelled every `symbol-spacing` along it instead, and labels of the same
+  text are kept that far apart, so a road cut into pieces is not labelled on every piece.
 - **Polygons** are labelled at the point inside the biggest part that is farthest from its
   edges, found on the map as drawn. It is the kind of point `gtx centroid --inside` finds; see
   [Points Inside](measuring.qmd#points-inside).
@@ -192,6 +200,39 @@ A label wider than `text-max-width` ems, 10 unless you say otherwise, is broken 
 even length, `text-line-height` ems apart. `text-justify` aligns the lines, and
 `text-transform` can put them in capitals or lower case. Labels are always set in GroundTruth's
 built-in copy of DejaVu Sans, so `text-font` is read and has no effect.
+
+### Icons
+
+`icon-image` puts an icon at each point a `symbol` layer labels, with the text beside it. The
+icons are the 211 of [Maki](https://github.com/mapbox/maki) 8.0.1, built in, so a style names
+one, as `"restaurant"` or `"rail-metro"`, and needs no `sprite`; an underscore may stand for a
+hyphen. A name that is not Maki's draws no icon, and a constant one gets a warning. Like any
+property, `icon-image` can be an expression: a `match` on a feature's `class` gives each kind
+of place its own icon.
+
+```json
+{"id": "places", "type": "symbol", "source": "pois",
+  "layout": {
+    "text-field": ["get", "name"], "text-size": 10,
+    "text-variable-anchor": ["top", "right", "bottom", "left"], "text-radial-offset": 1.1,
+    "icon-image": ["match", ["get", "class"], "cafe", "cafe", "railway", "rail", "information"],
+    "icon-size": 0.8
+  },
+  "paint": {"icon-color": "#ffffff", "icon-halo-color": "#3b7dd8", "icon-halo-width": 3}}
+```
+
+An icon is 15 pixels across at `icon-size` 1, in `icon-color`. Maki's icons are drawn as
+shapes, not from an image, so their halo is drawn differently from a web map's: it is a disc
+behind the icon, `icon-halo-width` pixels wider than the icon all round, in
+`icon-halo-color`, and edged with the text's halo when the text has one. With no halo colour,
+the icon is drawn alone.
+
+An icon and its text are placed together, or not at all: if the text does not fit, the icon
+is left out too, unless the text is `text-optional`, and an icon that does not fit leaves its
+text out, unless the icon is `icon-optional`. A feature with no text gets its icon alone.
+`icon-allow-overlap`, `icon-ignore-placement` and `icon-padding` (2 pixels unless you say
+otherwise) work for icons as the `text-` ones do for text. Icons go only at points: a layer
+with `symbol-placement` `line` gets a warning, and its labels without icons.
 
 ## Expressions
 
@@ -382,14 +423,14 @@ warning: source `tiles`: `vector` sources are not supported yet, so it and its l
 warning: `center` and `zoom` are ignored: static maps are framed on their data (use a bounding box to frame them otherwise)
 warning: layer `land`: `fill-pattern` is not supported yet, so it is ignored
 warning: layer `rivers`: `line-colour` is not supported, so it is ignored; did you mean `line-color`?
-warning: layer `river-names`: labels along lines are not supported yet, so they go at the middle of each line
-warning: layer `river-names`: `icon-image` is not supported yet, so it is ignored
+warning: layer `river-names`: `icon-image` names `river`, which is not one of Maki's icons, so no icon is drawn
+warning: layer `river-names`: icons are drawn only at points, not along lines, so they are left out
 warning: layer `hills`: `hillshade` layers are not supported yet, so it is left out
 wrote web.svg: 1024 × 511 px, in OGC:CRS84 (WGS 84 (CRS84))
 ```
 
 `glyphs` and `sprite` are left out without a warning, since labels use the built-in font and
-icons are not drawn. The camera, `center`, `zoom`, `bearing` and `pitch`, is replaced by framing
+icons are Maki's, built in. The camera, `center`, `zoom`, `bearing` and `pitch`, is replaced by framing
 on the data, or on `--bbox`. To draw a layer of vector tiles, give its source the type `geojson`
 and the layer's data as a file.
 
