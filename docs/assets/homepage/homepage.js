@@ -1,5 +1,5 @@
 // The homepage's showcase: sections that rise into view, the stats counted up, the terminals
-// typed out, the app's two pictures and the bench's jobs read out on hover. With reduced motion,
+// typed out, the pictures picked by chips and the bench's jobs read out on hover. With reduced motion,
 // everything is shown in place at once; without the script, the page is complete as it is.
 (() => {
   "use strict";
@@ -185,7 +185,7 @@
 
   /* ── The app ──────────────────────────────────────────────────────────────────────────────── */
 
-  // Its two pictures, one at a time, picked by the chips over them
+  // The hero's pictures, and the app's, one at a time, picked by the chips over them
   function shots() {
     for (const box of document.querySelectorAll(".gt-shots")) {
       const app = box.closest(".gt-app");
