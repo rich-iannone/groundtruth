@@ -107,9 +107,11 @@
 - **Maps in any projection.** `gtx render` draws SVG and PNG, styled with a subset of the
   MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ string of 14
   methods.
-- **A desktop app for everyone else.** GroundTruth opens onto the Earth, a globe to turn, and
-  draws the same files over it on a map you can style, query, select, measure and transform,
-  with a table, a legend, a command palette and every operation a click away. See
+- **A desktop app, to see the data and go deeper.** GroundTruth opens onto the Earth, a globe to
+  turn, and draws the same files over it on a map to explore: style it, query it, select,
+  measure and transform, with a table, a legend, a command palette and every operation a click
+  away. Each tool shows the `gtx` command that does the same, so an agent can take up what was
+  tried in the window, and it can open the window onto what it made. See
   [The desktop app](#the-desktop-app).
 - **It runs in a browser too.** The [Playground](https://rich-iannone.github.io/groundtruth/playground/)
   is `gtx` compiled to WebAssembly, with nothing to install.
@@ -314,9 +316,10 @@ checked 4 operations of ops.jsonl: each still reads what it read, and makes what
 
 ## The desktop app
 
-GroundTruth is the same engine in a window. It opens onto the Earth, as a globe to turn: Natural
-Earth's countries, cities, seas, lakes and rivers over NASA's Blue Marble, all on the disk, with
-nothing fetched. Click a country to see its fields, or type a place's name to go there.
+GroundTruth is the same engine in a window, where the data can be seen, explored and worked on
+further. It opens onto the Earth, as a globe to turn: Natural Earth's countries, cities, seas,
+lakes and rivers over NASA's Blue Marble, all on the disk, with nothing fetched. Click a country
+to see its fields, or type a place's name to go there.
 
 <p align="center">
   <picture>
@@ -380,7 +383,8 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
   export. They are kept between runs, as GeoJSON.
 - **Every operation is a tool.** The Tools tab runs `gtx`'s eleven operations on a layer, with a
-  form for their parameters, and shows the `gtx` command that does the same from a shell.
+  form for their parameters, and shows the `gtx` command that does the same from a shell, for a
+  script or an agent to take up.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
   the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
@@ -461,8 +465,8 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 <details>
 <summary>The app's command line</summary>
 
-The options open the window as they say, which is handy for scripts and for screenshots;
-`--screenshot` draws the window to a PNG without showing it.
+The options open the window as they say, which is handy for scripts, for agents and for
+screenshots; `--screenshot` draws the window to a PNG without showing it.
 
 ```text
 usage: GroundTruth [OPTIONS] [FILE...]
@@ -699,7 +703,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 
 ## Tested and validated
 
-- **691 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+- **698 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
   render and ops packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
