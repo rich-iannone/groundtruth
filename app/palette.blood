@@ -15,6 +15,8 @@ pub enum ItemKind {
     Place
     /// A place the Earth names.
     Named
+    /// A place, road or building of the street map, near the view.
+    Street
     Scale
 }
 
@@ -28,6 +30,7 @@ pub fn ItemKind.name(k: ItemKind) -> str {
         .Feature => "Feature",
         .Place => "Place",
         .Named => "Place",
+        .Street => "Nearby",
         .Scale => "Scale",
     }
 }
@@ -39,6 +42,7 @@ priv fn kind_rank(k: ItemKind) -> u64 {
         .Command => 0,
         .Layer => 1,
         .Named => 1,
+        .Street => 1,
         .Recent => 2,
         .Tool => 3,
         .Projection => 4,
@@ -118,6 +122,17 @@ priv fn App.commands(s: App) -> Vec<Item> {
         out.push(item("Save the map as a picture…", "⌘⇧E", .Command, Msg.ExportMap))
         out.push(item("Copy the map as a picture", "⌥⌘C", .Command, Msg.CopyImage))
         out.push(item(if s.dms { "Write coordinates in decimal degrees" } else { "Write coordinates in degrees, minutes and seconds" }, "", .Command, Msg.Dms { on: !s.dms }))
+        if s.earth is .Some(_) {
+            out.push(item(if s.streets.on { "Turn the streets off" } else { "Turn the streets on" }, "OpenFreeMap", .Command, Msg.StreetsOn { on: !s.streets.on }))
+            out.push(item(if s.streets.offline { "Work online" } else { "Work offline" }, if s.streets.offline { "fetch streets again" } else { "only what is kept here" }, .Command, Msg.Offline { on: !s.streets.offline }))
+            out.push(item("Forget the streets kept", "", .Command, Msg.ForgetStreets))
+            out.push(item("Download an area…", "⌘⇧D", .Command, Msg.DownloadSheet { on: true }))
+            out.push(item("Draw an area to download…", "", .Command, Msg.DrawArea))
+            for at in 0..s.downloads.areas.len() {
+                let a = s.downloads.areas[at]
+                out.push(item("Go to ${a.title}", "downloaded ${a.date}", .Command, Msg.GoToArea { at }))
+            }
+        }
     }
     if open {
         out.push(item(if s.table { "Hide the table" } else { "Show the table" }, "T", .Command, Msg.Table { on: !s.table }))
@@ -231,6 +246,11 @@ pub fn App.palette_items(s: App) -> Vec<Item> {
             }
         }
     }
+    // The street map's places, roads and buildings near the view, by name.
+    for (r, it) in move s.street_items(q) {
+        push_found(mut found, it, r, n)
+        n += 1
+    }
     // Features, by name, once two letters are typed: the best matches of them.
     if std.text.char_count(q) >= 2 {
         let hits: Vec<(u64, u64, u64)> = []
@@ -265,6 +285,47 @@ priv fn App.named_items(s: App, q: str) -> Vec<(u64, Item)> {
     if s.map is .None { return out }
     if s.earth is .Some(e) {
         for (r, k) in e.search(q) { out.push((r, item(e.places[k].title, e.places[k].detail, .Named, Msg.GoToPlace { at: k }))) }
+    }
+    out
+}
+
+/// The layers of the street map the palette finds by name, the most wanted first.
+priv fn searched_streets() -> Vec<str> { ["poi", "place", "transportation_name", "building", "housenumber"] }
+
+/// The features of the street map that match `q`, in lower case, once two letters are typed:
+/// each with how well it matches. A road named in many tiles is one item, framing all of it.
+priv fn App.street_items(s: App, q: str) -> Vec<(u64, Item)> {
+    let out: Vec<(u64, Item)> = []
+    if std.text.char_count(q) < 2 || !s.streets.covering { return out }
+    let m = s.map ?? return out
+    // By name and layer: how well it matches, what it is, and where all of it is.
+    let found: Vec<(u64, str, str, str, gtx.geom.Bbox)> = []
+    for layer in searched_streets() {
+        for j in 0..m.sources.len() {
+            if s.street_layer(j) != layer { continue }
+            let l = m.sources[j].layer
+            for row in 0..l.len() {
+                let name = street_feature_name(l, row)
+                if name == "" { continue }
+                let r = match_rank(std.text.lower(name), q) ?? continue
+                let b = l.geoms[row].bbox()
+                let same: Option<u64> = .None
+                for k in 0..found.len() {
+                    if found[k].1 == name && found[k].2 == layer { same = .Some(k) }
+                }
+                if same is .Some(k) {
+                    found[k].4 = found[k].4.union(b)
+                } else if found.len() < MOST_FEATURES * 4 {
+                    found.push((r, name.clone(), layer.clone(), street_feature_kind(l, row), b))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    for (r, name, layer, kind, b) in move found {
+        if out.len() == MOST_FEATURES { break }
+        let what = if kind != "" { capital_first(kind) } else { capital_first(street_title(layer)) }
+        out.push((r, item(name, "$what  ·  OpenStreetMap", .Street, Msg.FrameAt { bbox: b })))
     }
     out
 }
