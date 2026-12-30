@@ -3,12 +3,16 @@
 Each case runs `GroundTruth --bench` on some of Natural Earth's 1:10m layers, or on points the
 app makes from a seed, and keeps the JSON it writes: how long reading, opening, redrawing at
 1440p (in one piece and in strips at once), identifying, hovering, uploading and moving the
-picture took, and the frames of View.tris for comparison. Start-up is timed against gtx's, and,
-with --live, the app is measured in a window on the screen, and left idle to see what it costs.
+picture took, and the frames of View.tris for comparison. The Earth the app opens onto is
+measured too: how long it takes to read, to turn the globe and draw it roughly as a drag does,
+and to turn and draw it in full as the drag settles.
+Start-up is timed against gtx's, and, with --live, the app is measured in a window on the
+screen, and left idle to see what it costs.
 
 The thresholds (PROJECT_PLAN.md §7.4, §7.6 and §22) are: frames while panning and zooming
-within 16.7 ms (60 fps); the map of states, 1.3 million vertices, drawn again at 1440p within
-250 ms; hovering within 16 ms; next to no CPU while idle; the app up within 1 s; and the app
+within 16.7 ms (60 fps); a step of a drag turning the globe within 11 ms, a margin within the
+frame for the scene to be stepped and shown; the map of states, 1.3 million vertices, drawn
+again at 1440p within 250 ms; hovering within 16 ms; next to no CPU while idle; the app up within 1 s; and the app
 within 80 MB on disk, and gtx within 40 MB. Memory has no threshold; it is measured.
 
 The layers are those tools/bench/bench.py downloads and writes into DATA/in/. The results go to
@@ -52,6 +56,7 @@ IDLE_FILES = ["countries.fgb", "states.fgb", "places.fgb"]
 IDLE_SECONDS = 10
 
 FRAME_MS = 1000 / 60
+DRAG_MS = 11
 REDRAW_MS = 250
 HOVER_MS = 16
 IDLE_CPU = 1.0
@@ -62,12 +67,12 @@ APP_MB = 80
 GTX_MB = 40
 
 
-def run(cmd, out=None):
-    """Runs CMD, its output to the file OUT, and gives its wall time in seconds and its peak
-    memory in bytes."""
+def run(cmd, out=None, env=None):
+    """Runs CMD, its output to the file OUT, with ENV added to its environment, and gives its
+    wall time in seconds and its peak memory in bytes."""
     start = time.perf_counter()
     with open(out or os.devnull, "wb") as f:
-        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.PIPE, cwd=ROOT)
+        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.PIPE, cwd=ROOT, env={**os.environ, **(env or {})})
         err = p.stderr.read().decode(errors="replace")
         _, status, usage = os.wait4(p.pid, 0)
     seconds = time.perf_counter() - start
@@ -80,12 +85,12 @@ def run(cmd, out=None):
     return seconds, rss
 
 
-def timed_runs(cmd, n):
+def timed_runs(cmd, n, env=None):
     """The median wall time and the largest peak memory of N runs of CMD, after one not timed."""
-    run(cmd)
+    run(cmd, env=env)
     times, peaks = [], []
     for _ in range(n):
-        s, rss = run(cmd)
+        s, rss = run(cmd, env=env)
         times.append(s)
         peaks.append(rss)
     return {"median_s": statistics.median(times), "min_s": min(times), "peak_rss": max(peaks), "runs": n}
@@ -155,7 +160,7 @@ def load():
         return None
 
 
-def checks(results, start, idle_r, live):
+def checks(results, start, idle_r, live, earth=None):
     """Each threshold: what it is, what was measured, and whether that is within it. Offscreen,
     a frame's own time is measured; in a window, each frame waits for the display, so what is
     measured is how many miss it: the 95th percentile of the time from one frame to the next
@@ -181,9 +186,12 @@ def checks(results, start, idle_r, live):
             out.append({"check": f"{name}: hover shown in the next frame, 95th percentile", "limit": f"{late:.1f} ms", "value": ms(hover), "ok": hover <= late})
         else:
             out.append({"check": f"{name}: hover found, marked and shown, 95th percentile", "limit": f"{HOVER_MS} ms", "value": ms(hover), "ok": hover <= HOVER_MS})
+    if earth and "error" not in earth:
+        step = earth["bench"]["drag_step"]["p95_ms"]
+        out.append({"check": "the Earth: a step of a drag, the globe turned and drawn roughly, 95th percentile", "limit": f"{DRAG_MS} ms", "value": ms(step), "ok": step <= DRAG_MS})
     if start:
         s = start["empty_window"]
-        out.append({"check": "start-up: an empty window drawn, offscreen", "limit": f"{START_S:.0f} s", "value": ms(s["median_s"] * 1000), "ok": s["median_s"] <= START_S})
+        out.append({"check": "start-up: the window, with no files, drawn offscreen: the Earth", "limit": f"{START_S:.0f} s", "value": ms(s["median_s"] * 1000), "ok": s["median_s"] <= START_S})
         out.append({"check": "size: GroundTruth on disk", "limit": f"{APP_MB} MB", "value": megabytes(start["size_app"]), "ok": start["size_app"] <= APP_MB * 1e6})
         out.append({"check": "size: gtx on disk", "limit": f"{GTX_MB} MB", "value": megabytes(start["size_gtx"]), "ok": start["size_gtx"] <= GTX_MB * 1e6})
     if idle_r:
@@ -251,7 +259,34 @@ shown in the window {megabytes(b['rss_shown'])}, after View.tris {megabytes(b['r
 </div></div>"""
 
 
-def report(out, meta, results, start, idle_r, verdict):
+def earth_html(r):
+    """What the Earth cost: reading it, opening the map onto it, and turning and drawing the globe."""
+    if "error" in r:
+        return f"<h2>The Earth</h2><pre class='bad'>{html.escape(r['error'])}</pre>"
+    b = r["bench"]
+    layers = ", ".join(f"{html.escape(l['name'])} ({l['features']:,})" for l in b["layers"])
+    rows = "".join(
+        f"<tr><td>{html.escape(what)}</td>{spread_cells(b[k])}</tr>"
+        for k, what in [
+            ("turn", "the globe turned roughly, as a drag does: the layers shown without labels projected again, a pixel apart, by all the workers"),
+            ("rough", f"drawn roughly, at {b['rough_size']}, without labels"),
+            ("drag_step", "a step of a drag: turned and drawn roughly"),
+            ("full", f"drawn in full, at {b['redraw_size']}"),
+            ("settle", "as a drag settles: every layer turned again, and drawn in full"),
+            ("flat", f"drawn flat, framed, at {b['redraw_size']}"),
+        ]
+    )
+    return f"""<h2>The Earth</h2>
+<p>Natural Earth's layers, {b['features']:,} features and {b['coords']:,} vertices: {layers}; with {b['places']:,} places to go to by name,
+and the relief. Read in {ms(b['load_ms'])}, the map opened onto them as the globe in {ms(b['open_ms'])}, and made flat in {ms(b['flat_open_ms'])}.
+The globe is drawn with {b['features_drawn']:,} features and {b['labels_placed']:,} labels. Resident when read {megabytes(b['rss_read'])},
+after turning {megabytes(b['rss_globe'])}; {megabytes(r['peak_rss'])} at its peak. Load average when it ran: {', '.join(f'{x:.1f}' for x in r['load'] or [])}.</p>
+<table><thead><tr><th></th><th>Median</th><th>95th</th><th>Most</th></tr></thead><tbody>{rows}</tbody></table>
+<p class="meta">A drag across the globe, a step at a time, {b['turn']['n']} steps; every eighth settles, and is turned and drawn in full.
+The frame a step is shown in also takes the time to step the scene and present it, as for panning.</p>"""
+
+
+def report(out, meta, results, start, idle_r, verdict, earth=None):
     rows = "".join(
         f"<tr class='{'ok' if c['ok'] else 'bad'}'><td>{html.escape(c['check'])}</td><td class='n'>{html.escape(c['limit'])}</td><td class='n'><b>{html.escape(c['value'])}</b></td><td>{'within' if c['ok'] else 'missed'}</td></tr>"
         for c in verdict
@@ -260,13 +295,14 @@ def report(out, meta, results, start, idle_r, verdict):
     begin = ""
     if start:
         a, g = start["version_app"], start["version_gtx"]
-        e, f = start["empty_window"], start["window_with_file"]
+        e, f, bare = start["empty_window"], start["window_with_file"], start["bare_window"]
         begin = f"""<h2>Start-up and size</h2>
 <table><thead><tr><th></th><th>Median</th><th>Peak memory</th></tr></thead><tbody>
 <tr><td>GroundTruth --version</td><td class='n'>{ms(a['median_s'] * 1000)}</td><td class='n'>{megabytes(a['peak_rss'])}</td></tr>
 <tr><td>gtx --version</td><td class='n'>{ms(g['median_s'] * 1000)}</td><td class='n'>{megabytes(g['peak_rss'])}</td></tr>
-<tr><td>GroundTruth --screenshot, no files: an empty window drawn offscreen</td><td class='n'>{ms(e['median_s'] * 1000)}</td><td class='n'>{megabytes(e['peak_rss'])}</td></tr>
-<tr><td>GroundTruth --screenshot countries.fgb</td><td class='n'>{ms(f['median_s'] * 1000)}</td><td class='n'>{megabytes(f['peak_rss'])}</td></tr>
+<tr><td>GroundTruth --screenshot, no files: the Earth, as the globe, drawn offscreen</td><td class='n'>{ms(e['median_s'] * 1000)}</td><td class='n'>{megabytes(e['peak_rss'])}</td></tr>
+<tr><td>GroundTruth --screenshot, no files and no Earth (GROUNDTRUTH_EARTH=none)</td><td class='n'>{ms(bare['median_s'] * 1000)}</td><td class='n'>{megabytes(bare['peak_rss'])}</td></tr>
+<tr><td>GroundTruth --screenshot countries.fgb, over the Earth</td><td class='n'>{ms(f['median_s'] * 1000)}</td><td class='n'>{megabytes(f['peak_rss'])}</td></tr>
 </tbody></table>
 <p class="meta">GroundTruth is {megabytes(start['size_app'])} on disk ({start['size_app']:,} bytes), and gtx {megabytes(start['size_gtx'])} ({start['size_gtx']:,} bytes).</p>"""
     if idle_r:
@@ -280,6 +316,8 @@ def report(out, meta, results, start, idle_r, verdict):
 <p class="meta">Its own memory is macOS's physical footprint, by vmmap: what the process has to itself, leaving out the system's
 libraries it shares, which its resident size counts.</p>"""
     cases = "".join(case_html(name, about, results[name]) for name, about, _, _ in CASES if name in results)
+    if earth:
+        cases += earth_html(earth)
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>GroundTruth, spike S1</title>
 <style>
@@ -358,12 +396,14 @@ def main():
                 "version_app": timed_runs([args.app, "--version"], 10),
                 "version_gtx": timed_runs([args.gtx, "--version"], 10),
                 "empty_window": timed_runs([args.app, "--screenshot", shot], 5),
+                "bare_window": timed_runs([args.app, "--screenshot", shot], 5, {"GROUNDTRUTH_EARTH": "none"}),
                 "window_with_file": timed_runs([args.app, "--screenshot", shot, str(inp / "countries.fgb")], 5),
                 "size_app": pathlib.Path(args.app).stat().st_size,
                 "size_gtx": pathlib.Path(args.gtx).stat().st_size,
             }
         e = start["empty_window"]
-        print(f"   start-up: empty window {e['median_s'] * 1000:.0f} ms, {e['peak_rss'] / 1e6:.0f} MB", flush=True)
+        bare = start["bare_window"]
+        print(f"   start-up: the Earth {e['median_s'] * 1000:.0f} ms, {e['peak_rss'] / 1e6:.0f} MB; with no Earth {bare['median_s'] * 1000:.0f} ms, {bare['peak_rss'] / 1e6:.0f} MB", flush=True)
 
     results = {}
     for name, about, files, points in CASES:
@@ -393,6 +433,22 @@ def main():
             print(f"!! {name}: {e}", file=sys.stderr, flush=True)
         results[name] = r
 
+    # The Earth: `--bench` with no files measures it. The cases above run without it.
+    earth = None
+    if args.only in "earth":
+        earth = {"load": load()}
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+                got = pathlib.Path(f.name)
+            earth["wall_s"], earth["peak_rss"] = run([args.app, "--bench"], got)
+            earth["bench"] = json.loads(got.read_text())
+            got.unlink()
+            b = earth["bench"]
+            print(f"   {'earth':<12} read {b['load_ms']:6.0f} ms   turned {b['turn']['median_ms']:5.1f} ms, drawn roughly {b['rough']['median_ms']:5.1f}, a drag step p95 {b['drag_step']['p95_ms']:5.1f}   settled {b['settle']['median_ms']:5.1f}", flush=True)
+        except (RuntimeError, ValueError) as e:
+            earth["error"] = str(e)
+            print(f"!! earth: {e}", file=sys.stderr, flush=True)
+
     idle_r = None
     if args.live and args.only == "":
         idle_r = {"empty": idle(args.app, []), "shown": idle(args.app, [inp / f for f in IDLE_FILES])}
@@ -400,12 +456,12 @@ def main():
             print(f"   idle, {k}: {v['cpu_percent']:.2f} % CPU over {v['seconds']:.0f} s, {v['rss'] / 1e6:.0f} MB resident, {(v['footprint'] or 0) / 1e6:.0f} MB its own", flush=True)
 
     meta["load_after"] = load()
-    verdict = checks(results, start, idle_r, args.live)
+    verdict = checks(results, start, idle_r, args.live, earth)
     saved = {k: {kk: vv for kk, vv in v.items() if kk != "dir"} for k, v in results.items()}
-    (out / "results.json").write_text(json.dumps({"meta": meta, "start": start, "idle": idle_r, "checks": verdict, "cases": saved}, indent=2) + "\n")
-    report(out, meta, results, start, idle_r, verdict)
+    (out / "results.json").write_text(json.dumps({"meta": meta, "start": start, "idle": idle_r, "earth": earth, "checks": verdict, "cases": saved}, indent=2) + "\n")
+    report(out, meta, results, start, idle_r, verdict, earth)
     print(f"app_bench: wrote {out / 'index.html'}", file=sys.stderr)
-    failed = [c for c in verdict if not c["ok"]] or [r for r in results.values() if "error" in r]
+    failed = [c for c in verdict if not c["ok"]] or [r for r in results.values() if "error" in r] or (earth and "error" in earth)
     sys.exit(1 if failed else 0)
 
 
