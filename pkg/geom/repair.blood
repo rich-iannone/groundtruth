@@ -1,0 +1,318 @@
+/// Repairs of the faults that can be put right without reshaping a geometry: positions that are
+/// not numbers, or repeat the one before; rings that do not end where they start, or run the
+/// wrong way; lines and rings too small to keep; and spikes, where a ring runs out to a point and
+/// back along itself, crossing itself as it does.
+///
+/// What else `validate` finds, a ring that crosses itself anywhere but at a spike, rings that
+/// cross each other, or polygons that overlap, needs the overlay that comes with the robust
+/// predicates to mend, and is left as it is.
+namespace gtx.geom
+
+/// Which way the rings of polygons run once repaired.
+@derive(Copy, Eq, Show)
+pub enum Winding {
+    /// Shells counter-clockwise and holes clockwise, as RFC 7946 asks.
+    Ccw
+    /// Shells clockwise and holes counter-clockwise, as shapefiles store them.
+    Cw
+    /// As they ran.
+    Keep
+}
+
+@derive(Copy, Eq, Show)
+pub struct RepairOptions {
+    pub winding: Winding
+    /// The farthest the tip of a spike lies from the edge it turns back along, in the units of
+    /// the coordinates. Only rings that cross themselves have their spikes cut.
+    pub tolerance: f64
+}
+
+/// What repairs made: how many of each fix.
+@derive(Copy, Eq, Show)
+pub struct Repairs {
+    /// Positions that were NaN or infinite, dropped.
+    pub non_finite: u64 = 0
+    /// Positions that repeated the one before, dropped.
+    pub repeats: u64 = 0
+    /// Rings that did not end where they started, closed.
+    pub closed: u64 = 0
+    /// Rings that ran the wrong way, turned round.
+    pub rewound: u64 = 0
+    /// Spikes cut from rings that crossed themselves.
+    pub spikes: u64 = 0
+    /// Lines with fewer than two distinct positions and rings with fewer than three corners,
+    /// dropped, with the holes of a shell dropped.
+    pub dropped: u64 = 0
+}
+
+/// The fixes made, of every kind.
+pub fn Repairs.total(r: Repairs) -> u64 { r.non_finite + r.repeats + r.closed + r.rewound + r.spikes + r.dropped }
+
+/// `g` repaired, with what was done added to `done`. A geometry with nothing left to keep is
+/// empty; a collection loses the parts that come to nothing, but keeps those that were empty.
+pub fn Geometry.repair(g: Geometry, options: RepairOptions, mut done: Repairs) -> Geometry {
+    match g {
+        .Empty => .Empty,
+        .Point(c) => {
+            if c.is_finite() { return .Point(c) }
+            done.non_finite += 1
+            .Empty
+        },
+        .MultiPoint(pts) => {
+            let kept = finite(pts, mut done)
+            if kept.len() == 0 { .Empty } else { .MultiPoint(kept) }
+        },
+        .LineString(pts) => if repair_line(pts, mut done) is .Some(l) { .LineString(l) } else { .Empty },
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<Coord>> = []
+            for l in lines {
+                if repair_line(l, mut done) is .Some(k) { out.push(k) }
+            }
+            if out.len() == 0 { .Empty } else { .MultiLineString(out) }
+        },
+        .Polygon(rings) => if repair_polygon(rings, options, mut done) is .Some(p) { .Polygon(p) } else { .Empty },
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<Coord>>> = []
+            for p in polys {
+                if repair_polygon(p, options, mut done) is .Some(k) { out.push(k) }
+            }
+            if out.len() == 0 { .Empty } else { .MultiPolygon(out) }
+        },
+        .Collection(parts) => {
+            let out: Vec<Geometry> = []
+            for p in parts {
+                let k = p.repair(options, mut done)
+                if k.is_empty() && !p.is_empty() { continue }
+                out.push(k)
+            }
+            if out.len() == 0 { .Empty } else { .Collection(out) }
+        },
+    }
+}
+
+/// The positions of `pts` that are numbers.
+priv fn finite(pts: [Coord], mut done: Repairs) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        if c.is_finite() { out.push(c) } else { done.non_finite += 1 }
+    }
+    out
+}
+
+/// The positions of `pts` that are numbers, without repeats.
+priv fn distinct(pts: [Coord], mut done: Repairs) -> Vec<Coord> {
+    let f = finite(pts, mut done)
+    let d = dedup(f)
+    done.repeats += f.len() - d.len()
+    d
+}
+
+priv fn repair_line(pts: [Coord], mut done: Repairs) -> Option<Vec<Coord>> {
+    let d = distinct(pts, mut done)
+    if d.len() >= 2 { return .Some(d) }
+    if pts.len() > 0 { done.dropped += 1 }
+    .None
+}
+
+/// A polygon's rings repaired: nothing when its shell is too small to keep.
+priv fn repair_polygon(rings: [Vec<Coord>], options: RepairOptions, mut done: Repairs) -> Option<Vec<Vec<Coord>>> {
+    if rings.len() == 0 { return .None }
+    let out: Vec<Vec<Coord>> = []
+    for i in 0..rings.len() {
+        if repair_ring(rings[i], i == 0, options, mut done) is .Some(r) {
+            out.push(r)
+        } else if i == 0 {
+            done.dropped += rings.len() - 1
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// A ring repaired, a shell or a hole: nothing when it is too small to keep.
+priv fn repair_ring(ring: [Coord], shell: bool, options: RepairOptions, mut done: Repairs) -> Option<Vec<Coord>> {
+    let r = distinct(ring, mut done)
+    if r.len() > 1 && !r[0].same_xy(r[r.len() - 1]) {
+        r.push(r[0])
+        done.closed += 1
+    }
+    // Closed, with at least three corners.
+    if r.len() >= 4 && has_spike(r, options.tolerance) && crosses_itself(r) {
+        done.spikes += cut_spikes(mut r, options.tolerance)
+    }
+    if r.len() < 4 {
+        if ring.len() > 0 { done.dropped += 1 }
+        return .None
+    }
+    let area = ring_signed_area(r)
+    let ccw = if options.winding == .Cw { !shell } else { shell }
+    if options.winding != .Keep && area != 0.0 && (area > 0.0) != ccw {
+        r.reverse()
+        done.rewound += 1
+    }
+    .Some(r)
+}
+
+/// Whether the path turns back at `c`, from `p` to `q`, with the end of its shorter arm within
+/// `tol` of the line of its longer: a spike, with its tip at `c`.
+priv fn is_spike(p: Coord, c: Coord, q: Coord, tol: f64) -> bool {
+    let ax = p.x - c.x
+    let ay = p.y - c.y
+    let bx = q.x - c.x
+    let by = q.y - c.y
+    if !(ax * bx + ay * by > 0.0) { return false }
+    // The distance from the shorter arm's end to the longer arm's line is |a × b| / |longer|.
+    let cross = ax * by - ay * bx
+    cross * cross <= tol * tol * std.f64.max(ax * ax + ay * ay, bx * bx + by * by)
+}
+
+/// Whether closed ring `r` has a spike anywhere, its closing corner included.
+priv fn has_spike(r: [Coord], tol: f64) -> bool {
+    let n = r.len() - 1
+    for i in 0..n {
+        let p = if i == 0 { r[n - 1] } else { r[i - 1] }
+        if is_spike(p, r[i], r[i + 1], tol) { return true }
+    }
+    false
+}
+
+/// Whether closed ring `r`, without repeats, crosses or touches itself.
+priv fn crosses_itself(r: [Coord]) -> bool {
+    let segs: Vec<Seg> = []
+    let rings: Vec<Vec<Coord>> = [r.to_vec()]
+    ring_segs(rings, 0, mut segs)
+    let hit = false
+    sweep_pairs(mut segs) { s, t =>
+        let x = segment_crossing(s.a, s.b, t.a, t.b)
+        // Neighbours share a vertex, so only folding back along the same line is a crossing.
+        hit = if adjacent(s, t) { x == .Overlap } else { x != .Disjoint }
+        !hit
+    }
+    hit
+}
+
+/// Cuts the spikes from closed ring `r` until none is left, closing it again; how many were
+/// cut. A spike that folds right back leaves its two ends at one place, which become one.
+priv fn cut_spikes(mut r: Vec<Coord>, tol: f64) -> u64 {
+    // The corners, without the closing position, taken round and round.
+    let pts: Vec<Coord> = r.slice(0, r.len() - 1)
+    let cut: u64 = 0
+    let again = true
+    while again && pts.len() >= 3 {
+        again = false
+        let i: u64 = 0
+        while i < pts.len() && pts.len() >= 3 {
+            let n = pts.len()
+            let p = pts[(i + n - 1) % n]
+            let q = pts[(i + 1) % n]
+            if !is_spike(p, pts[i], q, tol) {
+                i += 1
+                continue
+            }
+            let _ = pts.try_remove(i)
+            cut += 1
+            again = true
+            let m = pts.len()
+            let after = i % m
+            if pts[(after + m - 1) % m].same_xy(pts[after]) { let _ = pts.try_remove(after) }
+            // The corner before has a new arm, so it is looked at again.
+            if i > 0 { i -= 1 }
+        }
+    }
+    r.clear()
+    for c in pts { r.push(c) }
+    if pts.len() > 0 { r.push(pts[0]) }
+    cut
+}
+
+priv fn repaired(g: Geometry, winding: Winding) -> (Geometry, Repairs) {
+    let done = Repairs {}
+    let out = g.repair(RepairOptions { winding, tolerance: 1e-6 }, mut done)
+    (out, done)
+}
+
+test "rings are closed, repeats dropped and shells turned counter-clockwise" {
+    // A clockwise shell that does not close, with a repeat, and a hole that runs the right way.
+    let shell: Vec<Coord> = [xy(0.0, 0.0), xy(0.0, 10.0), xy(0.0, 10.0), xy(10.0, 10.0), xy(10.0, 0.0)]
+    let g = Geometry.Polygon([shell, reversed(sq(2.0, 2.0, 2.0))])
+    let (out, done) = repaired(g, .Ccw)
+    assert done.repeats == 1 && done.closed == 1 && done.rewound == 1 && done.total() == 3
+    assert out == Geometry.Polygon([[xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)], reversed(sq(2.0, 2.0, 2.0))])
+    assert codes(out, false).len() == 0
+    // Repairing again changes nothing.
+    let (again, more) = repaired(out, .Ccw)
+    assert more.total() == 0 && again == out
+}
+
+test "rings are wound as asked" {
+    let g = Geometry.Polygon([sq(0.0, 0.0, 10.0), reversed(sq(2.0, 2.0, 2.0))])
+    let (cw, done) = repaired(g, .Cw)
+    assert done.rewound == 2
+    assert cw == Geometry.Polygon([reversed(sq(0.0, 0.0, 10.0)), sq(2.0, 2.0, 2.0)])
+    let (kept, none) = repaired(cw, .Keep)
+    assert none.total() == 0 && kept == cw
+}
+
+test "a spike that crosses its ring is cut" {
+    // The path runs down from (5, 10) to a tip at (5, 2) and back up just beside itself, then
+    // crosses the way it came down.
+    let ring: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(5.0, 10.0), xy(5.0, 2.0), xy(5.00000001, 9.0), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let g = Geometry.Polygon([ring])
+    assert codes(g, false) == ["self-intersection"]
+    let (out, done) = repaired(g, .Ccw)
+    assert done.spikes == 1 && done.total() == 1
+    assert codes(out, false).len() == 0
+    assert out.num_coords() == 7
+    // A spike at the ring's first corner, which closes it too.
+    let first: Vec<Coord> = [xy(5.0, 2.0), xy(5.00000001, 9.0), xy(0.0, 10.0), xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(5.0, 10.0), xy(5.0, 2.0)]
+    let (out2, done2) = repaired(Geometry.Polygon([first]), .Ccw)
+    assert done2.spikes == 1 && codes(out2, false).len() == 0
+}
+
+test "a spike in a ring that does not cross itself is kept" {
+    let ring: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(5.0, 10.0), xy(5.0, 20.0), xy(4.99999999, 10.5), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let g = Geometry.Polygon([ring])
+    assert codes(g, false).len() == 0
+    let (out, done) = repaired(g, .Ccw)
+    assert done.total() == 0 && out == g
+}
+
+test "a fold right back is cut, and its ends made one" {
+    // Out to (12, 5) and straight back to (10, 5).
+    let ring: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 5.0), xy(12.0, 5.0), xy(10.0, 5.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]
+    let g = Geometry.Polygon([ring])
+    assert codes(g, false) == ["self-intersection"]
+    let (out, done) = repaired(g, .Ccw)
+    assert done.spikes == 1
+    assert codes(out, false).len() == 0
+    assert out == Geometry.Polygon([[xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 5.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]])
+}
+
+test "a ring that crosses itself elsewhere is left as it is" {
+    let bowtie = Geometry.Polygon([[xy(0.0, 0.0), xy(2.0, 2.0), xy(2.0, 0.0), xy(0.0, 2.0), xy(0.0, 0.0)]])
+    let (out, done) = repaired(bowtie, .Ccw)
+    assert done.total() == 0 && out == bowtie
+    assert codes(out, false) == ["self-intersection"]
+}
+
+test "what is too small to keep is dropped" {
+    let nan = std.f64.NAN
+    let (point, d1) = repaired(Geometry.Point(xy(nan, 1.0)), .Ccw)
+    assert point == .Empty && d1.non_finite == 1
+    let (line, d2) = repaired(Geometry.LineString([xy(1.0, 1.0), xy(1.0, 1.0)]), .Ccw)
+    assert line == .Empty && d2.repeats == 1 && d2.dropped == 1
+    let lines = Geometry.MultiLineString([[xy(0.0, 0.0), xy(1.0, 0.0)], [xy(2.0, 2.0), xy(nan, 3.0)]])
+    let (one, d3) = repaired(lines, .Ccw)
+    assert one == Geometry.MultiLineString([[xy(0.0, 0.0), xy(1.0, 0.0)]]) && d3.non_finite == 1 && d3.dropped == 1
+    // A hole of two corners goes; a shell of two takes its polygon with it, and its holes.
+    let thin: Vec<Coord> = [xy(3.0, 3.0), xy(4.0, 4.0), xy(3.0, 3.0)]
+    let (holed, d4) = repaired(Geometry.Polygon([sq(0.0, 0.0, 10.0), thin.clone()]), .Ccw)
+    assert holed == Geometry.Polygon([sq(0.0, 0.0, 10.0)]) && d4.dropped == 1
+    let parts = Geometry.MultiPolygon([[thin.clone(), reversed(sq(3.0, 3.0, 1.0))], [sq(20.0, 20.0, 1.0)]])
+    let (left, d5) = repaired(parts, .Ccw)
+    assert left == Geometry.MultiPolygon([[sq(20.0, 20.0, 1.0)]]) && d5.dropped == 2
+    // A collection keeps what is left of it.
+    let mixed = Geometry.Collection([Geometry.Point(xy(nan, 0.0)), Geometry.Point(xy(1.0, 2.0))])
+    let (kept, d6) = repaired(mixed, .Ccw)
+    assert kept == Geometry.Collection([Geometry.Point(xy(1.0, 2.0))]) && d6.non_finite == 1
+}
