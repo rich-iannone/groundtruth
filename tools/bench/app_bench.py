@@ -6,6 +6,9 @@ app makes from a seed, and keeps the JSON it writes: how long reading, opening, 
 picture took, and the frames of View.tris for comparison. The Earth the app opens onto is
 measured too: how long it takes to read, to turn the globe and draw it roughly as a drag does,
 and to turn and draw it in full as the drag settles.
+The streets are measured too, in downtown Toronto: the map over the Earth at zoom 15, given
+OpenFreeMap's tiles there as the app reads those it keeps, each read and decoded, and drawn and
+moved as the files are.
 Start-up is timed against gtx's, and, with --live, the app is measured in a window on the
 screen, and left idle to see what it costs.
 
@@ -15,7 +18,9 @@ frame for the scene to be stepped and shown; the map of states, 1.3 million vert
 again at 1440p within 250 ms; hovering within 16 ms; next to no CPU while idle; the app up within 1 s; and the app
 within 80 MB on disk, and gtx within 40 MB. Memory has no threshold; it is measured.
 
-The layers are those tools/bench/bench.py downloads and writes into DATA/in/. The results go to
+The layers are those tools/bench/bench.py downloads and writes into DATA/in/; Toronto's tiles are
+fetched from OpenFreeMap the first time, into DATA/in/toronto/, as the app keeps them, and given
+to the app in a home of its own. The results go to
 DATA/app/results.json and DATA/app/index.html (DATA/app-live/ with --live), with a picture of
 each case mid-gesture. The status is 1 when a threshold measured is missed. The machine's load
 is recorded, since a busy machine makes the times longer.
@@ -32,24 +37,35 @@ import json
 import os
 import pathlib
 import platform
+import math
+import shutil
 import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# Each case: its name, what it is, the files it opens from DATA/in/, and the points the app
-# makes.
+# Each case: its name, what it is, the files it opens from DATA/in/, the points the app makes,
+# and the place and zoom whose streets it shows instead.
 CASES = [
-    ("states", "4,596 states and provinces: 1.3 million vertices of polygons", ["states.fgb"], 0),
-    ("points", "5,000,000 points, made from a seed by the app", [], 5_000_000),
-    ("points-file", "1,000,000 points, read from FlatGeobuf", ["points.fgb"], 0),
-    ("roads", "56,600 roads: lines", ["roads.fgb"], 0),
-    ("together", "countries, states, roads and places, at once", ["countries.fgb", "states.fgb", "roads.fgb", "places.fgb"], 0),
+    ("states", "4,596 states and provinces: 1.3 million vertices of polygons", ["states.fgb"], 0, ""),
+    ("points", "5,000,000 points, made from a seed by the app", [], 5_000_000, ""),
+    ("points-file", "1,000,000 points, read from FlatGeobuf", ["points.fgb"], 0, ""),
+    ("roads", "56,600 roads: lines", ["roads.fgb"], 0, ""),
+    ("together", "countries, states, roads and places, at once", ["countries.fgb", "states.fgb", "roads.fgb", "places.fgb"], 0, ""),
+    ("toronto", "downtown Toronto at zoom 15 over the Earth, with OpenFreeMap's streets", [], 0, "-79.383,43.648,15"),
 ]
+
+# Toronto's streets: OpenFreeMap's TileJSON, and the box whose 16 tiles at zoom 14 are fetched,
+# which holds the view at 1440p, and larger. Each request says what made it.
+OPENFREEMAP = "https://tiles.openfreemap.org/planet"
+TORONTO_BOX = (-79.42, 43.625, -79.345, 43.67)
+TILE_ZOOM = 14
+USER_AGENT = "GroundTruth-app-bench/0.1 (+https://github.com/rich-iannone/groundtruth)"
 
 # The files the app is left idle with, with --live, as well as with none.
 IDLE_FILES = ["countries.fgb", "states.fgb", "places.fgb"]
@@ -65,6 +81,74 @@ START_S = 1.0
 # the spike measures it.
 APP_MB = 80
 GTX_MB = 40
+
+
+def fetched(url, packed=False):
+    """The body of URL; if PACKED, as it was served, packed if it was, as the app keeps a tile."""
+    headers = {"User-Agent": USER_AGENT}
+    if packed:
+        headers["Accept-Encoding"] = "gzip"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def tiles_over(box, z):
+    """The web map's tiles at zoom Z over BOX, west, south, east and north in degrees."""
+    n = 2**z
+
+    def ty(lat):
+        r = math.radians(lat)
+        return int((1 - math.log(math.tan(r) + 1 / math.cos(r)) / math.pi) / 2 * n)
+
+    x0, x1 = int((box[0] + 180) / 360 * n), int((box[2] + 180) / 360 * n)
+    return [(x, y) for x in range(x0, x1 + 1) for y in range(ty(box[3]), ty(box[1]) + 1)]
+
+
+def toronto_tiles(inp):
+    """OpenFreeMap's tiles over TORONTO_BOX, kept as the app keeps those it fetches: its TileJSON
+    in planet.json, and each tile, packed, in VERSION/Z/X/Y.pbf. Fetched the first time, and again
+    once OpenFreeMap's version has moved on and any is missing. The directory."""
+    d = inp / "toronto"
+    d.mkdir(parents=True, exist_ok=True)
+    tj = d / "planet.json"
+
+    def template():
+        t = json.loads(tj.read_text())["tiles"][0]
+        return t, t.split("/planet/", 1)[1].split("/", 1)[0]
+
+    want = tiles_over(TORONTO_BOX, TILE_ZOOM)
+    try:
+        t, version = template()
+    except (OSError, ValueError, KeyError, IndexError):
+        version = None
+    if version:
+        if all((d / version / str(TILE_ZOOM) / str(x) / f"{y}.pbf").exists() for x, y in want):
+            return d
+    print(f"app_bench: fetching {len(want)} of OpenFreeMap's tiles of Toronto into {d}", file=sys.stderr, flush=True)
+    tj.write_bytes(fetched(OPENFREEMAP))
+    t, version = template()
+    for old in d.iterdir():
+        if old.is_dir() and old.name != version:
+            shutil.rmtree(old)
+    for x, y in want:
+        p = d / version / str(TILE_ZOOM) / str(x) / f"{y}.pbf"
+        if p.exists():
+            continue
+        p.parent.mkdir(parents=True, exist_ok=True)
+        part = p.with_suffix(".part")
+        part.write_bytes(fetched(t.replace("{z}", str(TILE_ZOOM)).replace("{x}", str(x)).replace("{y}", str(y)), True))
+        part.replace(p)
+    return d
+
+
+def home_with_tiles(home, tiles):
+    """A home for the app with TILES kept where it keeps those it fetches, and the environment
+    to give it."""
+    home = pathlib.Path(home)
+    cache = home / "Library" / "Caches" / "GroundTruth" / "tiles" if sys.platform == "darwin" else home / "cache" / "groundtruth" / "tiles"
+    shutil.copytree(tiles, cache)
+    return {"HOME": str(home), "XDG_CACHE_HOME": str(home / "cache"), "XDG_DATA_HOME": str(home / "data")}
 
 
 def run(cmd, out=None, env=None):
@@ -224,6 +308,14 @@ def case_html(name, about, r):
     tris = "".join(
         f"<tr><td class='n'>{t['triangles']:,}</td><td class='n'>{t['vertices']:,}</td>{spread_cells(t['frame'])}</tr>" for t in b["tris"]
     )
+    st = b.get("streets")
+    streets = ""
+    if st:
+        streets = (
+            f"<p class='meta'>The streets: {st['kept']} of the {st['wanted']} tiles at zoom {st['zoom']} the view shows were kept "
+            f"({megabytes(st['bytes'])} packed, version {html.escape(st['version'])}), each read and decoded in {ms(st['read']['median_ms'])} "
+            f"(95th percentile {ms(st['read']['p95_ms'])}); the map was given them all in {ms(b['open_ms'])}.</p>"
+        )
     shot = pathlib.Path(b["screenshot"]).name if b["screenshot"] else ""
     pics = ""
     if shot:
@@ -237,6 +329,7 @@ def case_html(name, about, r):
 <p>{html.escape(about)}: {files}. Opened as a map in {ms(b['open_ms'])}; the process took {r['wall_s']:.1f} s and {megabytes(r['peak_rss'])} at its peak
 (resident when read {megabytes(b['rss_read'])}, opened as a map {megabytes(b.get('rss_open'))}, after the redraws {megabytes(b.get('rss_drawn'))},
 shown in the window {megabytes(b['rss_shown'])}, after View.tris {megabytes(b['rss_tris'])}). Load average when it ran: {', '.join(f'{x:.1f}' for x in r['load'] or [])}.</p>
+{streets}
 {pics}
 <div class="grid"><div>
 <h3>Drawn again at {html.escape(b['redraw_size'])}</h3>
@@ -315,7 +408,7 @@ def report(out, meta, results, start, idle_r, verdict, earth=None):
 <table><thead><tr><th>Shown</th><th>CPU in {IDLE_SECONDS} s</th><th></th><th>Resident</th><th>Its own</th><th>Its own at most</th></tr></thead><tbody>{rows_idle}</tbody></table>
 <p class="meta">Its own memory is macOS's physical footprint, by vmmap: what the process has to itself, leaving out the system's
 libraries it shares, which its resident size counts.</p>"""
-    cases = "".join(case_html(name, about, results[name]) for name, about, _, _ in CASES if name in results)
+    cases = "".join(case_html(name, about, results[name]) for name, about, _, _, _ in CASES if name in results)
     if earth:
         cases += earth_html(earth)
     page = f"""<!doctype html>
@@ -406,7 +499,7 @@ def main():
         print(f"   start-up: the Earth {e['median_s'] * 1000:.0f} ms, {e['peak_rss'] / 1e6:.0f} MB; with no Earth {bare['median_s'] * 1000:.0f} ms, {bare['peak_rss'] / 1e6:.0f} MB", flush=True)
 
     results = {}
-    for name, about, files, points in CASES:
+    for name, about, files, points, at in CASES:
         if args.only not in name:
             continue
         cmd = [args.app, "--bench", "--screenshot", str(out / f"{name}.png")]
@@ -414,12 +507,17 @@ def main():
             cmd.append("--live")
         if points:
             cmd += ["--points", str(points)]
+        if at:
+            cmd += ["--at", at]
         cmd += [str(inp / f) for f in files]
         r = {"load": load(), "dir": out}
         try:
             with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
                 got = pathlib.Path(f.name)
-            r["wall_s"], r["peak_rss"] = run(cmd, got)
+            with tempfile.TemporaryDirectory() as home:
+                env = home_with_tiles(home, toronto_tiles(inp)) if at else None
+                r["load"] = load()
+                r["wall_s"], r["peak_rss"] = run(cmd, got, env)
             r["bench"] = json.loads(got.read_text())
             got.unlink()
             b = r["bench"]
@@ -428,7 +526,7 @@ def main():
                 f"pan p95 {b['frames']['pan']['frame']['p95_ms']:5.1f} ms   hover p95 {b['hover']['time']['p95_ms']:5.1f} ms   peak {r['peak_rss'] / 1e6:5.0f} MB",
                 flush=True,
             )
-        except (RuntimeError, ValueError) as e:
+        except (RuntimeError, ValueError, OSError) as e:
             r["error"] = str(e)
             print(f"!! {name}: {e}", file=sys.stderr, flush=True)
         results[name] = r
