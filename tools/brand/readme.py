@@ -550,11 +550,11 @@ def tour(work: Path) -> Path:
 
 SHOTS = {
     "app-globe": ["--globe", "--pin", "30,26"],
-    "app-map": ["--crs", "EPSG:8857", "--color-by", "POP_EST", "--tab", "style", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
+    "app-map": ["--crs", "EPSG:8857", "--color-by", "POP_EST", "--panel", "style", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
     "app-table": ["--where", "CONTINENT = 'Africa'", "--table", "places.geojson", "lakes.geojson", "countries.geojson"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
-    "app-download": ["--at", "-79.38,43.66,12", "--download"],
+    "app-download": ["--at", "-79.38,43.66,12", "--panel", "hidden", "--download"],
 }
 
 # The measurements app-measure shows kept: a name, a line or an area, and its longitudes and
