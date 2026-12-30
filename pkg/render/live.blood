@@ -39,6 +39,9 @@ pub const LABEL_LIMIT: u64 = 20000
 /// The most path commands stroked at once: the stroker makes at most 262,144 points a stroke.
 priv const STROKE_CHUNK: u64 = 40000
 
+/// The shortest dash pattern, in pixels, drawn dashed: a finer one is drawn solid.
+priv const MIN_DASH: f64 = 2.0
+
 /// The widest circle, in pixels, copied from a drawing rather than drawn each time, and the
 /// most drawings kept.
 priv const MAX_STAMP: f64 = 96.0
@@ -321,6 +324,55 @@ priv fn Shapes.bbox(s: Shapes, r: u64) -> gtx.geom.Bbox {
     gtx.geom.Bbox.of(s.boxes[4 * r], s.boxes[4 * r + 1], s.boxes[4 * r + 2], s.boxes[4 * r + 3])
 }
 
+/// Adds the features of `o`, kept the same way (as single points or as runs), after those of `s`.
+/// `s` is to be indexed again after.
+priv fn Shapes.append(mut s: Shapes, o: Shapes) {
+    let at = s.xy.len() / 2
+    let runs = s.kinds.len()
+    for v in o.xy { s.xy.push(v) }
+    if s.points { return }
+    for k in 1..o.run_at.len() { s.run_at.push(o.run_at[k] + at) }
+    for kind in o.kinds { s.kinds.push(kind) }
+    for f in 1..o.feature_at.len() { s.feature_at.push(o.feature_at[f] + runs) }
+    for b in o.boxes { s.boxes.push(b) }
+}
+
+/// The features of `s`, a source of single points, as runs of one point each.
+priv fn Shapes.as_runs(s: Shapes) -> Shapes {
+    let n = s.len()
+    let out = Shapes.new(false, n)
+    for r in 0..n {
+        let x = s.xy[2 * r]
+        if !x.is_nan() { out.run([gtx.geom.xy(x, s.xy[2 * r + 1])], RUN_POINTS) }
+        out.end_feature()
+    }
+    out
+}
+
+/// Features `rows` of `s`, in that order, indexed.
+priv fn Shapes.take(s: Shapes, rows: [u64]) -> Shapes {
+    let out = Shapes.new(s.points, rows.len())
+    for r in rows {
+        if s.points {
+            out.xy.push(s.xy[2 * r])
+            out.xy.push(s.xy[2 * r + 1])
+            continue
+        }
+        for k in s.feature_at[r]..s.feature_at[r + 1] {
+            for i in s.run_at[k]..s.run_at[k + 1] {
+                out.xy.push(s.xy[2 * i])
+                out.xy.push(s.xy[2 * i + 1])
+            }
+            out.run_at.push(out.xy.len() / 2)
+            out.kinds.push(s.kinds[k])
+        }
+        for q in 0..4 { out.boxes.push(s.boxes[4 * r + q]) }
+        out.feature_at.push(out.kinds.len())
+    }
+    out.index()
+    out
+}
+
 /// The box around every feature.
 priv fn Shapes.extent(s: Shapes) -> gtx.geom.Bbox {
     let out = gtx.geom.Bbox.empty()
@@ -428,11 +480,34 @@ priv fn thinned_path(pts: [gtx.geom.Coord], step: f64, least: u64) -> Vec<gtx.ge
     if out.len() < least { pts.to_vec() } else { out }
 }
 
+/// The features of a tile in a tiled source: rows `from` up to `to`, and the box (in the source's
+/// CRS) the tile was cut to, whose sides are no part of its polygons' outlines. `key` names the
+/// tile.
+@derive(Copy, Eq, Show)
+priv struct Piece {
+    key: u64
+    from: u64
+    to: u64
+    cut: gtx.geom.Bbox
+}
+
+/// The box the tile holding row `r` was cut to, among `pieces` (in order of their rows); empty
+/// when none holds it.
+priv fn cut_of(pieces: [Piece], r: u64) -> gtx.geom.Bbox {
+    let lo: u64 = 0
+    let hi = pieces.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if pieces[mid].to <= r { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < pieces.len() && pieces[lo].from <= r { pieces[lo].cut } else { gtx.geom.Bbox.empty() }
+}
+
 /// The features of `l`, projected, with the outlines of its polygons when `outlines`, and without
 /// the positions of its lines and rings closer than `step` degrees to the one kept before them
-/// when `step` is more than 0. Returns them and the warnings from converting them to the map's
-/// longitude/latitude.
-priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool, step: f64) -> (Shapes, Vec<str>) fails { Error } {
+/// when `step` is more than 0. Rows of `pieces`, tiles, are outlined without their tiles' cuts.
+/// Returns them and the warnings from converting them to the map's longitude/latitude.
+priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool, step: f64, pieces: [Piece]) -> (Shapes, Vec<str>) fails { Error } {
     let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
     let points = l.len() > 0 && for g in l.geoms {
         if !(g is .Point(_) || g is .Empty) { break false }
@@ -440,7 +515,8 @@ priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool, step: 
         true
     }
     let s = Shapes.new(points, l.len())
-    for g in l.geoms {
+    for r in 0..l.len() {
+        let g = l.geoms[r]
         if points {
             let q: Option<gtx.geom.Coord> = if g is .Point(c) { pr.point(t.apply(c)) } else { .None }
             if q is .Some(p) {
@@ -456,7 +532,8 @@ priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool, step: 
         s.add(pr.geometry(wgs))
         if outlines {
             let lines: Vec<Vec<gtx.geom.Coord>> = []
-            outline_lines(pr, wgs, mut lines)
+            let cut = cut_of(pieces, r)
+            if cut.is_empty() { outline_lines(pr, wgs, mut lines) } else { cut_outline_lines(pr, t, g, cut, step, mut lines) }
             for ln in lines { s.run(ln, RUN_OUTLINE) }
         }
         s.end_feature()
@@ -466,20 +543,23 @@ priv fn project_shapes(l: gtx.table.Layer, pr: Projector, outlines: bool, step: 
 }
 
 /// `project_shapes`, with the features of lines and polygons projected by all the workers at once.
-priv fn project_shapes_at_once(l: gtx.table.Layer, pr: Projector, outlines: bool, step: f64) -> (Shapes, Vec<str>) needs { std.tasks.Tasks } fails { Error } {
+priv fn project_shapes_at_once(l: gtx.table.Layer, pr: Projector, outlines: bool, step: f64, pieces: [Piece]) -> (Shapes, Vec<str>) needs { std.tasks.Tasks } fails { Error } {
     let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
     let points = l.len() > 0 && for g in l.geoms {
         if !(g is .Point(_) || g is .Empty) { break false }
     } else {
         true
     }
-    if points || l.len() < 64 { return project_shapes(l, pr, outlines, step)? }
+    if points || l.len() < 64 { return project_shapes(l, pr, outlines, step, pieces)? }
     let rows: Vec<u64> = Vec.with_capacity(l.len())
     for r in 0..l.len() { rows.push(r) }
     let made = std.tasks.par_map_dynamic<u64, (gtx.geom.Geometry, Vec<Vec<gtx.geom.Coord>>)>(rows, 4) { r: u64 =>
         let wgs = if step > 0.0 { thinned(t.apply_geometry(l.geoms[r]), step) } else { t.apply_geometry(l.geoms[r]) }
         let lines: Vec<Vec<gtx.geom.Coord>> = []
-        if outlines { outline_lines(pr, wgs, mut lines) }
+        if outlines {
+            let cut = cut_of(pieces, r)
+            if cut.is_empty() { outline_lines(pr, wgs, mut lines) } else { cut_outline_lines(pr, t, l.geoms[r], cut, step, mut lines) }
+        }
         (pr.geometry(wgs), lines)
     }
     let s = Shapes.new(false, l.len())
@@ -866,13 +946,17 @@ pub struct Painter {
     path: svg.PathBuf
     outline: svg.PathBuf
     run: Vec<gtx.geom.Coord>
+    /// The dashes and gaps of the lines being stroked, in pixels: none when they are solid.
+    dash: Vec<f64>
     stamps: Vec<Stamp>
     under: Under
     /// The most features in view of a circle layer of one paint whose circles are copied in
     /// order: `DENSE_DOTS`.
     dense: u64
-    /// The built-in font's outlines, by slot, read when first drawn.
+    /// The built-in font's outlines, by slot, and Maki's icons, by their place, each read when
+    /// first drawn.
     glyphs: Vec<svg.PathBuf>
+    icons: Vec<svg.PathBuf>
     /// The places a picture is drawn from, found at a grid of pixels.
     nodes: Vec<f64>
 }
@@ -880,6 +964,8 @@ pub struct Painter {
 pub fn Painter.new() -> Painter {
     let glyphs: Vec<svg.PathBuf> = []
     for _ in 0..FONT_PATHS.len() { glyphs.push(svg.path_buf_new(0)) }
+    let icons: Vec<svg.PathBuf> = []
+    for _ in 0..MAKI_PATHS.len() { icons.push(svg.path_buf_new(0)) }
     Painter {
         rgba: []
         width: 0
@@ -890,10 +976,12 @@ pub fn Painter.new() -> Painter {
         path: svg.path_buf_new(1024)
         outline: svg.path_buf_new(1024)
         run: []
+        dash: []
         stamps: []
         under: Under.new(0, 0)
         dense: DENSE_DOTS
         glyphs
+        icons
         nodes: []
     }
 }
@@ -944,6 +1032,140 @@ priv fn push_coords(mut path: svg.PathBuf, pts: [gtx.geom.Coord], ring: bool) ->
     kept
 }
 
+/// The dashes and gaps of layer `sl`'s lines for feature `r` of `l` at `zoom`, in pixels, for
+/// lines `width` pixels wide: none when they are drawn solid, as they are when the pattern has
+/// no gaps or is finer than `MIN_DASH`. A pattern of an odd number of lengths is given twice,
+/// as MapLibre does.
+priv fn dashes_of(sl: StyleLayer, l: gtx.table.Layer, r: u64, zoom: f64, width: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if sl.eval("line-dasharray", l, r, zoom) is .List(xs) {
+        for x in xs { out.push(std.f64.max(num_of(x) ?? 0.0, 0.0) * width) }
+    }
+    if out.len() % 2 == 1 {
+        let n = out.len()
+        for k in 0..n { out.push(out[k]) }
+    }
+    let period = 0.0
+    let gaps = 0.0
+    for k in 0..out.len() {
+        period += out[k]
+        if k % 2 == 1 { gaps += out[k] }
+    }
+    if !(period >= MIN_DASH) || !(gaps > 0.0) { out.clear() }
+    out
+}
+
+/// Where in pattern `dash` (of length `period`) the line is `d` pixels on from dash or gap `k`
+/// with `left` pixels of it left: the dash or gap, and how much of it is left.
+priv fn dash_after(dash: [f64], period: f64, k: u64, left: f64, d: f64) -> (u64, f64) {
+    let t = d
+    if t > period { t -= std.f64.floor(t / period) * period }
+    let at = k
+    let rest = left
+    while t > rest {
+        t -= rest
+        at = (at + 1) % dash.len()
+        rest = dash[at]
+    }
+    (at, rest - t)
+}
+
+/// Narrows the part (`t0`, `t1`) of a segment kept by one side of a box, where `p` is how fast
+/// the segment heads out past the side and `q` how far inside it the segment starts. Returns
+/// (1, 0) when none of it is left.
+priv fn clip_side(p: f64, q: f64, t0: f64, t1: f64) -> (f64, f64) {
+    if p == 0.0 { return if q < 0.0 { (1.0, 0.0) } else { (t0, t1) } }
+    let t = q / p
+    if p < 0.0 { (std.f64.max(t0, t), t1) } else { (t0, std.f64.min(t1, t)) }
+}
+
+/// The part of the segment from `a` to `b` inside `box`, as the fractions of the way along it
+/// where it enters and leaves; the first is not below the second when it misses the box.
+priv fn inside(a: gtx.geom.Coord, b: gtx.geom.Coord, box: gtx.geom.Bbox) -> (f64, f64) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let (t0, t1) = clip_side(-dx, a.x - box.minx, 0.0, 1.0)
+    let (t2, t3) = clip_side(dx, box.maxx - a.x, t0, t1)
+    let (t4, t5) = clip_side(-dy, a.y - box.miny, t2, t3)
+    clip_side(dy, box.maxy - a.y, t4, t5)
+}
+
+/// Adds the dashes of line `pts` (pixel positions) that come within `near` to `path`, the
+/// pattern `dash` starting at the line's first position so that it stays put as the line is
+/// clipped. A dash of no length is drawn a hundredth of a pixel long, for its caps. Once `path`
+/// holds `budget` commands, the rest of the line is added solid. Returns how many positions it
+/// added.
+priv fn push_dashed(mut path: svg.PathBuf, pts: [gtx.geom.Coord], dash: [f64], near: gtx.geom.Bbox, budget: u64) -> u64 {
+    let period = 0.0
+    for d in dash { period += d }
+    let k: u64 = 0
+    let left = dash[0]
+    let kept: u64 = 0
+    // Whether the dash being drawn goes on from the last position added.
+    let open = false
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        if !(len > 0.0) { continue }
+        let (t0, t1) = inside(a, b, near)
+        if !(t1 > t0) {
+            let (k2, l2) = dash_after(dash, period, k, left, len)
+            k = k2
+            left = l2
+            open = false
+            continue
+        }
+        if path.cmds.len() >= budget {
+            if !open { path.move_to(a.x, a.y) }
+            path.line_to(b.x, b.y)
+            kept += 1
+            open = true
+            continue
+        }
+        let s = t0 * len
+        let stop = t1 * len
+        if s > 0.0 {
+            let (k2, l2) = dash_after(dash, period, k, left, s)
+            k = k2
+            left = l2
+            open = false
+        }
+        while true {
+            let ends = s + left <= stop
+            let e = if ends { s + left } else { stop }
+            if k % 2 == 0 && (e > s || dash[k] == 0.0) {
+                if !open {
+                    path.move_to(a.x + dx * s / len, a.y + dy * s / len)
+                    kept += 1
+                }
+                let f = std.f64.max(e, s + 0.01)
+                path.line_to(a.x + dx * f / len, a.y + dy * f / len)
+                kept += 1
+                open = true
+            }
+            if !ends {
+                left -= stop - s
+                break
+            }
+            s = e
+            k = (k + 1) % dash.len()
+            left = dash[k]
+            open = false
+            if s >= stop && left > 0.0 { break }
+        }
+        if stop < len {
+            let (k2, l2) = dash_after(dash, period, k, left, len - stop)
+            k = k2
+            left = l2
+            open = false
+        }
+    }
+    kept
+}
+
 /// Traces the runs of feature `r` whose kinds are in `kinds` into `p.path`, in pixels, from
 /// run `from` until the path holds `budget` commands. Runs wholly outside `clip` are passed
 /// over, and those reaching more than `reach` pixels past it are clipped to it. Returns how many
@@ -975,6 +1197,12 @@ priv fn Painter.trace(mut p: Painter, s: Shapes, r: u64, kinds: u32, aff: Affine
         // A ring off the canvas winds round none of its pixels, and a line off it (by more than
         // half its width) covers none.
         if hix < clip.minx || lox > clip.maxx || hiy < clip.miny || loy > clip.maxy { continue }
+        if !ring && p.dash.len() > 0 {
+            let near = gtx.geom.Bbox.of(clip.minx - reach, clip.miny - reach, clip.maxx + reach, clip.maxy + reach)
+            kept += push_dashed(mut p.path, p.run, p.dash, near, budget)
+            if p.path.cmds.len() >= budget { break }
+            continue
+        }
         let far = lox < clip.minx - reach || hix > clip.maxx + reach || loy < clip.miny - reach || hiy > clip.maxy + reach
         if !far {
             kept += push_coords(mut p.path, p.run, ring)
@@ -1080,11 +1308,21 @@ priv fn Painter.load_glyph(mut p: Painter, slot: u64) {
 /// `halo` is given, as the SVG halo has.
 priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dx: f64, dy: f64, color: u32, halo: Option<svg.StrokeStyle>) {
     let k = lb.size / 1000.0
+    // Turned about the label's centre: the glyph's point at (`u`, `w`) from it, in points, goes
+    // to the centre plus that turned.
+    let cos = std.f64.cos(lb.angle)
+    let sin = std.f64.sin(lb.angle)
     for i in 0..lb.lines.len() {
         for (slot, x) in glyph_run(lb.lines[i]) {
             p.load_glyph(slot)
             if p.glyphs[slot].is_empty() { continue }
-            let tf = svg.Transform { a: k * ratio, b: 0.0, c: 0.0, d: -k * ratio, e: (lb.xs[i] + x.to_f64() * k) * ratio - dx, f: lb.baselines[i] * ratio - dy }
+            let u = lb.xs[i] + x.to_f64() * k - lb.cx
+            let w = lb.baselines[i] - lb.cy
+            let tf = if lb.angle == 0.0 {
+                svg.Transform { a: k * ratio, b: 0.0, c: 0.0, d: -k * ratio, e: (lb.xs[i] + x.to_f64() * k) * ratio - dx, f: lb.baselines[i] * ratio - dy }
+            } else {
+                svg.Transform { a: k * cos * ratio, b: k * sin * ratio, c: k * sin * ratio, d: -k * cos * ratio, e: (lb.cx + cos * u - sin * w) * ratio - dx, f: (lb.cy + sin * u + cos * w) * ratio - dy }
+            }
             svg.raster_fill_solid(mut p.canvas, p.glyphs[slot], tf, .NonZero, color, mut p.raster)
             if halo is .Some(st) {
                 svg.expand_stroke(p.glyphs[slot], st, 0.08 / (k * ratio), mut p.stroker, mut p.outline)
@@ -1094,19 +1332,53 @@ priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dx: f64, dy: 
     }
 }
 
+/// Draws the icon of label `lb`, Maki's `i`, on its disc, edged in the label's halo; placed in
+/// points, as `labels` draws.
+priv fn Painter.icon(mut p: Painter, lb: Label, i: u64, ratio: f64, dx: f64, dy: f64) {
+    let cx = lb.icon_x * ratio - dx
+    let cy = lb.icon_y * ratio - dy
+    let reach = std.f64.max(lb.disc, lb.icon_size) * ratio / 2.0 + ratio
+    if cx + reach < 0.0 || cy + reach < 0.0 || cx - reach > p.canvas.width.to_f64() || cy - reach > p.canvas.height.to_f64() { return }
+    let disc = packed(lb.disc_color)
+    if lb.disc > lb.icon_size && disc != 0 {
+        p.path.clear()
+        svg.build_ellipse_path(mut p.path, cx, cy, lb.disc * ratio / 2.0, lb.disc * ratio / 2.0)
+        svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), .NonZero, disc, mut p.raster)
+        let edge = packed(lb.halo)
+        if lb.halo_width > 0.0 && edge != 0 {
+            svg.expand_stroke(p.path, svg.StrokeStyle { width: ratio, cap: .Butt, join: .Round, miter_limit: 4.0 }, 0.08, mut p.stroker, mut p.outline)
+            svg.raster_fill_solid(mut p.canvas, p.outline, svg.tf_identity(), .NonZero, edge, mut p.raster)
+        }
+    }
+    let fill = packed(lb.icon_color)
+    if fill == 0 || i >= p.icons.len() { return }
+    if p.icons[i].is_empty() {
+        let d: [u8] = MAKI_PATHS[i]
+        let path = svg.path_buf_new(64)
+        svg.parse_path_d(d, svg.Span { start: 0, end: d.len() }, mut path)
+        p.icons[i] = path
+    }
+    let k = lb.icon_size / ICON_SIZE * ratio
+    let half = lb.icon_size * ratio / 2.0
+    svg.raster_fill_solid(mut p.canvas, p.icons[i], svg.Transform { a: k, b: 0.0, c: 0.0, d: k, e: cx - half, f: cy - half }, .NonZero, fill, mut p.raster)
+}
+
 /// Draws labels placed in points, with `ratio` pixels to a point and the canvas's top left
-/// corner at pixel (`dx`, `dy`).
+/// corner at pixel (`dx`, `dy`): each label's icon, then its text.
 priv fn Painter.labels(mut p: Painter, labels: [Label], ratio: f64, dx: f64, dy: f64) {
     for lb in labels {
+        if lb.icon is .Some(i) { p.icon(lb, i, ratio, dx, dy) }
         let fill = packed(lb.color)
         if fill == 0 || lb.baselines.len() == 0 { continue }
         // Passed over when no glyph reaches the canvas: none rises a size above its baseline,
         // nor falls half one below, nor reaches past its block by more than its halo and a bit.
-        let top = (lb.baselines[0] - 1.2 * lb.size - lb.halo_width) * ratio - dy
-        let bottom = (lb.baselines[lb.baselines.len() - 1] + 0.5 * lb.size + lb.halo_width) * ratio - dy
+        // A turned label reaches as far as half its width and a size, every way.
+        let reach = lb.width / 2.0 + 1.2 * lb.size + lb.halo_width
+        let top = if lb.angle != 0.0 { (lb.cy - reach) * ratio - dy } else { (lb.baselines[0] - 1.2 * lb.size - lb.halo_width) * ratio - dy }
+        let bottom = if lb.angle != 0.0 { (lb.cy + reach) * ratio - dy } else { (lb.baselines[lb.baselines.len() - 1] + 0.5 * lb.size + lb.halo_width) * ratio - dy }
         if bottom < -1.0 || top > p.canvas.height.to_f64() + 1.0 { continue }
-        let left = (lb.left - 0.25 * lb.size - lb.halo_width) * ratio - dx
-        let right = (lb.left + lb.width + 0.25 * lb.size + lb.halo_width) * ratio - dx
+        let left = if lb.angle != 0.0 { (lb.cx - reach) * ratio - dx } else { (lb.left - 0.25 * lb.size - lb.halo_width) * ratio - dx }
+        let right = if lb.angle != 0.0 { (lb.cx + reach) * ratio - dx } else { (lb.left + lb.width + 0.25 * lb.size + lb.halo_width) * ratio - dx }
         if right < -1.0 || left > p.canvas.width.to_f64() + 1.0 { continue }
         let halo = packed(lb.halo)
         if lb.halo_width > 0.0 && halo != 0 {
@@ -1180,6 +1452,10 @@ pub struct LiveMap {
     /// whether it was left in the CRS before.
     rough: bool
     left: Vec<bool>
+    /// For each source: whether it is tiled, its features added a tile at a time by `add_piece`,
+    /// and its tiles, in order of their rows. A tiled source is no part of what `fit` frames.
+    tiled: Vec<bool>
+    pieces: Vec<Vec<Piece>>
 }
 
 /// Reads and projects the sources of `style`, given their data in `sources` by name as for
@@ -1230,14 +1506,14 @@ pub fn LiveMap.open_with(style: Style, move sources: Vec<Source>, move pictures:
                 }
                 let k = at ?? continue
                 let layer = std.mem.replace(mut loaded[k], lone_layer("", target))
-                let (sh, notes) = project_shapes(layer, pr, wants_outlines(style, spec.name), 0.0)?
+                let (sh, notes) = project_shapes(layer, pr, wants_outlines(style, spec.name), 0.0, [])?
                 for w in notes { source_note(mut source_notes, w, spec.name) }
                 (layer, sh)
             },
             .Sphere => (lone_layer(spec.name, pr.geographic), sphere_shapes(pr)),
             .Graticule => {
                 let layer = pr.graticule(spec.name, spec.step)
-                let (sh, _) = project_shapes(layer, pr, false, 0.0)?
+                let (sh, _) = project_shapes(layer, pr, false, 0.0, [])?
                 (layer, sh)
             },
             .Image => {
@@ -1265,7 +1541,10 @@ pub fn LiveMap.open_with(style: Style, move sources: Vec<Source>, move pictures:
     let (source_of, keep, zoomed) = bind(style, drawn, mut warnings)?
     let blank = lone_layer("", pr.geographic)
     let left: Vec<bool> = Vec.filled(drawn.len(), false)
-    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank, outlined, read_notes, pictures, picture_of, pr, rough: false, left }
+    let tiled: Vec<bool> = Vec.filled(drawn.len(), false)
+    let pieces: Vec<Vec<Piece>> = []
+    for _ in 0..drawn.len() { pieces.push([]) }
+    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank, outlined, read_notes, pictures, picture_of, pr, rough: false, left, tiled, pieces }
 }
 
 /// Where the picture for source `name` is among `pictures`.
@@ -1311,7 +1590,6 @@ priv fn bind(style: Style, drawn: [Source], mut warnings: Vec<str>) -> (Vec<Opti
                     kept.push(holds && (!fixed || sl.passes(l, r, 0.0)))
                 }
             }
-            if sl.kind == .Line && sl.sets("line-dasharray") { note(mut warnings, "layer `${sl.id}`: dashed lines are drawn solid") }
         }
         source_of.push(at)
         keep.push(kept)
@@ -1339,7 +1617,7 @@ pub fn LiveMap.restyle(mut m: LiveMap, style: Style) fails { Error } {
     for j in 0..m.sources.len() {
         if m.kinds[j] != .GeoJson || m.outlined[j] || !wants_outlines(style, m.sources[j].name) { continue }
         let pr = Projector.new(m.crs)?
-        let (sh, _) = project_shapes(m.sources[j].layer, pr, true, 0.0)?
+        let (sh, _) = project_shapes(m.sources[j].layer, pr, true, 0.0, m.pieces[j])?
         m.shapes[j] = sh
         m.outlined[j] = true
     }
@@ -1363,7 +1641,7 @@ pub fn LiveMap.restyle(mut m: LiveMap, style: Style) fails { Error } {
 pub fn LiveMap.reproject(mut m: LiveMap, crs: gtx.crs.Crs) fails { Error } {
     let pr = Projector.new(crs)?
     let projected: Vec<Option<(Shapes, Vec<str>)>> = []
-    for j in 0..m.sources.len() { projected.push(if m.kinds[j] == .GeoJson { .Some(project_shapes(m.sources[j].layer, pr, m.outlined[j], 0.0)?) } else { .None }) }
+    for j in 0..m.sources.len() { projected.push(if m.kinds[j] == .GeoJson { .Some(project_shapes(m.sources[j].layer, pr, m.outlined[j], 0.0, m.pieces[j])?) } else { .None }) }
     m.reprojected(crs, move pr, move projected, false)?
 }
 
@@ -1371,7 +1649,7 @@ pub fn LiveMap.reproject(mut m: LiveMap, crs: gtx.crs.Crs) fails { Error } {
 pub fn LiveMap.reproject_at_once(mut m: LiveMap, crs: gtx.crs.Crs) needs { std.tasks.Tasks } fails { Error } {
     let pr = Projector.new(crs)?
     let projected: Vec<Option<(Shapes, Vec<str>)>> = []
-    for j in 0..m.sources.len() { projected.push(if m.kinds[j] == .GeoJson { .Some(project_shapes_at_once(m.sources[j].layer, pr, m.outlined[j], 0.0)?) } else { .None }) }
+    for j in 0..m.sources.len() { projected.push(if m.kinds[j] == .GeoJson { .Some(project_shapes_at_once(m.sources[j].layer, pr, m.outlined[j], 0.0, m.pieces[j])?) } else { .None }) }
     m.reprojected(crs, move pr, move projected, false)?
 }
 
@@ -1389,7 +1667,7 @@ pub fn LiveMap.reproject_roughly(mut m: LiveMap, crs: gtx.crs.Crs, only: [str], 
             false
         }
         let turned = m.kinds[j] == .GeoJson && named
-        projected.push(if turned { .Some(project_shapes_at_once(m.sources[j].layer, pr, m.outlined[j], step)?) } else { .None })
+        projected.push(if turned { .Some(project_shapes_at_once(m.sources[j].layer, pr, m.outlined[j], step, m.pieces[j])?) } else { .None })
     }
     m.reprojected(crs, move pr, move projected, true)?
 }
@@ -1399,6 +1677,170 @@ pub fn LiveMap.is_rough(m: LiveMap) -> bool { m.rough }
 
 /// Whether source `j` is in the map's CRS: not left as it was by `reproject_roughly`.
 priv fn LiveMap.current(m: LiveMap, j: u64) -> bool { j < m.shapes.len() && !m.left[j] }
+
+// Tiled sources.
+
+/// Where source `name`, of features, is among the map's sources.
+priv fn LiveMap.features_named(m: LiveMap, name: str) -> u64 fails { Error } {
+    for j in 0..m.sources.len() {
+        if m.sources[j].name == name && m.kinds[j] == .GeoJson { return j }
+    }
+    fail Error { code: "render-source", message: "the map has no source of features `$name`" }
+}
+
+priv fn holds_key(keys: [u64], key: u64) -> bool {
+    for k in keys {
+        if k == key { return true }
+    }
+    false
+}
+
+/// Adds the features of a tile, `rows`, to source `name` as tile `key`: projected, found, and
+/// drawn by the layers that draw the source, as if the map had been opened with them. Their
+/// fields must be the source's, in the same order. `cut` is the box, in their CRS, the tile's
+/// features were cut to: its sides are no part of their polygons' outlines, so that a polygon
+/// cut across tiles is outlined as one. From the first, the source is tiled: no part of what
+/// `fit` frames.
+pub fn LiveMap.add_piece(mut m: LiveMap, name: str, key: u64, move rows: gtx.table.Layer, cut: gtx.geom.Bbox) fails { Error } {
+    let j = m.features_named(name)?
+    m.put_piece(j, key, move rows, cut)?
+    m.shapes[j].index()
+}
+
+/// Adds tiles to source `name` as `add_piece` adds each, by key, features and cut, finding the
+/// source's features again once, after the last.
+pub fn LiveMap.add_pieces(mut m: LiveMap, name: str, move tiles: Vec<(u64, gtx.table.Layer, gtx.geom.Bbox)>) fails { Error } {
+    let j = m.features_named(name)?
+    if tiles.len() == 0 { return }
+    for (key, rows, cut) in move tiles { m.put_piece(j, key, move rows, cut)? }
+    m.shapes[j].index()
+}
+
+/// Takes the tiles of source `name` out of the map, as `add_pieces` takes them: each by its key,
+/// with its features and the box they were cut to, in the order they were added.
+pub fn LiveMap.take_pieces(mut m: LiveMap, name: str) -> Vec<(u64, gtx.table.Layer, gtx.geom.Bbox)> {
+    let out: Vec<(u64, gtx.table.Layer, gtx.geom.Bbox)> = []
+    let j = (try { m.features_named(name)? }).ok() ?? return out
+    for p in m.pieces[j] {
+        let rows: Vec<u64> = []
+        for r in p.from..p.to { rows.push(r) }
+        out.push((p.key, m.sources[j].layer.take(rows), p.cut))
+    }
+    m.drop_at(j, [])
+    out
+}
+
+/// Adds tile `key` to source `j`, as `add_piece` does, but for finding the source's features again.
+priv fn LiveMap.put_piece(mut m: LiveMap, j: u64, key: u64, move rows: gtx.table.Layer, cut: gtx.geom.Bbox) fails { Error } {
+    let name = m.sources[j].name.clone()
+    let fields = m.sources[j].layer.fields
+    let same = rows.fields.len() == fields.len() && for c in 0..fields.len() {
+        if rows.fields[c].name != fields[c].name { break false }
+    } else {
+        true
+    }
+    if !same { fail Error { code: "render-source", message: "a tile for source `$name` has other properties than the source" } }
+    let from = m.sources[j].layer.len()
+    let n = rows.len()
+    let (sh, _) = project_shapes(rows, m.pr, m.outlined[j], 0.0, [Piece { key, from: 0, to: n, cut }])?
+    // Which of them each layer drawing the source keeps, after those it keeps already.
+    for i in 0..m.style.layers.len() {
+        if m.source_of[i] != .Some(j) { continue }
+        let sl = m.style.layers[i]
+        let ignored: Vec<str> = []
+        let cond = layer_condition(sl, name, rows, mut ignored)?
+        let fixed = zoomless_filter(sl)
+        if cond is .Some(_) || (fixed && sl.filter is .Some(_)) {
+            for r in 0..n {
+                let holds = if cond is .Some(c) { c.holds(rows, r) } else { true }
+                m.keep[i].push(holds && (!fixed || sl.passes(rows, r, 0.0)))
+            }
+        }
+    }
+    for c in 0..fields.len() {
+        m.sources[j].layer.fields[c].kind = m.sources[j].layer.fields[c].kind.widen(rows.fields[c].kind)
+        for v in move std.mem.take(mut rows.columns[c]) { m.sources[j].layer.columns[c].push(v) }
+    }
+    for g in move std.mem.take(mut rows.geoms) { m.sources[j].layer.geoms.push(g) }
+    for id in move std.mem.take(mut rows.ids) { m.sources[j].layer.ids.push(id) }
+    if from == 0 {
+        m.shapes[j] = sh
+    } else {
+        if m.shapes[j].points && !sh.points { m.shapes[j] = m.shapes[j].as_runs() }
+        if sh.points && !m.shapes[j].points { m.shapes[j].append(sh.as_runs()) } else { m.shapes[j].append(sh) }
+    }
+    m.tiled[j] = true
+    m.pieces[j].push(Piece { key, from, to: from + n, cut })
+}
+
+/// Takes the tiles of source `name` out of the map, but for those `keep` names. The rows of the
+/// source after those taken out move up: hits found before are not to be used after.
+pub fn LiveMap.drop_pieces(mut m: LiveMap, name: str, keep: [u64]) fails { Error } {
+    let j = m.features_named(name)?
+    m.drop_at(j, keep)
+}
+
+/// Takes the tiles of source `j` out of the map, as `drop_pieces` does.
+priv fn LiveMap.drop_at(mut m: LiveMap, j: u64, keep: [u64]) {
+    let rows: Vec<u64> = []
+    let kept: Vec<Piece> = []
+    for p in m.pieces[j] {
+        if !holds_key(keep, p.key) { continue }
+        kept.push(Piece { key: p.key, from: rows.len(), to: rows.len() + p.to - p.from, cut: p.cut })
+        for r in p.from..p.to { rows.push(r) }
+    }
+    if kept.len() == m.pieces[j].len() { return }
+    // Rows of no tile are kept, first.
+    let first = if m.pieces[j].len() > 0 { m.pieces[j][0].from } else { 0 }
+    if first > 0 {
+        let all: Vec<u64> = []
+        for r in 0..first { all.push(r) }
+        for k in 0..kept.len() {
+            kept[k].from += first
+            kept[k].to += first
+        }
+        for r in rows { all.push(r) }
+        rows = all
+    }
+    m.sources[j].layer = m.sources[j].layer.take(rows)
+    m.shapes[j] = m.shapes[j].take(rows)
+    for i in 0..m.style.layers.len() {
+        if m.source_of[i] != .Some(j) || m.keep[i].len() == 0 { continue }
+        let was = std.mem.take(mut m.keep[i])
+        for r in rows { m.keep[i].push(was[r]) }
+    }
+    m.pieces[j] = kept
+}
+
+/// The tiles in source `name`, by the keys they were added with, in the order they were added;
+/// none when there is no such source.
+pub fn LiveMap.pieces(m: LiveMap, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..m.sources.len() {
+        if m.sources[j].name != name { continue }
+        for p in m.pieces[j] { out.push(p.key) }
+    }
+    out
+}
+
+/// The tile that feature `row` of source `j` came from, by its key; `.None` when it is in no tile.
+pub fn LiveMap.piece_of(m: LiveMap, j: u64, row: u64) -> Option<u64> {
+    if j >= m.pieces.len() { return .None }
+    for p in m.pieces[j] {
+        if row >= p.from && row < p.to { return .Some(p.key) }
+    }
+    .None
+}
+
+/// The rows of source `j` that tile `key` holds, from the first to past the last; `.None` when
+/// the source has no such tile.
+pub fn LiveMap.piece_rows(m: LiveMap, j: u64, key: u64) -> Option<(u64, u64)> {
+    if j >= m.pieces.len() { return .None }
+    for p in m.pieces[j] {
+        if p.key == key { return .Some((p.from, p.to)) }
+    }
+    .None
+}
 
 /// Draws the map in `crs`, by `pr`, from now on, its sources of features as `projected`. When
 /// `rough`, the sources of features not projected are left as they were.
@@ -1435,7 +1877,7 @@ priv fn LiveMap.reprojected(mut m: LiveMap, crs: gtx.crs.Crs, move pr: Projector
                     10.0
                 }
                 let layer = pr.graticule(name, step)
-                let (sh, _) = project_shapes(layer, pr, false, 0.0)?
+                let (sh, _) = project_shapes(layer, pr, false, 0.0, [])?
                 made.push((j, layer))
                 sh
             },
@@ -1444,7 +1886,7 @@ priv fn LiveMap.reprojected(mut m: LiveMap, crs: gtx.crs.Crs, move pr: Projector
                 Shapes.new(false, 0)
             },
         }
-        if m.kinds[j] != .Graticule && m.kinds[j] != .Image { extent = extent.union(sh.extent()) }
+        if m.kinds[j] != .Graticule && m.kinds[j] != .Image && !m.tiled[j] { extent = extent.union(sh.extent()) }
         shapes.push(sh)
         j += 1
     }
@@ -1749,12 +2191,16 @@ priv fn LiveMap.draw_rows(m: LiveMap, v: Viewport, top: u64, height: u64, labels
             }
         } else if sl.kind == .Line {
             if !s.points {
+                let dashed = sl.sets("line-dasharray")
+                if dashed && fixed { p.dash = dashes_of(sl, l, rows[0], zoom, paint.width) }
                 for r in rows {
                     let pa = if fixed { paint } else { paint_of(sl, l, r, zoom, v.ratio) }
                     if !(pa.width > 0.0) || pa.stroke == 0 { continue }
+                    if dashed && !fixed { p.dash = dashes_of(sl, l, r, zoom, pa.width) }
                     out.positions += p.stroke_runs(s, r, LINES, aff, clip, reach, svg.StrokeStyle { width: pa.width, cap: pa.cap, join: pa.join, miter_limit: pa.miter }, pa.stroke)
                     if !s.meets(r, prior) { out.features += 1 }
                 }
+                p.dash.clear()
             }
         } else if sl.kind == .Circle {
             let stamp: Option<u64> = if fixed { p.stamp_for(paint) } else { .None }
@@ -1831,7 +2277,17 @@ pub struct Strips {
     /// What the strips drawn so far drew, and their picture, one strip under another.
     drawn: Drawing
     next: Vec<u8>
+    /// The labels of the picture shown, from layer `over_from` up, drawn alone, as `labels_over`
+    /// draws them over highlights: kept until another picture is shown. Which cells of
+    /// `OVER_CELL` pixels a side they reach, row by row, `over_across` to a row.
+    over: Painter
+    over_from: Option<u64>
+    over_cells: Vec<bool>
+    over_across: u64
 }
+
+/// The side of the cells of a picture's labels `labels_over` copies, in pixels.
+priv const OVER_CELL: u64 = 16
 
 pub fn Strips.new() -> Strips {
     Strips {
@@ -1849,6 +2305,10 @@ pub fn Strips.new() -> Strips {
         done: 0
         drawn: no_drawing()
         next: []
+        over: Painter.new()
+        over_from: .None
+        over_cells: []
+        over_across: 0
     }
 }
 
@@ -1945,6 +2405,7 @@ pub fn LiveMap.go_on(m: LiveMap, mut st: Strips, k: u64) -> Option<Drawing> need
     st.height = v.height
     st.shown = .Some(v)
     st.shown_labels = std.mem.replace(mut st.placed.labels, [])
+    st.over_from = .None
     .Some(st.drawn)
 }
 
@@ -2248,17 +2709,130 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
 
 /// Draws over highlight `at`, in `p.rgba`, the labels that the picture in `st` shows over the
 /// features highlighted, so that a highlight does not hide them. The highlight must have been
-/// drawn for the view `st` shows; when it was not, `p` is left as it is.
-pub fn LiveMap.labels_over(m: LiveMap, st: Strips, v: Viewport, at: Highlight, mut p: Painter) {
+/// drawn for the view `st` shows; when it was not, `p` is left as it is. Over a highlight a
+/// good part of the picture wide, the labels are drawn alone once for the picture, and copied
+/// over each such highlight from then on.
+pub fn LiveMap.labels_over(m: LiveMap, mut st: Strips, v: Viewport, at: Highlight, mut p: Painter) {
     if st.shown != .Some(v) || st.shown_labels.len() != m.style.layers.len() { return }
     if p.canvas.width == 0 || p.canvas.height == 0 { return }
-    let any = false
-    for i in at.under..st.shown_labels.len() {
-        if st.shown_labels[i].len() == 0 { continue }
-        p.labels(st.shown_labels[i], v.ratio, at.left.to_f64(), at.top.to_f64())
-        any = true
+    // The first layer with labels from the highlight's up: those of layers under it with none
+    // are the same labels.
+    let from = at.under
+    while from < st.shown_labels.len() && st.shown_labels[from].len() == 0 { from += 1 }
+    if from == st.shown_labels.len() { return }
+    if st.over_from != .Some(from) {
+        // A small highlight, or labels that could not be drawn alone, have them drawn over it.
+        if 4 * p.canvas.width * p.canvas.height < st.width * st.height || !st.draw_over(from, v.ratio) {
+            for i in from..st.shown_labels.len() {
+                if st.shown_labels[i].len() > 0 { p.labels(st.shown_labels[i], v.ratio, at.left.to_f64(), at.top.to_f64()) }
+            }
+            p.finish()
+            return
+        }
     }
-    if any { p.finish() }
+    // Each cell some label reaches, where the highlight is, its labels' pixels laid over it.
+    let w = st.width
+    let right = std.num.min(at.left + p.canvas.width, w)
+    let bottom = std.num.min(at.top + p.canvas.height, st.height)
+    if right <= at.left || bottom <= at.top { return }
+    // The picture made straight as it goes, as `finish` would make it, when it is the canvas's.
+    if p.rgba.len() != p.canvas.pixels.len() { p.finish() }
+    let src = st.over.canvas.pixels.view_of()
+    let dst = p.canvas.pixels.slice_mut(0, p.canvas.pixels.len())
+    let out = p.rgba.slice_mut(0, p.rgba.len())
+    let pw = p.canvas.width
+    for cy in at.top / OVER_CELL..(bottom + OVER_CELL - 1) / OVER_CELL {
+        for cx in at.left / OVER_CELL..(right + OVER_CELL - 1) / OVER_CELL {
+            if !st.over_cells[cy * st.over_across + cx] { continue }
+            let x0 = std.num.max(cx * OVER_CELL, at.left)
+            let x1 = std.num.min((cx + 1) * OVER_CELL, right)
+            for y in std.num.max(cy * OVER_CELL, at.top)..std.num.min((cy + 1) * OVER_CELL, bottom) {
+                for x in x0..x1 {
+                    let o = (y * w + x) * 4
+                    let a = src[o + 3].to_u32()
+                    if a == 0 { continue }
+                    let d = ((y - at.top) * pw + x - at.left) * 4
+                    for c in 0..4 {
+                        dst[d + c] = (src[o + c].to_u32() + (dst[d + c].to_u32() * (255 - a) + 127) / 255).to_u8()
+                    }
+                    let na = dst[d + 3].to_u32()
+                    for c in 0..3 { out[d + c] = std.num.min((dst[d + c].to_u32() * 255 + na / 2) / na, 255u32).to_u8() }
+                    out[d + 3] = dst[d + 3]
+                }
+            }
+        }
+    }
+}
+
+/// Draws the labels of the picture shown, from layer `from` up, alone, at `ratio` pixels to a
+/// point, and finds the cells they reach. Whether it could.
+priv fn Strips.draw_over(mut st: Strips, from: u64, ratio: f64) -> bool {
+    st.over_from = .None
+    if (try { st.over.start(st.width, st.height)? }).ok() is .None { return false }
+    for i in from..st.shown_labels.len() {
+        if st.shown_labels[i].len() > 0 { st.over.labels(st.shown_labels[i], ratio, 0.0, 0.0) }
+    }
+    let w = st.width
+    st.over_across = (w + OVER_CELL - 1) / OVER_CELL
+    st.over_cells = Vec.filled<bool>(st.over_across * ((st.height + OVER_CELL - 1) / OVER_CELL), false)
+    let px = st.over.canvas.pixels.view_of()
+    for y in 0..st.height {
+        let row = (y / OVER_CELL) * st.over_across
+        for x in 0..w {
+            if px[(y * w + x) * 4 + 3] != 0u8 { st.over_cells[row + x / OVER_CELL] = true }
+        }
+    }
+    st.over_from = .Some(from)
+    true
+}
+
+/// The size of the text of a credit, and how far it is from the edges of the band it is on, in
+/// points.
+priv const CREDIT_SIZE: f64 = 10.0
+priv const CREDIT_PAD: f64 = 4.0
+
+/// The picture last drawn, as PNG, with `credit` written at its bottom right corner on a pale
+/// band, at `ratio` pixels to a point: whom what it shows is from, as their licences ask. Without
+/// a credit, as `png` makes it.
+pub fn Strips.credited_png(st: Strips, credit: str, ratio: f64) -> Vec<u8> fails { Error } {
+    if credit == "" || st.width == 0 || st.height == 0 || !(ratio > 0.0) { return st.png()? }
+    let p = Painter.new()
+    p.start(st.width, st.height)?
+    // The picture, premultiplied, as the canvas holds it.
+    for i in 0..st.width * st.height {
+        let a = st.rgba[4 * i + 3].to_u32()
+        for c in 0..3 { p.canvas.pixels[4 * i + c] = ((st.rgba[4 * i + c].to_u32() * a + 127) / 255).to_u8() }
+        p.canvas.pixels[4 * i + 3] = st.rgba[4 * i + 3]
+    }
+    let w = st.width.to_f64() / ratio
+    let h = st.height.to_f64() / ratio
+    let text_w = text_width(credit, CREDIT_SIZE)
+    let left = std.f64.max(w - text_w - 2.0 * CREDIT_PAD, 0.0)
+    let top = h - CREDIT_SIZE - 2.0 * CREDIT_PAD
+    p.path.clear()
+    p.path.move_to(left * ratio, top * ratio)
+    p.path.line_to(w * ratio, top * ratio)
+    p.path.line_to(w * ratio, h * ratio)
+    p.path.line_to(left * ratio, h * ratio)
+    p.path.close()
+    svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), .NonZero, packed(Color { r: 255, g: 255, b: 255, a: 0.8 }), mut p.raster)
+    let lb = Label {
+        lines: [credit.clone()]
+        xs: [left + CREDIT_PAD]
+        baselines: [h - CREDIT_PAD - 0.22 * CREDIT_SIZE]
+        left: left + CREDIT_PAD
+        width: text_w
+        justify: 0
+        size: CREDIT_SIZE
+        color: Color.rgb(51, 51, 51)
+        halo: Color.rgb(255, 255, 255)
+        halo_width: 0.0
+    }
+    p.glyph_lines(lb, ratio, 0.0, 0.0, packed(lb.color), .None)
+    p.finish()
+    try { image.png_encode(image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: move p.rgba })? } catch {
+        _ => fail Error { code: "render-raster", message: "the map could not be encoded as PNG" }
+    }
 }
 
 /// The picture last drawn, as PNG.
