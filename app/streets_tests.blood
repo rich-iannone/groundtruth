@@ -1,0 +1,848 @@
+namespace gtx.app
+
+// The streets and the areas downloaded, with no network: a tile of Toronto's waterfront from
+// OpenFreeMap, served by a stub of it, and a stub of Overture's catalogue and files.
+
+/// The tile of Toronto's waterfront at zoom 14, as OpenFreeMap serves it, gzip packed.
+priv const TORONTO_TILE: str = "tests/fixtures/tiles/14_4579_5980.pbf.gz"
+
+/// The version of the tiles the stub of OpenFreeMap serves, and where they are.
+priv const STUB_VERSION: str = "20261227_080001_pt"
+priv const STUB_TEMPLATE: str = "https://tiles.openfreemap.org/planet/20261227_080001_pt/{z}/{x}/{y}.pbf"
+
+/// The release of Overture's the stub of it serves.
+priv const STUB_RELEASE: str = "2026-12-16.0"
+
+/// Where the app keeps tiles and areas, in a home of the tests' own.
+priv const CACHE_AT: str = "/home/Library/Caches/GroundTruth/tiles"
+priv const AREAS_AT: str = "/home/Library/Application Support/GroundTruth/Areas"
+
+/// The tile of `TORONTO_TILE`.
+priv fn toronto() -> gtx.tiles.TileId { gtx.tiles.tile(14, 4579, 5980) }
+
+/// A box about the middle of tile `t`, within it.
+priv fn inside(t: gtx.tiles.TileId) -> gtx.geom.Bbox {
+    let b = t.bbox()
+    let cx = (b.minx + b.maxx) / 2.0
+    let cy = (b.miny + b.maxy) / 2.0
+    gtx.geom.Bbox.of(cx - 0.002, cy - 0.0015, cx + 0.002, cy + 0.0015)
+}
+
+/// Headers of one `name` and `value`.
+priv fn ofm_header(name: str, value: str) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    h.set(name, value) ?? ()
+    h
+}
+
+/// OpenFreeMap as a stub of it serves it: its TileJSON, and `packed` for every tile but those of
+/// `gone`, which are not found.
+priv fn ofm_served(packed: [u8], gone: [gtx.tiles.TileId]) -> http.ClientStubConfig {
+    let tilejson = "{\"tilejson\":\"3.0.0\",\"tiles\":[\"$STUB_TEMPLATE\"],\"minzoom\":0,\"maxzoom\":14}"
+    let cfg = http.ClientStubConfig.empty().with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/planet" }, 200u16, tilejson))
+    for t in gone { cfg = cfg.with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/planet/$STUB_VERSION/${t.text()}.pbf" }, 404u16, "")) }
+    cfg.with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Prefix { prefix: "/planet/$STUB_VERSION/" }, 200u16, ofm_header("Content-Encoding", "gzip"), packed.to_vec()))
+}
+
+/// Where among the streets' layers, as `gtx.tiles.omt_wanted` orders them, layer `name` is.
+priv fn omt_at(name: str) -> u64 {
+    let wanted = gtx.tiles.omt_wanted()
+    for i in 0..wanted.len() {
+        if wanted[i].name == name { return i }
+    }
+    wanted.len()
+}
+
+/// The layer of `style` with id `id`, by where it is.
+priv fn style_layer_at(style: gtx.render.Style, id: str) -> Option<u64> {
+    for i in 0..style.layers.len() {
+        if style.layers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Points of interest as the streets' tiles give them, one for each of `rows`: its class,
+/// subclass, name ("" for none) and rank.
+priv fn poi_rows(rows: [(str, str, str, i64)]) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new("poi", gtx.crs.Crs.wgs84())
+    l.fields = [gtx.table.Field { name: "class", kind: .Str }, gtx.table.Field { name: "subclass", kind: .Str }, gtx.table.Field { name: "name", kind: .Str }, gtx.table.Field { name: "rank", kind: .Int }]
+    l.columns = [[], [], [], []]
+    for (class, sub, name, rank) in rows {
+        l.columns[0].push(.Str(class.clone()))
+        l.columns[1].push(.Str(sub.clone()))
+        l.columns[2].push(if name == "" { .Null } else { .Str(name.clone()) })
+        l.columns[3].push(.Int(rank))
+        l.geoms.push(.Point(gtx.geom.xy(-79.38, 43.65)))
+        l.ids.push(.Null)
+    }
+    l
+}
+
+/// What was said in `words` so far.
+priv fn street_words(words: std.sync.Channel<StreetWord>) -> Vec<StreetWord> {
+    let said: Vec<StreetWord> = []
+    let _ = words.drain(mut said)
+    said
+}
+
+/// The steps said in `words` so far, each with its share of the work done, and whatever else
+/// was said.
+priv fn area_steps(words: std.sync.Channel<AreaWord>) -> (Vec<(str, f64)>, u64) {
+    let said: Vec<AreaWord> = []
+    let _ = words.drain(mut said)
+    let steps: Vec<(str, f64)> = []
+    let other: u64 = 0
+    for w in move said {
+        match move w {
+            .Progress { step, share, bytes } => steps.push((step, share)),
+            _ => other += 1,
+        }
+    }
+    (steps, other)
+}
+
+/// Overture's places as the stub of it serves them: three about the middle of box `b`, one of
+/// them with no name, and two far off.
+priv fn stub_places(b: gtx.geom.Bbox) -> gtx.table.Layer {
+    let cx = (b.minx + b.maxx) / 2.0
+    let cy = (b.miny + b.maxy) / 2.0
+    let l = gtx.table.Layer.new("place", gtx.crs.Crs.wgs84())
+    l.fields = [gtx.table.Field { name: "id", kind: .Str }, gtx.table.Field { name: "names", kind: .Json }, gtx.table.Field { name: "categories", kind: .Json }]
+    l.columns = [[], [], []]
+    let rows: Vec<(str, str, str, f64, f64)> = [
+        ("p1", "Union Station", "train_station", cx, cy),
+        ("p2", "Corner Cafe", "coffee_shop", cx + 0.001, cy),
+        ("p3", "", "park", cx, cy + 0.001),
+        ("p4", "Far Away", "museum", -79.0, 44.5),
+        ("p5", "Elsewhere", "", -79.9, 43.1),
+    ]
+    for (id, name, category, x, y) in rows {
+        l.columns[0].push(.Str(id.clone()))
+        l.columns[1].push(if name == "" { .Null } else { .Json("{\"primary\":${std.json.encode(name)},\"common\":null}") })
+        l.columns[2].push(if category == "" { .Null } else { .Json("{\"primary\":\"$category\",\"alternate\":[]}") })
+        l.geoms.push(.Point(gtx.geom.xy(x, y)))
+        l.ids.push(.Null)
+    }
+    l
+}
+
+/// Overture as the stub of it serves it: its catalogue, a collection of places with three items,
+/// of which one meets the area, one is far off and one is elsewhere, and its file, `places`; and
+/// a collection of buildings with none.
+priv fn overture_served(places: [u8]) -> Vec<(str, Vec<u8>)> {
+    let base = "$OVERTURE_STAC$STUB_RELEASE/places/place/"
+    let collection = "{\"type\":\"Collection\",\"links\":[{\"rel\":\"root\",\"href\":\"../../catalog.json\"},{\"rel\":\"item\",\"href\":\"./00000.json\"},{\"rel\":\"item\",\"href\":\"./00001.json\"},{\"rel\":\"item\",\"href\":\"https://example.org/elsewhere.json\"}],\"extent\":{\"spatial\":{\"bbox\":[[-180,-90,180,90],[-80,43,-79,44],[10,10,11,11],[-80,43,-79,44]]}}}"
+    let file = "${OVERTURE_DATA}$STUB_RELEASE/theme=places/type=place/part-00000.parquet"
+    let item = "{\"type\":\"Feature\",\"bbox\":[-80,43,-79,44],\"assets\":{\"aws\":{\"href\":\"$file\"}}}"
+    [
+        ("${OVERTURE_STAC}catalog.json", std.bytes.of_str("{\"latest\":\"$STUB_RELEASE\"}")),
+        ("${base}collection.json", std.bytes.of_str(collection)),
+        ("${base}00000.json", std.bytes.of_str(item)),
+        ("$OVERTURE_STAC$STUB_RELEASE/buildings/building/collection.json", std.bytes.of_str("{\"links\":[],\"extent\":{\"spatial\":{\"bbox\":[[-180,-90,180,90]]}}}")),
+        (file, places.to_vec()),
+    ]
+}
+
+/// JSON `text`, parsed.
+priv fn json_of(text: str) -> std.json.Value { (try { std.json.Value.parse_bytes(std.bytes.of_str(text))? }).ok() ?? std.json.Value.Null }
+
+test "the streets' sources are named for the tiles' layers, and their tiles chosen for the zoom" {
+    assert street_source("poi") == "gtx-streets-poi" && is_street("gtx-streets-poi") && !is_street("poi")
+    assert street_layer_of("gtx-streets-transportation_name") == "transportation_name" && street_layer_of("lakes") == "lakes"
+    assert street_title("building") == "buildings" && street_title("poi") == "points of interest" && street_title("nowhere") == "nowhere"
+    let names = street_sources()
+    let wanted = gtx.tiles.omt_wanted()
+    assert names.len() == wanted.len() + 1 && names[names.len() - 1] == STREETS_LAND && names[0] == street_source(wanted[0].name)
+    // Empty to begin with, each with the fields its layer is read with.
+    let empty = empty_streets()
+    assert empty.len() == names.len()
+    for i in 0..wanted.len() { assert empty[i].name == names[i] && empty[i].layer.len() == 0 && empty[i].layer.fields == wanted[i].fields }
+    // The land of a tile covers it, and as far as its features reach.
+    let t = toronto()
+    let land = land_of(t)
+    assert land.len() == 1 && land.geoms[0].bbox() == gtx.tiles.cut_box(t, TILE_MARGIN)
+    // Tiles drawn from 512 to 1024 points across: a zoom coarser away from the equator.
+    assert street_zoom(12.0, 0.0) == 12 && street_zoom(15.0, 43.65) == 14 && street_zoom(14.2, 43.65) == 13
+    assert street_zoom(12.0, 60.0) == 11 && street_zoom(18.0, 0.0) == 14 && street_zoom(-1.0, 0.0) == 0 && street_zoom(5.0, 89.99) == 0
+    // Sizes as a person reads them.
+    assert size_of_bytes(999) == "999 bytes" && size_of_bytes(12000) == "12 KB" && size_of_bytes(12500000) == "12.5 MB" && size_of_bytes(2500000000) == "2.50 GB"
+    provide { std.sys.Host } {
+        if std.os.target_os() == 1u8 {
+            assert tile_cache("/Users/a") == "/Users/a/Library/Caches/GroundTruth/tiles" && areas_dir("/Users/a") == "/Users/a/Library/Application Support/GroundTruth/Areas"
+            assert tile_cache("") == "" && areas_dir("") == ""
+        }
+    }
+}
+
+test "OpenFreeMap's TileJSON says where its tiles are, and their version, only on its own host" {
+    assert tile_version(STUB_TEMPLATE) == .Some(STUB_VERSION)
+    assert tile_version("https://tiles.example.org/planet/$STUB_VERSION/{z}/{x}/{y}.pbf") == .None
+    assert tile_version("https://tiles.openfreemap.org/planet/$STUB_VERSION/tiles.pbf") == .None
+    assert tile_version("https://tiles.openfreemap.org/planet/../{z}/{x}/{y}.pbf") == .None
+    assert tile_version("https://tiles.openfreemap.org/planet/a b/{z}/{x}/{y}.pbf") == .None
+    assert safe_version(STUB_VERSION) && safe_version("v1.2-x") && !safe_version("") && !safe_version(".") && !safe_version("..") && !safe_version("a/b") && !safe_version("a b")
+    let good = std.bytes.of_str("{\"tiles\":[\"$STUB_TEMPLATE\"],\"maxzoom\":14}")
+    assert tilejson_template(good) == .Some((STUB_TEMPLATE.clone(), STUB_VERSION.clone()))
+    assert tilejson_template(std.bytes.of_str("<html>")) == .None
+    assert tilejson_template(std.bytes.of_str("{\"tiles\":[]}")) == .None
+    assert tilejson_template(std.bytes.of_str("{\"tiles\":[\"https://evil.example/{z}/{x}/{y}.pbf\"]}")) == .None
+    assert tile_url(STUB_TEMPLATE, toronto()) == "https://tiles.openfreemap.org/planet/$STUB_VERSION/14/4579/5980.pbf"
+}
+
+test "a tile is read into the streets' layers, or says why it cannot be" {
+    let packed = provide { std.sys.Host } { std.sys.Fs.read(TORONTO_TILE)? }
+    let t = toronto()
+    let wanted = gtx.tiles.omt_wanted()
+    let got = read_tile(t, packed, .Net, wanted)
+    assert got.error == "" && got.origin == .Net && got.tile == t && got.layers.len() == wanted.len()
+    let poi = got.layers[omt_at("poi")]
+    let names = got.layers[omt_at("transportation_name")]
+    assert poi.len() > 500 && got.layers[omt_at("building")].len() > 100 && names.len() > 50
+    // A feature's name, in English where it has one, and what it is.
+    let found: Vec<str> = []
+    for r in 0..poi.len() { found.push("${street_feature_name(poi, r)}: ${street_feature_kind(poi, r)}") }
+    assert found.contains("HealthOne Toronto: clinic") && found.contains("Ripley's Aquarium of Canada: aquarium") && found.contains("Yonge: ferry terminal") && found.contains(": bicycle parking")
+    let roads: Vec<str> = []
+    for r in 0..names.len() { roads.push(street_feature_name(names, r)) }
+    assert roads.contains("Bay Street") && roads.contains("Gardiner Expressway")
+    // A tile with nothing on it comes with no bytes.
+    let none = read_tile(t, [], .Disk, wanted)
+    assert none.error == "" && none.layers.len() == wanted.len() && none.layers[omt_at("poi")].len() == 0
+    let bad = read_tile(t, std.bytes.of_str("not a tile"), .Net, wanted)
+    assert bad.error.starts_with("cannot read tile 14/4579/5980: ") && bad.origin == .Nowhere && bad.layers.len() == 0
+}
+
+test "every point of interest the streets show has a Maki icon, and those with no name show from zoom 18" {
+    let packed = provide { std.sys.Host } { std.sys.Fs.read(TORONTO_TILE)? }
+    let poi = read_tile(toronto(), packed, .Net, gtx.tiles.omt_wanted()).layers[omt_at("poi")]
+    // Every class the groups colour, the classes renamed, and the shops told apart by subclass.
+    let rows: Vec<(str, str, str, i64)> = []
+    for (_, _, classes) in poi_groups() {
+        for c in classes { rows.push((c.clone(), "", "A place", 1)) }
+    }
+    for c in ["atm", "hotel", "toilets", "office", "supermarket", "golf_course", "swimming_pool", "taxi", "nightclub", "community_centre"] { rows.push((c.clone(), "", "A place", 1)) }
+    for sub in ["clothes", "convenience", "hairdresser", "optician", "garden_centre", "confectionery", "anything"] { rows.push(("shop", sub.clone(), "A shop", 1)) }
+    for sub in ["subway", "tram_stop", "station"] { rows.push(("railway", sub.clone(), "A station", 1)) }
+    rows.push(("pitch", "tennis", "Courts", 1))
+    let made = poi_rows(rows)
+    for basemap in [Basemap.Map, Basemap.Imagery] {
+        let files: Vec<File> = []
+        let (style, _) = style_for(files, [], empty_streets(), Base { basemap, world: true, globe: false, earth: [], relief: false, streets: true })
+        assert style.warnings.len() == 0
+        let at = style_layer_at(style, "gtx-streets-poi-label") ?? { assert false; return }
+        let sl = style.layers[at]
+        assert sl.minzoom == 14.0 && sl.sets("icon-image")
+        let missing: Vec<str> = []
+        for r in 0..poi.len() {
+            let icon = sl.text("icon-image", poi, r, 18.0, "")
+            if gtx.render.maki_icon(icon) == .None && !missing.contains(icon) { missing.push(icon) }
+        }
+        for r in 0..made.len() {
+            let icon = sl.text("icon-image", made, r, 18.0, "")
+            if gtx.render.maki_icon(icon) == .None && !missing.contains(icon) { missing.push(icon) }
+        }
+        assert missing.len() == 0
+        // Stations and courts by what they are.
+        let n = made.len()
+        assert sl.text("icon-image", made, n - 4, 18.0, "") == "rail-metro" && sl.text("icon-image", made, n - 3, 18.0, "") == "rail-light" && sl.text("icon-image", made, n - 2, 18.0, "") == "rail" && sl.text("icon-image", made, n - 1, 18.0, "") == "tennis"
+        // A cafe with no name is a dot until zoom 18, then its icon; a bus stop shows from 17.
+        let few = poi_rows([("cafe", "", "", 1), ("cafe", "", "Balzac's", 1), ("bus", "", "King Street", 1)])
+        assert !sl.passes(few, 0, 17.0) && sl.passes(few, 0, 18.0)
+        assert sl.passes(few, 1, 14.0) && !sl.passes(few, 2, 16.0) && sl.passes(few, 2, 17.0)
+        let dots = style_layer_at(style, "gtx-streets-poi") ?? { assert false; return }
+        assert style.layers[dots].minzoom == 14.0
+    }
+}
+
+test "the streets of the view are asked for, nearest its middle first, and put on the map once they have come" {
+    let packed = provide { std.sys.Host } { std.sys.Fs.read(TORONTO_TILE)? }
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        s.land()
+        assert s.base.streets && !s.globe
+        // Far out, the Earth alone.
+        let now: u64 = 1000000000000
+        assert !s.streets_turn(now, false)
+        assert s.streets.wanted.len() == 0 && s.streets.outbox.len() == 0 && s.picture_credit() == ""
+        // Over Toronto's waterfront, its tile is asked for first, and the rest about it.
+        let t = toronto()
+        let b = t.bbox()
+        s.go_to_zoom((b.minx + b.maxx) / 2.0, (b.miny + b.maxy) / 2.0, 14.6, false)
+        s.land()
+        assert !s.streets_turn(now, false)
+        let n = s.streets.wanted.len()
+        assert n > 1 && n <= MOST_TILES && s.streets.wanted[0] == t && s.streets.asked == s.streets.wanted && s.streets_busy()
+        for u in s.streets.wanted { assert u.z == 14 }
+        assert s.streets.outbox.len() == 1 && s.streets.outbox[0] is .Want { tiles, offline } && tiles == s.streets.wanted && !offline
+        // Not asked for again while nothing changes.
+        assert !s.streets_turn(now + 1, false) && s.streets.outbox.len() == 1
+        // One that came waits a moment for the others, and for a picture being drawn.
+        let wanted = gtx.tiles.omt_wanted()
+        s.heard(StreetWord.Tile { got: read_tile(t, packed, .Net, wanted) }, now)
+        assert s.streets.ready.len() == 1 && !s.streets.asked.contains(t)
+        assert !s.streets_turn(now + 1000, false) && s.street_tiles_shown().len() == 0
+        assert !s.streets_turn(now + GATHER_NS, true) && s.street_tiles_shown().len() == 0
+        assert s.streets_turn(now + GATHER_NS, false)
+        assert s.street_tiles_shown() == [t] && s.streets.ready.len() == 0 && s.streets.covering && s.picture_credit() == STREETS_CREDIT
+        assert s.streets.asked.len() == n - 1 && s.streets.outbox.len() == 1
+        // Its features are among the map's sources.
+        let poi_at: Option<u64> = if s.map is .Some(m) { source_named(m.sources, street_source("poi")) } else { .None }
+        let land_at: Option<u64> = if s.map is .Some(m) { source_named(m.sources, STREETS_LAND) } else { .None }
+        let j = poi_at ?? { assert false; return }
+        assert s.street_layer(j) == "poi" && s.street_layer(land_at ?? 0) == "" && s.street_layer(1000000) == ""
+        if s.map is .Some(m) { assert m.sources[j].layer.len() > 500 && m.pieces(STREETS_LAND) == [t.key()] }
+        // One that could not be read is not asked for again for a while.
+        let u = s.streets.wanted[1]
+        s.heard(StreetWord.Tile { got: StreetTile { tile: u, layers: [], origin: .Nowhere, error: "cannot reach OpenFreeMap", at: 0 } }, now)
+        assert s.streets.problem == "cannot reach OpenFreeMap" && s.streets.failed == [(u, now)] && !s.streets.asked.contains(u)
+        let _ = s.streets_turn(now + 1, false)
+        assert s.streets.outbox.len() == 1 && !s.streets.asked.contains(u)
+        let _ = s.streets_turn(now + RETRY_NS, false)
+        assert s.streets.outbox.len() == 2 && s.streets.asked.contains(u) && s.streets.asked.len() == n - 1
+        // One from OpenFreeMap says it can be reached again; one kept here does not.
+        s.heard(StreetWord.Tile { got: read_tile(u, [], .Disk, wanted) }, now)
+        assert s.streets.problem == "cannot reach OpenFreeMap"
+        s.heard(StreetWord.Tile { got: read_tile(u, [], .Net, wanted) }, now)
+        assert s.streets.problem == "" && s.streets.ready.len() == 1
+        s.heard(StreetWord.Fetching { n: 3 }, now)
+        assert s.streets.fetching == 3
+        s.heard(StreetWord.Forgot { bytes: 12500000, error: "" }, now)
+        assert s.note == "forgot the 12.5 MB of streets kept on this computer"
+        s.heard(StreetWord.Forgot { bytes: 0, error: "permission denied" }, now)
+        assert s.note == "cannot forget the streets kept on this computer: permission denied"
+        // The palette finds the streets' features by name, to zoom to.
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.Query { text: "bay street" })
+        let items = s.palette_items()
+        let bay = for i in 0..items.len() {
+            if items[i].title == "Bay Street" && items[i].kind is .Street { break Option.Some(i) }
+        } else {
+            Option<u64>.None
+        }
+        let k = bay ?? { assert false; return }
+        assert items[k].detail.ends_with("  ·  OpenStreetMap") && items[k].msg is .FrameAt { bbox } && !bbox.is_empty() && b.intersects(bbox)
+        let _ = sent(mut s, Msg.Query { text: "x" })
+        for it in s.palette_items() { assert !(it.kind is .Street) }
+        let _ = sent(mut s, Msg.Palette { on: false })
+        // Offline, what is not kept here is asked for again, from what is kept.
+        s.streets.outbox = []
+        let _ = sent(mut s, Msg.Offline { on: true })
+        assert s.streets.offline && s.streets.failed.len() == 0 && s.streets.asked.len() == 0 && s.streets.problem == ""
+        let _ = s.streets_turn(now + 2 * GATHER_NS, false)
+        assert s.streets.outbox.len() == 1 && s.streets.outbox[0] is .Want { tiles, offline } && offline && tiles.len() > 0 && !tiles.contains(t)
+        let _ = sent(mut s, Msg.ForgetStreets)
+        assert s.streets.outbox.len() == 2 && s.streets.outbox[1] is .Forget && s.streets.asked.len() == 0
+        // A feature, or all of a layer in the view, added to the layers.
+        let _ = sent(mut s, Msg.AddStreet { layer: "nowhere", row: .None })
+        assert s.note == "the map shows none of the streets' nowhere here" && s.files.len() == 0
+        let _ = sent(mut s, Msg.AddStreet { layer: "building", row: .None })
+        assert s.files.len() == 1 && s.files[0].summary != ""
+        // Without the streets, none are asked for, and the picture credits none.
+        let _ = sent(mut s, Msg.StreetsOn { on: false })
+        let _ = s.streets_turn(now + 3 * GATHER_NS, false)
+        assert !s.base.streets && s.streets.wanted.len() == 0 && s.street_tiles_shown().len() == 0 && s.picture_credit() == ""
+    }
+}
+
+test "the streets' worker fetches tiles from OpenFreeMap and keeps them, to read again offline" {
+    let packed = provide { std.sys.Host } { std.sys.Fs.read(TORONTO_TILE)? }
+    let t = toronto()
+    let u = gtx.tiles.tile(14, 4579, 5981)
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, http.Client.Stub(ofm_served(packed, [u])) } {
+            let words = std.sync.Channel.unbounded<StreetWord>()
+            defer std.sync.Channel.release(move words)
+            let f = Fetcher.new(CACHE_AT, "")
+            assert !f.keeps(t) && f.kept(t) is .None
+            f.fetch([t, u], words)
+            let said = street_words(words)
+            assert said.len() == 2
+            assert said[0] is .Tile { got } && got.tile == t && got.error == "" && got.origin == .Net && got.layers.len() == gtx.tiles.omt_wanted().len()
+            assert said[1] is .Tile { got } && got.tile == u && got.error != "" && got.origin == .Nowhere
+            // The TileJSON is kept, and the tile, as it came; the one not found is to be read
+            // again, as its version may be gone.
+            assert f.template == STUB_TEMPLATE && f.version == STUB_VERSION && f.reread
+            assert std.sys.Fs.read("$CACHE_AT/$STUB_VERSION/14/4579/5980.pbf")? == packed
+            assert std.sys.Fs.exists("$CACHE_AT/planet.json")? && !std.sys.Fs.exists("$CACHE_AT/$STUB_VERSION/14/4579/5981.pbf")?
+            assert !std.sys.Fs.exists("$CACHE_AT/$STUB_VERSION/14/4579/5980.pbf.part")?
+            // Only what is public is asked for, saying what GroundTruth is.
+            let asked = http.ClientStubCtrl.requests()
+            let urls: Vec<str> = []
+            for r in asked {
+                urls.push(r.url.clone())
+                assert r.headers.get("User-Agent") == .Some(gtx.net.USER_AGENT) && r.headers.get("Authorization") == .None && r.headers.get("Cookie") == .None
+            }
+            assert urls.len() == 3 && urls[0] == STREETS_TILEJSON && urls.contains(tile_url(STUB_TEMPLATE, t)) && urls.contains(tile_url(STUB_TEMPLATE, u))
+            // Read again from memory, then from the disk.
+            assert f.keeps(t) && !f.keeps(u)
+            assert f.kept(t) is .Some((b, o)) && o == .Memory && b == packed
+            f.memory = []
+            assert f.kept(t) is .Some((b, o)) && o == .Disk && b == packed
+            assert f.kept(t) is .Some((_, o)) && o == .Memory
+            // One not fetched, from an earlier version kept, the latest first.
+            std.sys.Fs.make_dir_all("$CACHE_AT/20250101_000000_pt/14/4579")?
+            std.sys.Fs.write("$CACHE_AT/20250101_000000_pt/14/4579/5981.pbf", [])?
+            std.sys.Fs.make_dir_all("$CACHE_AT/20240101_000000_pt/14/4579")?
+            std.sys.Fs.write("$CACHE_AT/20240101_000000_pt/14/4579/5981.pbf", std.bytes.of_str("not a tile"))?
+            let before = f.kept_before(u, "gone")
+            assert before.error == "" && before.origin == .Disk && before.tile == u
+            let none = f.kept_before(gtx.tiles.tile(14, 1, 1), "")
+            assert none.error == "cannot reach OpenFreeMap" && none.origin == .Nowhere
+            assert f.kept_before(gtx.tiles.tile(14, 1, 1), "gone").error == "gone"
+            // Offline, a worker started anew finds the version kept, however old its TileJSON.
+            let g = Fetcher.new(CACHE_AT, "")
+            g.take(StreetAsk.Want { tiles: [t, u], offline: true }, words)
+            assert g.queue == [t, u] && g.offline && g.version == ""
+            assert g.kept(t) is .Some((_, o)) && o == .Disk && g.version == STUB_VERSION
+            assert g.kept(u) is .None
+            g.down_until = 5
+            g.take(StreetAsk.Want { tiles: [], offline: false }, words)
+            assert g.queue.len() == 0 && !g.offline && g.down_until == 0
+            // Kept to so many bytes, the least lately changed going first.
+            assert cached_files(CACHE_AT).len() == 3
+            tidy_cache(CACHE_AT, packed.len() + 10)
+            assert cached_files(CACHE_AT).len() == 3
+            tidy_cache(CACHE_AT, packed.len())
+            let left: u64 = 0
+            for (_, _, n) in cached_files(CACHE_AT) { left += n }
+            assert left <= packed.len() / 5 * 4 && !std.sys.Fs.exists("$CACHE_AT/$STUB_VERSION/14/4579/5980.pbf")? && std.sys.Fs.exists("$CACHE_AT/planet.json")?
+            // Forgotten: only the app's own directory of tiles.
+            assert forget_cache("/home/Documents/tiles") == (0u64, "") && forget_cache("/home/GroundTruth/other") == (0u64, "")
+            assert std.sys.Fs.exists(CACHE_AT)?
+            g.take(StreetAsk.Forget, words)
+            let gone = street_words(words)
+            assert gone.len() == 1 && gone[0] is .Forgot { bytes, error } && bytes == left && error == ""
+            assert !std.sys.Fs.exists(CACHE_AT)? && g.memory.len() == 0
+            assert forget_cache(CACHE_AT) == (0u64, "")
+        }
+    }
+}
+
+test "the streets' worker answers what the window asks, a tile at a time, until it is closed" {
+    let packed = provide { std.sys.Host } { std.sys.Fs.read(TORONTO_TILE)? }
+    let t = toronto()
+    let u = gtx.tiles.tile(14, 4579, 5981)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, http.Client.Stub(ofm_served(packed, [])) } {
+            let asks = std.sync.Channel.unbounded<StreetAsk>()
+            let words = std.sync.Channel.unbounded<StreetWord>()
+            let came: Vec<gtx.tiles.TileId> = []
+            let most: u64 = 0
+            scope {
+                let worker = fork { fetch_streets(asks, words, CACHE_AT, AREAS_AT) }
+                let _ = asks.send(StreetAsk.Want { tiles: [t, u], offline: false })
+                for _ in 0..200 {
+                    if came.len() == 2 { break }
+                    let w = words.recv_timeout(50000000)
+                    if move w is .Ok(word) {
+                        match move word {
+                            .Tile { got } => if got.error == "" { came.push(got.tile) },
+                            .Fetching { n } => most = std.num.max(most, n),
+                            _ => {},
+                        }
+                    }
+                }
+                asks.close()
+                std.tasks.Task.cancel(move worker)
+            }
+            std.sync.Channel.release(move asks)
+            std.sync.Channel.release(move words)
+            assert came == [t, u] && most == 2
+            assert std.sys.Fs.exists("$CACHE_AT/$STUB_VERSION/14/4579/5981.pbf")?
+        }
+    }
+}
+
+test "what an area would take is told before it is downloaded, and too large an area refused" {
+    let b = inside(toronto())
+    let streets: Vec<AreaKind> = [AreaKind.Streets]
+    let e = area_estimate(b, streets)
+    assert e == AreaEstimate { tiles: 15, bytes: 6 * 60000 + 5 * 80000 + 2 * 50000 + 55000 + 70000, why: "" }
+    assert estimate_text(e, streets) == "The street map is about 985 KB, in 15 tiles."
+    let all = area_kinds()
+    let overture = " Overture's data is sized once its catalogue is read, and is at most 150.0 MB of each kind."
+    assert estimate_text(area_estimate(b, all), all) == "The street map is about 985 KB, in 15 tiles.$overture"
+    assert estimate_text(area_estimate(b, [AreaKind.Places]), [AreaKind.Places]) == std.text.trim(overture)
+    let nothing = "there is no area to download: the view shows nothing of the earth"
+    assert area_estimate(gtx.geom.Bbox.empty(), streets).why == nothing && area_estimate(gtx.geom.Bbox.of(1.0, 1.0, 1.0, 2.0), streets).why == nothing
+    assert area_estimate(b, []).why == "choose what to download"
+    // A degree of Toronto is too much of the street map, but not of Overture's data.
+    let wide = gtx.geom.Bbox.of(-80.0, 43.0, -79.0, 44.0)
+    let big = area_estimate(wide, streets)
+    assert big.tiles > AREA_MOST_TILES && big.why.starts_with("the street map of so large an area would be about ") && big.why.ends_with(", and the most is 50.0 MB in 3,000: choose a smaller area")
+    assert area_estimate(wide, [AreaKind.Places, AreaKind.Buildings]) == AreaEstimate { tiles: 0, bytes: 0, why: "" }
+    assert area_estimate(gtx.geom.Bbox.of(-80.0, 43.0, -78.5, 43.5), [AreaKind.Places]).why == "Overture's data of an area more than a degree across is too much to download here: choose a smaller area"
+    // A box about a place is as many km across as asked, at any latitude, and on the earth.
+    let around = box_around(gtx.geom.xy(-79.38, 43.65), 5.0, 4.0)
+    assert close(around.width() * 111.32 * std.f64.cos(43.65 * std.f64.PI / 180.0), 10.0, 1e-9) && close(around.height() * 110.57, 8.0, 1e-9)
+    assert box_around(gtx.geom.xy(179.99, 0.0), 5.0, 4.0).maxx == 180.0 && box_around(gtx.geom.xy(0.0, 89.0), 5.0, 4.0).maxy == 85.0
+    // The kinds, by key and file.
+    let keys: Vec<str> = []
+    for k in area_kinds() {
+        assert !keys.contains(k.key()) && k.title() != "" && k.about() != "" && k.licence() != ""
+        keys.push(k.key())
+    }
+    assert AreaKind.Streets.file() == "streets.pmtiles" && AreaKind.Addresses.file() == "addresses.parquet"
+    assert AreaKind.Roads.overture() == ("transportation", "segment") && AreaKind.Places.overture() == ("places", "place")
+}
+
+test "areas are named as directories may be, each once, and only the app's own are deleted" {
+    assert area_name("Toronto") == "Toronto" && area_name("  Toronto, Ontario!  ") == "Toronto Ontario"
+    assert area_name("../../etc/passwd") == "etc passwd" && area_name(".hidden") == "hidden" && area_name("v1.2") == "v1.2"
+    assert area_name("") == "Area" && area_name("///") == "Area" && area_name("Café São Paulo") == "Café São Paulo"
+    let long = std.text.Builder.new()
+    for _ in 0..70 { long.push_str("a") }
+    assert area_name(long.finish()).len() == 60
+    assert unique_area_name("Toronto", []) == "Toronto" && unique_area_name("Toronto", ["toronto", "Toronto 2"]) == "Toronto 3" && unique_area_name("..", ["Area"]) == "Area 2"
+    assert may_delete(AREAS_AT, "Toronto") && !may_delete(AREAS_AT, "") && !may_delete(AREAS_AT, ".Toronto.part") && !may_delete(AREAS_AT, "a/b") && !may_delete(AREAS_AT, "a..b")
+    assert !may_delete("/home/Documents", "Toronto") && !may_delete("/home/Areas", "Toronto")
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            assert list_areas(AREAS_AT).len() == 0 && list_areas("").len() == 0
+            std.sys.Fs.make_dir_all("$AREAS_AT/Toronto")?
+            std.sys.Fs.write("$AREAS_AT/Toronto/streets.pmtiles", std.bytes.of_str("0123456789"))?
+            std.sys.Fs.write("$AREAS_AT/Toronto/places.parquet", std.bytes.of_str("01234"))?
+            std.sys.Fs.write("$AREAS_AT/Toronto/area.json", std.bytes.of_str("{\"title\":\"Toronto, Ontario\",\"bbox\":[-79.5,43.6,-79.3,43.7],\"date\":\"2026-12-28\"}"))?
+            std.sys.Fs.make_dir_all("$AREAS_AT/Paris")?
+            std.sys.Fs.write("$AREAS_AT/Paris/buildings.parquet", std.bytes.of_str("0123456"))?
+            std.sys.Fs.write("$AREAS_AT/Paris/area.json", std.bytes.of_str("{\"title\":\"Paris\",\"bbox\":[1,2],\"date\":\"2026-12-29\"}"))?
+            std.sys.Fs.make_dir_all("$AREAS_AT/Oslo")?
+            std.sys.Fs.write("$AREAS_AT/Oslo/roads.parquet", std.bytes.of_str("012"))?
+            // Neither one with none of the kinds' files, nor one being downloaded.
+            std.sys.Fs.make_dir_all("$AREAS_AT/Empty")?
+            std.sys.Fs.write("$AREAS_AT/Empty/README.txt", std.bytes.of_str("empty"))?
+            std.sys.Fs.make_dir_all("$AREAS_AT/.Lisbon.part")?
+            std.sys.Fs.write("$AREAS_AT/.Lisbon.part/streets.pmtiles", std.bytes.of_str("0"))?
+            let areas = list_areas(AREAS_AT)
+            assert areas.len() == 3 && areas[0].title == "Paris" && areas[1].title == "Toronto, Ontario" && areas[2].title == "Oslo" && areas[2].date == ""
+            assert areas[1] == Area { name: "Toronto", title: "Toronto, Ontario", bbox: gtx.geom.Bbox.of(-79.5, 43.6, -79.3, 43.7), files: [(AreaKind.Streets, 10u64), (AreaKind.Places, 5u64)], bytes: 15, date: "2026-12-28" }
+            assert areas[0].bbox.is_empty() && areas[0].has(.Buildings) && !areas[0].has(.Streets)
+            assert dir_names(AREAS_AT).contains(".Lisbon.part")
+            // Deleted by name, with its title; nothing outside them.
+            assert delete_area_dir(AREAS_AT, "Toronto") == ("Toronto, Ontario", "")
+            assert !std.sys.Fs.exists("$AREAS_AT/Toronto")?
+            assert delete_area_dir(AREAS_AT, "../Areas") == ("../Areas", "it is not among the areas kept")
+            assert delete_area_dir("/home/Documents", "Paris") == ("Paris", "it is not among the areas kept")
+            assert list_areas(AREAS_AT).len() == 2 && std.sys.Fs.exists(AREAS_AT)?
+        }
+    }
+}
+
+test "Overture's catalogue is followed only to its own items, and their files only on its own host" {
+    let base = "$OVERTURE_STAC$STUB_RELEASE/places/place/"
+    let tor = gtx.geom.Bbox.of(-80.0, 43.0, -79.0, 44.0)
+    let v = json_of("{\"links\":[{\"rel\":\"root\",\"href\":\"../../catalog.json\"},{\"rel\":\"item\",\"href\":\"./00000.json\"},{\"rel\":\"item\",\"href\":\"00001.json\"},{\"rel\":\"item\",\"href\":\"https://example.org/elsewhere.json\"}],\"extent\":{\"spatial\":{\"bbox\":[[-180,-90,180,90],[-80,43,-79,44],[10,10,11,11],[-80,43,-79,44]]}}}")
+    let items = collection_items(v, base)
+    assert items.len() == 3
+    assert items[0] == ("${base}00000.json", Option.Some(tor)) && items[1] == ("${base}00001.json", Option.Some(gtx.geom.Bbox.of(10.0, 10.0, 11.0, 11.0))) && items[2] == ("https://example.org/elsewhere.json", Option.Some(tor))
+    // Without a box for each item, none has one; a box the wrong way round is none.
+    let uneven = json_of("{\"links\":[{\"rel\":\"item\",\"href\":\"a.json\"},{\"rel\":\"item\",\"href\":\"./b.json\"},{\"rel\":\"child\",\"href\":\"./c.json\"},{\"rel\":\"item\"}],\"extent\":{\"spatial\":{\"bbox\":[[-180,-90,180,90],[0,0,1,1]]}}}")
+    let none: Option<gtx.geom.Bbox> = .None
+    assert collection_items(uneven, base) == [("${base}a.json", none), ("${base}b.json", none)]
+    let backwards = json_of("{\"links\":[{\"rel\":\"item\",\"href\":\"a.json\"}],\"extent\":{\"spatial\":{\"bbox\":[[-180,-90,180,90],[1,0,0,1]]}}}")
+    assert collection_items(backwards, base) == [("${base}a.json", none)]
+    assert collection_items(json_of("[]"), base).len() == 0
+    // A file of the release, on Overture's own host, with nothing in its path to lead elsewhere.
+    let file = "${OVERTURE_DATA}$STUB_RELEASE/theme=places/type=place/part-00000.parquet"
+    assert overture_file_ok(file, STUB_RELEASE) && !overture_file_ok(file, "") && !overture_file_ok(file, "2025-01-01.0")
+    for bad in ["${OVERTURE_DATA}$STUB_RELEASE/../x.parquet", "${OVERTURE_DATA}$STUB_RELEASE/x.parquet?x=1", "${OVERTURE_DATA}$STUB_RELEASE/x.parquet#a", "${OVERTURE_DATA}$STUB_RELEASE/x@evil.example.parquet", "${OVERTURE_DATA}$STUB_RELEASE/x.csv", "https://example.org/release/$STUB_RELEASE/x.parquet", "http://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release/$STUB_RELEASE/x.parquet"] {
+        assert !overture_file_ok(bad, STUB_RELEASE)
+    }
+    assert item_file(json_of("{\"bbox\":[-80,43,-79,44],\"assets\":{\"aws\":{\"href\":\"$file\"}}}"), STUB_RELEASE) == (file, Option.Some(tor))
+    assert item_file(json_of("{\"bbox\":[-80,43,-79,44],\"assets\":{\"aws\":{\"href\":\"https://example.org/x.parquet\"}}}"), STUB_RELEASE) == ("", Option.Some(tor))
+    assert item_file(json_of("{}"), STUB_RELEASE) == ("", none)
+    assert safe_release(STUB_RELEASE) && !safe_release(STUB_VERSION) && !safe_release("../x")
+}
+
+test "an area is downloaded whole: the street map as PMTiles and Overture's data as GeoParquet, from what each serves" {
+    let packed = provide { std.sys.Host } { std.sys.Fs.read(TORONTO_TILE)? }
+    let t = toronto()
+    let b = inside(t)
+    let places = gtx.io.geoparquet.write(stub_places(b))?.bytes
+    let served = overture_served(places)
+    let kinds: Vec<AreaKind> = [AreaKind.Streets, AreaKind.Places, AreaKind.Buildings]
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, http.Client.Stub(ofm_served(packed, [])), gtx.vfs.Net.Memory(served, true) } {
+            let asks = std.sync.Channel.unbounded<AreaAsk>()
+            defer std.sync.Channel.release(move asks)
+            let words = std.sync.Channel.unbounded<AreaWord>()
+            defer std.sync.Channel.release(move words)
+            let done = download_area("Toronto test", b, kinds, "2026-12-30", AREAS_AT, CACHE_AT, asks, words)
+            assert done is .Done { title, error, notes } && title == "Toronto test" && error == "" && notes == ["Overture has no buildings in the area"]
+            // How far it got, step by step, the share done growing to the whole.
+            let (steps, other) = area_steps(words)
+            assert other == 0 && steps.len() > 4
+            let said: Vec<str> = []
+            let last: f64 = 0.0
+            for (step, share) in steps {
+                assert share >= last && share <= 1.0
+                last = share
+                said.push(step.clone())
+            }
+            assert said[0] == "Reading Overture's catalogue" && said.contains("Finding Overture's places") && said.contains("Finding Overture's buildings")
+            assert said.contains("Street map: finding OpenFreeMap's tiles") && said.contains("Street map: 15 of 15 tiles")
+            assert said[said.len() - 1].starts_with("Places: reading about ") && said[said.len() - 1].ends_with(" from Overture")
+            // Kept among the areas, with its title, box and date, and nothing half done.
+            let areas = list_areas(AREAS_AT)
+            assert areas.len() == 1 && areas[0].name == "Toronto test" && areas[0].title == "Toronto test" && areas[0].date == "2026-12-30"
+            assert areas[0].has(.Streets) && areas[0].has(.Places) && !areas[0].has(.Buildings) && areas[0].files.len() == 2
+            assert close(areas[0].bbox.minx, b.minx, 1e-6) && close(areas[0].bbox.maxy, b.maxy, 1e-6)
+            assert dir_names(AREAS_AT) == ["Toronto test"]
+            let at = "$AREAS_AT/Toronto test"
+            let about = std.bytes.to_str(std.sys.Fs.read("$at/area.json")?) ?? ""
+            assert std.text.contains(about, "\"kinds\":[\"streets\",\"places\"]") && std.text.contains(about, "\"overture\":\"$STUB_RELEASE\"") && std.text.contains(about, "\"tiles\":\"$STUB_VERSION\"")
+            let readme = std.bytes.to_str(std.sys.Fs.read("$at/README.txt")?) ?? ""
+            assert readme.starts_with("Toronto test\n\nDownloaded by GroundTruth on 2026-12-30: the box from longitude ")
+            assert std.text.contains(readme, "\nstreets.pmtiles: Street map. ") && std.text.contains(readme, "\nplaces.parquet: Places. ")
+            assert std.text.contains(readme, "OpenFreeMap's tiles, version $STUB_VERSION: https://openfreemap.org") && std.text.contains(readme, "Overture Maps, release $STUB_RELEASE: https://overturemaps.org")
+            // The street map: every tile of the box, to zoom 14.
+            let archive = provide { gtx.vfs.Source.File("$at/streets.pmtiles") } { gtx.tiles.Archive.open()? }
+            assert archive.header.min_zoom == 0 && archive.header.max_zoom == 14 && close(archive.header.bounds.minx, b.minx, 1e-6)
+            let got = provide { gtx.vfs.Source.File("$at/streets.pmtiles") } { archive.tile(t)? }
+            assert got is .Some(bytes) && read_tile(t, bytes, .Area, gtx.tiles.omt_wanted()).layers[omt_at("poi")].len() > 500
+            let world = provide { gtx.vfs.Source.File("$at/streets.pmtiles") } { archive.tile(gtx.tiles.tile(0, 0, 0))? }
+            assert world is .Some(_)
+            // The places in the box, each named, with what it is.
+            let read = gtx.io.geoparquet.read(std.sys.Fs.read("$at/places.parquet")?, "places", gtx.io.geoparquet.ReadOptions.defaults())?
+            let l = read.layer
+            assert l.len() == 3 && l.fields[0].name == "name" && l.fields[1].name == "category" && l.field_index("names") != .None
+            let names: Vec<gtx.table.Value> = []
+            let cats: Vec<gtx.table.Value> = []
+            for r in 0..3 {
+                names.push(l.columns[0][r].clone())
+                cats.push(l.columns[1][r].clone())
+            }
+            assert names.contains(.Str("Union Station")) && names.contains(.Str("Corner Cafe")) && names.contains(.Null)
+            assert cats.contains(.Str("coffee shop")) && cats.contains(.Str("train station")) && cats.contains(.Str("park"))
+            // Only OpenFreeMap was asked, for its TileJSON and the 15 tiles, saying what
+            // GroundTruth is.
+            let asked = http.ClientStubCtrl.requests()
+            assert asked.len() == 16
+            for r in asked { assert r.headers.get("User-Agent") == .Some(gtx.net.USER_AGENT) && r.headers.get("Authorization") == .None }
+            // Again, of the street map alone, the tiles kept: named anew, and none fetched.
+            for z in 0..15 {
+                for u in gtx.tiles.tiles_over(b, z) {
+                    let _ = write_whole("$CACHE_AT/$STUB_VERSION/${u.z}/${u.x}", "$CACHE_AT/$STUB_VERSION/${u.z}/${u.x}/${u.y}.pbf", packed)
+                }
+            }
+            let again = download_area("Toronto test", b, [AreaKind.Streets], "2026-12-31", AREAS_AT, CACHE_AT, asks, words)
+            assert again is .Done { title, error, notes } && error == "" && notes.len() == 0
+            assert http.ClientStubCtrl.requests().len() == 17 && list_areas(AREAS_AT)[0].name == "Toronto test 2"
+            let _ = area_steps(words)
+            // The streets' worker reads the areas' tiles first.
+            let f = Fetcher.new("", AREAS_AT)
+            f.find_areas()
+            assert f.areas.len() == 2 && f.keeps(t) && f.kept(t) is .Some((_, o)) && o == .Area
+            assert f.kept(gtx.tiles.tile(14, 1, 1)) is .None
+            // Stopped before it begins, it leaves nothing behind.
+            let _ = asks.send(AreaAsk.Cancel)
+            let stopped_one = download_area("Stopped", b, kinds, "2026-12-31", AREAS_AT, CACHE_AT, asks, words)
+            assert stopped_one is .Done { title, error, notes } && error == STOPPED
+            assert dir_names(AREAS_AT).len() == 2
+            // What was asked meanwhile is answered.
+            let _ = asks.send(AreaAsk.List)
+            let _ = asks.send(AreaAsk.Delete { name: "Toronto test 2" })
+            let _ = asks.send(AreaAsk.Cancel)
+            let _ = download_area("Stopped", b, [AreaKind.Streets], "2026-12-31", AREAS_AT, CACHE_AT, asks, words)
+            let (_, answers) = area_steps(words)
+            assert answers == 3 && dir_names(AREAS_AT) == ["Toronto test"]
+            // Too large, or with no home, it is not begun.
+            let big = download_area("Ontario", gtx.geom.Bbox.of(-81.0, 43.0, -79.0, 45.0), kinds, "2026-12-31", AREAS_AT, CACHE_AT, asks, words)
+            assert big is .Done { title, error, notes } && error.starts_with("the street map of so large an area")
+            let homeless = download_area("Toronto", b, kinds, "2026-12-31", "", CACHE_AT, asks, words)
+            assert homeless is .Done { title, error, notes } && error == "there is no home directory to keep areas in"
+            assert dir_names(AREAS_AT) == ["Toronto test"]
+        }
+        // Overture's catalogue out of reach: what is asked of it alone is not downloaded.
+        provide { std.sys.MemFs, http.Client.Stub(ofm_served(packed, [])), gtx.vfs.Net.Memory([], true) } {
+            let asks = std.sync.Channel.unbounded<AreaAsk>()
+            defer std.sync.Channel.release(move asks)
+            let words = std.sync.Channel.unbounded<AreaWord>()
+            defer std.sync.Channel.release(move words)
+            let lost = download_area("Toronto", b, [AreaKind.Places], "2026-12-31", AREAS_AT, CACHE_AT, asks, words)
+            assert lost is .Done { title, error, notes } && error.starts_with("Overture's data: cannot read its catalogue: ")
+            assert dir_names(AREAS_AT).len() == 0
+            // With the street map, that is kept, and the rest noted.
+            let part = download_area("Toronto", b, [AreaKind.Streets, AreaKind.Places], "2026-12-31", AREAS_AT, CACHE_AT, asks, words)
+            assert part is .Done { title, error, notes } && error == "" && notes.len() == 1 && notes[0].starts_with("without Overture's data: cannot read its catalogue: ")
+            assert list_areas(AREAS_AT).len() == 1 && list_areas(AREAS_AT)[0].files.len() == 1
+            let _ = area_steps(words)
+        }
+    }
+}
+
+test "the sheet downloads the view, a place or a box drawn, and says why it cannot" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        s.downloads.dir = AREAS_AT
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.DownloadSheet { on: true })
+        assert s.downloads.sheet && !s.palette && s.downloads.from == .View && s.downloads.kinds == [AreaKind.Streets, AreaKind.Places, AreaKind.Buildings, AreaKind.Roads]
+        // The whole globe is too much of the street map.
+        let _ = sent(mut s, Msg.Download)
+        assert !s.downloads.busy && s.downloads.error.starts_with("the street map of so large an area") && s.downloads.outbox.len() == 0
+        // A place: the first the Earth names for what is typed, picked, with its title.
+        let _ = sent(mut s, Msg.AreaPlace { text: "toronto" })
+        let k = s.downloads.place ?? { assert false; return }
+        assert title_of(s, k) == "Toronto" && s.downloads.error == "" && s.area_places().len() >= 1 && s.area_places().len() <= 6
+        let _ = sent(mut s, Msg.AreaPlacePick { at: k })
+        assert s.downloads.from == .Place && s.downloads.place_text == "Toronto" && s.area_title() == "Toronto"
+        let b = s.area_box()
+        assert b == s.place_box(k) && !b.is_empty() && b.contains(gtx.geom.xy(-79.38, 43.65))
+        let _ = sent(mut s, Msg.AreaName { text: "  Downtown  " })
+        assert s.area_title() == "Downtown"
+        let _ = sent(mut s, Msg.AreaName { text: "" })
+        let _ = sent(mut s, Msg.AreaPlace { text: "zzzz" })
+        assert s.downloads.place == .None && s.area_box().is_empty() && s.area_places().len() == 0
+        let _ = sent(mut s, Msg.AreaPlacePick { at: k })
+        // What to download, in the kinds' order.
+        let _ = sent(mut s, Msg.AreaKindOn { kind: .Addresses, on: true })
+        let _ = sent(mut s, Msg.AreaKindOn { kind: .Buildings, on: false })
+        let _ = sent(mut s, Msg.AreaKindOn { kind: .Streets, on: true })
+        assert s.downloads.kinds == [AreaKind.Streets, AreaKind.Places, AreaKind.Roads, AreaKind.Addresses]
+        // Offline, nothing is downloaded; nor without a home.
+        let _ = sent(mut s, Msg.Offline { on: true })
+        let _ = sent(mut s, Msg.Download)
+        assert s.downloads.error == "working offline: turn Work Offline off to download" && !s.downloads.busy
+        let _ = sent(mut s, Msg.Offline { on: false })
+        s.downloads.dir = ""
+        let _ = sent(mut s, Msg.Download)
+        assert s.downloads.error == "there is no home directory to keep areas in"
+        s.downloads.dir = AREAS_AT
+        let _ = sent(mut s, Msg.Download)
+        assert s.downloads.busy && s.downloads.busy_title == "Toronto" && s.downloads.step == "Starting" && s.downloads.error == ""
+        assert s.downloads.outbox.len() == 1 && s.downloads.outbox[0] is .Get { title, bbox, kinds } && title == "Toronto" && bbox == b && kinds == s.downloads.kinds
+        // Once under way, asking again does nothing; Stop asks the worker to stop.
+        let _ = sent(mut s, Msg.Download)
+        assert s.downloads.outbox.len() == 1
+        let _ = sent(mut s, Msg.CancelDownload)
+        assert s.downloads.outbox.len() == 2 && s.downloads.outbox[1] is .Cancel && s.downloads.step == "Stopping"
+        s.heard_area(AreaWord.Done { title: "Toronto", error: STOPPED, notes: [] })
+        assert !s.downloads.busy && s.downloads.step == "" && s.note == "stopped downloading “Toronto”" && s.downloads.error == ""
+        let _ = sent(mut s, Msg.CancelDownload)
+        assert s.downloads.outbox.len() == 2
+        // A box drawn: the sheet hides while it is, and shows again with it.
+        let _ = sent(mut s, Msg.AreaSource { from: .Drawn })
+        assert s.downloads.drawing && !s.downloads.sheet && s.note == "drag a box over the map to download; Escape stops"
+        let _ = sent(mut s, Msg.Press { x: 360.0, y: 250.0 })
+        assert s.press is .Some(p) && p.how == .AreaBox
+        let _ = sent(mut s, Msg.Move { x: 400.0, y: 280.0 })
+        let _ = sent(mut s, Msg.Release { x: 400.0, y: 280.0, add: false })
+        let drawn = s.downloads.drawn ?? { assert false; return }
+        assert !s.downloads.drawing && s.downloads.sheet && s.downloads.from == .Drawn && s.note == "" && s.area_box() == drawn
+        let c0 = s.lonlat_at(360.0, 250.0) ?? { assert false; return }
+        let c1 = s.lonlat_at(400.0, 280.0) ?? { assert false; return }
+        assert drawn.contains(c0) && drawn.contains(c1)
+        // Closed and opened again, the box is kept.
+        let _ = sent(mut s, Msg.Escape)
+        assert !s.downloads.sheet
+        let _ = sent(mut s, Msg.DownloadSheet { on: true })
+        assert s.downloads.from == .Drawn
+        // Off the globe, no box; and Escape stops drawing.
+        let _ = sent(mut s, Msg.DrawArea)
+        s.drew_area(0.0, 0.0, 4.0, 4.0)
+        assert s.downloads.error == "the box drawn is off the earth" && s.downloads.drawn == .Some(drawn) && s.downloads.sheet
+        let _ = sent(mut s, Msg.DrawArea)
+        let _ = sent(mut s, Msg.Escape)
+        assert !s.downloads.drawing && s.downloads.sheet && s.note == ""
+        // From the menu at the pointer, the view.
+        let _ = sent(mut s, Msg.DownloadSheet { on: false })
+        let _ = sent(mut s, Msg.AreaSource { from: .View })
+        assert s.downloads.sheet && s.downloads.from == .View
+        // Without a box drawn, the sheet that opens on one falls back to the view.
+        s.downloads.drawn = .None
+        s.downloads.from = .Drawn
+        let _ = sent(mut s, Msg.DownloadSheet { on: true })
+        assert s.downloads.from == .View
+    }
+}
+
+test "the window hears how a download goes, and lists, opens and deletes the areas kept" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        s.downloads.dir = AREAS_AT
+        s.downloads.sheet = true
+        s.downloads.busy = true
+        s.downloads.name = "Downtown"
+        s.heard_area(AreaWord.Progress { step: "Street map: 3 of 15 tiles", share: 0.25, bytes: 1200 })
+        assert s.downloads.step == "Street map: 3 of 15 tiles" && s.downloads.share == 0.25 && s.downloads.bytes == 1200 && s.downloads.busy
+        s.heard_area(AreaWord.Done { title: "Downtown", error: "cannot write it: disk full", notes: [] })
+        assert !s.downloads.busy && s.downloads.error == "cannot write it: disk full" && s.note == "cannot download “Downtown”: cannot write it: disk full" && s.downloads.sheet
+        s.downloads.list_open = false
+        s.heard_area(AreaWord.Done { title: "Downtown", error: "", notes: ["Overture has no buildings in the area", "without roads and paths: gone"] })
+        assert s.note == "downloaded “Downtown”: Overture has no buildings in the area; without roads and paths: gone"
+        assert !s.downloads.sheet && s.downloads.list_open && s.downloads.name == ""
+        assert s.streets.outbox.len() == 1 && s.streets.outbox[0] is .Areas
+        let tor = gtx.geom.Bbox.of(-79.40, 43.64, -79.37, 43.66)
+        let list: Vec<Area> = [
+            Area { name: "Downtown", title: "Downtown", bbox: tor, files: [(AreaKind.Streets, 10u64), (AreaKind.Places, 5u64), (AreaKind.Roads, 7u64)], bytes: 22, date: "2026-12-30" },
+            Area { name: "Streets", title: "Streets only", bbox: tor, files: [(AreaKind.Streets, 10u64)], bytes: 10, date: "2026-12-29" },
+        ]
+        s.downloads.deleting = .Some(1)
+        s.heard_area(AreaWord.Areas { list })
+        assert s.downloads.areas.len() == 2 && s.downloads.deleting == .None
+        // Gone to, framed; its Overture files opened as layers.
+        let _ = sent(mut s, Msg.GoToArea { at: 0 })
+        s.land()
+        let mid = middle_of(s) ?? { assert false; return }
+        assert tor.contains(mid)
+        let _ = sent(mut s, Msg.OpenArea { at: 0 })
+        assert s.opening == ["$AREAS_AT/Downtown/places.parquet", "$AREAS_AT/Downtown/roads.parquet"]
+        s.opening = []
+        let _ = sent(mut s, Msg.OpenArea { at: 1 })
+        assert s.opening.len() == 0 && s.note == "“Streets only” has only its street map, which the map draws by itself"
+        let _ = sent(mut s, Msg.OpenArea { at: 9 })
+        let _ = sent(mut s, Msg.GoToArea { at: 9 })
+        let _ = sent(mut s, Msg.RevealArea { at: 1 })
+        assert s.downloads.reveal == "$AREAS_AT/Streets"
+        // Deleted once asked whether to, by its directory.
+        let _ = sent(mut s, Msg.DeleteArea { at: 1 })
+        assert s.downloads.deleting == .Some(1) && s.downloads.outbox.len() == 0
+        let _ = sent(mut s, Msg.ConfirmDelete { yes: false })
+        assert s.downloads.deleting == .None && s.downloads.outbox.len() == 0
+        let _ = sent(mut s, Msg.DeleteArea { at: 1 })
+        let _ = sent(mut s, Msg.Escape)
+        assert s.downloads.deleting == .None
+        let _ = sent(mut s, Msg.DeleteArea { at: 1 })
+        let _ = sent(mut s, Msg.ConfirmDelete { yes: true })
+        assert s.downloads.outbox.len() == 1 && s.downloads.outbox[0] is .Delete { name } && name == "Streets"
+        s.heard_area(AreaWord.Deleted { title: "Streets only", error: "" })
+        assert s.note == "deleted “Streets only”" && s.streets.outbox.len() == 2 && s.streets.outbox[1] is .Areas
+        s.heard_area(AreaWord.Deleted { title: "Streets only", error: "it is not among the areas kept" })
+        assert s.note == "cannot delete “Streets only”: it is not among the areas kept"
+    }
+}
+
+test "the menus and the palette offer the streets and the areas over the Earth" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let none = menu_bar(App.new())
+        assert !enabled_in(none, "Download an Area…") && !enabled_in(none, "Streets")
+        let s = over_earth([])
+        let m = menu_bar(s)
+        assert enabled_in(m, "Download an Area…") && checked_in(m, "Streets") && enabled_in(m, "Streets") && !checked_in(m, "Work Offline") && enabled_in(m, "Forget the Streets Kept")
+        assert chords_in(m).contains(ui.cmd_shift("d"))
+        assert labels_in(m, "Downloaded Areas") == ["None Yet"] && !enabled_in(m, "None Yet")
+        assert sends(mut m, "Work Offline") is .Some(.Offline { on }) && on
+        assert sends(mut m, "Streets") is .Some(.StreetsOn { on }) && !on
+        s.downloads.areas = [Area { name: "Toronto", title: "Toronto, Ontario", bbox: gtx.geom.Bbox.of(-79.5, 43.6, -79.3, 43.7), files: [(AreaKind.Streets, 10u64)], bytes: 10, date: "2026-12-28" }]
+        let _ = sent(mut s, Msg.Offline { on: true })
+        let again = menu_bar(s)
+        assert checked_in(again, "Work Offline") && labels_in(again, "Downloaded Areas") == ["Toronto, Ontario"]
+        assert sends(mut again, "Toronto, Ontario") is .Some(.GoToArea { at }) && at == 0
+        let c = context_menu(s, 380.0, 260.0)
+        assert sends(mut c, "Download This View…") is .Some(.AreaSource { from }) && from == .View
+        assert sends(mut c, "Draw an Area to Download…") is .Some(.DrawArea)
+        assert !labels_in(context_menu(App.new(), 380.0, 260.0), "").contains("Download This View…")
+        // The palette, by what is typed.
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let titles: Vec<str> = []
+        for q in ["download", "online", "forget", "toronto", "streets"] {
+            let _ = sent(mut s, Msg.Query { text: q.clone() })
+            for it in s.palette_items() { titles.push("${it.title} | ${it.detail}") }
+        }
+        assert titles.contains("Download an area… | ⌘⇧D") && titles.contains("Draw an area to download… | ")
+        assert titles.contains("Work online | fetch streets again") && titles.contains("Forget the streets kept | ")
+        assert titles.contains("Go to Toronto, Ontario | downloaded 2026-12-28") && titles.contains("Turn the streets off | OpenFreeMap")
+    }
+}
