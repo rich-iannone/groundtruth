@@ -450,3 +450,31 @@ test "a box is read in part from a server, by the row groups' statistics" {
         assert gtx.vfs.Source.traffic().bytes == bytes.len()
     }
 }
+
+test "what a box would read is told from the footer alone: the rows and bytes of its row groups" {
+    let l = points(60000)
+    let bytes = write_rows(l, 6000)?.bytes
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let o = open_from(.None)?
+        let opened = gtx.vfs.Source.traffic().bytes
+        let all = o.reach(.None)
+        // One row group of ten meets the box, and none meets a box past the points.
+        let one = o.reach(.Some(gtx.geom.Bbox.of(330.0, 0.0, 331.0, 1001.0)))
+        assert all.0 == 60000 && one.0 == 6000
+        assert one.1 > 0 && one.1 * 8 < all.1 && one.1 * 12 > all.1 && all.1 < bytes.len()
+        assert o.reach(.Some(gtx.geom.Bbox.of(700.0, 0.0, 701.0, 1.0))) == (0u64, 0u64)
+        // Nothing more is read to say so.
+        assert gtx.vfs.Source.traffic().bytes == opened
+        // So many bytes are what reading the box fetches of its columns.
+        let before = gtx.vfs.Source.traffic().bytes
+        let r = read_opened(o, "points", .Some(gtx.geom.Bbox.of(330.0, 0.0, 331.0, 1001.0)))?
+        assert r.layer.len() == 101 && gtx.vfs.Source.traffic().bytes - before == one.1
+    }
+    // Without statistics that bound the geometry, every row group may meet a box.
+    let src = provide { std.sys.Host } { fixture("lakes-1.1.0")? }
+    provide { gtx.vfs.Source.Memory(src) } {
+        let o = open_from(.None)?
+        assert o.reach(.Some(gtx.geom.Bbox.of(170.0, -89.0, 171.0, -88.0))) == o.reach(.None)
+        assert o.reach(.None).0 == read_from("lakes", ReadOptions.defaults())?.total
+    }
+}
