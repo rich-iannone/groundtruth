@@ -77,6 +77,8 @@ pub enum Drag {
     /// Draws a box to select what is in it: with ⌘; or, with ⌘⇧, to add that to the selection.
     SelectBox
     AddBox
+    /// Draws the box of an area to download.
+    AreaBox
 }
 
 /// What a drag with `mods` held does.
@@ -180,8 +182,48 @@ pub enum Msg {
     AddEarth { layer: str, row: Option<u64> }
     /// Frames feature `row` of the map's source `source`.
     FrameFeature { source: u64, row: u64 }
+    /// Frame this box of longitudes and latitudes; zoom in to it, if it is a point.
+    FrameAt { bbox: gtx.geom.Bbox }
     /// Lists the Earth's layers in the layers panel, or not.
     EarthList { on: bool }
+
+    // The streets.
+    /// Draws OpenStreetMap's streets over the Earth, from near enough, or not.
+    StreetsOn { on: bool }
+    /// Fetches nothing: the streets come only from the tiles kept and the areas downloaded.
+    Offline { on: bool }
+    /// Deletes the street tiles kept.
+    ForgetStreets
+    /// Opens the streets' layer `layer` as a file of its own: its feature `row`, or all the view
+    /// shows of it.
+    AddStreet { layer: str, row: Option<u64> }
+    /// Lists the streets' layers in the layers panel, or not.
+    StreetList { on: bool }
+
+    // Areas downloaded.
+    /// Shows the sheet to download an area, or not.
+    DownloadSheet { on: bool }
+    /// Takes the area to download from the view, a place, or a box drawn.
+    AreaSource { from: AreaFrom }
+    AreaName { text: str }
+    /// The place typed for the area, and one of the Earth's picked for it.
+    AreaPlace { text: str }
+    AreaPlacePick { at: u64 }
+    AreaKindOn { kind: AreaKind, on: bool }
+    /// Hides the sheet for a box to be drawn on the map.
+    DrawArea
+    Download
+    CancelDownload
+    /// Lists the areas downloaded in the layers panel, or not.
+    AreaList { on: bool }
+    /// Of the areas downloaded, by where they are listed: frames one, opens its files as layers,
+    /// shows it in the Finder, or asks whether to delete it.
+    GoToArea { at: u64 }
+    OpenArea { at: u64 }
+    RevealArea { at: u64 }
+    DeleteArea { at: u64 }
+    /// Deletes the area asked about, or not.
+    ConfirmDelete { yes: bool }
     /// Shows how to open a file over the Earth, or not.
     Welcome { on: bool }
     /// Zooms about the pane's centre, in by `factor` (out, below 1).
@@ -507,6 +549,11 @@ pub struct App {
     /// What the menus, the trackpad and the system asked for since the window last read it: see
     /// `INBOX_KEY`.
     pub inbox: Vec<Msg>
+    /// The streets, as their tiles come; whether the layers panel lists their layers.
+    pub streets: Streets
+    pub streets_open: bool
+    /// The areas downloaded, and the one being.
+    pub downloads: Downloads
 }
 
 /// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
@@ -638,6 +685,9 @@ pub fn App.new() -> App {
         revealing: false
         dropping: false
         inbox: []
+        streets: Streets.new()
+        streets_open: false
+        downloads: Downloads.new()
     }
 }
 
@@ -752,7 +802,8 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
     let sources: Vec<gtx.render.Source> = []
     let earth: Vec<gtx.render.Source> = []
     let pictures: Vec<gtx.render.Picture> = []
-    // The layers already open, back out of the map, and the Earth's with them.
+    let tiles: Vec<Vec<(u64, gtx.table.Layer, gtx.geom.Bbox)>> = []
+    // The layers already open, back out of the map, and the Earth's and the streets' with them.
     let old = s.map.take()
     if move old is .Some(m) {
         for f in files {
@@ -768,6 +819,7 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
                 earth.push(gtx.render.Source { name: m.sources[j].name.clone(), layer: std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())) })
             }
         }
+        for name in street_sources() { tiles.push(m.take_pieces(name)) }
         pictures = m.take_pictures()
     }
     if files.len() == 0 && added.len() > 0 && !s.globe_chosen {
@@ -819,11 +871,15 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
     let names: Vec<str> = []
     for src in earth { names.push(earth_layer_of(src.name)) }
     let world = earth_on || s.globe || files.len() == 0 || spans_world(sources)
-    let base = Base { basemap: if earth_on { s.basemap } else { .Off }, world, globe: s.globe, earth: names, relief }
+    let streets = earth_on && s.streets.on
+    let base = Base { basemap: if earth_on { s.basemap } else { .Off }, world, globe: s.globe, earth: names, relief, streets }
     let opened: Option<gtx.render.LiveMap> = .None
     let legends: Vec<Legend> = []
     if files.len() > 0 || has_earth {
         for src in move earth { sources.push(src) }
+        if streets {
+            for src in move empty_streets() { sources.push(src) }
+        }
         let (style, made) = style_for(files, order, sources, base)
         legends = made
         opened = try { Option.Some(gtx.render.LiveMap.open_with(style, sources, pictures, .Some(target.clone()))?) } catch {
@@ -835,7 +891,27 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
     } else {
         s.give_relief(move pictures)
     }
+    s.streets.covering = false
+    s.streets.wanted_for = no_view()
     if move opened is .Some(m) {
+        // The streets' tiles on the map before go on it again, drawn in its CRS.
+        if streets && tiles.len() > 0 {
+            let names = street_sources()
+            let k: u64 = 0
+            for t in move tiles {
+                if k < names.len() {
+                    let r = try {
+                        m.add_pieces(names[k], move t)?
+                        ""
+                    } catch {
+                        e => e.message.clone(),
+                    }
+                    if r != "" { notes.push("cannot draw the streets: $r") }
+                }
+                k += 1
+            }
+            s.streets.covering = m.pieces(STREETS_LAND).len() > 0
+        }
         s.forward = (try { Option.Some(gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), m.crs)?) }).ok() ?? .None
         s.map = .Some(m)
         s.files = files
@@ -943,8 +1019,11 @@ pub fn App.show(mut s: App) {
                 s.graticule || s.globe || s.base.basemap != .Off
             } else if sl.kind == .Background {
                 true
-            } else if is_earth(sl.source) {
+            } else if is_street(sl.source) {
                 sl.kind != .Symbol || s.labels
+            } else if is_earth(sl.source) {
+                // Once the streets cover the Earth, theirs are the names and the dots of places.
+                (sl.kind != .Symbol || s.labels) && !(s.streets.covering && (sl.kind == .Symbol || sl.kind == .Circle))
             } else {
                 let shown = for f in s.files {
                     if f.name == sl.source { break f.shown }
@@ -1140,7 +1219,8 @@ priv fn App.rows_lonlat(s: App, j: u64, rows: [u64]) -> gtx.geom.Bbox {
 /// Moves the view so that what is at (x, y) in the pane is at (x + `dx`, y + `dy`); or turns the
 /// globe so.
 pub fn App.pan(mut s: App, dx: f64, dy: f64) {
-    if s.globe {
+    if s.globe && s.zoom() < FLAT_DRAG_ZOOM {
+        s.recentre()
         s.spin(dx, dy)
     } else {
         s.view = s.view.panned(dx * s.ratio, dy * s.ratio)
@@ -1155,7 +1235,8 @@ pub fn App.zoom_about(mut s: App, factor: f64, x: f64, y: f64) {
     if s.least > 0.0 && pts * f < s.least { f = s.least / pts }
     if s.most > 0.0 && pts * f > s.most { f = s.most / pts }
     if !(f > 0.0 && f != 1.0) { return }
-    if s.globe {
+    if s.globe && s.zoom() < FLAT_DRAG_ZOOM {
+        s.recentre()
         s.view = s.centred(s.view.zoomed(f, s.view.width.to_f64() / 2.0, s.view.height.to_f64() / 2.0))
     } else {
         s.view = s.view.zoomed(f, x * s.ratio, y * s.ratio)
@@ -1355,8 +1436,8 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
             s.activate(i)
             return
         }
-        // The Earth's feature is picked, to inspect.
-        if s.earth_layer(h.source) != "" {
+        // The Earth's feature, or the streets', is picked, to inspect.
+        if s.is_base(h.source) {
             if !add { s.clear_selection() }
             s.pinned = hit
             s.tab = .Inspect
@@ -1372,6 +1453,12 @@ priv fn App.escape(mut s: App) {
     let boxing = if s.press is .Some(p) { p.dragged && p.how != .Pan } else { false }
     if boxing {
         s.press = .None
+    } else if s.downloads.drawing {
+        s.stop_drawing()
+    } else if s.downloads.deleting is .Some(_) {
+        s.downloads.deleting = .None
+    } else if s.downloads.sheet {
+        s.download_sheet(false)
     } else if s.help {
         s.help = false
     } else if s.crs_picker {
@@ -1439,7 +1526,43 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .GoToPlace { at } => s.go_to_place(at),
         .AddEarth { layer, row } => s.add_earth(layer, row),
         .FrameFeature { source, row } => s.frame_feature(source, row),
+        .FrameAt { bbox } => s.frame_lonlat(bbox),
         .EarthList { on } => s.earth_open = on,
+        .StreetsOn { on } => {
+            s.streets.on = on
+            if s.map is .Some(_) { s.rebuild([], false) }
+        },
+        .Offline { on } => s.set_offline(on),
+        .ForgetStreets => s.forget_streets(),
+        .AddStreet { layer, row } => s.add_street(layer, row),
+        .StreetList { on } => s.streets_open = on,
+        .DownloadSheet { on } => s.download_sheet(on),
+        .AreaSource { from } => {
+            // Chosen from the menu at the pointer, it opens the sheet.
+            if !s.downloads.sheet && from != .Drawn { s.download_sheet(true) }
+            s.downloads.from = from
+            s.downloads.error = ""
+            if from == .Drawn && s.downloads.drawn == .None { s.draw_area() }
+        },
+        .AreaName { text } => s.downloads.name = text,
+        .AreaPlace { text } => s.area_place(text),
+        .AreaPlacePick { at } => s.area_place_pick(at),
+        .AreaKindOn { kind, on } => s.area_kind_on(kind, on),
+        .DrawArea => s.draw_area(),
+        .Download => s.start_download(),
+        .CancelDownload => s.cancel_download(),
+        .AreaList { on } => s.downloads.list_open = on,
+        .GoToArea { at } => s.go_to_area(at),
+        .OpenArea { at } => s.open_area(at),
+        .RevealArea { at } => s.reveal_area(at),
+        .DeleteArea { at } => s.downloads.deleting = .Some(at),
+        .ConfirmDelete { yes } => {
+            let at = s.downloads.deleting
+            s.downloads.deleting = .None
+            if yes {
+                if at is .Some(k) { s.delete_area(k) }
+            }
+        },
         .Welcome { on } => s.welcome = on,
         .Labels { on } => {
             s.labels = on
@@ -1475,6 +1598,8 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .ZoomScale { n } => s.zoom_scale(n),
         .Ask { text } => s.open_palette(text, true, mut cmds),
         .Press { x, y, how, double, out } => {
+            // While an area is drawn, a drag draws its box.
+            let how = if s.downloads.drawing && how == .Pan { Drag.AreaBox } else { how }
             // A box is drawn over a view that stays put.
             if how != .Pan { s.land() }
             s.press = .Some(Press { x, y, dragged: false, how, double, out })
@@ -1513,6 +1638,8 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                     }
                 } else if p.how == .ZoomBox {
                     s.zoom_box(p.x, p.y, x, y)
+                } else if p.how == .AreaBox {
+                    s.drew_area(p.x, p.y, x, y)
                 } else if p.how != .Pan {
                     s.select_box(p.x, p.y, x, y, p.how == .AddBox)
                 }
@@ -1559,8 +1686,12 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         },
         .Settle { gesture } => {
             if gesture == s.gestures {
-                // A gesture over is one move, for Back, however many steps it took.
-                if s.press == .None { s.moving = false }
+                // A gesture over is one move, for Back, however many steps it took; the globe,
+                // dragged as if flat, faces what the view is at.
+                if s.press == .None {
+                    s.moving = false
+                    s.recentre()
+                }
                 if s.flight == .None && s.view != s.shown { s.stale = true }
             }
         },
