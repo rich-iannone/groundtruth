@@ -5,7 +5,11 @@
 /// properties. Two source types are GroundTruth's own: `gtx:sphere`, the outline of the whole
 /// projected globe, and `gtx:graticule`, meridians and parallels every `step` degrees. A style
 /// may name its CRS with `gtx:crs`, and a layer may filter with GroundTruth's SQL-like
-/// expressions in `gtx:where`.
+/// expressions in `gtx:where`, and with `"gtx:pick": false` be passed over by what a live map
+/// finds under the pointer or in a box.
+///
+/// `image` sources, pictures of a longitude/latitude box, and the `raster` layers that draw them
+/// are read too; live maps draw them, in any projection, and static maps leave them out.
 ///
 /// Anything a static map cannot use (vector tiles, sprites, the camera) is reported as a warning
 /// and left out, so a style written for a web map still draws.
@@ -14,8 +18,8 @@ namespace gtx.render
 /// Why a style could not be read or a map drawn. `code` is stable and kebab-case:
 /// `style-syntax` (not JSON), `style-invalid` (JSON that breaks the style rules),
 /// `style-unsupported` (valid, but not something GroundTruth draws yet), `style-where` (a bad
-/// `gtx:where`), `render-source` (a source with no data), `render-crs`, `render-size` or
-/// `render-raster`.
+/// `gtx:where`), `render-source` (a source with no data), `render-crs`, `render-size`,
+/// `render-raster` or `render-picture` (a picture that cannot be read or drawn).
 @derive(Eq, Show)
 pub struct Error {
     pub code: str
@@ -31,6 +35,8 @@ pub enum SourceKind {
     Sphere
     /// Meridians and parallels.
     Graticule
+    /// A picture of a longitude/latitude box, north up, drawn by `raster` layers.
+    Image
 }
 
 /// A source a style names.
@@ -39,11 +45,13 @@ pub struct SourceSpec {
     pub name: str
     pub kind: SourceKind
     /// For GeoJSON: the path or URL in `data` (relative paths are relative to the style file), or
-    /// the GeoJSON itself when `inline` is set.
+    /// the GeoJSON itself when `inline` is set. For an image: the path or URL in `url`.
     pub data: str
     pub inline: bool
     /// The graticule spacing, in degrees.
     pub step: f64
+    /// For an image: the longitudes and latitudes its edges are at, from its `coordinates`.
+    pub bbox: gtx.geom.Bbox
 }
 
 @derive(Copy, Eq, Show)
@@ -53,6 +61,8 @@ pub enum LayerKind {
     Line
     Circle
     Symbol
+    /// A picture, from an `image` source.
+    Raster
 }
 
 pub fn LayerKind.name(k: LayerKind) -> str {
@@ -62,6 +72,7 @@ pub fn LayerKind.name(k: LayerKind) -> str {
         .Line => "line",
         .Circle => "circle",
         .Symbol => "symbol",
+        .Raster => "raster",
     }
 }
 
@@ -84,6 +95,8 @@ pub struct StyleLayer {
     pub minzoom: f64
     pub maxzoom: f64
     pub visible: bool
+    /// Whether the pointer and boxes find its features (`gtx:pick`, true unless false).
+    pub pickable: bool
     filter: Option<Ex>
     props: Vec<Prop>
 }
@@ -108,6 +121,7 @@ priv fn paint_props(k: LayerKind) -> Vec<str> {
         .Line => ["line-color", "line-width", "line-opacity", "line-dasharray"],
         .Circle => ["circle-radius", "circle-color", "circle-opacity", "circle-stroke-width", "circle-stroke-color", "circle-stroke-opacity"],
         .Symbol => ["text-color", "text-opacity", "text-halo-color", "text-halo-width"],
+        .Raster => ["raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min", "raster-brightness-max", "raster-resampling", "raster-fade-duration"],
     }
 }
 
@@ -135,7 +149,7 @@ priv fn unsupported_props() -> Vec<str> {
         "circle-sort-key", "text-rotate", "text-letter-spacing", "text-keep-upright", "text-writing-mode",
         "text-pitch-alignment", "text-rotation-alignment", "text-halo-blur", "text-translate",
         "text-translate-anchor", "text-optional", "text-variable-anchor-offset", "text-max-angle",
-        "symbol-spacing", "symbol-z-order", "symbol-avoid-edges",
+        "symbol-spacing", "symbol-z-order", "symbol-avoid-edges", "raster-hue-rotate",
     ]
 }
 
@@ -148,7 +162,8 @@ priv fn number_props() -> Vec<str> {
         "background-opacity", "fill-opacity", "line-width", "line-opacity", "line-miter-limit", "circle-radius",
         "circle-opacity", "circle-stroke-width", "circle-stroke-opacity", "text-size", "text-max-width",
         "text-line-height", "text-radial-offset", "text-padding", "text-opacity", "text-halo-width",
-        "symbol-sort-key",
+        "symbol-sort-key", "raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min",
+        "raster-brightness-max", "raster-fade-duration",
     ]
 }
 
@@ -166,6 +181,7 @@ priv fn enum_values(name: str) -> Vec<str> {
     if name == "text-anchor" { return anchors() }
     if name == "symbol-placement" { return ["point", "line", "line-center"] }
     if name == "visibility" { return ["visible", "none"] }
+    if name == "raster-resampling" { return ["linear", "nearest"] }
     []
 }
 
@@ -261,6 +277,7 @@ priv fn kind_named(name: str) -> Option<LayerKind> {
     if name == "line" { return .Some(.Line) }
     if name == "circle" { return .Some(.Circle) }
     if name == "symbol" { return .Some(.Symbol) }
+    if name == "raster" { return .Some(.Raster) }
     .None
 }
 
@@ -322,12 +339,15 @@ pub fn Style.from_json(doc: std.json.Value) -> Style fails { Error } {
     st
 }
 
+/// How an image's corners are written.
+priv const CORNERS: str = "[[west, north], [east, north], [east, south], [west, south]], in degrees"
+
 /// A source, or `.None` for one of a type GroundTruth does not draw.
 priv fn parse_source(name: str, j: std.json.Value, mut warnings: Vec<str>) -> Option<SourceSpec> fails { Error } {
     if !(j is .Object { .. }) { fail invalid("source `$name` must be an object") }
     let t = if member(j, "type") is .Some(t) { t.as_str() ?? "" } else { "" }
     if t == "" { fail invalid("source `$name` needs a `type`") }
-    let spec = SourceSpec { name: name.clone(), kind: .GeoJson, data: "", inline: false, step: 10.0 }
+    let spec = SourceSpec { name: name.clone(), kind: .GeoJson, data: "", inline: false, step: 10.0, bbox: gtx.geom.Bbox.empty() }
     if t == "geojson" {
         let data = member(j, "data") ?? (fail invalid("source `$name` needs `data`: a path to a GeoJSON file, or GeoJSON"))
         if data.as_str() is .Some(path) {
@@ -353,12 +373,35 @@ priv fn parse_source(name: str, j: std.json.Value, mut warnings: Vec<str>) -> Op
         }
         return .Some(spec)
     }
-    let known: Vec<str> = ["vector", "raster", "raster-dem", "image", "video"]
+    if t == "image" {
+        let url = member(j, "url") ?? (fail invalid("source `$name` needs `url`: the path of its picture"))
+        spec.data = url.as_str() ?? (fail invalid("the `url` of source `$name` must be a path"))
+        let corners = member(j, "coordinates") ?? (fail invalid("source `$name` needs `coordinates`: ${CORNERS}"))
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for c in items_of(corners) {
+            let xy = items_of(c)
+            if xy.len() != 2 { break }
+            xs.push(xy[0].as_f64() ?? break)
+            ys.push(xy[1].as_f64() ?? break)
+        }
+        if !(corners is .List { .. }) || xs.len() != 4 || ys.len() != 4 { fail invalid("the `coordinates` of source `$name` must be four corners: ${CORNERS}") }
+        let b = gtx.geom.Bbox.of(xs[0], ys[2], xs[1], ys[0])
+        let boxed = xs[0] == xs[3] && xs[1] == xs[2] && ys[0] == ys[1] && ys[2] == ys[3]
+        if !boxed || !(b.minx < b.maxx && b.miny < b.maxy) || b.maxx - b.minx > 360.0 || b.miny < -90.0 || b.maxy > 90.0 {
+            warnings.push("source `$name`: only pictures with north up, whose corners make a longitude/latitude box, are drawn, so it and its layers are left out")
+            return .None
+        }
+        spec.kind = .Image
+        spec.bbox = b
+        return .Some(spec)
+    }
+    let known: Vec<str> = ["vector", "raster", "raster-dem", "video"]
     if known.contains(t) {
         warnings.push("source `$name`: `$t` sources are not supported yet, so it and its layers are left out")
         return .None
     }
-    let types: Vec<str> = ["geojson", "gtx:sphere", "gtx:graticule"]
+    let types: Vec<str> = ["geojson", "image", "gtx:sphere", "gtx:graticule"]
     fail invalid("source `$name` has type `$t`, which is not a source type${did_you_mean(t, types)}")
 }
 
@@ -370,15 +413,15 @@ priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>,
     let what = "layer `$id`"
     let t = if member(j, "type") is .Some(v) { v.as_str() ?? "" } else { "" }
     let kind = kind_named(t) ?? {
-        let other: Vec<str> = ["fill-extrusion", "raster", "hillshade", "heatmap", "color-relief"]
+        let other: Vec<str> = ["fill-extrusion", "hillshade", "heatmap", "color-relief"]
         if other.contains(t) {
             warnings.push("$what: `$t` layers are not supported yet, so it is left out")
             return .None
         }
-        let kinds: Vec<str> = ["background", "fill", "line", "circle", "symbol"]
+        let kinds: Vec<str> = ["background", "fill", "line", "circle", "symbol", "raster"]
         fail invalid("$what has type `$t`; layer types are ${one_of(kinds)}${did_you_mean(t, kinds)}")
     }
-    let l = StyleLayer { id: id.clone(), kind, source: "", condition: .None, minzoom: 0.0, maxzoom: 24.0, visible: true, filter: .None, props: [] }
+    let l = StyleLayer { id: id.clone(), kind, source: "", condition: .None, minzoom: 0.0, maxzoom: 24.0, visible: true, pickable: true, filter: .None, props: [] }
     // Warnings about a layer whose source is left out are left out with it.
     let before = warnings.len()
     let paint: Option<std.json.Value> = .None
@@ -394,6 +437,8 @@ priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>,
             l.filter = .Some(parse_filter(v, "$what: `filter`", mut warnings)?)
         } else if key == "gtx:where" {
             l.condition = .Some(v.as_str() ?? (fail invalid("$what: `gtx:where` must be a string, such as \"pop_max > 1000000\"")))
+        } else if key == "gtx:pick" {
+            l.pickable = v.as_bool() ?? (fail invalid("$what: `gtx:pick` must be true or false"))
         } else if key == "minzoom" {
             l.minzoom = v.as_f64() ?? (fail invalid("$what: `minzoom` must be a number"))
         } else if key == "maxzoom" {
@@ -412,15 +457,19 @@ priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>,
             warnings.truncate(before)
             return .None
         }
-        let found = for s in sources {
-            if s.name == l.source { break true }
+        let found: Option<SourceKind> = for s in sources {
+            if s.name == l.source { break .Some(s.kind) }
         } else {
-            false
+            .None
         }
-        if !found {
+        let sk = found ?? {
             let names: Vec<str> = []
             for s in sources { names.push(s.name.clone()) }
             fail invalid("$what uses source `${l.source}`, which the style does not define${did_you_mean(l.source, names)}")
+        }
+        if (kind == .Raster) != (sk == .Image) {
+            if kind == .Raster { fail invalid("$what is a `raster` layer, so its source must be an `image`, which `${l.source}` is not") }
+            fail invalid("$what draws `${l.source}`, an `image`, which only `raster` layers draw")
         }
     }
     let paints = paint_props(kind)
