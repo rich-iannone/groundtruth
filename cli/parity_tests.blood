@@ -1,0 +1,118 @@
+/// `gtx validate` against what Pointblank's `col_vals_geo_*` steps found in the corpus of
+/// tests/fixtures/checks, which tools/oracle/pointblank_parity.py wrote down in expected.json.
+namespace gtx.cli
+
+/// The `gtx validate` codes that stand for each reason Pointblank's `col_vals_geo_valid()` gives,
+/// as tools/oracle/pointblank_parity.py maps them.
+priv fn valid_reasons() -> Vec<(str, Vec<str>)> {
+    [
+        ("invalid", ["non-finite", "too-few-points", "ring-not-closed", "self-intersection", "ring-crossing", "hole-outside-shell", "nested-holes", "parts-overlap"]),
+        ("missing", ["empty"]),
+        ("empty", ["empty"]),
+        ("out_of_range", ["out-of-range"]),
+        ("null_island", ["null-island"]),
+        ("antimeridian", ["antimeridian-jump"]),
+        ("orientation", ["wrong-orientation"]),
+        ("degrees", ["degrees"]),
+        ("crs_area", ["outside-crs-area"]),
+    ]
+}
+
+/// The codes that fail a step: for `valid`, those of every reason, but orientation's when no
+/// orientation was asked for, as RFC 7946's is only a warning.
+priv fn step_codes(step: str, orientation: bool) -> Vec<str> {
+    if step == "type" { return ["wrong-type"] }
+    if step == "precision" { return ["too-few-decimals"] }
+    if step == "not_stacked" { return ["stacked"] }
+    let out: Vec<str> = []
+    for (reason, codes) in valid_reasons() {
+        if reason == "orientation" && !orientation { continue }
+        for c in codes { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn reason_codes(reason: str) -> Vec<str> {
+    for (r, codes) in valid_reasons() {
+        if r == reason { return codes.clone() }
+    }
+    []
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, values: _ } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() { out.push(keys[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn any_in(codes: [str], wanted: Vec<str>) -> bool {
+    for c in codes {
+        if wanted.contains(c) { return true }
+    }
+    false
+}
+
+test "validate agrees with Pointblank, but where the corpus explains why not" {
+    let dir = "tests/fixtures/checks"
+    let m = provide { std.sys.Host } { std.json.Value.parse_bytes(std.sys.Fs.read("$dir/manifest.json")?)? }
+    let e = provide { std.sys.Host } { std.json.Value.parse_bytes(std.sys.Fs.read("$dir/expected.json")?)? }
+    let layers = m.get("layers")?
+    let files: Vec<(str, Vec<u8>)> = []
+    for name in keys_of(layers) {
+        let file = layers.get(name)?.get("file")?.as_str() ?? ""
+        files.push((file.clone(), provide { std.sys.Host } { std.sys.Fs.read("$dir/$file")? }))
+    }
+    let checks = m.get("checks")?
+    assert checks.len() > 30 && checks.len() == e.get("checks")?.len()
+    let problems: Vec<str> = []
+    let explained: u64 = 0
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        for (name, bytes) in files { std.sys.Fs.write(name, bytes)? }
+        for n in 0..checks.len() {
+            let c = checks.at(n)?
+            let layer = layers.get(c.get("layer")?.as_str() ?? "")?
+            let args: Vec<str> = ["validate", layer.get("file")?.as_str() ?? "", "--input-crs", layer.get("crs")?.as_str() ?? "", "--json"]
+            let params = c.get("gtx")?
+            for p in keys_of(params) {
+                args.push("--$p")
+                let v = params.get(p)?.as_str() ?? ""
+                if v != "true" { args.push(v) }
+            }
+            let report = std.json.Value.parse(ran(args)?.out)?
+            let found: Vec<Vec<str>> = []
+            for _ in 0..(report.get("features")?.as_u64() ?? 0) { found.push([]) }
+            let issues = report.get("issues")?
+            for i in 0..issues.len() {
+                let issue = issues.at(i)?
+                found[issue.get("feature")?.as_u64() ?? 0].push(issue.get("code")?.as_str() ?? "")
+            }
+            let step = c.get("step")?.as_str() ?? ""
+            let codes = step_codes(step, keys_of(c.get("pointblank")?).contains("orientation"))
+            let theirs = e.get("checks")?.at(n)?
+            let failing: Vec<u64> = []
+            let listed = theirs.get("failing")?
+            for i in 0..listed.len() { failing.push(listed.at(i)?.as_u64() ?? 0) }
+            let reasons = theirs.get("reasons")?
+            let differ = keys_of(c.get("differ")?)
+            for r in 0..found.len() {
+                let ours = any_in(found[r], codes)
+                let agree = if ours != failing.contains(r) { false } else if ours && step == "valid" {
+                    let reason = std.text.split(reasons.get("$r")?.as_str() ?? "", ":")[0]
+                    any_in(found[r], reason_codes(reason))
+                } else { true }
+                if differ.contains("$r") {
+                    if agree { problems.push("check $n, row $r: explained as differing, but gtx and Pointblank agree") } else { explained += 1 }
+                } else if !agree {
+                    problems.push("check $n, row $r: gtx finds ${std.text.join(found[r], ", ")}, and Pointblank fails it: ${failing.contains(r)}")
+                }
+            }
+        }
+    }
+    assert problems == []
+    assert explained == 11
+}
