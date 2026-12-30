@@ -23,12 +23,12 @@ options, to start the window so:
   --offline               draw the streets only from what is kept on this computer
   --download              open the sheet to download an area
   --table                 show the table
-  --tab inspect|style|tools
-                          show this tab of the panel at the right
+  --panel inspector|measure|style|info|tools|hidden
+                          show this view in the panel at the right, or hide the panel
   --palette TEXT          open the command palette, searching for TEXT
   --measure LON,LAT/...   measure along these points
   --measure-area          measure the area those points close
-  --measurement N         pick the Nth of the measurements kept, to show in the inspector
+  --measurement N         pick the Nth of the measurements kept, to show in the Measure view
   --shortcuts             show the keyboard shortcuts
   --toolbar icon-and-text|icon-only|text-only
                           show the toolbar's tools so, without keeping the choice
@@ -55,7 +55,8 @@ priv struct Options {
     color_by: Option<str>
     condition: Option<str>
     table: bool
-    tab: Option<Tab>
+    /// The view the panel at the right shows, by its name in `USAGE`.
+    panel: Option<str>
     palette: Option<str>
     measure: Vec<gtx.geom.Coord>
     measure_area: bool
@@ -95,8 +96,8 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, tab: .None, palette: .None, measure: [], measure_area: false, measurement: 0, shortcuts: false, light: .None, toolbar: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
-    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--tab", "--palette", "--measure", "--measurement", "--theme", "--basemap", "--toolbar"]
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, condition: .None, table: false, panel: .None, palette: .None, measure: [], measure_area: false, measurement: 0, shortcuts: false, light: .None, toolbar: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--where", "--panel", "--palette", "--measure", "--measurement", "--theme", "--basemap", "--toolbar"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -124,8 +125,15 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                 o.toolbar = .Some(toolbar_mode_named(value) ?? fail Usage { message: "`--toolbar` is icon-and-text, icon-only or text-only, not `$value`" })
             } else if a == "--basemap" {
                 o.basemap = .Some(basemap_named(value) ?? fail Usage { message: "`--basemap` is imagery, map or none, not `$value`" })
-            } else if a == "--tab" {
-                o.tab = .Some(if value == "inspect" { Tab.Inspect } else if value == "style" { Tab.Style } else if value == "tools" { Tab.Tools } else { fail Usage { message: "`--tab` is inspect, style or tools, not `$value`" } })
+            } else if a == "--panel" {
+                let known: Vec<str> = ["inspector", "measure", "style", "info", "tools", "hidden"]
+                let ok = for w in known {
+                    if w == value { break true }
+                } else {
+                    false
+                }
+                if !ok { fail Usage { message: "`--panel` is inspector, measure, style, info, tools or hidden, not `$value`" } }
+                o.panel = .Some(value.clone())
             } else if a == "--measure" {
                 for part in std.text.split(value, "/") {
                     let (lon, lat) = pair(a, part, ",")?
@@ -481,9 +489,7 @@ priv fn selected_color() -> gtx.render.Color { gtx.render.Color.rgb(37, 99, 235)
 /// Draws the mark again if the feature under the pointer, or the picture it goes over, changed.
 /// Whether it did.
 priv fn remark(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs { ui.WindowHost } {
-    // With nothing pointed at, the Earth's or the streets' feature picked stays marked, as its
-    // card shows.
-    let want = if s.hover != .None { s.hover } else { s.base_pinned() }
+    let want = s.mark_wanted()
     if want == s.marked && s.marked_at == s.shown { return false }
     s.marked = want
     s.marked_at = s.shown
@@ -830,7 +836,7 @@ priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
                 let _ = on(mut s, Msg.Activate { file: i }, ui.Cmds.new())
                 s.select(i, [h.row])
             } else if s.is_base(h.source) {
-                s.tab = .Inspect
+                s.show_tab(.Inspect)
             }
         }
         s.pinned = hit
@@ -861,6 +867,14 @@ priv fn start(mut s: App, o: Options) -> str {
         if s.draft_error != "" { return "`--where`: ${s.draft_error}" }
     }
     if o.table { let _ = on(mut s, Msg.Table { on: true }, ui.Cmds.new()) }
+    // The panel's view, before measuring, which shows the Measure view; as with `--toolbar`, the
+    // choice is not kept.
+    if o.panel is .Some(name) {
+        if !open && (name == "style" || name == "info" || name == "tools") { return "`--panel $name` needs a file" }
+        let msg = if name == "inspector" { Msg.Tab { tab: .Inspect } } else if name == "measure" { Msg.Tab { tab: .Measure } } else if name == "style" { Msg.LayerPart { part: .Style } } else if name == "info" { Msg.LayerPart { part: .Info } } else if name == "tools" { Msg.Tab { tab: .Tools } } else { Msg.Side { on: false } }
+        let _ = on(mut s, move msg, ui.Cmds.new())
+        s.settings_dirty = false
+    }
     if o.measure.len() > 0 || o.measure_area {
         let _ = on(mut s, Msg.Measure { on: true }, ui.Cmds.new())
         let _ = on(mut s, Msg.MeasureKind { area: o.measure_area }, ui.Cmds.new())
@@ -871,8 +885,6 @@ priv fn start(mut s: App, o: Options) -> str {
         if o.measurement > n { return "`--measurement ${o.measurement}`: ${if n == 0 { "no measurements are kept" } else if n == 1 { "one measurement is kept" } else { "$n measurements are kept" }}" }
         let _ = on(mut s, Msg.MeasurePick { at: o.measurement - 1 }, ui.Cmds.new())
     }
-    // After measuring, which shows the inspector.
-    if o.tab is .Some(t) { let _ = on(mut s, Msg.Tab { tab: t }, ui.Cmds.new()) }
     if o.palette is .Some(text) {
         let _ = on(mut s, Msg.Palette { on: true }, ui.Cmds.new())
         let _ = on(mut s, Msg.Query { text: text.clone() }, ui.Cmds.new())
