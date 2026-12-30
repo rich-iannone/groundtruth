@@ -20,6 +20,8 @@ priv fn layers_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
                 for i in s.order { layer_row(s, k, i, mut v) }
             }
             if s.base.earth.len() > 0 { earth_list(s, k, mut v) }
+            if s.base.streets { street_list(s, k, mut v) }
+            if s.earth is .Some(_) { area_list(s, k, mut v) }
         }
         if s.map is .Some(_) {
             v.rect("rule", ui.Box { style: k.rule, h: .Fixed(1.0) })
@@ -39,6 +41,13 @@ priv fn layers_panel(s: App, k: Looks, mut v: ui.View<Msg>) {
             switch("labels", "Labels", s.labels, k, mut v) { on => Msg.Labels { on } }
             switch("graticule", "Graticule", s.graticule, k, mut v) { on => Msg.Graticule { on } }
             if s.globe { switch("halo", "Halo", s.halo, k, mut v) { on => Msg.Halo { on } } }
+            if s.earth is .Some(_) {
+                v.row("streets", ui.Box { gap: 0.0, align: .Center }) { v =>
+                    switch("on", "Streets", s.streets.on, k, mut v) { on => Msg.StreetsOn { on } }
+                    v.space()
+                    switch("offline", "Work offline", s.streets.offline, k, mut v) { on => Msg.Offline { on } }
+                }
+            }
             v.button_box("projection", "Projection: ${clipped(s.crs_title(), 22)}", .Fill, .Hug, k.name, Msg.CrsPicker { on: true })
         }
     }
@@ -55,6 +64,90 @@ priv fn earth_list(s: App, k: Looks, mut v: ui.View<Msg>) {
                 v.row_ix(at, ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 1.0) }) { v =>
                     v.text_box("name", capital_first(earth_title(name)), .Fill, .Hug, k.body)
                     v.button_styled("add", "+ Add", k.chip, Msg.AddEarth { layer: name.clone(), row: .None })
+                }
+            }
+        }
+    }
+}
+
+/// The streets' layers the layers panel lists, to add to the layers: those most asked for.
+pub fn listed_streets() -> Vec<str> { ["poi", "building", "transportation", "transportation_name", "place", "housenumber", "water", "park", "landuse"] }
+
+/// The streets' layers the map draws over the Earth, each to add to the layers, as much of it as
+/// the view shows; and whose they are.
+priv fn street_list(s: App, k: Looks, mut v: ui.View<Msg>) {
+    v.col("streets", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.button_box("head", "${if s.streets_open { "▾" } else { "▸" }}  OPENSTREETMAP", .Fill, .Hug, k.link, Msg.StreetList { on: !s.streets_open })
+        if s.streets_open {
+            let about = if !s.streets.on {
+                "Turned off: turn Streets on to draw them."
+            } else if s.streets.covering {
+                "Drawn over the Earth from OpenFreeMap's tiles${if s.streets.offline { ", kept on this computer" } else { "" }}. Add what the view shows of one to the layers."
+            } else {
+                "Drawn over the Earth once the map is zoomed in to a region."
+            }
+            v.text_box("about", about, .Fill, .Hug, k.dim)
+            if s.streets.covering {
+                let names = listed_streets()
+                for at in 0..names.len() {
+                    let name = names[at]
+                    v.row_ix(at, ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 1.0) }) { v =>
+                        v.text_box("name", capital_first(street_title(name)), .Fill, .Hug, k.body)
+                        v.button_styled("add", "+ Add", k.chip, Msg.AddStreet { layer: name.clone(), row: .None })
+                    }
+                }
+            }
+            v.text_box("credit", "© OpenStreetMap contributors, under the ODbL; tiles © OpenMapTiles, served by OpenFreeMap.", .Fill, .Hug, k.dim)
+        }
+    }
+}
+
+/// The areas downloaded, each to go to, open, show in the Finder or delete; and the download under
+/// way.
+priv fn area_list(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let d = s.downloads
+    v.col("areas", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.row("head", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.button_box("toggle", "${if d.list_open { "▾" } else { "▸" }}  DOWNLOADED AREAS  ${d.areas.len()}", .Fill, .Hug, k.link, Msg.AreaList { on: !d.list_open })
+            v.button_styled("add", "+ Get", k.chip, Msg.DownloadSheet { on: true })
+        }
+        if !d.list_open { return }
+        if d.busy {
+            v.col("busy", ui.Box { gap: 4.0, pad: ui.Insets.xy(4.0, 2.0) }) { v =>
+                v.row("what", ui.Box { gap: 6.0, align: .Center }) { v =>
+                    v.text_box("title", "Downloading “${clipped(d.busy_title, 18)}”", .Fill, .Hug, k.body)
+                    v.button_styled("stop", "Stop", k.chip, Msg.CancelDownload)
+                }
+                let w: f32 = LAYERS_W - 28.0
+                v.stack("bar", ui.Box { style: k.track, w: .Fixed(w), h: .Fixed(3.0) }) { v =>
+                    v.rect("done", ui.Box { style: k.progress, w: .Fixed(std.f64.clamp(d.share, 0.0, 1.0).to_f32() * w), h: .Fixed(3.0) })
+                }
+                v.text_box("step", clipped(d.step, 44), .Fill, .Hug, k.dim)
+            }
+        }
+        if d.areas.len() == 0 && !d.busy {
+            v.text_box("none", "None yet. Download an area to see its streets offline, and to open its places, buildings, roads and addresses as layers.", .Fill, .Hug, k.dim)
+        }
+        for at in 0..d.areas.len() {
+            let a = d.areas[at]
+            v.col_ix(at, ui.Box { gap: 2.0, pad: ui.Insets.xy(4.0, 3.0) }) { v =>
+                v.button_box("name", clipped(a.title, 28), .Fill, .Hug, k.name, Msg.GoToArea { at })
+                let kinds: Vec<str> = []
+                for (kind, _) in a.files { kinds.push(std.text.lower(kind.title())) }
+                v.text_box("about", "${size_of_bytes(a.bytes)}${if a.date != "" { "  ·  ${a.date}" } else { "" }}  ·  ${clipped(std.text.join(kinds, ", "), 60)}", .Fill, .Hug, k.dim)
+                if d.deleting == .Some(at) {
+                    v.row("confirm", ui.Box { gap: 4.0, align: .Center }) { v =>
+                        v.text_box("ask", "Delete it?", .Fill, .Hug, k.error)
+                        v.button_styled("yes", "Delete", k.chip, Msg.ConfirmDelete { yes: true })
+                        v.button_styled("no", "Keep", k.chip, Msg.ConfirmDelete { yes: false })
+                    }
+                } else {
+                    v.row("acts", ui.Box { gap: 4.0 }) { v =>
+                        v.button_styled("go", "Go to", k.chip, Msg.GoToArea { at })
+                        if a.files.len() > 1 || !a.has(AreaKind.Streets) { v.button_styled("open", "Open", k.chip, Msg.OpenArea { at }) }
+                        v.button_styled("reveal", "Show", k.chip, Msg.RevealArea { at })
+                        v.button_styled("delete", "Delete", k.chip, Msg.DeleteArea { at })
+                    }
                 }
             }
         }
@@ -159,7 +252,13 @@ priv fn inspect_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
     if s.map is .Some(m) {
         let hit = s.inspected()
         if hit is .Some(h) {
-            if s.earth_layer(h.source) != "" { earth_card(s, m, h, k, mut v) } else { feature_card(s, m, h, k, mut v) }
+            if s.earth_layer(h.source) != "" {
+                earth_card(s, m, h, k, mut v)
+            } else if s.street_layer(h.source) != "" {
+                street_card(s, m, h, k, mut v)
+            } else {
+                feature_card(s, m, h, k, mut v)
+            }
         } else {
             v.text_box("hint", "Point at a feature to see its fields. Click it to select it; shift-click to add more, or take one out.", .Fill, .Hug, k.dim)
         }
@@ -243,6 +342,43 @@ priv fn earth_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks, m
         if l.fields.len() > n { v.text("more", "and ${l.fields.len() - n} more: add it to the layers to see them all", k.dim) }
     }
     v.text_box("credit", "From Natural Earth, in the public domain.", .Fill, .Hug, k.dim)
+}
+
+/// The streets' feature `h`: its name, what it is, and its fields; to zoom to, or to add to the
+/// layers, alone or with the rest of its layer in the view; and whose it is.
+priv fn street_card(s: App, m: gtx.render.LiveMap, h: gtx.render.Hit, k: Looks, mut v: ui.View<Msg>) {
+    let src = m.sources[h.source]
+    let l = src.layer
+    let g = l.geoms[h.row]
+    let layer = street_layer_of(src.name)
+    let name = street_feature_name(l, h.row)
+    let kind = street_feature_kind(l, h.row)
+    let how = if s.hover == .None { "picked" } else { "under the pointer" }
+    v.text_box("name", clipped(if name != "" { name.clone() } else if kind != "" { capital_first(kind) } else { capital_first(street_title(layer)) }, 60), .Fill, .Hug, k.strong)
+    let what = if kind != "" && name != "" { "${capital_first(kind)}  ·  " } else { "" }
+    v.text_box("kind", "${what}OpenStreetMap ${street_title(layer)}  ·  ${g.kind().name()}  ·  $how", .Fill, .Hug, k.dim)
+    let size = size_text(g, l.crs)
+    if size != "" { v.text_box("size", size, .Fill, .Hug, k.body) }
+    let called = if name == "" { "it" } else { "“${clipped(name, 24)}”" }
+    v.col("acts", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.row("one", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("zoom", "Zoom to", k.chip, Msg.FrameFeature { source: h.source, row: h.row })
+            v.button_styled("add", "Add $called to the layers", k.chip, Msg.AddStreet { layer: layer.clone(), row: .Some(h.row) })
+        }
+        v.button_styled("all", "Add the ${street_title(layer)} in view to the layers", k.chip, Msg.AddStreet { layer: layer.clone(), row: .None })
+    }
+    heading("fields", "FIELDS", k, mut v)
+    v.col("list", ui.Box { gap: 3.0 }) { v =>
+        for c in 0..l.fields.len() {
+            let text = cell_text(l.columns[c][h.row])
+            if text == "" { continue }
+            v.row_ix(c, ui.Box { gap: 8.0 }) { v =>
+                v.text_box("k", clipped(l.fields[c].name, 16), .Fixed(92.0), .Hug, k.dim)
+                v.text_box("v", clipped(text, 120), .Fill, .Hug, k.value)
+            }
+        }
+    }
+    v.text_box("credit", "From OpenStreetMap, via OpenMapTiles and OpenFreeMap: © OpenStreetMap contributors, under the ODbL.", .Fill, .Hug, k.dim)
 }
 
 priv fn selection_card(s: App, k: Looks, mut v: ui.View<Msg>) {
