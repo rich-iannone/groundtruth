@@ -1,0 +1,325 @@
+/// How the streets are drawn: OpenStreetMap's land and water, parks, buildings shaded by their
+/// height, roads by their class with casings, rail and borders, as OpenMapTiles' layers hold them;
+/// and the names of places, roads, waters, parks and points of interest over them. The streets are
+/// drawn light over the atlas's map and dark over the Blue Marble.
+namespace gtx.app
+
+/// The colours the streets are drawn in.
+priv struct StreetColors {
+    land: str
+    water: str
+    wood: str
+    grass: str
+    sand: str
+    ice: str
+    wetland: str
+    rock: str
+    residential: str
+    commercial: str
+    industrial: str
+    cemetery: str
+    hospital: str
+    school: str
+    park: str
+    park_edge: str
+    building: str
+    building_mid: str
+    building_high: str
+    building_edge: str
+    aeroway: str
+    runway: str
+    casing: str
+    motorway: str
+    motorway_casing: str
+    primary: str
+    primary_casing: str
+    secondary: str
+    secondary_casing: str
+    minor: str
+    minor_casing: str
+    path: str
+    rail: str
+    border: str
+    state: str
+    text: str
+    halo: str
+    road_text: str
+    water_text: str
+    park_text: str
+    minor_place: str
+    number_text: str
+    peak: str
+    airport: str
+}
+
+/// The streets' colours: dark, over the Blue Marble, or light.
+priv fn street_colors(dark: bool) -> StreetColors {
+    if dark {
+        return StreetColors {
+            land: "#1d2430", water: "#0f2a44", wood: "#1f3326", grass: "#22342a", sand: "#3a3527", ice: "#2b3440",
+            wetland: "#1d3330", rock: "#2a2e35", residential: "#232a36", commercial: "#2b2833", industrial: "#2a2a35",
+            cemetery: "#20302a", hospital: "#33262a", school: "#2f2c26", park: "#1e3a2a", park_edge: "#2c5a40",
+            building: "#2d3542", building_mid: "#3a4454", building_high: "#4a5568", building_edge: "#151a22",
+            aeroway: "#2a2f3d", runway: "#3a4050", casing: "#10141a", motorway: "#d08b4f", motorway_casing: "#10141a",
+            primary: "#b39563", primary_casing: "#10141a", secondary: "#6d7787", secondary_casing: "#10141a",
+            minor: "#4f596a", minor_casing: "#10141a", path: "#6b5a52", rail: "#5a6270", border: "#8a8fb0",
+            state: "#5d6180", text: "#e6e9ef", halo: "#0b1220", road_text: "#cfd5df", water_text: "#7fb2ff",
+            park_text: "#7fc495", minor_place: "#aab3c2", number_text: "#8d96a6", peak: "#d2a679", airport: "#b3a3e0",
+        }
+    }
+    StreetColors {
+        land: "#f2efe9", water: "#aad3df", wood: "#d2e5c3", grass: "#e1efcf", sand: "#f5e9c6", ice: "#fafcff",
+        wetland: "#d6e8da", rock: "#e4e0d8", residential: "#ebe7e0", commercial: "#f3e3e1", industrial: "#ece2ea",
+        cemetery: "#d8e5d0", hospital: "#f6e0e0", school: "#f2ead2", park: "#cde8b8", park_edge: "#a9d08e",
+        building: "#ddd5cd", building_mid: "#d2c7bd", building_high: "#c2b5a8", building_edge: "#c4b8ae",
+        aeroway: "#e9e7f0", runway: "#d4d1dd", casing: "#cfc6b8", motorway: "#f4a771", motorway_casing: "#d88a4f",
+        primary: "#fcd28a", primary_casing: "#d6ae6b", secondary: "#ffffff", secondary_casing: "#cfc6b8",
+        minor: "#ffffff", minor_casing: "#d8d0c4", path: "#d9a78c", rail: "#a3a3a3", border: "#9e94b5",
+        state: "#c3b5cf", text: "#333333", halo: "#ffffff", road_text: "#4a4540", water_text: "#4a7fb5",
+        park_text: "#3c7a4d", minor_place: "#6b6b6b", number_text: "#8a8178", peak: "#7a5a3a", airport: "#6b5b95",
+    }
+}
+
+/// The points of interest by what they are, in groups, each with its colour: food, shops,
+/// transport, health, learning, culture, the outdoors and lodging. The rest are grey.
+pub fn poi_groups() -> Vec<(str, str, Vec<str>)> {
+    [
+        ("food", "#e07b39", ["restaurant", "fast_food", "cafe", "bar", "pub", "ice_cream", "bakery", "beer", "alcohol_shop"]),
+        ("shopping", "#c25ea9", ["shop", "grocery", "clothing_store", "books", "butcher", "furniture", "gift", "hardware", "jewelry", "mobile_phone", "shoe", "florist", "toys", "music", "car", "bicycle"]),
+        ("transport", "#3b7dd8", ["bus", "railway", "aerialway", "ferry_terminal", "harbor", "parking", "bicycle_rental", "bicycle_parking", "motorcycle_parking", "fuel", "entrance"]),
+        ("health", "#d04545", ["hospital", "pharmacy", "dentist", "doctors", "veterinary"]),
+        ("education", "#8a6f3a", ["school", "college", "university", "kindergarten", "library"]),
+        ("culture", "#7b5cc4", ["art_gallery", "museum", "theatre", "cinema", "attraction", "castle", "monument", "place_of_worship", "town_hall"]),
+        ("nature", "#3c9a5f", ["park", "golf", "campsite", "garden", "dog_park", "playground", "stadium", "swimming", "zoo", "pitch", "sports"]),
+        ("lodging", "#2e8fa3", ["lodging"]),
+    ]
+}
+
+/// A JSON array of `names`.
+priv fn names_json(names: [str]) -> str {
+    let parts: Vec<str> = []
+    for n in names { parts.push(json_text(n)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// The colour of each point of interest, by its class.
+priv fn poi_color() -> str {
+    let out = "[\"match\",[\"get\",\"class\"]"
+    for (_, color, classes) in poi_groups() { out.push(",${names_json(classes)},\"$color\"") }
+    out.push(",\"#8a8f98\"]")
+    out
+}
+
+/// The Maki icon of each point of interest. Most of OpenMapTiles' classes are Maki's names, with
+/// `_` for `-`; these are not, and shops, stations and pitches are told apart by their subclass.
+priv fn poi_icon() -> str {
+    let renamed: Vec<(str, str)> = [
+        ("atm", "bank"), ("bicycle_parking", "bicycle"), ("bicycle_rental", "bicycle-share"), ("bollard", "barrier"),
+        ("books", "library"), ("butcher", "shop"), ("community_centre", "town-hall"), ("doctors", "doctor"),
+        ("ferry_terminal", "ferry"), ("golf_course", "golf"), ("hostel", "lodging"), ("hotel", "lodging"),
+        ("ice_rink", "stadium"), ("jewelry", "jewelry-store"),
+        ("kindergarten", "school"), ("marketplace", "shop"), ("motel", "lodging"), ("motorcycle_parking", "parking"),
+        ("nightclub", "bar"), ("office", "suitcase"), ("pub", "beer"), ("sports", "pitch"), ("sports_centre", "fitness-centre"),
+        ("stationery", "shop"), ("supermarket", "grocery"), ("swimming_pool", "swimming"), ("taxi", "car"),
+        ("toilets", "toilet"), ("toll_booth", "toll"), ("toys", "gift"), ("university", "college"),
+    ]
+    let shops: Vec<(str, str)> = [
+        ("bicycle", "bicycle"), ("car", "car"), ("clothes", "clothing-store"), ("confectionery", "confectionery"),
+        ("convenience", "convenience"), ("florist", "florist"), ("furniture", "furniture"), ("garden_centre", "garden-centre"),
+        ("gift", "gift"), ("hairdresser", "hairdresser"), ("hardware", "hardware"), ("jewelry", "jewelry-store"),
+        ("mobile_phone", "mobile-phone"), ("music", "music"), ("optician", "optician"), ("shoe", "shoe"), ("supermarket", "grocery"),
+    ]
+    let out = "[\"match\",[\"get\",\"class\"],\"railway\",[\"match\",[\"get\",\"subclass\"],\"subway\",\"rail-metro\",\"tram_stop\",\"rail-light\",\"rail\"]"
+    out.push(",\"pitch\",[\"match\",[\"get\",\"subclass\"],\"tennis\",\"tennis\",\"pitch\"],\"shop\",[\"match\",[\"get\",\"subclass\"]")
+    for (sub, icon) in shops { out.push(",${json_text(sub)},${json_text(icon)}") }
+    out.push(",\"shop\"]")
+    for (class, icon) in renamed { out.push(",${json_text(class)},${json_text(icon)}") }
+    out.push(",[\"get\",\"class\"]]")
+    out
+}
+
+/// A filter for features whose `field` is one of `names`.
+priv fn one_of(field: str, names: [str]) -> str { "[\"match\",[\"get\",\"$field\"],${names_json(names)},true,false]" }
+
+/// Not a tunnel: a road or a river above ground.
+priv fn above_ground() -> str { "[\"!=\",[\"get\",\"brunnel\"],\"tunnel\"]" }
+
+/// A width growing with the zoom by 1.5 each zoom, through `stops`, a JSON list of zooms and
+/// widths without its brackets.
+priv fn widths(stops: str) -> str { "[\"interpolate\",[\"exponential\",1.5],[\"zoom\"],$stops]" }
+
+/// Starts a layer of the streets drawing their layer `layer`, as `open_layer` does.
+priv fn open_street(mut out: str, id: str, kind: Draws, layer: str) { open_layer(mut out, "gtx-streets-$id", kind, street_source(layer), "") }
+
+/// The class of road, its widths from zoom to zoom, its casing's, and the zoom it is drawn from.
+priv struct RoadClass {
+    id: str
+    classes: Vec<str>
+    from: u64
+    casing_from: u64
+    width: str
+    casing: str
+    color: str
+    casing_color: str
+}
+
+/// The roads, from the least to the greatest, drawn in that order.
+priv fn road_classes(pal: StreetColors) -> Vec<RoadClass> {
+    [
+        RoadClass { id: "service", classes: ["service"], from: 14, casing_from: 15, width: widths("14,0.5,16,1.5,18,6"), casing: widths("14,1,16,2.5,18,8"), color: pal.minor.clone(), casing_color: pal.minor_casing.clone() },
+        RoadClass { id: "minor", classes: ["minor"], from: 12, casing_from: 13, width: widths("12,0.3,14,1.6,18,10"), casing: widths("12,0.8,14,2.6,18,12"), color: pal.minor.clone(), casing_color: pal.minor_casing.clone() },
+        RoadClass { id: "secondary", classes: ["secondary", "tertiary"], from: 9, casing_from: 11, width: widths("9,0.3,12,1,14,2.5,18,13"), casing: widths("9,0.8,12,1.8,14,3.6,18,15"), color: pal.secondary.clone(), casing_color: pal.secondary_casing.clone() },
+        RoadClass { id: "primary", classes: ["primary", "trunk"], from: 7, casing_from: 10, width: widths("7,0.4,10,1.2,14,3.5,18,16"), casing: widths("7,0.9,10,2,14,4.8,18,18.5"), color: pal.primary.clone(), casing_color: pal.primary_casing.clone() },
+        RoadClass { id: "motorway", classes: ["motorway"], from: 5, casing_from: 9, width: widths("5,0.5,10,1.5,14,4,18,18"), casing: widths("5,1,10,2.6,14,5.4,18,20.5"), color: pal.motorway.clone(), casing_color: pal.motorway_casing.clone() },
+    ]
+}
+
+/// A line of the roads `rc`, `id`, in `color` and `width`, from zoom `from`, of those `where` keeps.
+priv fn push_road(mut out: str, id: str, rc: RoadClass, from: u64, where: str, color: str, width: str, opacity: f64) {
+    open_street(mut out, id, .Line, "transportation")
+    out.push(",\"minzoom\":$from,\"filter\":[\"all\",${kind_filter("LineString")},${one_of("class", rc.classes)},$where]")
+    out.push(",\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"},\"paint\":{\"line-color\":\"$color\",\"line-width\":$width,\"line-opacity\":${number_json(opacity)}}}")
+}
+
+/// The streets' layers drawn under the files: land, land cover and use, parks, water, airports,
+/// buildings, then the roads in tunnels, paths, the roads' casings and the roads, rail, bridges,
+/// borders, and the dots of points of interest.
+priv fn push_streets_under(mut out: str, dark: bool) {
+    let pal = street_colors(dark)
+    // The land of each tile: over the Blue Marble, it comes in as the zoom does.
+    open_layer(mut out, "gtx-streets-land", .Fill, STREETS_LAND, "")
+    let land_opacity = if dark { "[\"interpolate\",[\"linear\"],[\"zoom\"],6,0,9,1]" } else { "1" }
+    out.push(",\"gtx:pick\":false,\"paint\":{\"fill-color\":\"${pal.land}\",\"fill-opacity\":$land_opacity}}")
+    let fade = "[\"interpolate\",[\"linear\"],[\"zoom\"],6,0,8,1]"
+    open_street(mut out, "landcover", .Fill, "landcover")
+    out.push(",\"gtx:pick\":false,\"filter\":${one_of("class", ["wood", "grass", "sand", "ice", "wetland", "rock"])}")
+    out.push(",\"paint\":{\"fill-color\":[\"match\",[\"get\",\"class\"],\"wood\",\"${pal.wood}\",\"grass\",\"${pal.grass}\",\"sand\",\"${pal.sand}\",\"ice\",\"${pal.ice}\",\"wetland\",\"${pal.wetland}\",\"${pal.rock}\"],\"fill-opacity\":$fade}}")
+    open_street(mut out, "landuse", .Fill, "landuse")
+    let uses = ["residential", "commercial", "retail", "industrial", "cemetery", "hospital", "school", "university", "college", "kindergarten"]
+    out.push(",\"gtx:pick\":false,\"minzoom\":9,\"filter\":${one_of("class", uses)}")
+    out.push(",\"paint\":{\"fill-color\":[\"match\",[\"get\",\"class\"],\"residential\",\"${pal.residential}\",[\"commercial\",\"retail\"],\"${pal.commercial}\",\"industrial\",\"${pal.industrial}\",\"cemetery\",\"${pal.cemetery}\",\"hospital\",\"${pal.hospital}\",\"${pal.school}\"]}}")
+    open_street(mut out, "park", .Fill, "park")
+    out.push(",\"paint\":{\"fill-color\":\"${pal.park}\",\"fill-opacity\":$fade,\"fill-outline-color\":\"${pal.park_edge}\"}}")
+    open_street(mut out, "water", .Fill, "water")
+    out.push(",\"gtx:pick\":false,\"filter\":${above_ground()},\"paint\":{\"fill-color\":\"${pal.water}\"}}")
+    open_street(mut out, "waterway", .Line, "waterway")
+    out.push(",\"filter\":[\"all\",${above_ground()},${one_of("class", ["river", "canal"])}],\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"}")
+    out.push(",\"paint\":{\"line-color\":\"${pal.water}\",\"line-width\":${widths("8,0.5,14,2,18,8")}}}")
+    open_street(mut out, "stream", .Line, "waterway")
+    out.push(",\"minzoom\":12,\"filter\":[\"all\",${above_ground()},[\"!\",${one_of("class", ["river", "canal"])}]],\"layout\":{\"line-join\":\"round\",\"line-cap\":\"round\"}")
+    out.push(",\"paint\":{\"line-color\":\"${pal.water}\",\"line-width\":${widths("12,0.3,18,2")}}}")
+    open_street(mut out, "aeroway", .Fill, "aeroway")
+    out.push(",\"minzoom\":10,\"filter\":${kind_filter("Polygon")},\"paint\":{\"fill-color\":\"${pal.aeroway}\"}}")
+    open_street(mut out, "runway", .Line, "aeroway")
+    out.push(",\"minzoom\":10,\"filter\":[\"all\",${kind_filter("LineString")},${one_of("class", ["runway", "taxiway"])}]")
+    out.push(",\"paint\":{\"line-color\":\"${pal.runway}\",\"line-width\":[\"match\",[\"get\",\"class\"],\"runway\",${widths("10,1,16,30")},${widths("12,0.5,16,6")}]}}")
+    // Buildings, each shaded by how tall it is.
+    open_street(mut out, "building", .Fill, "building")
+    out.push(",\"minzoom\":13,\"paint\":{\"fill-color\":[\"interpolate\",[\"linear\"],[\"to-number\",[\"get\",\"render_height\"],0],0,\"${pal.building}\",30,\"${pal.building_mid}\",120,\"${pal.building_high}\"]")
+    out.push(",\"fill-opacity\":[\"interpolate\",[\"linear\"],[\"zoom\"],13,0,14,1],\"fill-outline-color\":\"${pal.building_edge}\"}}")
+    let roads = road_classes(pal)
+    let tunnel = "[\"==\",[\"get\",\"brunnel\"],\"tunnel\"]"
+    for rc in roads { push_road(mut out, "${rc.id}-tunnel", rc, std.num.max(rc.from, 12), tunnel, rc.color, rc.width, 0.45) }
+    open_street(mut out, "path", .Line, "transportation")
+    out.push(",\"minzoom\":14,\"filter\":[\"all\",${kind_filter("LineString")},${one_of("class", ["path", "track"])},${above_ground()}]")
+    // Dashed, and faint indoors or below ground, as the corridors and stairs under a city's
+    // towers are; those in tunnels are left out.
+    let below = "[\"any\",[\"==\",[\"to-number\",[\"get\",\"indoor\"],0],1],[\"<\",[\"to-number\",[\"get\",\"level\"],0],0],[\"<\",[\"to-number\",[\"get\",\"layer\"],0],0]]"
+    out.push(",\"layout\":{\"line-join\":\"round\"}")
+    out.push(",\"paint\":{\"line-color\":\"${pal.path}\",\"line-width\":${widths("14,0.5,18,1.8")},\"line-dasharray\":[2,1.2],\"line-opacity\":[\"case\",$below,0.35,1]}}")
+    // The roads on the ground, and then over bridges, each casing under the road it edges.
+    let ground = "[\"all\",${above_ground()},[\"!=\",[\"get\",\"brunnel\"],\"bridge\"]]"
+    for rc in roads { push_road(mut out, "${rc.id}-casing", rc, rc.casing_from, ground, rc.casing_color, rc.casing, 1.0) }
+    for rc in roads { push_road(mut out, rc.id, rc, rc.from, ground, rc.color, rc.width, 1.0) }
+    open_street(mut out, "rail", .Line, "transportation")
+    out.push(",\"minzoom\":10,\"filter\":[\"all\",${kind_filter("LineString")},${one_of("class", ["rail", "transit"])},${above_ground()}]")
+    out.push(",\"paint\":{\"line-color\":\"${pal.rail}\",\"line-width\":${widths("10,0.4,14,1,18,2.5")}}}")
+    let bridge = "[\"==\",[\"get\",\"brunnel\"],\"bridge\"]"
+    for rc in roads { push_road(mut out, "${rc.id}-bridge-casing", rc, std.num.max(rc.casing_from, 13), bridge, pal.casing, rc.casing, 1.0) }
+    for rc in roads { push_road(mut out, "${rc.id}-bridge", rc, rc.from, bridge, rc.color, rc.width, 1.0) }
+    open_street(mut out, "state", .Line, "boundary")
+    out.push(",\"gtx:pick\":false,\"filter\":[\"all\",[\">=\",[\"to-number\",[\"get\",\"admin_level\"],9],3],[\"<=\",[\"to-number\",[\"get\",\"admin_level\"],9],4],[\"!=\",[\"get\",\"maritime\"],1]]")
+    out.push(",\"paint\":{\"line-color\":\"${pal.state}\",\"line-width\":${widths("4,0.4,10,1,14,1.6")}}}")
+    open_street(mut out, "border", .Line, "boundary")
+    out.push(",\"gtx:pick\":false,\"filter\":[\"all\",[\"<=\",[\"to-number\",[\"get\",\"admin_level\"],9],2],[\"!=\",[\"get\",\"maritime\"],1]]")
+    out.push(",\"paint\":{\"line-color\":\"${pal.border}\",\"line-width\":${widths("3,0.6,10,1.6,14,2.4")}}}")
+    // The dots of points of interest, more of them the further in.
+    open_street(mut out, "poi", .Circle, "poi")
+    out.push(",\"minzoom\":14,\"filter\":${poi_filter()},\"paint\":{\"circle-radius\":[\"interpolate\",[\"linear\"],[\"zoom\"],14,2.5,18,4.5],\"circle-color\":${poi_color()},\"circle-stroke-width\":1,\"circle-stroke-color\":\"${pal.halo}\"}}")
+}
+
+/// The points of interest shown at the zoom: by their rank, the better known first, all of them
+/// from zoom 17; bus stops, named for the streets they are on, only from there.
+priv fn poi_filter() -> str {
+    let ranked = "[\"<=\",[\"to-number\",[\"get\",\"rank\"],99],[\"step\",[\"zoom\"],2,15,6,16,20,17,1000]]"
+    "[\"all\",$ranked,[\"any\",[\">=\",[\"zoom\"],17],[\"!=\",[\"get\",\"class\"],\"bus\"]]]"
+}
+
+/// A name, in English where the tile has one.
+priv fn street_name() -> str { "[\"coalesce\",[\"get\",\"name_en\"],[\"get\",\"name\"]]" }
+
+/// A label layer of the streets' layer `layer`, from zoom `from`, of the features `filter` keeps
+/// ("" for all), with `layout` (without its braces), in `color`.
+priv fn street_label(mut out: str, id: str, layer: str, from: u64, filter: str, layout: str, color: str, pal: StreetColors) {
+    open_street(mut out, "$id-label", .Symbol, layer)
+    if from > 0 { out.push(",\"minzoom\":$from") }
+    if filter != "" { out.push(",\"filter\":$filter") }
+    out.push(",\"layout\":{$layout},\"paint\":{\"text-color\":\"$color\",\"text-halo-color\":\"${pal.halo}\",\"text-halo-width\":1.5}}")
+}
+
+/// The layout and paint, each without its braces and after a comma, of white Maki icons `icon`
+/// (an expression) on discs of `disc` (an expression) beside the text, `size` of Maki's 15
+/// points.
+priv fn icons_on_discs(icon: str, size: str, disc: str) -> (str, str) {
+    (
+        ",\"text-variable-anchor\":[\"top\",\"right\",\"bottom\",\"left\"],\"text-radial-offset\":1.25,\"icon-image\":$icon,\"icon-size\":$size",
+        ",\"icon-color\":\"#ffffff\",\"icon-halo-color\":$disc,\"icon-halo-width\":2.5",
+    )
+}
+
+/// A label layer as `street_label` makes, with icons: `icons` is the layout and paint
+/// `icons_on_discs` gives.
+priv fn street_icon_label(mut out: str, id: str, layer: str, from: u64, filter: str, layout: str, color: str, icons: (str, str), pal: StreetColors) {
+    open_street(mut out, "$id-label", .Symbol, layer)
+    if from > 0 { out.push(",\"minzoom\":$from") }
+    if filter != "" { out.push(",\"filter\":$filter") }
+    let (more, paint) = icons
+    out.push(",\"layout\":{$layout$more},\"paint\":{\"text-color\":\"$color\",\"text-halo-color\":\"${pal.halo}\",\"text-halo-width\":1.5$paint}}")
+}
+
+/// The streets' names, placed after the files' and before one another from the last: places
+/// first, from countries to neighbourhoods, then airports, peaks, parks, waters, points of
+/// interest, roads and house numbers.
+priv fn push_streets_labels(mut out: str, dark: bool) {
+    let pal = street_colors(dark)
+    let point = ",\"text-variable-anchor\":[\"top\",\"right\",\"bottom\",\"left\"],\"text-radial-offset\":0.7"
+    let name = "\"text-field\":${street_name()}"
+    street_label(mut out, "housenumber", "housenumber", 17, "", "\"text-field\":[\"to-string\",[\"get\",\"housenumber\"]],\"text-size\":9", pal.number_text, pal)
+    let rank = "[\"match\",[\"get\",\"class\"],\"motorway\",0,\"trunk\",1,\"primary\",2,\"secondary\",3,\"tertiary\",4,5]"
+    let road_text = "\"text-field\":[\"coalesce\",[\"get\",\"name_en\"],[\"get\",\"name\"],[\"get\",\"ref\"]],\"symbol-placement\":\"line\",\"symbol-spacing\":350,\"text-size\":[\"interpolate\",[\"linear\"],[\"zoom\"],13,9,17,12],\"symbol-sort-key\":$rank"
+    // The greater roads' names from zoom 11, the lesser ones' from 13.
+    let major = one_of("class", ["motorway", "trunk", "primary", "secondary"])
+    let roads_shown = "[\"all\",${kind_filter("LineString")},[\"any\",[\">=\",[\"zoom\"],13],$major]]"
+    street_label(mut out, "road", "transportation_name", 11, roads_shown, road_text, pal.road_text, pal)
+    // Points of interest by their icons, coloured by their group; those with no name have their
+    // icon alone, from zoom 18, and are dots until then.
+    let poi_icons = icons_on_discs(poi_icon(), "[\"interpolate\",[\"linear\"],[\"zoom\"],14,0.6,18,0.8]", poi_color())
+    let named = "[\"any\",[\">=\",[\"zoom\"],18],[\"!=\",[\"coalesce\",[\"get\",\"name_en\"],[\"get\",\"name\"],\"\"],\"\"]]"
+    street_icon_label(mut out, "poi", "poi", 14, "[\"all\",${poi_filter()},$named]", "$name,\"text-size\":10,\"text-max-width\":7,\"symbol-sort-key\":[\"to-number\",[\"get\",\"rank\"],99]", pal.text, poi_icons, pal)
+    street_label(mut out, "waterway", "waterway", 12, kind_filter("LineString"), "$name,\"symbol-placement\":\"line\",\"symbol-spacing\":350,\"text-size\":10", pal.water_text, pal)
+    let water_size = "[\"match\",[\"get\",\"class\"],\"ocean\",14,\"sea\",12,11]"
+    street_label(mut out, "water", "water_name", 0, "", "$name,\"text-size\":$water_size,\"text-max-width\":6", pal.water_text, pal)
+    street_label(mut out, "park", "park", 13, "", "$name,\"text-size\":10,\"text-max-width\":7,\"symbol-sort-key\":[\"to-number\",[\"get\",\"rank\"],99]", pal.park_text, pal)
+    street_label(mut out, "peak", "mountain_peak", 11, "", "$name,\"text-size\":9,\"text-max-width\":7$point", pal.peak, pal)
+    street_icon_label(mut out, "airport", "aerodrome_label", 10, "", "$name,\"text-size\":10,\"text-max-width\":7", pal.airport, icons_on_discs("\"airport\"", "0.8", "\"#3b7dd8\""), pal)
+    let minor = ["village", "hamlet", "suburb", "quarter", "neighbourhood", "isolated_dwelling"]
+    let minor_size = "[\"match\",[\"get\",\"class\"],[\"village\",\"hamlet\",\"isolated_dwelling\"],11,10]"
+    let n = street_name()
+    let minor_text = "\"text-field\":[\"match\",[\"get\",\"class\"],[\"suburb\",\"quarter\",\"neighbourhood\"],[\"upcase\",$n],$n]"
+    street_label(mut out, "place-minor", "place", 11, one_of("class", minor), "$minor_text,\"text-size\":$minor_size,\"text-max-width\":7,\"symbol-sort-key\":[\"to-number\",[\"get\",\"rank\"],99]", pal.minor_place, pal)
+    let sort = "\"symbol-sort-key\":[\"to-number\",[\"get\",\"rank\"],99]"
+    street_label(mut out, "town", "place", 8, one_of("class", ["town"]), "$name,\"text-size\":12,\"text-max-width\":8,$sort", pal.text, pal)
+    street_label(mut out, "city", "place", 0, one_of("class", ["city"]), "$name,\"text-size\":[\"interpolate\",[\"linear\"],[\"zoom\"],5,12,12,18],\"text-max-width\":8,$sort", pal.text, pal)
+    street_label(mut out, "state", "place", 0, one_of("class", ["state", "province"]), "\"text-field\":[\"upcase\",${street_name()}],\"text-size\":10,\"text-max-width\":7,$sort", pal.minor_place, pal)
+    street_label(mut out, "country", "place", 0, one_of("class", ["country"]), "\"text-field\":[\"upcase\",${street_name()}],\"text-size\":12,\"text-max-width\":7,$sort", pal.text, pal)
+}
