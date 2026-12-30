@@ -1,0 +1,305 @@
+/// The checks and the doctor, on small layers made here.
+namespace gtx.validate
+
+priv fn layer_in(crs: gtx.crs.Crs, geoms: [gtx.geom.Geometry]) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new("t", crs.clone())
+    for g in geoms {
+        l.geoms.push(g.clone())
+        l.ids.push(.Null)
+    }
+    l
+}
+
+priv fn pt(x: f64, y: f64) -> gtx.geom.Geometry { .Point(gtx.geom.xy(x, y)) }
+
+priv fn sq(x0: f64, y0: f64, s: f64) -> Vec<gtx.geom.Coord> {
+    [gtx.geom.xy(x0, y0), gtx.geom.xy(x0 + s, y0), gtx.geom.xy(x0 + s, y0 + s), gtx.geom.xy(x0, y0 + s), gtx.geom.xy(x0, y0)]
+}
+
+priv fn back(r: Vec<gtx.geom.Coord>) -> Vec<gtx.geom.Coord> {
+    let out = r.clone()
+    out.reverse()
+    out
+}
+
+priv fn codes(is: [gtx.geom.Issue]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in is {
+        out.push(i.code.clone())
+    }
+    out
+}
+
+/// Where `code` puts the longitude/latitude, in its units.
+priv fn at(code: str, lon: f64, lat: f64) -> gtx.geom.Geometry {
+    let p = (try { gtx.crs.Crs.from_code(code)?.projection()? }).ok() ?? (return .Empty)
+    .Point(p.forward(lon, lat))
+}
+
+priv fn crs(code: str) -> gtx.crs.Crs { (try { gtx.crs.Crs.from_code(code)? }).ok() ?? gtx.crs.Crs.wgs84() }
+
+test "names of geometry types and orientations" {
+    assert kind_named("polygon") == .Some(gtx.geom.Kind.Polygon)
+    assert kind_named(" MultiLineString ") == .Some(gtx.geom.Kind.MultiLineString)
+    assert kind_named("circle") == .None
+    assert Orientation.parse("cw") == .Some(Orientation.Cw)
+    assert Orientation.parse("CW") == .None
+    let ks: Vec<gtx.geom.Kind> = [.Point, .Polygon, .MultiPolygon]
+    assert kinds_text(ks) == "Point, Polygon or MultiPolygon"
+}
+
+test "decimals are counted as Pointblank counts them" {
+    assert geometry_decimals(pt(1.25, 3.0), 3) == 2
+    assert geometry_decimals(pt(1.2345, 3.0), 3) == 3
+    assert geometry_decimals(pt(10.0, 20.0), 3) == 0
+    assert geometry_decimals(pt(10.0, 20.0), 0) == -1
+    assert geometry_decimals(pt(300.0, 1200.0), -1) == -2
+    // Float error in the last place does not count as a decimal.
+    assert geometry_decimals(pt(0.1 + 0.2, 1.0), 4) == 1
+    assert geometry_decimals(pt(1e20, 5.5), 2) == 1
+    let l = layer_in(gtx.crs.Crs.wgs84(), [pt(1.25, 3.5), pt(1.255, 3.0), pt(10.0, 20.0), .Empty])
+    let c = check(l, Checks { min_decimals: .Some(3) })
+    assert codes(c.issues[0]) == ["too-few-decimals"]
+    assert c.issues[0][0].message == "no coordinate has more than 2 decimals, and at least 3 decimals were asked for"
+    assert c.issues[0][0].severity == .Error
+    assert c.issues[1].len() == 0
+    assert c.issues[2][0].message == "every coordinate is a whole number, and at least 3 decimals were asked for"
+    assert codes(c.issues[3]) == ["empty"]
+    let m = check(layer_in(crs("EPSG:3857"), [pt(1500.0, 2000.0), pt(1505.0, 2000.0)]), Checks { min_decimals: .Some(-1) })
+    assert m.issues[0][0].message == "every coordinate is a multiple of 100, and numbers that are not all multiples of 100 were asked for"
+    assert m.issues[1].len() == 0
+}
+
+test "stacked features share a place, whatever the order of their positions" {
+    let line: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(2.0, 0.0)]
+    let ring = sq(5.0, 5.0, 1.0)
+    // The same ring from another corner.
+    let turned: Vec<gtx.geom.Coord> = [ring[2], ring[3], ring[0], ring[1], ring[2]]
+    let geoms: Vec<gtx.geom.Geometry> = [
+        pt(1.0, 2.0),
+        pt(3.0, 4.0),
+        pt(1.0, 2.0),
+        .LineString(line.clone()),
+        .LineString(back(line)),
+        .Polygon([ring.clone()]),
+        .Polygon([back(turned)]),
+        .MultiPolygon([[sq(0.0, 0.0, 1.0)], [sq(3.0, 0.0, 1.0)]]),
+        .MultiPolygon([[sq(3.0, 0.0, 1.0)], [sq(0.0, 0.0, 1.0)]]),
+        pt(1.0, 2.0),
+        .Empty,
+        .Empty,
+    ]
+    let l = layer_in(gtx.crs.Crs.wgs84(), geoms)
+    let c = check(l, Checks.defaults())
+    assert c.stacks.len() == 4
+    assert c.stacks[0].rows == [0, 2, 9]
+    assert c.stacks[0].kind == .Point
+    assert c.stacks[0].at == gtx.geom.xy(1.0, 2.0)
+    assert c.stacks[1].rows == [3, 4]
+    assert c.stacks[2].rows == [5, 6]
+    assert c.stacks[3].rows == [7, 8]
+    assert c.issues[1].len() == 0
+    assert c.issues[0][0].code == "stacked"
+    assert c.issues[0][0].severity == .Warning
+    assert c.issues[0][0].message == "another feature is at the same place"
+    assert c.issues[5][c.issues[5].len() - 1].message == "another feature has the same geometry"
+    assert codes(c.issues[10]) == ["empty"]
+    // Three may share a place; a fourth would be too many.
+    let most = check(l, Checks { max_stacked: .Some(2) })
+    assert most.stacks.len() == 1
+    assert most.issues[0][0].severity == .Error
+    assert most.issues[0][0].message == "more than 2 features are at the same place"
+}
+
+test "stacked features to a number of decimals" {
+    let l = layer_in(gtx.crs.Crs.wgs84(), [pt(1.0001, 2.0), pt(1.0004, 2.0), pt(1.0006, 2.0), pt(-0.0001, 0.5), pt(0.0001, 0.5)])
+    assert check(l, Checks.defaults()).stacks.len() == 0
+    let c = check(l, Checks { stacked_decimals: .Some(3) })
+    assert c.stacks.len() == 2
+    assert c.stacks[0].rows == [0, 1]
+    assert c.stacks[0].at == gtx.geom.xy(1.0, 2.0)
+    assert c.stacks[1].rows == [3, 4]
+    assert c.issues[0][0].message == "another feature is at the same place, to 3 decimals"
+    assert c.issues[2].len() == 0
+}
+
+test "orientation asked for" {
+    let ccw = gtx.geom.Geometry.Polygon([sq(0.0, 0.0, 4.0), back(sq(1.0, 1.0, 1.0))])
+    let cw = gtx.geom.Geometry.Polygon([back(sq(10.0, 0.0, 4.0)), sq(11.0, 1.0, 1.0)])
+    let l = layer_in(gtx.crs.Crs.wgs84(), [ccw, cw])
+    let d = check(l, Checks.defaults())
+    assert codes(d.issues[0]) == []
+    assert codes(d.issues[1]) == ["wrong-orientation", "wrong-orientation"]
+    assert d.issues[1][0].severity == .Warning
+    let c = check(l, Checks { orientation: .Ccw })
+    assert c.issues[0].len() == 0
+    assert c.issues[1].len() == 2
+    assert c.issues[1][0].severity == .Error
+    assert c.issues[1][0].message == "the shell runs clockwise, and counter-clockwise was asked for"
+    assert c.issues[1][1].message == "a hole runs counter-clockwise, and clockwise was asked for"
+    let w = check(l, Checks { orientation: .Cw })
+    assert w.issues[0].len() == 2
+    assert w.issues[1].len() == 0
+    let a = check(l, Checks { orientation: .Any })
+    assert a.issues[1].len() == 0
+}
+
+test "geometry types asked for" {
+    let l = layer_in(gtx.crs.Crs.wgs84(), [pt(1.0, 1.0), .Polygon([sq(0.0, 0.0, 1.0)]), .Empty])
+    let c = check(l, Checks { types: [.Polygon, .MultiPolygon] })
+    assert codes(c.issues[0]) == ["wrong-type"]
+    assert c.issues[0][0].message == "it is a Point, where Polygon or MultiPolygon was asked for"
+    assert c.issues[1].len() == 0
+    assert codes(c.issues[2]) == ["empty"]
+}
+
+test "the CRS's area of use" {
+    let utm = crs("EPSG:32631")
+    let box = area_box(utm) ?? gtx.geom.Bbox.empty()
+    assert box.minx < 200000.0 && box.maxx > 800000.0
+    assert box.miny <= 0.0 && box.maxy > 9000000.0
+    let l = layer_in(utm, [at("EPSG:32631", 3.0, 45.0), at("EPSG:32631", 30.0, 45.0), pt(3.0, 45.0)])
+    let c = check(l, Checks { crs_area: true })
+    assert c.issues[0].len() == 0
+    assert codes(c.issues[1]) == ["outside-crs-area"]
+    assert c.issues[1][0].message == "it is outside the area of use of EPSG:32631 (WGS 84 / UTM zone 31N)"
+    assert codes(c.issues[2]) == ["degrees"]
+    assert c.issues[2][0].message == "its coordinates are all within -180..180 and -90..90, as degrees are, where EPSG:32631 is in metres"
+    assert check(l, Checks.defaults()).crs_area == .NotAsked
+    assert check(layer_in(gtx.crs.Crs.wgs84(), [pt(1.0, 1.0)]), Checks { crs_area: true }).crs_area == .Geographic
+    let proj = (try { gtx.crs.Crs.parse("+proj=utm +zone=31 +datum=WGS84")? }).ok() ?? gtx.crs.Crs.wgs84()
+    assert check(layer_in(proj, [pt(500000.0, 1.0)]), Checks { crs_area: true }).crs_area == .Unknown
+    // An area across the antimeridian.
+    let alaska = area_box(crs("EPSG:3338")) ?? gtx.geom.Bbox.empty()
+    assert alaska.maxx - alaska.minx > 2000000.0
+}
+
+priv fn finding_codes(d: Diagnosis) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in d.findings {
+        out.push(f.code.clone())
+    }
+    out
+}
+
+test "the doctor finds that longitude and latitude fit" {
+    let d = diagnose(layer_in(gtx.crs.Crs.wgs84(), [pt(-3.7, 40.4), pt(2.35, 48.85)]))
+    assert d.fits
+    assert d.ok()
+    assert d.findings.len() == 0
+    assert d.lonlat == gtx.geom.Bbox.of(-3.7, 40.4, 2.35, 48.85)
+    // ETRS89 is for Europe.
+    let e = diagnose(layer_in(crs("EPSG:4258"), [pt(-74.0, 40.7), pt(-73.9, 40.8)]))
+    assert !e.fits
+    assert e.ok()
+    assert finding_codes(e) == ["outside-crs-area"]
+    assert e.findings[0].fixes[0].params == [("crs", "OGC:CRS84")]
+}
+
+test "the doctor finds swapped axes and longitudes from 0 to 360" {
+    let s = diagnose(layer_in(gtx.crs.Crs.wgs84(), [pt(40.4, -3.7), pt(48.85, 2.35), pt(45.0, -120.0)]))
+    assert !s.fits && !s.ok()
+    assert finding_codes(s) == ["axes-swapped"]
+    assert s.findings[0].fixes[0].command == "swap-xy"
+    let w = diagnose(layer_in(gtx.crs.Crs.wgs84(), [pt(350.0, 10.0), pt(10.0, 10.0)]))
+    assert finding_codes(w) == ["longitudes-0-360"]
+    assert w.ok()
+}
+
+test "the doctor takes a few positions out of range, among many, for mistakes" {
+    let pts: Vec<gtx.geom.Geometry> = []
+    for i in 0..30 { pts.push(pt(i.to_f64(), 10.0)) }
+    pts.push(pt(24.0, 95.0))
+    let d = diagnose(layer_in(gtx.crs.Crs.wgs84(), pts))
+    assert d.fits && d.ok()
+    assert finding_codes(d) == ["out-of-range"]
+    assert d.findings[0].message == "1 of the 31 positions looked at is beyond -180..180 or -90..90, where the others are within it: more likely a mistake in the data than a wrong CRS"
+    assert d.findings[0].fixes[0].params == [("where", "abs(x()) <= 180 and abs(y()) <= 90")]
+    assert d.lonlat == gtx.geom.Bbox.of(0.0, 10.0, 29.0, 10.0)
+    // More than one in twenty is not a few.
+    let more = pts.clone()
+    more.push(pt(25.0, 96.0))
+    assert finding_codes(diagnose(layer_in(gtx.crs.Crs.wgs84(), more))) == ["axes-swapped"]
+    // Lines get no command to drop them, and the others are checked against the CRS's area.
+    let line: Vec<gtx.geom.Coord> = []
+    for i in 0..30 { line.push(gtx.geom.xy(-74.0 + i.to_f64() / 100.0, 40.7)) }
+    line.push(gtx.geom.xy(-74.0, 91.0))
+    let l = diagnose(layer_in(crs("EPSG:4258"), [.LineString(line)]))
+    assert finding_codes(l) == ["out-of-range", "outside-crs-area"]
+    assert l.findings[0].fixes[0].command == "" && !l.fits && l.ok()
+    // In a projected layer, a few positions outside the area of use: one written in degrees.
+    let towns: Vec<gtx.geom.Geometry> = []
+    for i in 0..30 { towns.push(at("EPSG:2154", 2.0 + i.to_f64() / 10.0, 47.0)) }
+    towns.push(pt(5.37, 43.3))
+    let p = diagnose(layer_in(crs("EPSG:2154"), towns))
+    assert p.fits && p.ok() && finding_codes(p) == ["outside-crs-area"] && p.candidates.len() == 0
+    assert p.findings[0].message == "1 of the 31 positions looked at is outside the area of use of EPSG:2154 (RGF93 v1 / Lambert-93), where the others are within it: more likely a mistake in the data than a wrong CRS"
+    assert (p.lonlat.minx - 2.0).abs() < 1e-6 && (p.lonlat.maxx - 4.9).abs() < 1e-6
+}
+
+test "the doctor takes most positions within range, among too many beyond it, for data partly wrong" {
+    let pts: Vec<gtx.geom.Geometry> = []
+    for i in 0..6 { pts.push(pt(i.to_f64(), 10.0)) }
+    pts.push(pt(500000.0, 6000000.0))
+    pts.push(pt(600000.0, 6100000.0))
+    let d = diagnose(layer_in(gtx.crs.Crs.wgs84(), pts))
+    assert !d.fits && !d.ok() && finding_codes(d) == ["out-of-range"] && d.candidates.len() == 0
+    assert d.findings[0].message == "2 of the 8 positions looked at are beyond -180..180 or -90..90, where the other 6 are within it: too many to be a few mistakes, and too few for a wrong CRS, so some of the data may be in another CRS, or wrong"
+    assert d.lonlat == gtx.geom.Bbox.of(0.0, 10.0, 5.0, 10.0)
+    // In a projected layer: three towns in Lambert-93, Reykjavik far outside France, and a town
+    // written in degrees.
+    let towns = [at("EPSG:2154", 2.35, 48.86), at("EPSG:2154", 4.84, 45.76), at("EPSG:2154", -4.49, 48.39), at("EPSG:2154", -21.94, 64.15), pt(5.37, 43.3)]
+    let p = diagnose(layer_in(crs("EPSG:2154"), towns))
+    assert !p.fits && !p.ok() && finding_codes(p) == ["outside-crs-area"] && p.candidates.len() == 0
+    assert p.findings[0].message == "2 of the 5 positions looked at are outside the area of use of EPSG:2154 (RGF93 v1 / Lambert-93), where the other 3 are within it: too many to be a few mistakes, and too few for a wrong CRS, so some of the data may be in another CRS, or wrong"
+    assert p.findings[0].fixes[0].command == ""
+}
+
+test "the doctor finds projected coordinates in a layer that says it is in degrees" {
+    let tokyo = diagnose(layer_in(gtx.crs.Crs.wgs84(), [at("EPSG:3857", 139.7, 35.7), at("EPSG:3857", 139.8, 35.6)]))
+    assert finding_codes(tokyo) == ["not-degrees"]
+    assert tokyo.candidates[0].code == "EPSG:3857"
+    assert tokyo.findings[0].fixes[0].params == [("crs", "EPSG:3857")]
+    let paris = diagnose(layer_in(crs("EPSG:4326"), [at("EPSG:2154", 2.35, 48.85), at("EPSG:2154", 5.4, 43.3), at("EPSG:2154", -1.55, 47.2)]))
+    assert paris.candidates[0].code == "EPSG:2154"
+    assert paris.candidates[0].lonlat.minx > -1.6 && paris.candidates[0].lonlat.maxx < 5.5
+    assert paris.candidates.len() <= MOST_CANDIDATES
+    let zoned = diagnose(layer_in(gtx.crs.Crs.wgs84(), [at("EPSG:32633", 14.0, 50.0), at("EPSG:32633", 16.5, 48.2)]))
+    assert zoned.candidates[0].code == "EPSG:326xx"
+    assert zoned.candidates[0].zones
+    assert zoned.candidates[0].where_text() == "1° west to 1.5° east of the zone's central meridian, latitudes 48.2 to 50"
+}
+
+test "the doctor finds degrees in a projected layer, and swapped projected axes" {
+    let d = diagnose(layer_in(crs("EPSG:2154"), [pt(2.35, 48.85), pt(5.4, 43.3)]))
+    assert finding_codes(d) == ["degrees"]
+    assert d.findings[0].fixes[0].params == [("crs", "EPSG:4171")]
+    let fine = diagnose(layer_in(crs("EPSG:2154"), [at("EPSG:2154", 2.35, 48.85), at("EPSG:2154", 5.4, 43.3)]))
+    assert fine.fits && fine.findings.len() == 0
+    assert (fine.lonlat.minx - 2.35).abs() < 1e-6
+    let flipped: Vec<gtx.geom.Geometry> = []
+    for g in [at("EPSG:2154", 2.35, 48.85), at("EPSG:2154", 5.4, 43.3)] {
+        if g is .Point(c) { flipped.push(pt(c.y, c.x)) }
+    }
+    let s = diagnose(layer_in(crs("EPSG:2154"), flipped))
+    assert finding_codes(s) == ["axes-swapped"]
+    // Lambert-93 coordinates in a layer that says it is in UTM zone 31N.
+    let wrong = diagnose(layer_in(crs("EPSG:32631"), [at("EPSG:2154", 2.35, 48.85), at("EPSG:2154", 5.4, 43.3)]))
+    assert finding_codes(wrong) == ["outside-crs-area"]
+    assert wrong.candidates[0].code == "EPSG:2154"
+}
+
+test "the doctor finds features at null island" {
+    let d = diagnose(layer_in(gtx.crs.Crs.wgs84(), [pt(0.0, 0.0), pt(2.0, 3.0), pt(0.0, 0.0)]))
+    assert d.fits
+    assert finding_codes(d) == ["null-island"]
+    assert d.findings[0].message == "2 features are at (0, 0), where a missing location written as zeros ends up"
+    assert d.findings[0].fixes[0].command == "filter"
+    // Zeros do not count against a regional CRS.
+    let l = diagnose(layer_in(crs("EPSG:2154"), [pt(0.0, 0.0), at("EPSG:2154", 2.35, 48.85)]))
+    assert l.fits
+    assert misfit(layer_in(gtx.crs.Crs.wgs84(), [pt(2.0, 3.0)]), crs("EPSG:2154")) is .Some(_)
+    assert misfit(layer_in(gtx.crs.Crs.wgs84(), [pt(2.0, 3.0)]), gtx.crs.Crs.wgs84()) == .None
+    let none = diagnose(layer_in(gtx.crs.Crs.wgs84(), [.Empty]))
+    assert finding_codes(none) == ["no-positions"]
+}
