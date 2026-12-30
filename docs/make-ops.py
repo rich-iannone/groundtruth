@@ -37,6 +37,9 @@ GUIDE = {
     "centroid": ("measuring", "Measuring"),
     "area": ("measuring", "Measuring"),
     "length": ("measuring", "Measuring"),
+    "doctor": ("coordinate-reference-systems", "Coordinate Reference Systems"),
+    "set-crs": ("coordinate-reference-systems", "Coordinate Reference Systems"),
+    "swap-xy": ("coordinate-reference-systems", "Coordinate Reference Systems"),
 }
 
 # How each operation treats coordinates, their units and their CRS.
@@ -68,7 +71,9 @@ NOTES = {
     "simplifies by a distance on the ground. The positions that are kept keep their Z and M values.",
     "validate": "The rules are checked in the layer's coordinates, whatever its CRS. In longitude and "
     "latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 is reported as "
-    "`out-of-range`.",
+    "`out-of-range`. `crs-area` checks each feature against the area of use of the layer's CRS, and that "
+    "a projected layer's coordinates are not degrees; when it finds either, or anything out of range, the "
+    "report ends by suggesting `gtx doctor`.",
     "centroid": "A centroid is found on the coordinates as given, in the layer's CRS. In longitude and "
     "latitude that treats the globe as flat, which shifts the centroids of large features, so there is a "
     "warning; reprojecting to an equal-area CRS first gives better ones. The points have no Z or M "
@@ -78,6 +83,19 @@ NOTES = {
     "`planar` measures in the plane of a projected CRS, in its units converted to metres, and is an error "
     "for longitude and latitude. Only x and y are measured. [Geodesic and "
     "Planar](../user-guide/measuring.qmd#geodesic-and-planar) compares the two.",
+    "doctor": "The doctor judges the layer's coordinates from the numbers alone, looking at up to 4,096 "
+    "positions spread through the layer, so what it finds is a guess: the CRSs it suggests are those of the "
+    "registry that would put the coordinates within their area of use. A few positions out of range, or "
+    "outside the area of use, among many within it, are taken for mistakes in the data, with a warning. "
+    "[The CRS Doctor](../user-guide/coordinate-reference-systems.qmd#the-crs-doctor) explains each "
+    "finding.",
+    "set-crs": "No coordinate moves: only what the layer says its CRS is changes, which `reproject` does "
+    "not do. When the coordinates do not fit the CRS given, it is set all the same, with a warning saying "
+    "what the CRS doctor would find.",
+    "swap-xy": "z and m values are kept as they are, and so is the CRS. Swapping mirrors every shape, so "
+    "polygon rings run the other way afterwards: `--rewind` puts them right. Swapping twice gives the "
+    "layer back. In longitude and latitude, a y beyond -90 to 90 afterwards gets a warning, as the layer "
+    "may have been the right way round before.",
     "length": "`geodesic` measures along great circles on a sphere with the Earth's mean radius, "
     "6,371,008.8 m, with a projected layer taken back to longitude and latitude first, so the result "
     "does not depend on the projection. `planar` measures in the plane of a projected CRS, in its units "
@@ -153,6 +171,11 @@ def option(name, line):
     return f"--{name}"
 
 
+def cli_page(command):
+    """The CLI reference's page for `gtx COMMAND`, which Great Docs names with `_` for `-`."""
+    return f"../reference/cli/{command.replace('-', '_')}.qmd"
+
+
 def run_example(args, work):
     """What `gtx ARGS` printed, standard output and standard error together, and its status."""
     r = subprocess.run([str(GTX), *args], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -204,7 +227,7 @@ def op_page(op, work):
     out += [
         "",
         f"Every operation also takes the options for reading its INPUT{'' if op['output'] == 'report' else ' and writing its OUTPUT'}, "
-        f"such as `--input-crs`, which are not parameters. [`gtx {cmd}`](../reference/cli/{cmd}.qmd) in the CLI "
+        f"such as `--input-crs`, which are not parameters. [`gtx {cmd}`]({cli_page(cmd)}) in the CLI "
         "reference lists them.",
         "",
     ]
@@ -239,7 +262,7 @@ def op_page(op, work):
     ]
     if cmd in GUIDE:
         page, title = GUIDE[cmd]
-        out += ["## See Also", "", f"- [{title}](../user-guide/{page}.qmd), in the user guide", f"- [`gtx {cmd}`](../reference/cli/{cmd}.qmd), in the CLI reference", ""]
+        out += ["## See Also", "", f"- [{title}](../user-guide/{page}.qmd), in the user guide", f"- [`gtx {cmd}`]({cli_page(cmd)}), in the CLI reference", ""]
     return "\n".join(out)
 
 
