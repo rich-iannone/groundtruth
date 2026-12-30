@@ -144,9 +144,10 @@ blood build gtx.app.main -o build/GroundTruth
 ```
 
 It opens onto the Earth, which comes with the repository in `assets/earth`: about 8 MB of Natural
-Earth's layers and NASA's Blue Marble, both in the public domain. The app reads it from the disk
-and never goes online. `tools/earth/make_earth.py` made it, downloading each file and checking it
-against its recorded SHA-256, and makes it again, as from a new release of Natural Earth.
+Earth's layers and NASA's Blue Marble, both in the public domain. The app reads it from the disk,
+online or not; only the street map, closer in, is fetched. `tools/earth/make_earth.py` made it,
+downloading each file and checking it against its recorded SHA-256, and makes it again, as from a
+new release of Natural Earth.
 
 On a Mac, `app/bundle.sh` builds it into `build/GroundTruth.app`, with its icon and the Earth,
 ready to drag to `/Applications`, and `--open` opens it:
@@ -333,7 +334,16 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 
 - **The Earth, built in.** Natural Earth's world at 1:50 million, with 7,342 cities and towns,
   airports, peaks, seas, lakes and rivers, under the files, over the Blue Marble or as an
-  atlas's map. About 8 MB, read from the disk: the app never goes online.
+  atlas's map. About 8 MB, read from the disk, so it is all there offline.
+- **The streets, down to the doorways.** Zoom in on a region and OpenStreetMap's map comes in,
+  from [OpenFreeMap](https://openfreemap.org): roads by class with their names, buildings, parks,
+  water and rail, then shops, cafés, stations, schools and clinics with their icons, and house
+  numbers up close. Point at any of them for its fields, or add them to the layers. The tiles
+  fetched are kept on the disk, and **Work Offline** draws only what is kept.
+- **Download an area.** ⌘⇧D, or a right-click, keeps an area on the computer: the view, a city
+  or country from a list, or a box drawn on the map. It gets the street map as PMTiles, to zoom
+  14, which the map then draws offline, and Overture's places, buildings, roads and addresses as
+  GeoParquet, each ready to open as a layer.
 - **A globe to turn.** G shows the map as the globe, or flat again: drag to turn it, pinch to come
   closer, with a halo of air if you like. Selecting, measuring, the tools and exporting work on
   it as on the flat map.
@@ -366,14 +376,21 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
   a PNG; or copy the map as a picture with ⌥⌘C.
 - **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
-  lately, tools, projections, features and the Earth's places by name, and reads coordinates and
-  scales to go to.
+  lately, tools, projections, features, the Earth's places, and the streets and places nearby by
+  name, and reads coordinates and scales to go to.
 - **A Mac app.** Its own menus in the menu bar, a menu at the pointer on a right-click, pinch and
   smart zoom on the trackpad, and **Open With** from the Finder.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
 - **Smooth with big layers.** The map is drawn a strip at a time, the strips of a slice in
   parallel, between events, so the window keeps answering while a large layer draws.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-streets.dark.webp">
+    <img src="assets/readme/app-streets.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 16, with OpenStreetMap's street map from OpenFreeMap: buildings, Front Street West and the Gardiner Expressway, the rail lines into Union Station, parks, and shops, restaurants, stations and schools marked with icons and named. The CN Tower is picked, and the Inspect tab on the right gives its fields from OpenStreetMap, its class, subclass, name and rank, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view. The credit in the map's corner names OpenStreetMap, OpenMapTiles and OpenFreeMap, beside a Work offline switch.">
+  </picture>
+</p>
 
 <p align="center">
   <picture>
@@ -390,6 +407,7 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
 | ⌘K or / | Search commands, layers, tools, projections, features and places |
 | ⌘O | Open files |
 | ⌘V | Open the files on the clipboard |
+| ⌘⇧D | Download an area |
 | ⌘0 or 0 | Fit the map to the layers |
 | ⌘= and ⌘−, or + and − | Zoom in and out |
 | ⌘[ and ⌘] | Back to the view before, and forward again |
@@ -429,13 +447,15 @@ The options open the window as they say, which is handy for scripts and for scre
 usage: GroundTruth [OPTIONS] [FILE...]
        GroundTruth --screenshot PNG [--size WxH] [OPTIONS] [FILE...]
        GroundTruth --bench [--live] [--size WxH] [--points N] [FILE...]
+       GroundTruth --bench --at LON,LAT,ZOOM [--live] [--size WxH] [--globe|--flat]
        GroundTruth --version
        GroundTruth --help
 options, to start the window so:
   --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
-  --where COND (select the top file's features), --pin LON,LAT, --table,
-  --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/..., --shortcuts,
-  --theme light|dark
+  --where COND (select the top file's features), --pin LON,LAT,
+  --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
+  --table, --tab inspect|style|tools, --palette TEXT, --measure LON,LAT/...,
+  --shortcuts, --theme light|dark
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
@@ -444,14 +464,19 @@ The pictures above were taken that way, by `tools/brand/readme.py`:
 GroundTruth --screenshot app-globe.png --size 1280x800 --globe --pin 30,26
 GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by POP_EST \
   --tab style places.geojson rivers.geojson lakes.geojson countries.geojson
+GroundTruth --screenshot app-streets.png --size 1280x800 --basemap map \
+  --at -79.3862,43.6436,16.3 --pin -79.38709,43.64256
 ```
 
 </details>
 
-The app opens local files only, and never touches the network: the Earth it shows is on the disk,
-in the app. It runs on macOS today; Linux
-needs testing, and there the keys, the buttons and the palette stand in for the Mac's menus and
-gestures.
+The app opens local files only. It goes online for public data alone, and sends no credentials:
+the street map's tiles from OpenFreeMap, and an area's data from Overture's public release. The
+map's corner names where the streets come from, beside a **Work offline** switch. Offline, or
+started with `--offline`, it draws the streets only from the tiles it has kept (up to 500 MB) and
+the areas downloaded, and the Earth is always on the disk, in the app. It runs on macOS today;
+Linux needs testing, and there the keys, the buttons and the palette stand in for the Mac's menus
+and gestures.
 
 ## Use cases
 
@@ -647,8 +672,8 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 
 ## Tested and validated
 
-- **635 tests** in Blood, across the geometry, CRS, expression, table, index, format, render and
-  ops packages, the command line and the app, all passing.
+- **691 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+  render and ops packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
   read back by them, the files they write are read by `gtx`, and GDAL queries the FlatGeobuf
@@ -669,7 +694,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 21 packages, about 36,000 lines of code and 10,000 of tests.
+GroundTruth is a Blood workspace of 23 packages, about 43,000 lines of code and 12,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -681,6 +706,8 @@ Blood code can use any of the libraries directly; the
 | `gtx.expr` | The expression language of `--where` |
 | `gtx.index` | The packed Hilbert R-tree that FlatGeobuf uses |
 | `gtx.vfs` | Where a layer's bytes come from: a file, memory or an https URL, read in spans |
+| `gtx.net` | The network: public data over HTTPS, by byte ranges for `gtx.vfs` and whole for tiles and catalogues, with no credentials |
+| `gtx.tiles` | Web map tiles: Mapbox Vector Tiles read into layers, PMTiles archives read and written, and the OpenMapTiles schema |
 | `gtx.parquet` | Apache Parquet, read in every encoding and codec that writers use, and written |
 | `gtx.io.geojson` | GeoJSON and GeoJSON sequences |
 | `gtx.io.csv` | CSV and TSV layers |
@@ -690,11 +717,11 @@ Blood code can use any of the libraries directly; the
 | `gtx.io.geoparquet` | GeoParquet, of every version from 0.1 to 2.0 |
 | `gtx.io.arrow` | Arrow IPC files and streams, with GeoArrow geometry |
 | `gtx.ops` | The registry of operations and their JSON Schemas |
-| `gtx.render` | Maps from MapLibre styles, as SVG and PNG, and the app's live map |
+| `gtx.render` | Maps from MapLibre styles, as SVG and PNG, with the Maki icons, and the app's live map |
 | `cli` | The `gtx` command line |
-| `bin/gtx` | Its entry point, the one program with network access |
+| `bin/gtx` | Its entry point, which gives it the network |
 | `web` | The command line in a web page, as WebAssembly, for the Playground |
-| `app` | GroundTruth, the desktop app |
+| `app` | GroundTruth, the desktop app, with its street map and area downloads |
 | `gtx.app.native` | What the app takes from macOS beyond its window: pinches, dropped files, the menus and Recent Items |
 
 </details>
@@ -715,7 +742,7 @@ APIs may change before 1.0. Operations are versioned (`table.filter@1`), so a ch
 does will come as a new version, and op logs name the version they ran.
 
 Not there yet: raster data, datum shifts, other vector formats such as KML and GPX, streaming of
-large files, and the app on Linux and Windows.
+large files, routing and address search in the app, and the app on Linux and Windows.
 
 ## License
 
