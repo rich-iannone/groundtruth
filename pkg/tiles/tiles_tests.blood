@@ -1,0 +1,236 @@
+namespace gtx.tiles
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("tests/fixtures/tiles/$name")? }
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+priv fn layer_named(ls: [gtx.table.Layer], name: str) -> gtx.table.Layer {
+    for l in ls {
+        if l.name == name { return l.clone() }
+    }
+    gtx.table.Layer.new("", gtx.crs.Crs.wgs84())
+}
+
+test "tiles are found by longitude and latitude, and back" {
+    // Downtown Toronto, and the tile a PMTiles archive or a tile server calls it.
+    let t = TileId.at(-79.3832, 43.6532, 14)
+    assert t == tile(14, 4579, 5979)
+    assert t.text() == "14/4579/5979"
+    assert TileId.parse("14/4579/5979") == .Some(t)
+    assert TileId.parse("14/16384/0") == .None
+    assert TileId.parse("a/b/c") == .None
+    let b = t.bbox()
+    assert b.minx <= -79.3832 && b.maxx >= -79.3832 && b.miny <= 43.6532 && b.maxy >= 43.6532
+    assert near(lat_at(0.0, 0), MAX_LAT, 1e-9) && near(lat_at(1.0, 0), -MAX_LAT, 1e-9)
+    assert near(row_at(lat_at(0.37, 3), 3), 0.37, 1e-9)
+    assert TileId.at(-180.0, 90.0, 2) == tile(2, 0, 0) && TileId.at(180.0, -90.0, 2) == tile(2, 3, 3)
+}
+
+test "a tile's parents and children" {
+    let t = tile(14, 4579, 5979)
+    assert t.parent() == tile(13, 2289, 2989)
+    assert t.above(10) == tile(10, 286, 373)
+    assert t.above(14) == t && t.above(20) == t
+    assert tile(0, 0, 0).parent() == tile(0, 0, 0)
+    let kids = t.children()
+    assert kids.len() == 4 && kids[0] == tile(15, 9158, 11958) && kids[3] == tile(15, 9159, 11959)
+    for k in kids { assert k.parent() == t && t.holds(k) }
+    assert !kids[0].holds(t) && !tile(14, 4580, 5979).holds(kids[0])
+}
+
+test "tile ids follow PMTiles' Hilbert curve" {
+    // As pmtiles' own zxy_to_tileid has them.
+    assert tile(0, 0, 0).key() == 0
+    assert tile(1, 0, 0).key() == 1 && tile(1, 0, 1).key() == 2 && tile(1, 1, 1).key() == 3 && tile(1, 1, 0).key() == 4
+    assert tile(12, 3423, 1763).key() == 19078479
+    assert tile(14, 4579, 5979).key() == 124525877
+    assert tile(26, 1, 2).key() == 1501199875790172
+    for t in [tile(0, 0, 0), tile(3, 5, 2), tile(12, 3423, 1763), tile(14, 4579, 5979), tile(20, 1000000, 3), tile(26, 1, 2)] {
+        assert TileId.from_key(t.key()) == t
+    }
+    for k in 0..400 { assert TileId.from_key(k).key() == k }
+}
+
+test "the tiles a box meets" {
+    let b = gtx.geom.Bbox.of(-79.40, 43.63, -79.37, 43.66)
+    let ts = tiles_over(b, 14)
+    // Columns 4578 and 4579, rows 5978 to 5980.
+    assert ts.len() == 2 * 3 && ts[0] == tile(14, 4578, 5978) && ts[1] == tile(14, 4579, 5978) && ts[5] == tile(14, 4579, 5980)
+    for t in ts { assert t.bbox().intersects(b) }
+    assert count_over(b, 0, 14) == count_over(b, 0, 13) + 6
+    assert count_over(gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0), 0, 2) == 1 + 4 + 16
+    assert tiles_over(gtx.geom.Bbox.empty(), 3).len() == 0
+}
+
+test "gzip packed tiles are unpacked" {
+    let packed_tile = provide { std.sys.Host } { fixture("0_0_0.pbf.gz")? }
+    let raw = unpacked(packed_tile)?
+    assert raw.len() > packed_tile.len()
+    assert unpacked(raw)? == raw
+    let bad = try { unpacked([0x1Fu8, 0x8Bu8, 8u8, 0u8])? }
+    if bad is .Err(e) { assert e.code == "tile-invalid" } else { assert false }
+}
+
+test "a tile's layers are named in order" {
+    let raw = unpacked(provide { std.sys.Host } { fixture("0_0_0.pbf.gz")? })?
+    assert layer_names(raw)? == ["boundary", "landcover", "place", "water", "water_name"]
+}
+
+test "a tile is read into layers in longitude and latitude" {
+    let t = tile(14, 4579, 5980)
+    let raw = unpacked(provide { std.sys.Host } { fixture("14_4579_5980.pbf.gz")? })?
+    let ls = decode(raw, t, omt_wanted(), 0.01)?
+    assert ls.len() == omt_wanted().len()
+    // Points only where they are on the tile: as mapbox-vector-tile counts them.
+    assert layer_named(ls, "poi").len() == 650
+    assert layer_named(ls, "housenumber").len() == 159
+    assert layer_named(ls, "place").len() == 2
+    assert layer_named(ls, "water_name").len() == 7
+    // A layer the tile does not have is there, empty.
+    assert layer_named(ls, "aerodrome_label").len() == 0 && layer_named(ls, "aerodrome_label").fields.len() == 6
+    // The first named POI, by name, as mapbox-vector-tile reads it.
+    let poi = layer_named(ls, "poi")
+    let name_at = poi.field_index("name") ?? 99
+    let class_at = poi.field_index("class") ?? 99
+    let rank_at = poi.field_index("rank") ?? 99
+    let found = false
+    for i in 0..poi.len() {
+        if poi.columns[name_at][i] != gtx.table.Value.Str("12 Harbour St") { continue }
+        found = true
+        assert poi.columns[class_at][i] == .Str("bicycle_rental")
+        assert poi.columns[rank_at][i] == .Int(47)
+        assert poi.ids[i] == .Int(120040294191)
+        if poi.geoms[i] is .Point(c) {
+            assert near(c.x, -79.37619924545288, 1e-9) && near(c.y, 43.642577875270625, 1e-9)
+        } else {
+            assert false
+        }
+    }
+    assert found
+    // Everything is within the box the tile is cut to, and lines and polygons are there.
+    let cut = cut_box(t, 0.01)
+    for l in ls {
+        let b = l.bbox()
+        if b.is_empty() { continue }
+        assert b.minx >= cut.minx - 1e-9 && b.maxx <= cut.maxx + 1e-9 && b.miny >= cut.miny - 1e-9 && b.maxy <= cut.maxy + 1e-9
+    }
+    let roads = layer_named(ls, "transportation")
+    assert roads.len() > 100
+    let buildings = layer_named(ls, "building")
+    assert buildings.len() > 100
+    for g in buildings.geoms { assert g is .Polygon(_) || g is .MultiPolygon(_) }
+    // Outer rings run anticlockwise in longitude and latitude, as GeoJSON has them, and holes
+    // the other way.
+    let holes: u64 = 0
+    for l in [buildings, layer_named(ls, "landcover"), layer_named(ls, "water")] {
+        for g in l.geoms {
+            if g is .Polygon(rings) {
+                assert gtx.geom.ring_signed_area(rings[0]) > 0.0
+                for k in 1..rings.len() {
+                    assert gtx.geom.ring_signed_area(rings[k]) < 0.0
+                    holes += 1
+                }
+            }
+        }
+    }
+    assert holes > 0
+}
+
+test "a damaged tile fails as one" {
+    let raw = unpacked(provide { std.sys.Host } { fixture("0_0_0.pbf.gz")? })?
+    let cut_short = raw[0..raw.len() / 2].to_vec()
+    let r = try { decode(cut_short, tile(0, 0, 0), omt_wanted(), 0.0)? }
+    if r is .Err(e) { assert e.code == "tile-invalid" } else { assert false }
+}
+
+test "a PMTiles archive written by pmtiles is read" {
+    let (bytes, world, lake) = provide { std.sys.Host } { (fixture("two.pmtiles")?, fixture("0_0_0.pbf.gz")?, fixture("14_4579_5980.pbf.gz")?) }
+    let h = read_header(bytes)?
+    assert h.tile_type == TYPE_MVT && h.tile_packing == PACKED_GZIP && h.internal == PACKED_GZIP
+    assert h.min_zoom == 0 && h.max_zoom == 14 && h.center_zoom == 14
+    assert near(h.center_lon, -79.38, 1e-7) && near(h.bounds.maxy, 85.0, 1e-7)
+    assert h.addressed == 2 && h.entries == 2 && h.contents == 2
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = Archive.open()?
+        assert std.text.contains(a.metadata, "OpenStreetMap")
+        assert a.tile(tile(0, 0, 0))? == .Some(unpacked(world)?)
+        assert a.tile(tile(14, 4579, 5980))? == .Some(unpacked(lake)?)
+        assert a.tile(tile(14, 4579, 5979))? == .None
+        assert a.tile(tile(1, 0, 0))? == .None
+        assert a.entries()?.len() == 2
+    }
+}
+
+test "PMTiles archives are written, with runs of the same tile kept once" {
+    let ocean = packed(std.bytes.of_str("the same ocean"))
+    let land = packed(std.bytes.of_str("some land"))
+    let tiles: Vec<(TileId, Vec<u8>)> = []
+    // All of zoom 3 ocean but one, given in no particular order.
+    for y in 0..8 {
+        for x in 0..8 { tiles.push((tile(3, 7 - x, y), if x == 2 && y == 5 { land.clone() } else { ocean.clone() })) }
+    }
+    tiles.push((tile(0, 0, 0), land.clone()))
+    let about = About { min_zoom: 0, max_zoom: 3, bounds: gtx.geom.Bbox.of(-180.0, -85.0, 180.0, 85.0), center_zoom: 2, center_lon: -79.5, center_lat: 43.7, metadata: "{\"name\":\"test\"}" }
+    let bytes = write_archive(tiles, about)
+    let h = read_header(bytes)?
+    assert h.addressed == 65 && h.contents == 2 && h.entries < 65
+    assert h.clustered && h.min_zoom == 0 && h.max_zoom == 3 && near(h.center_lat, 43.7, 1e-7) && near(h.bounds.minx, -180.0, 1e-7)
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = Archive.open()?
+        assert a.metadata == "{\"name\":\"test\"}"
+        assert a.tile(tile(0, 0, 0))? == .Some(std.bytes.of_str("some land"))
+        assert a.tile(tile(3, 5, 5))? == .Some(std.bytes.of_str("some land"))
+        assert a.tile(tile(3, 0, 0))? == .Some(std.bytes.of_str("the same ocean"))
+        assert a.tile(tile(3, 7, 7))? == .Some(std.bytes.of_str("the same ocean"))
+        assert a.tile(tile(1, 0, 0))? == .None
+        let n: u64 = 0
+        for e in a.entries()? { n += e.run }
+        assert n == 65
+    }
+}
+
+test "big PMTiles archives get leaf directories" {
+    // Different bytes for each of 30,000 tiles, with gaps between them: more entries than a
+    // root directory holds.
+    let tiles: Vec<(TileId, Vec<u8>)> = []
+    let keys: Vec<u64> = []
+    let z: u64 = 12
+    let key = ids_before(z)
+    let pads: Vec<u64> = []
+    let r: u64 = 88172645463325252
+    for i in 0..30001 {
+        // Gaps and sizes that gzip cannot pack away.
+        r = r ^ (r << 13)
+        r = r ^ (r >> 7)
+        r = r ^ (r << 17)
+        key += 1 + r % 97
+        keys.push(key)
+        pads.push((r >> 20) % 50)
+        let pad = ""
+        for _ in 0..pads[i] { pad.push("x") }
+        if i < 30000 { tiles.push((TileId.from_key(key), packed(std.bytes.of_str("tile $i$pad")))) }
+    }
+    let about = About { min_zoom: 12, max_zoom: 12, bounds: gtx.geom.Bbox.of(-180.0, -85.0, 180.0, 85.0), center_zoom: 8, center_lon: 0.0, center_lat: 0.0, metadata: "{}" }
+    let bytes = write_archive(tiles, about)
+    let h = read_header(bytes)?
+    assert h.leaves_len > 0 && h.root_len <= FIRST_READ - HEADER_LEN
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = Archive.open()?
+        for i in [0u64, 1, 4095, 4096, 17000, 29999] {
+            let pad = ""
+            for _ in 0..pads[i] { pad.push("x") }
+            assert a.tile(TileId.from_key(keys[i]))? == .Some(std.bytes.of_str("tile $i$pad"))
+            if keys[i + 1] > keys[i] + 1 { assert a.tile(TileId.from_key(keys[i] + 1))? == .None }
+        }
+        assert a.tile(TileId.from_key(keys[0] - 1))? == .None
+    }
+}
+
+test "what is not a PMTiles archive fails as one" {
+    let (world, bytes) = provide { std.sys.Host } { (fixture("0_0_0.pbf.gz")?, fixture("two.pmtiles")?) }
+    let r = try { read_header(world)? }
+    if r is .Err(e) { assert e.code == "pmtiles-invalid" } else { assert false }
+    bytes[7] = 2u8
+    let old = try { read_header(bytes)? }
+    if old is .Err(e) { assert e.code == "pmtiles-unsupported" } else { assert false }
+}
