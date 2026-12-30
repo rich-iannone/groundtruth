@@ -820,6 +820,52 @@ test "a tool runs on the layer, or its selection, and says the command that does
     }
 }
 
+test "the Layer view checks a file's health when asked, and opens the tools that fix it" {
+    let swapped = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"Tokyo\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[35.68,139.69]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"Osaka\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[34.69,135.5]}}]}"
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.write("countries.geojson", countries)?
+            std.sys.Fs.write("japan.geojson", std.bytes.of_str(swapped))?
+            let s = framed(args_of(["countries.geojson", "japan.geojson"]))
+            assert s.files.len() == 2 && s.files[0].health.len() == 0 && s.files[1].health.len() == 0
+            // Checked, it is shown in the Layer view's info.
+            let _ = sent(mut s, Msg.Activate { file: 0 })
+            let _ = sent(mut s, Msg.CheckHealth)
+            assert s.side && s.tab == .Layer && s.layer_part == .Info && s.files[1].health.len() == 0
+            let h = s.files[0].health
+            assert h.len() == 3
+            assert h[0] == HealthLine { about: "Geometry", found: "2 of 177 invalid: self-intersection", bad: true }
+            assert h[1] == HealthLine { about: "Warnings", found: "177 with wrong-orientation, duplicate-points", bad: false }
+            assert h[2] == HealthLine { about: "CRS", found: "Fits OGC:CRS84 (WGS 84 (CRS84))", bad: false }
+            // The full report runs in the Tools view.
+            let _ = sent(mut s, Msg.ToolFor { command: "validate", params: [], run: true })
+            assert s.tab == .Tools && s.tool == tool_at("validate") && s.tool_text.starts_with("countries: 177 features, 2 with errors")
+            // Swapped coordinates, and the tool that swaps them back, ready to run.
+            let _ = sent(mut s, Msg.Activate { file: 1 })
+            let _ = sent(mut s, Msg.CheckHealth)
+            let j = s.files[1].health
+            assert j.len() == 3 && j[0].found == "All 2 valid" && j[1].found == "2 with out-of-range"
+            assert j[2].about == "CRS" && j[2].bad && j[2].found.starts_with("X and y look swapped: ")
+            assert j[2].fix is .Some(x) && x.command == "swap-xy"
+            if j[2].fix is .Some(x) {
+                let _ = sent(mut s, Msg.ToolFor { command: x.command.clone(), params: x.params.clone(), run: false })
+            }
+            assert s.tab == .Tools && s.tool == tool_at("swap-xy") && s.tool_text == "" && s.files.len() == 2
+            let _ = sent(mut s, Msg.RunTool)
+            assert s.files.len() == 3 && s.files[2].name == "japan-swap-xy" && s.active == 2
+            let _ = sent(mut s, Msg.CheckHealth)
+            let k = s.files[2].health
+            assert k.len() == 2 && k[0].found == "All 2 valid" && !k[1].bad && k[1].found.starts_with("Fits ")
+            // A tool's parameters are written in; one that is not a tool does nothing.
+            let _ = sent(mut s, Msg.ToolFor { command: "set-crs", params: [("crs", "EPSG:4326")], run: false })
+            assert s.tool == tool_at("set-crs") && s.tool_args == ["EPSG:4326"]
+            let _ = sent(mut s, Msg.ToolFor { command: "frobnicate", params: [], run: true })
+            assert s.tool == tool_at("set-crs") && s.files.len() == 3
+        }
+    }
+}
+
 test "the map is drawn in the CRS picked, or says why it cannot be" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = framed(args_of([COUNTRIES]))
@@ -1200,11 +1246,11 @@ test "a feature's size is its area or length, on the globe or in the plane" {
 }
 
 test "the new options are read, and mistakes in them said" {
-    let (o, why) = parsed(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--panel", "style", "--table", "--measure", "0,0/10,0/10,10", "--palette", "robin", "--shortcuts"]))
+    let (o, why) = parsed(args_of([COUNTRIES, "--crs", "EPSG:8857", "--color-by", "POP_EST", "--where", "POP_EST > 100000000", "--panel", "style", "--table", "--health", "--measure", "0,0/10,0/10,10", "--palette", "robin", "--shortcuts"]))
     assert why == ""
     if o is .Some(o) {
         assert o.crs == .Some("EPSG:8857") && o.color_by == .Some("POP_EST") && o.condition == .Some("POP_EST > 100000000")
-        assert o.panel == .Some("style") && o.table && o.shortcuts && o.palette == .Some("robin") && o.files == [COUNTRIES]
+        assert o.panel == .Some("style") && o.table && o.health && o.shortcuts && o.palette == .Some("robin") && o.files == [COUNTRIES]
         assert o.measure.len() == 3 && o.measure[1] == gtx.geom.xy(10.0, 0.0) && o.measure[2] == gtx.geom.xy(10.0, 10.0)
     } else {
         assert false
@@ -1247,6 +1293,10 @@ test "the options start the window so, or say what is wrong with them" {
         assert hidden.tab == .Inspect && !hidden.side && !hidden.settings_dirty
         let (_, fileless) = started(args_of(["--panel", "tools"]))
         assert fileless == "`--panel tools` needs a file"
+        let (checked, _) = started(args_of([COUNTRIES, "--health"]))
+        assert checked.tab == .Layer && checked.layer_part == .Info && checked.side && checked.files[0].health.len() > 0 && !checked.settings_dirty
+        let (_, unchecked) = started(args_of(["--health"]))
+        assert unchecked == "`--health` needs a file"
         let (_, field) = started(args_of([COUNTRIES, "--color-by", "NOPE"]))
         assert field == "`--color-by`: `countries` has no field `NOPE`"
         let (_, cond) = started(args_of([COUNTRIES, "--where", "POP_EST >"]))
