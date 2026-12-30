@@ -16,6 +16,12 @@ pub const FIT_PADDING: f64 = 16.0
 pub const MAX_ZOOM: f64 = 22.0
 pub const LEAST_FIT: f64 = 0.125
 
+/// How long, in nanoseconds, the view takes to fly to another a key, a button or a menu asks for.
+pub const FLIGHT_NS: u64 = 280000000
+
+/// The most views Back goes back through.
+pub const MOST_BACK: u64 = 50
+
 /// A file open in the window, as one of the map's sources.
 pub struct File {
     /// The name of its source in the map's style: the file's, made unique.
@@ -60,12 +66,41 @@ pub struct Mark {
     pub h: f64
 }
 
-/// Where the pointer was pressed on the map, and whether it has dragged since.
+/// What dragging over the map does, as the keys held when it was pressed ask.
+@derive(Copy, Eq, Show)
+pub enum Drag {
+    /// Moves the map.
+    Pan
+    /// Draws a box to zoom to: with ⇧.
+    ZoomBox
+    /// Draws a box to select what is in it: with ⌘; or, with ⌘⇧, to add that to the selection.
+    SelectBox
+    AddBox
+}
+
+/// What a drag with `mods` held does.
+pub fn drag_of(mods: ui.Mods) -> Drag {
+    if mods.cmd && mods.shift { .AddBox } else if mods.cmd { .SelectBox } else if mods.shift { .ZoomBox } else { .Pan }
+}
+
+/// Where the pointer was pressed on the map, whether it has dragged since, and what dragging
+/// does; and whether the press was the second of a double click, and with ⌥, to zoom out.
 @derive(Copy, Eq, Show)
 pub struct Press {
     pub x: f64
     pub y: f64
     pub dragged: bool
+    pub how: Drag
+    pub double: bool
+    pub out: bool
+}
+
+/// The view on its way from `from` to `to`, since `start_ns` on the clock: 0 until its first step.
+@derive(Eq, Show)
+pub struct Flight {
+    pub from: gtx.render.Viewport
+    pub to: gtx.render.Viewport
+    pub start_ns: u64
 }
 
 /// Where the map's picture, drawn at one view, goes in the pane to show another: its top left
@@ -134,11 +169,42 @@ pub enum Msg {
     Labels { on: bool }
     /// Zooms about the pane's centre, in by `factor` (out, below 1).
     Zoom { factor: f64 }
+    /// Zooms by `factor` about (`x`, `y`).
+    ZoomAt { x: f64, y: f64, factor: f64 }
+    /// Moves what is at (`x`, `y`) to the pane's centre.
+    CenterAt { x: f64, y: f64 }
     /// Pans by a share of the pane: what is at its centre moves by `dx` of its width and `dy` of
     /// its height.
     Nudge { dx: f64, dy: f64 }
-    Press { x: f64, y: f64 }
+    /// Fingers pinched or spread on the trackpad: zooms by `factor` about (`x`, `y`).
+    Pinch { factor: f64, x: f64, y: f64 }
+    /// Two fingers tapped twice on the trackpad, at (`x`, `y`): zooms in there.
+    SmartZoom { x: f64, y: f64 }
+    /// Goes back to the view before the last move, or forward again to the one after.
+    Back
+    Forward
+    /// Shows longitude `lon` and latitude `lat` at the pane's centre, and marks it there.
+    GoTo { lon: f64, lat: f64 }
+    /// Asks, in the palette, where to go: coordinates, or a scale.
+    GoToAsk
+    /// Zooms to the scale of 1 to `n`.
+    ZoomScale { n: f64 }
+    /// Asks, in the palette, where to go, with `text` written there to start with.
+    Ask { text: str }
+    /// The pointer pressed, to drag as `how` says; `double` when it is the second press of a
+    /// double click, and `out` when it was with ⌥.
+    Press { x: f64, y: f64, how: Drag = Drag.Pan, double: bool = false, out: bool = false }
     Move { x: f64, y: f64 }
+    /// The press was taken from the pane, as by a menu: it ends without a click.
+    Cancel
+    /// Asks for the menu of what may be done at (`x`, `y`), as a right click does.
+    Context { x: f64, y: f64 }
+    /// Copies the latitude and longitude at (`x`, `y`).
+    CopyCoords { x: f64, y: f64 }
+    /// Starts measuring at (`x`, `y`).
+    MeasureFrom { x: f64, y: f64 }
+    /// Shows longitudes and latitudes in degrees, minutes and seconds; or in decimal degrees.
+    Dms { on: bool }
     /// The pointer let go: a click selects what is under it, or adds it to the selection, or
     /// takes it out, when `add`.
     Release { x: f64, y: f64, add: bool }
@@ -215,6 +281,22 @@ pub enum Msg {
     ExportLayer
     ExportSelection
     ExportMap
+
+    // Files, and the clipboard.
+    /// Opens the files on the clipboard.
+    Paste
+    /// Puts the map's picture on the clipboard.
+    CopyImage
+    /// Shows the active file in the Finder.
+    ShowFile
+    OpenRecent { path: str }
+    ClearRecent
+    /// Files are dragged over the window, or no longer.
+    Dropping { on: bool }
+    /// Selects feature `row` of file `i`; or, with `add`, adds it to the selection or takes it out.
+    Pick { file: u64, row: u64, add: bool }
+    /// Reads the messages waiting in `App.inbox`.
+    Inbox
 
     // The map's CRS.
     CrsPicker { on: bool }
@@ -345,7 +427,55 @@ pub struct App {
     /// What the save dialog is to ask for, and text to put on the clipboard.
     pub saving: Saving
     pub copy: Option<str>
+
+    /// Whether the view flies to another rather than jumping there, and the flight under way.
+    pub motion: bool
+    pub flight: Option<Flight>
+    /// The views gone back to with Back, the latest last, and those Forward goes on to; each with
+    /// the CRS it was in, since a view of one is none of another.
+    pub back: Vec<(gtx.render.Viewport, str)>
+    pub ahead: Vec<(gtx.render.Viewport, str)>
+    /// Whether a gesture moves the view, and so has been remembered for Back.
+    pub moving: bool
+    /// The view a refit flies from.
+    pub fit_from: Option<gtx.render.Viewport>
+    /// Where the menu a right click asks for is, in the pane.
+    pub context: Option<gtx.geom.Coord>
+    /// The longitude and latitude gone to, marked on the map.
+    pub goto_pin: Option<gtx.geom.Coord>
+    /// Whether the palette asks where to go.
+    pub goto: bool
+    /// Whether longitudes and latitudes are shown in degrees, minutes and seconds.
+    pub dms: bool
+
+    /// The files opened lately, the latest first; the file they are kept in, or "" to keep them
+    /// nowhere; whether they have changed since; and those to tell the system of.
+    pub recent: Vec<str>
+    pub recent_path: str
+    pub recent_dirty: bool
+    pub to_note: Vec<str>
+    /// The home directory, written as "~" where paths are shown.
+    pub home: str
+    /// The files to open next, as dropped or picked from Open Recent.
+    pub opening: Vec<str>
+    /// Whether to open the files on the clipboard, put the map's picture there, or show the active
+    /// file in the Finder; and whether files are dragged over the window.
+    pub pasting: bool
+    pub copy_image: bool
+    pub revealing: bool
+    pub dropping: bool
+    /// What the menus, the trackpad and the system asked for since the window last read it: see
+    /// `INBOX_KEY`.
+    pub inbox: Vec<Msg>
 }
+
+/// The key the window gives itself to read `App.inbox`. What comes from outside the window's own
+/// inputs, as a menu picked or a pinch, waits there to be read as any message is, so that what
+/// it asks of the window, as a timer or the focus, is done.
+pub const INBOX_KEY: u32 = 1196704768u32
+
+/// The most files kept as opened lately.
+pub const MOST_RECENT: u64 = 10
 
 /// No view: a picture of no pixels.
 pub fn no_view() -> gtx.render.Viewport { gtx.render.Viewport { width: 0, height: 0, x: 0.0, y: 0.0, scale: 1.0, ratio: 1.0 } }
@@ -425,6 +555,27 @@ pub fn App.new() -> App {
         help: false
         saving: .Nothing
         copy: .None
+        motion: false
+        flight: .None
+        back: []
+        ahead: []
+        moving: false
+        fit_from: .None
+        context: .None
+        goto_pin: .None
+        goto: false
+        dms: false
+        recent: []
+        recent_path: ""
+        recent_dirty: false
+        to_note: []
+        home: ""
+        opening: []
+        pasting: false
+        copy_image: false
+        revealing: false
+        dropping: false
+        inbox: []
     }
 }
 
@@ -506,6 +657,7 @@ priv fn spans_world(sources: [gtx.render.Source]) -> bool {
 /// and frames the map again.
 pub fn App.add(mut s: App, move opened: Vec<(str, gtx.table.Layer)>) {
     if opened.len() == 0 { return }
+    s.remember()
     s.rebuild(move opened, true)
 }
 
@@ -867,7 +1019,7 @@ pub fn App.rows_where(s: App, i: u64, cond: str) -> (Vec<u64>, str) {
 }
 
 /// Makes file `i` the one the panels are about.
-priv fn App.activate(mut s: App, i: u64) {
+pub fn App.activate(mut s: App, i: u64) {
     if i >= s.files.len() || i == s.active { return }
     s.active = i
     s.draft = s.files[i].look.filter.clone()
@@ -981,9 +1133,13 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
     if !add { s.clear_selection() }
 }
 
-/// Closes what is open over the map, or else stops measuring, or else clears the selection.
+/// Drops the box being drawn, or closes what is open over the map, or else stops measuring, or
+/// takes away the mark of the place gone to, or else clears the selection.
 priv fn App.escape(mut s: App) {
-    if s.help {
+    let boxing = if s.press is .Some(p) { p.dragged && p.how != .Pan } else { false }
+    if boxing {
+        s.press = .None
+    } else if s.help {
         s.help = false
     } else if s.crs_picker {
         s.crs_picker = false
@@ -993,9 +1149,31 @@ priv fn App.escape(mut s: App) {
         s.picking = .Nothing
     } else if s.measuring {
         if s.measure.len() > 0 { s.measure = [] } else { s.measuring = false }
+    } else if s.goto_pin is .Some(_) {
+        s.goto_pin = .None
     } else {
         s.clear_selection()
     }
+}
+
+/// Reads the messages waiting in `inbox`, in the order they came.
+priv fn App.read_inbox(mut s: App, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let waiting = std.mem.take(mut s.inbox)
+    let out = move cmds
+    for m in move waiting { out = on(mut s, m, move out) }
+    out
+}
+
+/// Puts the file at `p`, just opened, first among those opened lately, to tell the system of too.
+pub fn App.note_opened(mut s: App, p: str) needs { std.sys.Fs } {
+    let full = (try { std.sys.Fs.resolve(p)? }).ok() ?? return
+    let kept: Vec<str> = [full.clone()]
+    for q in s.recent {
+        if q != full && kept.len() < MOST_RECENT { kept.push(q.clone()) }
+    }
+    s.recent = kept
+    s.recent_dirty = true
+    s.to_note.push(full)
 }
 
 priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -1003,7 +1181,12 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Quit => cmds.quit(),
         .Escape => s.escape(),
         .Open => s.asking = true,
-        .Fit => s.refit = true,
+        .Fit => {
+            s.remember()
+            s.flight = .None
+            s.fit_from = .Some(s.view)
+            s.refit = true
+        },
         .Show { file, on } => {
             if file < s.files.len() {
                 s.files[file].shown = on
@@ -1019,25 +1202,55 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.show()
         },
         .Zoom { factor } => {
+            let from = s.begin_move()
             s.zoom_about(factor, s.pane_w / 2.0, s.pane_h / 2.0)
-            s.gesture(mut cmds)
+            if !s.fly(from) { s.gesture(mut cmds) }
+        },
+        .ZoomAt { x, y, factor } => s.zoom_at(factor, x, y),
+        .CenterAt { x, y } => {
+            let from = s.begin_move()
+            s.pan(s.pane_w / 2.0 - x, s.pane_h / 2.0 - y)
+            s.arrive(from)
         },
         .Nudge { dx, dy } => {
+            let from = s.begin_move()
             s.pan(dx * s.pane_w, dy * s.pane_h)
+            if !s.fly(from) { s.gesture(mut cmds) }
+        },
+        .Pinch { factor, x, y } => {
+            s.moved()
+            s.zoom_about(factor, x, y)
+            s.pointer = .Some(gtx.geom.xy(x, y))
             s.gesture(mut cmds)
         },
-        .Press { x, y } => {
-            s.press = .Some(Press { x, y, dragged: false })
+        .SmartZoom { x, y } => s.zoom_at(2.0, x, y),
+        .Back => s.history(true),
+        .Forward => s.history(false),
+        .GoTo { lon, lat } => s.go_to(lon, lat),
+        .GoToAsk => s.open_palette("", true, mut cmds),
+        .ZoomScale { n } => s.zoom_scale(n),
+        .Ask { text } => s.open_palette(text, true, mut cmds),
+        .Press { x, y, how, double, out } => {
+            // A box is drawn over a view that stays put.
+            if how != .Pan { s.land() }
+            s.press = .Some(Press { x, y, dragged: false, how, double, out })
             s.pointer = .Some(gtx.geom.xy(x, y))
         },
         .Move { x, y } => {
             if s.press is .Some(p) {
-                if p.dragged {
+                let far = std.f64.hypot(x - p.x, y - p.y) > DRAG_SLOP
+                if p.how != .Pan {
+                    // A box is drawn from the press to the pointer, and the map stays.
+                    if far && !p.dragged { s.press = .Some(Press { dragged: true, ..p }) }
+                    s.hover = .None
+                } else if p.dragged {
                     let last = s.pointer ?? gtx.geom.xy(x, y)
+                    s.moved()
                     s.pan(x - last.x, y - last.y)
                     s.gesture(mut cmds)
-                } else if std.f64.hypot(x - p.x, y - p.y) > DRAG_SLOP {
+                } else if far {
                     s.press = .Some(Press { dragged: true, ..p })
+                    s.moved()
                     s.pan(x - p.x, y - p.y)
                     s.gesture(mut cmds)
                 }
@@ -1048,13 +1261,44 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         },
         .Release { x, y, add } => {
             if s.press is .Some(p) {
-                if !p.dragged { s.click(x, y, add) }
+                if !p.dragged {
+                    if p.double && !s.measuring {
+                        s.zoom_at(if p.out { 0.5 } else { 2.0 }, x, y)
+                    } else {
+                        s.click(x, y, add)
+                    }
+                } else if p.how == .ZoomBox {
+                    s.zoom_box(p.x, p.y, x, y)
+                } else if p.how != .Pan {
+                    s.select_box(p.x, p.y, x, y, p.how == .AddBox)
+                }
             }
             s.press = .None
+            s.moving = false
             s.pointer = .Some(gtx.geom.xy(x, y))
             s.hover = if s.measuring { .None } else { s.find(x, y) }
         },
+        .Cancel => {
+            s.press = .None
+            s.moving = false
+        },
+        .Context { x, y } => {
+            s.press = .None
+            s.moving = false
+            s.context = .Some(gtx.geom.xy(x, y))
+            s.pointer = .Some(gtx.geom.xy(x, y))
+        },
+        .CopyCoords { x, y } => if s.lonlat_at(x, y) is .Some(c) { s.copy = .Some(lat_lon_text(c, s.dms)) },
+        .MeasureFrom { x, y } => {
+            if s.lonlat_at(x, y) is .Some(c) {
+                s.measuring = true
+                s.measure = [c]
+                s.hover = .None
+            }
+        },
+        .Dms { on } => s.dms = on,
         .Wheel { x, y, dx, dy, precise, zoom } => {
+            s.moved()
             if zoom || !precise {
                 s.zoom_about(wheel_factor(dy, precise), x, y)
             } else {
@@ -1069,7 +1313,13 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                 s.hover = .None
             }
         },
-        .Settle { gesture } => if gesture == s.gestures && s.view != s.shown { s.stale = true },
+        .Settle { gesture } => {
+            if gesture == s.gestures {
+                // A gesture over is one move, for Back, however many steps it took.
+                if s.press == .None { s.moving = false }
+                if s.flight == .None && s.view != s.shown { s.stale = true }
+            }
+        },
 
         .Activate { file } => s.activate(file),
         .ZoomTo { file } => {
@@ -1171,16 +1421,9 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.table_key = ""
         },
 
-        .Palette { on } => {
-            s.palette = on
-            if on {
-                s.help = false
-                s.crs_picker = false
-                s.query = ""
-                s.items = s.palette_items()
-                s.palette_at = 0
-                cmds.focus(palette_field_id())
-            }
+        .Palette { on } => if on { s.open_palette("", false, mut cmds) } else {
+            s.palette = false
+            s.goto = false
         },
         .Query { text } => {
             s.query = text
@@ -1198,6 +1441,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             if at < s.items.len() {
                 let next = s.items[at].msg.clone()
                 s.palette = false
+                s.goto = false
                 return on(mut s, move next, move cmds)
             }
         },
@@ -1230,6 +1474,29 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .ExportLayer => if s.active < s.files.len() { s.saving = .Layer },
         .ExportSelection => if s.sel_rows.len() > 0 { s.saving = .Selection },
         .ExportMap => if s.map is .Some(_) { s.saving = .Map },
+
+        .Paste => s.pasting = true,
+        .CopyImage => if s.map is .Some(_) { s.copy_image = true },
+        .ShowFile => if s.active < s.files.len() && s.files[s.active].path != "" { s.revealing = true },
+        .OpenRecent { path } => s.opening.push(path),
+        .ClearRecent => {
+            s.recent = []
+            s.recent_dirty = true
+        },
+        .Dropping { on } => s.dropping = on,
+        .Pick { file, row, add } => {
+            if file < s.files.len() && row < s.rows_in(file) {
+                if add {
+                    let now = s.toggle(file, row)
+                    s.pinned = if now { s.hit_of(file, row) } else { .None }
+                } else {
+                    s.select(file, [row])
+                    s.pinned = s.hit_of(file, row)
+                }
+                s.activate(file)
+            }
+        },
+        .Inbox => return s.read_inbox(move cmds),
 
         .CrsPicker { on } => {
             s.crs_picker = on
@@ -1269,8 +1536,15 @@ priv fn pointer_msg(move e: ui.InputEvent) -> ui.Reply<Msg> {
     let x = e.x.to_f64()
     let y = e.y.to_f64()
     match e.kind {
-        .Down { button, clicks: _ } => if button is ui.Button.Left { .Send(Msg.Press { x, y }) } else { .Pass },
+        // A right click, or a click with ⌃, asks for the menu of what may be done there. Clicks
+        // in quick succession zoom a pair at a time.
+        .Down { button, clicks } => match button {
+            .Left => if e.mods.ctrl { .Send(Msg.Context { x, y }) } else { .Send(Msg.Press { x, y, how: drag_of(e.mods), double: clicks >= 2u32 && clicks % 2u32 == 0u32, out: e.mods.opt }) },
+            .Right => .Send(Msg.Context { x, y }),
+            _ => .Pass,
+        },
         .Move => .Send(Msg.Move { x, y }),
+        .Cancel => .Send(Msg.Cancel),
         .Up { button } => if button is ui.Button.Left { .Send(Msg.Release { x, y, add: e.mods.shift || e.mods.cmd }) } else { .Pass },
         .Leave => .Send(Msg.Leave),
         .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x, y, dx: dx.to_f64(), dy: dy.to_f64(), precise, zoom: e.mods.cmd || e.mods.ctrl }),
