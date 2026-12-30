@@ -6,8 +6,11 @@ guide-section: "Working with Layers"
 # Checking Geometry
 
 `gtx validate` checks every geometry in a layer against the rules of the OGC Simple Features
-specification, with the conventions of GeoJSON on top. It writes no layer. Its report goes to
-standard output, and it exits with status 1 when any geometry has an error.
+specification, with the conventions of GeoJSON on top, and looks for coordinates that are
+probably mistakes. When asked, it also checks the geometry types, the way rings run, how precise
+the coordinates are, whether features are stacked at the same place, and whether they are
+within the area of use of the layer's CRS. It writes no layer. Its report goes to standard
+output, and it exits with status 1 when any geometry has an error.
 
 ## Errors and Warnings
 
@@ -22,6 +25,7 @@ overlays or centroids from it:
 | `self-intersection` | a ring crosses or touches itself |
 | `ring-crossing` | two rings of a polygon cross |
 | `hole-outside-shell` | a hole lies outside its polygon's shell |
+| `nested-holes` | a hole lies inside another hole of the same polygon |
 | `parts-overlap` | two polygons of a multipolygon overlap or share an edge |
 
 A warning means the geometry is valid, but probably not what was meant:
@@ -31,12 +35,15 @@ A warning means the geometry is valid, but probably not what was meant:
 | `duplicate-points` | the same position twice in a row |
 | `wrong-orientation` | a shell that runs clockwise, or a hole that runs counter-clockwise, against RFC 7946 |
 | `out-of-range` | in longitude and latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 |
+| `null-island` | a geometry wholly at (0, 0), where a missing location written as zeros ends up |
+| `antimeridian-jump` | in longitude and latitude, a segment that spans more than 180 degrees, going the long way round where it should cross the antimeridian |
+| `stacked` | another feature at the same place, as [Stacked Features](#stacked-features) explains |
 | `empty` | a feature with no geometry |
 
 Rings that touch at a single point are allowed, and so are the parts of a multipolygon that meet
-at a corner. Two things are not checked yet: holes inside other holes, and rings that touch in a
-way that cuts a polygon's inside in two. Both need machinery that GroundTruth does not have
-yet.
+at a corner. A segment from pole to pole, or along the antimeridian, as the edge of a box of the
+world runs, is not a jump. One thing is not checked yet: rings that touch in a way that cuts a
+polygon's inside in two, which needs machinery that GroundTruth does not have yet.
 
 ## A Layer of Mistakes
 
@@ -75,6 +82,7 @@ warnings
   duplicate-points: consecutive positions repeat: 2 features, the first feature 6 "sliver"
   wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: feature 8 "clockwise"
   out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 9 "too far north"
+the CRS may be wrong: `gtx doctor` looks into it
 ```
 
 Each error is listed with its feature, counted from 0, and the first position where the problem
@@ -83,7 +91,127 @@ shows. A feature is named by its `id` and by its `name` field, when it has them.
 kind, since a layer often has the same one in every feature: in Natural Earth, all 177 countries
 have clockwise shells.
 
-## Reports for Scripts
+The last line is there because coordinates out of range can mean the layer is not in the CRS it
+says it is in. Here it is one stray point, and the CRS doctor says so, but a layer whose
+latitudes all come first, or whose coordinates are in metres, gets the same line.
+[The CRS Doctor](coordinate-reference-systems.qmd#the-crs-doctor) has more.
+
+## Checks to Ask For
+
+The parameters ask for more checks. A feature that fails one has an error, so the exit status
+is 1:
+
+| Parameter | Code | What it checks |
+|-----------|------|----------------|
+| `--types Polygon,MultiPolygon` | `wrong-type` | that every geometry is of one of the types given, in any case |
+| `--orientation ccw` or `cw` | `wrong-orientation` | that shells run that way and holes the other; `any` leaves the rings alone |
+| `--min-decimals 2` | `too-few-decimals` | that some coordinate of each feature has at least as many decimals |
+| `--max-stacked 1` | `stacked` | that no more features than that share a place |
+| `--crs-area` | `outside-crs-area`, `degrees` | that each feature is within the area of use of the layer's CRS, and that a projected layer's coordinates are not degrees |
+
+Without `--orientation`, rings that run the wrong way are warnings, as RFC 7946 asks only that
+GeoJSON's run counter-clockwise. With it, they are errors. Here is a small CSV file of towns, one
+of them listed twice and one with its position rounded to whole degrees:
+
+```{.text filename="towns.csv"}
+name,longitude,latitude
+Paris,2.35,48.86
+Lyon,5,46
+Marseille,5.37,43.3
+Lille,3.06,50.63
+Lille again,3.06,50.63
+Nice,7.26,43.7
+```
+
+```{.bash filename="Terminal"}
+gtx validate towns.csv --min-decimals 2 --max-stacked 1
+```
+
+```text
+towns: 6 features, 3 with errors, none with warnings
+errors
+  feature 1 "Lyon": too-few-decimals: every coordinate is a whole number, and at least 2 decimals were asked for at 5, 46
+  feature 3 "Lille": stacked: another feature is at the same place at 3.06, 50.63
+  feature 4 "Lille again": stacked: another feature is at the same place at 3.06, 50.63
+stacked: 2 features share 1 place
+  2 at 3.06, 50.63: feature 3 "Lille", feature 4 "Lille again"
+```
+
+Marseille passes, because one of its coordinates has two decimals. A feature fails only when
+none of its coordinates has as many as asked for, since a coordinate such as 43.30 may have lost
+its last zero. `--min-decimals 0` or less checks coordinates rounded to tens, hundreds and so on:
+`--min-decimals -2` fails a feature whose coordinates are all multiples of 100.
+
+### Stacked Features
+
+Features are stacked when they are at the same place: points at the same position, or
+geometries that are the same but for where their rings start and which way their lines run.
+Without `--max-stacked`, stacked features are warnings, and the report lists the places that
+the most features share:
+
+```{.bash filename="Terminal"}
+gtx validate towns.csv
+```
+
+```text
+towns: 6 features, none with errors, 2 with warnings
+warnings
+  stacked: another feature is at the same place: 2 features, the first feature 3 "Lille"
+stacked: 2 features share 1 place
+  2 at 3.06, 50.63: feature 3 "Lille", feature 4 "Lille again"
+```
+
+`--stacked-decimals` rounds the coordinates before comparing them, so that features at nearly
+the same place count as stacked. Rounded to whole degrees, nineteen of the cities of
+`places.csv` share nine places, among them Rome and the Vatican:
+
+```{.bash filename="Terminal"}
+gtx validate places.csv --stacked-decimals 0
+```
+
+```text
+places: 243 features, none with errors, 19 with warnings
+warnings
+  stacked: another feature is at the same place, to 0 decimals: 19 features, the first feature 0 "Vatican City"
+stacked: 19 features share 9 places
+  3 at 3, 6: feature 36 "Porto-Novo", feature 123 "Cotonou", feature 225 "Lagos"
+  2 at 12, 42: feature 0 "Vatican City", feature 226 "Rome"
+  2 at 31, -26: feature 3 "Lobamba", feature 16 "Mbabane"
+  2 at 80, 7: feature 23 "Sri Jayawardenepura Kotte", feature 77 "Colombo"
+  2 at 102, 3: feature 31 "Putrajaya", feature 158 "Kuala Lumpur"
+  and 4 more places (`--json` lists every feature)
+```
+
+### The Area of Use
+
+`--crs-area` checks each feature against the area of use of the layer's CRS: the region it was
+designed for, which `gtx crs` shows. Here are towns in Lambert-93, the French grid, with
+Reykjavik, which is far outside France, and Marseille, written in degrees by mistake:
+
+```{.text filename="l93.csv"}
+name,x,y
+Paris,652469,6862035
+Lyon,842667,6519924
+Brest,146633,6836262
+Reykjavik,-560606,8798451
+Marseille,5.3698,43.2965
+```
+
+```{.bash filename="Terminal"}
+gtx validate l93.csv --input-crs EPSG:2154 --crs-area
+```
+
+```text
+l93: 5 features, 2 with errors, none with warnings
+errors
+  feature 3 "Reykjavik": outside-crs-area: it is outside the area of use of EPSG:2154 (RGF93 v1 / Lambert-93) at -560606, 8798451
+  feature 4 "Marseille": degrees: its coordinates are all within -180..180 and -90..90, as degrees are, where EPSG:2154 is in metres at 5.3698, 43.2965
+the CRS may be wrong: `gtx doctor` looks into it
+```
+
+In longitude and latitude, the rules check every coordinate's range anyway, so `--crs-area` adds
+only a warning saying so. A CRS with no area of use, such as one given as a PROJ string, cannot
+be checked, which is warned of too.
 
 `--json` prints every error and warning, with no limit, as JSON. Shortened, it looks like this:
 
@@ -97,8 +225,10 @@ gtx validate broken.geojson --json
 
 Each issue has the feature's index and `id`, the issue's `code` and `severity`, the message, and
 the position as `[x, y]`, or `null` when there is none. The codes are the ones in the tables
-above, and will not change. [Scripting](scripting.qmd) describes the reports of the other
-commands.
+above, and will not change. When features are stacked, `stacked` gives how many there are, how
+many places they share, and the most shared places with their rows. With `--crs-area`,
+`crs_area` says whether the area was `checked`, or why not: `geographic` or `unknown`.
+[Scripting](scripting.qmd) describes the reports of the other commands.
 
 The exit status alone is often enough:
 
@@ -125,7 +255,32 @@ gtx validate valid.geojson
 valid: 3 features, none with errors, 1 with warnings
 warnings
   out-of-range: a longitude is outside -180..180 or a latitude outside -90..90: feature 2 "too far north"
+the CRS may be wrong: `gtx doctor` looks into it
 ```
 
 A point at latitude 95° is still a valid geometry, which is why it gets past `is_valid()`. A
 filter on `y()` finds such points: `--where "abs(y()) > 90"`.
+
+## The Same Checks as Pointblank
+
+The checks and their rules follow the `col_vals_geo_*()` validation steps of
+[Pointblank](https://posit-dev.github.io/pointblank/), the data validation library for Python:
+
+| Pointblank | `gtx validate` |
+|------------|----------------|
+| `col_vals_geo_valid()` | the rules, with `--orientation` and `--crs-area` |
+| `col_vals_geo_type()` | `--types` |
+| `col_vals_geo_precision()` | `--min-decimals` |
+| `col_vals_geo_not_stacked()` | `--max-stacked` and `--stacked-decimals` |
+
+A corpus of layers in `tests/fixtures/checks` keeps the two in step. Each of its 32 checks is run
+by both: `tools/oracle/pointblank_parity.py` runs Pointblank's steps and writes down what they
+find, and a test fails when `gtx validate` disagrees on a feature, unless the corpus explains
+why. Two differences are explained, in 11 features of 6 checks, and both come of how Pointblank
+rounds before comparing:
+
+- Rounded, -0.0001 is -0 and 0.0001 is 0. For a geometry column, Pointblank compares the WKB,
+  which tells -0 from 0, so the two are not stacked to it. GroundTruth takes them for one place,
+  as Pointblank does for columns of x and y.
+- For columns of x and y, Pointblank rounds halves away from zero, -2.5 to -3. GroundTruth
+  rounds them up, -2.5 to -2, as Pointblank does for a geometry column.
