@@ -587,15 +587,25 @@ priv fn data_seam(a: gtx.geom.Coord, b: gtx.geom.Coord) -> bool {
     meridian || pole
 }
 
-/// A ring as lines, broken where it runs along a data seam.
-priv fn seam_free_lines(ring: [gtx.geom.Coord], mut out: Vec<Vec<gtx.geom.Coord>>) {
+/// Whether `v` is on side `side` of a tile's cut: within a hair of it, in degrees.
+priv fn at_side(v: f64, side: f64) -> bool { (v - side).abs() <= 1e-9 }
+
+/// Whether the edge from `a` to `b` runs along a side of box `cut`: where a tile's features were
+/// cut off rather than bounded. None does when `cut` is empty.
+priv fn along_cut(a: gtx.geom.Coord, b: gtx.geom.Coord, cut: gtx.geom.Bbox) -> bool {
+    if cut.is_empty() { return false }
+    (at_side(a.x, cut.minx) && at_side(b.x, cut.minx)) || (at_side(a.x, cut.maxx) && at_side(b.x, cut.maxx)) || (at_side(a.y, cut.miny) && at_side(b.y, cut.miny)) || (at_side(a.y, cut.maxy) && at_side(b.y, cut.maxy))
+}
+
+/// A ring as lines, broken where it runs along a data seam or a side of `cut`.
+priv fn seam_free_lines(ring: [gtx.geom.Coord], cut: gtx.geom.Bbox, mut out: Vec<Vec<gtx.geom.Coord>>) {
     let n = ring.len()
     if n < 2 { return }
     let m = if ring[0].same_xy(ring[n - 1]) { n - 1 } else { n }
     if m < 2 { return }
     // Start just after a seam, so that a ring broken once makes one line.
     let start = for i in 0..m {
-        if data_seam(ring[i], ring[(i + 1) % m]) { break (i + 1) % m }
+        if data_seam(ring[i], ring[(i + 1) % m]) || along_cut(ring[i], ring[(i + 1) % m], cut) { break (i + 1) % m }
     } else {
         0
     }
@@ -603,7 +613,7 @@ priv fn seam_free_lines(ring: [gtx.geom.Coord], mut out: Vec<Vec<gtx.geom.Coord>
     for k in 0..m {
         let a = ring[(start + k) % m]
         let b = ring[(start + k + 1) % m]
-        if data_seam(a, b) {
+        if data_seam(a, b) || along_cut(a, b, cut) {
             if cur.len() >= 2 {
                 let piece = std.mem.take(mut cur)
                 out.push(piece)
@@ -620,13 +630,13 @@ priv fn Projector.outline_into(pr: Projector, g: gtx.geom.Geometry, mut out: Vec
     match g {
         .Polygon(rings) => {
             let lines: Vec<Vec<gtx.geom.Coord>> = []
-            for r in rings { seam_free_lines(r, mut lines) }
+            for r in rings { seam_free_lines(r, gtx.geom.Bbox.empty(), mut lines) }
             for l in lines { pr.line(l, mut out) }
         },
         .MultiPolygon(parts) => {
             for p in parts {
                 let lines: Vec<Vec<gtx.geom.Coord>> = []
-                for r in p { seam_free_lines(r, mut lines) }
+                for r in p { seam_free_lines(r, gtx.geom.Bbox.empty(), mut lines) }
                 for l in lines { pr.line(l, mut out) }
             }
         },
@@ -639,6 +649,32 @@ priv fn Projector.outline_into(pr: Projector, g: gtx.geom.Geometry, mut out: Vec
 
 /// The outlines of a geometry's polygons, projected as lines, added to `out`.
 priv fn outline_lines(pr: Projector, g: gtx.geom.Geometry, mut out: Vec<Vec<gtx.geom.Coord>>) { pr.outline_into(g, mut out) }
+
+/// The rings of a geometry's polygons as lines, broken along data seams and the sides of `cut`.
+priv fn cut_lines_into(g: gtx.geom.Geometry, cut: gtx.geom.Bbox, mut out: Vec<Vec<gtx.geom.Coord>>) {
+    match g {
+        .Polygon(rings) => for r in rings { seam_free_lines(r, cut, mut out) },
+        .MultiPolygon(parts) => for p in parts {
+            for r in p { seam_free_lines(r, cut, mut out) }
+        },
+        .Collection(parts) => for p in parts { cut_lines_into(p, cut, mut out) },
+        _ => {},
+    }
+}
+
+/// The outlines of the polygons of `g`, a feature of a tile cut to `cut` (both in its layer's
+/// CRS), projected as lines through `t` to the map's longitude/latitude and added to `out`: the
+/// tile's cut is no part of them, so a polygon cut across tiles is outlined as one. Positions
+/// closer than `step` degrees to the one kept before them are left out when `step` is more than 0.
+priv fn cut_outline_lines(pr: Projector, t: gtx.crs.Transformer, g: gtx.geom.Geometry, cut: gtx.geom.Bbox, step: f64, mut out: Vec<Vec<gtx.geom.Coord>>) {
+    let pieces: Vec<Vec<gtx.geom.Coord>> = []
+    cut_lines_into(g, cut, mut pieces)
+    for piece in pieces {
+        let line: Vec<gtx.geom.Coord> = Vec.with_capacity(piece.len())
+        for c in piece { line.push(t.apply(c)) }
+        if step > 0.0 { pr.line(thinned_path(line, step, 2), mut out) } else { pr.line(line, mut out) }
+    }
+}
 
 /// The outlines of a layer's polygons, projected as lines: one multilinestring (or empty) per
 /// feature. Edges along the antimeridian and the poles, where data is cut rather than bounded,
