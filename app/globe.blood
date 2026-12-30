@@ -1,0 +1,368 @@
+/// The globe, and the Earth under the files: turning the globe as the pointer drags it, showing
+/// the map as the globe or flat, choosing what is drawn under the files, going to the places the
+/// Earth names, and opening its layers as files.
+namespace gtx.app
+
+/// The CRS of a map of the world, with no file to take one from: Equal Earth.
+pub const WORLD_CRS: str = "EPSG:8857"
+
+/// The radius of the sphere the globe is drawn on, in metres: the Earth's mean.
+pub const EARTH_RADIUS: f64 = 6371008.8
+
+/// The furthest north or south the globe turns to face, in degrees.
+pub const MOST_LAT: f64 = 89.0
+
+/// The PROJ string of the globe facing longitude and latitude `c`.
+pub fn globe_code(c: gtx.geom.Coord) -> str { "+proj=ortho +lat_0=${c.y} +lon_0=${c.x} +R=$EARTH_RADIUS +units=m +no_defs" }
+
+/// The CRS of the globe facing `c`.
+pub fn globe_crs(c: gtx.geom.Coord) -> Option<gtx.crs.Crs> { (try { Option.Some(gtx.crs.Crs.parse(globe_code(c))?) }).ok() ?? .None }
+
+/// Where the globe faces, to say so: "25.0° N, 10.0° E".
+pub fn facing_text(c: gtx.geom.Coord) -> str {
+    let ns = if c.y < 0.0 { "S" } else { "N" }
+    let ew = if c.x < 0.0 { "W" } else { "E" }
+    "${std.text.fmt_f64_fixed(std.f64.abs(c.y), 1)}° $ns, ${std.text.fmt_f64_fixed(std.f64.abs(c.x), 1)}° $ew"
+}
+
+/// Longitude `lon`, in degrees, brought within -180 to 180.
+pub fn wrapped(lon: f64) -> f64 {
+    if !lon.is_finite() { return 0.0 }
+    let x = lon
+    while x > 180.0 { x -= 360.0 }
+    while x < -180.0 { x += 360.0 }
+    x
+}
+
+/// Whether there is a picture called `name` among `pictures`.
+priv fn has_picture(pictures: [gtx.render.Picture], name: str) -> bool {
+    for p in pictures {
+        if p.name == name { return true }
+    }
+    false
+}
+
+/// The relief's picture, for a map to draw: the Earth's own, or else decoded again.
+pub fn App.take_relief(mut s: App) -> Option<gtx.render.Picture> {
+    let out: Option<gtx.render.Picture> = .None
+    let taken = s.earth.take()
+    if move taken is .Some(e) {
+        out = e.relief.take()
+        if out is .None && e.relief_jpeg.len() > 0 { out = (try { Option.Some(gtx.render.Picture.decode(RELIEF, e.relief_jpeg.view_of())?) }).ok() ?? .None }
+        s.earth = .Some(e)
+    }
+    out
+}
+
+/// Gives the Earth back the relief's picture among `pictures`, when no map draws them.
+pub fn App.give_relief(mut s: App, move pictures: Vec<gtx.render.Picture>) {
+    for p in move pictures {
+        if p.name != RELIEF { continue }
+        let taken = s.earth.take()
+        if move taken is .Some(e) {
+            e.relief = .Some(p)
+            s.earth = .Some(e)
+        }
+        return
+    }
+}
+
+/// Turns the globe as a drag of (`dx`, `dy`) points does: what is at its centre follows the
+/// pointer, so that a drag across the globe turns it by about a third of the way round.
+pub fn App.spin(mut s: App, dx: f64, dy: f64) {
+    let pts = s.view.scale / s.view.ratio
+    if !(pts > 0.0) { return }
+    let per = 180.0 / (std.f64.PI * EARTH_RADIUS * pts)
+    let lat = std.f64.clamp(s.centre.y + dy * per, -MOST_LAT, MOST_LAT)
+    let shrink = std.f64.max(std.f64.cos(s.centre.y * std.f64.PI / 180.0), 0.25)
+    s.centre = gtx.geom.xy(wrapped(s.centre.x - dx * per / shrink), lat)
+}
+
+/// Turns the globe to face `centre`, if it was last turned to face elsewhere: the map's sources
+/// projected again. Whether it turned.
+pub fn App.face(mut s: App) -> bool {
+    if !s.globe || s.centre == s.turned { return false }
+    s.turned = s.centre
+    let c = globe_crs(s.centre) ?? return false
+    let taken = s.map.take()
+    let m = taken ?? return false
+    let failed = try {
+        m.reproject(c)?
+        ""
+    } catch {
+        e => e.message.clone(),
+    }
+    s.map = .Some(m)
+    s.faced(failed)
+}
+
+/// `face`, the sources projected by all the workers at once: as the globe is dragged.
+pub fn App.face_at_once(mut s: App) -> bool needs { std.tasks.Tasks } {
+    if !s.globe || s.centre == s.turned { return false }
+    s.turned = s.centre
+    let c = globe_crs(s.centre) ?? return false
+    let taken = s.map.take()
+    let m = taken ?? return false
+    let failed = try {
+        m.reproject_at_once(c)?
+        ""
+    } catch {
+        e => e.message.clone(),
+    }
+    s.map = .Some(m)
+    s.faced(failed)
+}
+
+/// The sources a drag turns the globe with, by the names the map gives them: the files', and of
+/// the Earth's, those whose shapes show without labels at a glance. Its names, its dots, its
+/// states and rivers, and what it only finds, are turned once the drag settles.
+pub fn App.drag_sources(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.files { out.push(f.name.clone()) }
+    let shown: Vec<str> = if s.base.basemap == .Imagery { ["borders"] } else { ["countries", "lakes", "borders"] }
+    for name in shown {
+        if s.base.earth.contains(name) { out.push(earth_source(name)) }
+    }
+    out
+}
+
+/// How far apart, in degrees, the positions of lines and rings are kept as the globe is dragged:
+/// a pixel of the picture drawn roughly, at half the pixels, where the globe faces.
+pub fn App.drag_step(s: App) -> f64 {
+    if !(s.view.scale > 0.0) { return 0.0 }
+    2.0 / s.view.scale * 180.0 / (std.f64.PI * EARTH_RADIUS)
+}
+
+/// `face_at_once`, roughly, as the globe is dragged: only the sources `drag_sources` names are
+/// projected, `drag_step` apart, and the map draws them without labels until `face_in_full`.
+pub fn App.face_roughly(mut s: App) -> bool needs { std.tasks.Tasks } {
+    if !s.globe || s.centre == s.turned { return false }
+    s.turned = s.centre
+    let c = globe_crs(s.centre) ?? return false
+    let only = s.drag_sources()
+    let step = s.drag_step()
+    let taken = s.map.take()
+    let m = taken ?? return false
+    let failed = try {
+        m.reproject_roughly(c, only, step)?
+        ""
+    } catch {
+        e => e.message.clone(),
+    }
+    s.map = .Some(m)
+    s.faced(failed)
+}
+
+/// The globe, turned roughly as it was dragged, turned in full to face where it does: before it is
+/// drawn in full. Whether it was rough.
+pub fn App.face_in_full(mut s: App) -> bool needs { std.tasks.Tasks } {
+    let rough = if s.map is .Some(m) { m.is_rough() } else { false }
+    if !rough { return false }
+    let taken = s.map.take()
+    let m = taken ?? return false
+    let crs = m.crs.clone()
+    let failed = try {
+        m.reproject_at_once(crs)?
+        ""
+    } catch {
+        e => e.message.clone(),
+    }
+    s.map = .Some(m)
+    let _ = s.faced(failed)
+    true
+}
+
+/// After the globe turned, or `failed` to: what was marked on the picture of it before is not.
+/// Whether it turned.
+priv fn App.faced(mut s: App, failed: str) -> bool {
+    if failed != "" {
+        s.note = "cannot turn the globe: $failed"
+        return false
+    }
+    if s.map is .Some(m) { s.forward = (try { Option.Some(gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), m.crs)?) }).ok() ?? .None }
+    s.marked = .None
+    s.hover = .None
+    s.sel_version += 1
+    true
+}
+
+/// Turns the globe to face longitude and latitude `c`, and has the picture drawn again.
+pub fn App.turn_to(mut s: App, c: gtx.geom.Coord) {
+    s.centre = gtx.geom.xy(wrapped(c.x), std.f64.clamp(c.y, -MOST_LAT, MOST_LAT))
+    if s.face() { s.stale = true }
+}
+
+/// Shows the map as the globe, or flat, at the zoom it is at: the globe faces what the flat map
+/// showed at its centre, and the flat map is centred on what the globe faced.
+pub fn App.set_globe(mut s: App, on: bool) {
+    s.globe_chosen = true
+    if on == s.globe { return }
+    s.land()
+    // No view of the map as it was is one of it now.
+    s.back = []
+    s.ahead = []
+    let had = s.map is .Some(_) && s.view.width > 0
+    let z = s.zoom()
+    if on {
+        if s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0) is .Some(c) { s.centre = gtx.geom.xy(wrapped(c.x), std.f64.clamp(c.y, -MOST_LAT, MOST_LAT)) }
+    }
+    s.globe = on
+    s.rebuild([], false)
+    if !had {
+        s.refit = true
+        return
+    }
+    s.fit_view(false)
+    if !on {
+        let at: Option<gtx.geom.Coord> = if s.forward is .Some(t) { .Some(t.apply(s.centre)) } else { .None }
+        if at is .Some(p) {
+            if p.x.is_finite() && p.y.is_finite() { s.view = gtx.render.Viewport { x: p.x, y: p.y, ..s.view } }
+        }
+    }
+    s.zoom_about(std.f64.exp2(z - s.zoom()), s.pane_w / 2.0, s.pane_h / 2.0)
+    s.stale = true
+}
+
+/// Draws `basemap` under the files from now on.
+pub fn App.use_basemap(mut s: App, basemap: Basemap) {
+    s.basemap_chosen = true
+    if basemap == s.basemap { return }
+    s.basemap = basemap
+    if s.map is .Some(_) { s.rebuild([], false) }
+}
+
+/// The Earth's layer the map's source `j` is, as its file is named; "" for a source of another.
+pub fn App.earth_layer(s: App, j: u64) -> str {
+    if s.map is .Some(m) {
+        if j < m.sources.len() && is_earth(m.sources[j].name) && m.kinds[j] == .GeoJson { return earth_layer_of(m.sources[j].name) }
+    }
+    ""
+}
+
+/// The map's source drawing the Earth's layer `name`.
+pub fn App.earth_src(s: App, name: str) -> Option<u64> {
+    let want = earth_source(name)
+    if s.map is .Some(m) {
+        for j in 0..m.sources.len() {
+            if m.sources[j].name == want && m.kinds[j] == .GeoJson { return .Some(j) }
+        }
+    }
+    .None
+}
+
+/// The name of feature `row` of the Earth's layer, as its `name` or `NAME` field gives it.
+pub fn earth_feature_name(l: gtx.table.Layer, row: u64) -> str {
+    let names: Vec<str> = ["NAME", "name"]
+    for f in names {
+        let v = l.value(row, f)
+        if !v.is_null() {
+            let t = std.text.trim(v.to_text())
+            if t != "" { return t }
+        }
+    }
+    ""
+}
+
+/// Opens the Earth's layer `name` as a file of its own, on top of the files, to style, query,
+/// clip, join or export as any file: its feature `row`, named for it, or all of it. The view
+/// stays the globe, if it is.
+pub fn App.add_earth(mut s: App, name: str, row: Option<u64>) {
+    let made: Option<gtx.table.Layer> = .None
+    let j = s.earth_src(name)
+    if s.map is .Some(m) {
+        if j is .Some(k) {
+            let l = m.sources[k].layer
+            if row is .Some(r) {
+                if r < l.len() {
+                    let one = l.take([r])
+                    let called = earth_feature_name(l, r)
+                    one.name = if called == "" { name.clone() } else { called }
+                    made = .Some(one)
+                }
+            } else {
+                let all = l.clone()
+                all.name = name.clone()
+                made = .Some(all)
+            }
+        }
+    }
+    let layer = made ?? {
+        s.note = "the map does not draw the Earth's ${earth_title(name)}"
+        return
+    }
+    s.globe_chosen = true
+    s.basemap_chosen = true
+    s.pinned = .None
+    s.add([("", layer)])
+}
+
+/// Goes to place `at` of those the Earth names: frames it, or shows it at the pane's centre at
+/// its zoom, and marks it.
+pub fn App.go_to_place(mut s: App, at: u64) {
+    let place: Option<(gtx.geom.Coord, gtx.geom.Bbox, f64)> = if s.earth is .Some(e) {
+        if at < e.places.len() { .Some((e.places[at].at, e.places[at].bbox, e.places[at].zoom)) } else { .None }
+    } else {
+        .None
+    }
+    let (c, b, zoom) = place ?? return
+    if b.is_empty() {
+        s.go_to_zoom(c.x, c.y, zoom, true)
+        return
+    }
+    let from = s.begin_move()
+    s.goto_pin = .None
+    if !s.frame_box(b, 12.0) { s.note = "cannot show that on the map in ${s.crs_title()}" }
+    s.arrive(from)
+}
+
+/// Frames feature `row` of the map's source `j`: an Earth's country by its main lands, leaving far
+/// islands and territories out, and a point at a town's zoom.
+pub fn App.frame_feature(mut s: App, j: u64, row: u64) {
+    if s.earth_layer(j) == "" {
+        let from = s.begin_move()
+        let _ = s.frame_source_rows(j, [row])
+        s.arrive(from)
+        return
+    }
+    let found: Option<gtx.geom.Bbox> = .None
+    if s.map is .Some(m) {
+        if row < m.sources[j].layer.len() {
+            let (main, biggest) = main_boxes(m.sources[j].layer.geoms[row])
+            found = .Some(if main.width() > 180.0 { biggest } else { main })
+        }
+    }
+    let b = found ?? return
+    if b.is_empty() { return }
+    if b.width() == 0.0 && b.height() == 0.0 {
+        s.go_to_zoom(b.minx, b.miny, 10.0, false)
+        return
+    }
+    let from = s.begin_move()
+    let _ = s.frame_box(b, 12.0)
+    s.arrive(from)
+}
+
+/// Turns the globe to face what is at (`x`, `y`) in the pane, or moves the flat map to put it at
+/// the pane's centre.
+pub fn App.centre_at(mut s: App, x: f64, y: f64) {
+    if s.globe {
+        if s.lonlat_at(x, y) is .Some(c) { s.turn_to(c) }
+    } else {
+        s.pan(s.pane_w / 2.0 - x, s.pane_h / 2.0 - y)
+    }
+}
+
+/// The feature to mark under (`x`, `y`) in the pane: a file's, or, with no file open, the Earth's.
+pub fn App.hover_at(s: App, x: f64, y: f64) -> Option<gtx.render.Hit> {
+    let hit = s.find(x, y) ?? return .None
+    if s.files.len() > 0 && s.file_of(hit.source) == .None { return .None }
+    .Some(hit)
+}
+
+/// The Earth's feature picked, if it is the Earth's.
+pub fn App.earth_pinned(s: App) -> Option<gtx.render.Hit> {
+    if s.pinned is .Some(h) {
+        if s.earth_layer(h.source) != "" { return .Some(h) }
+    }
+    .None
+}
