@@ -1,0 +1,457 @@
+/// Pictures, which `raster` layers draw from `image` sources: a picture of a longitude/latitude
+/// box, north up, drawn in any projection by finding the place each pixel of the map shows and
+/// the picture's colour there.
+///
+/// Places are found exactly at pixels `CELL` apart, and between them by interpolating where
+/// that is within `WARP_ERROR` of a pixel of exact; elsewhere, as along the edge of a globe, at
+/// every pixel. A picture is kept at its size and at each half size down to `MIP_LEAST` pixels
+/// across, and read at the size nearest the map's, so that it is neither blocky nor speckled.
+namespace gtx.render
+
+/// The pixels between the places found exactly.
+priv const CELL: u64 = 8
+
+/// The narrowest of a picture's sizes kept.
+priv const MIP_LEAST: u64 = 64
+
+/// How far, in pixels, places interpolated between those found exactly may be from exact.
+priv const WARP_ERROR: f64 = 0.35
+
+/// The most pixels a picture may have.
+pub const MAX_PICTURE: u64 = 64_000_000
+
+/// A picture at one size: its pixels, packed premultiplied, row by row from the top, and how
+/// many of them there are to one of the whole picture's, across and down.
+priv struct Level {
+    w: u64
+    h: u64
+    px: Vec<u32>
+    sx: f64
+    sy: f64
+}
+
+/// The picture of an `image` source, by the source's name, ready to draw.
+pub struct Picture {
+    pub name: str
+    /// Its size, in pixels.
+    pub width: u64
+    pub height: u64
+    levels: Vec<Level>
+    /// The box it shows, in degrees, as its source gives it; empty until a map draws it.
+    bbox: gtx.geom.Bbox
+}
+
+priv fn picture_error(name: str, what: str) -> Error { Error { code: "render-picture", message: "the picture for source `$name` $what" } }
+
+/// The picture for source `name`, `width` by `height` pixels, given as straight (not
+/// premultiplied) RGBA, 4 bytes a pixel, row by row from the top.
+pub fn Picture.new(name: str, width: u64, height: u64, rgba: [u8]) -> Picture fails { Error } {
+    if width == 0 || height == 0 || width > MAX_PICTURE / height {
+        fail picture_error(name, "must have from 1 to $MAX_PICTURE pixels, not $width by $height")
+    }
+    if rgba.len() != 4 * width * height {
+        fail picture_error(name, "has ${rgba.len()} bytes, not 4 for each of its $width by $height pixels")
+    }
+    let px: Vec<u32> = Vec.with_capacity(width * height)
+    for i in 0..width * height { px.push(premultiplied(std.bytes.load_u32_le(rgba, 4 * i))) }
+    let levels: Vec<Level> = []
+    levels.push(Level { w: width, h: height, px, sx: 1.0, sy: 1.0 })
+    while levels[levels.len() - 1].w > MIP_LEAST && levels[levels.len() - 1].h >= 2 {
+        let next = halved(levels[levels.len() - 1], width, height)
+        levels.push(next)
+    }
+    Picture { name: name.clone(), width, height, levels, bbox: gtx.geom.Bbox.empty() }
+}
+
+/// The picture for source `name` in `bytes`, a PNG or JPEG file.
+pub fn Picture.decode(name: str, bytes: [u8]) -> Picture fails { Error } {
+    let img = try { image.decode(bytes, image.Caps.default())? } catch {
+        e => fail picture_error(name, match e {
+            .Malformed => "is not a PNG or JPEG that GroundTruth can read",
+            .Unsupported => "is a kind of picture GroundTruth does not read",
+            .PixelLimit { w, h } => "is too big to draw, at $w by $h pixels",
+        }),
+    }
+    Picture.new(name, img.w.to_u64(), img.h.to_u64(), img.pixels.view_of())?
+}
+
+/// The memory the picture takes, in bytes, at all its sizes.
+pub fn Picture.bytes(pic: Picture) -> u64 {
+    let n: u64 = 0
+    for l in pic.levels { n += 4 * l.px.len() }
+    n
+}
+
+/// A straight colour, packed as the canvas packs one, premultiplied.
+priv fn premultiplied(c: u32) -> u32 {
+    let a = c >> 24
+    if a == 255 { return c }
+    if a == 0 { return 0 }
+    let rb = (c & 0x00FF00FF) * a + 0x00800080
+    rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+    let g = ((c >> 8) & 0xFF) * a + 0x80
+    g = ((g + (g >> 8)) >> 8) & 0xFF
+    (a << 24) | (g << 8) | rb
+}
+
+/// The mean of four packed colours.
+@inline
+priv fn mean4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let m: u32 = 0x00FF00FF
+    let rb = (a & m) + (b & m) + (c & m) + (d & m) + 0x00020002
+    let ag = ((a >> 8) & m) + ((b >> 8) & m) + ((c >> 8) & m) + ((d >> 8) & m) + 0x00020002
+    ((rb >> 2) & m) | (((ag >> 2) & m) << 8)
+}
+
+/// `l` at half its size, each pixel the mean of the four under it; `w0` by `h0` is the whole
+/// picture's size.
+priv fn halved(l: Level, w0: u64, h0: u64) -> Level {
+    let w = (l.w + 1) / 2
+    let h = (l.h + 1) / 2
+    let px: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let r0 = 2 * y * l.w
+        let r1 = if 2 * y + 1 < l.h { r0 + l.w } else { r0 }
+        for x in 0..w {
+            let x0 = 2 * x
+            let x1 = if x0 + 1 < l.w { x0 + 1 } else { x0 }
+            px.push(mean4(l.px[r0 + x0], l.px[r0 + x1], l.px[r1 + x0], l.px[r1 + x1]))
+        }
+    }
+    Level { w, h, px, sx: w.to_f64() / w0.to_f64(), sy: h.to_f64() / h0.to_f64() }
+}
+
+/// `a` blended toward `b` by `t`, from 0 (`a`) to 256 (`b`).
+@inline
+priv fn mix_px(a: u32, b: u32, t: u32) -> u32 {
+    if a == b { return a }
+    let m: u32 = 0x00FF00FF
+    let s = 256 - t
+    let rb = (((a & m) * s + (b & m) * t) >> 8) & m
+    let ag = ((((a >> 8) & m) * s + ((b >> 8) & m) * t) >> 8) & m
+    rb | (ag << 8)
+}
+
+/// Pixel `i` of a row or column `n` long: around it when `wrap`, else the nearest end.
+@inline
+priv fn texel(i: i64, n: i64, wrap: bool) -> u64 {
+    if i >= 0 && i < n { return i.to_u64() }
+    if wrap {
+        let r = i % n
+        return if r < 0 { (r + n).to_u64() } else { r.to_u64() }
+    }
+    if i < 0 { 0 } else { (n - 1).to_u64() }
+}
+
+/// The colour at (`u`, `v`), in pixels of the whole picture, read at size `k`: blended from the
+/// four pixels around it, or the one nearest; around the picture's sides when `wrap`.
+priv fn Picture.sample(pic: Picture, k: u64, u: f64, v: f64, wrap: bool, nearest: bool) -> u32 {
+    let l = pic.levels[k]
+    let w = l.w.to_i64()
+    let h = l.h.to_i64()
+    if nearest {
+        let x = texel(std.f64.floor(u * l.sx).to_i64(), w, wrap)
+        let y = texel(std.f64.floor(v * l.sy).to_i64(), h, false)
+        return l.px[y * l.w + x]
+    }
+    let fx = u * l.sx - 0.5
+    let fy = v * l.sy - 0.5
+    let x0 = std.f64.floor(fx)
+    let y0 = std.f64.floor(fy)
+    let tx = ((fx - x0) * 256.0).to_u32()
+    let ty = ((fy - y0) * 256.0).to_u32()
+    let xi = x0.to_i64()
+    let yi = y0.to_i64()
+    let c0 = texel(xi, w, wrap)
+    let c1 = texel(xi + 1, w, wrap)
+    let r0 = texel(yi, h, false) * l.w
+    let r1 = texel(yi + 1, h, false) * l.w
+    mix_px(mix_px(l.px[r0 + c0], l.px[r0 + c1], tx), mix_px(l.px[r1 + c0], l.px[r1 + c1], tx), ty)
+}
+
+/// How a `raster` layer paints its picture.
+@derive(Copy, Eq, Show)
+priv struct RasterPaint {
+    /// From 0 (not at all) to 256.
+    opacity: u32
+    nearest: bool
+    /// Whether the colours are changed, by the factors MapLibre's shaders use.
+    adjust: bool
+    saturation: f64
+    contrast: f64
+    low: f64
+    high: f64
+}
+
+/// How layer `sl` paints at `zoom`; `blank` is a layer of one feature, to evaluate it with.
+priv fn raster_paint(sl: StyleLayer, blank: gtx.table.Layer, zoom: f64) -> RasterPaint {
+    let opacity = std.f64.clamp(sl.num("raster-opacity", blank, 0, zoom, 1.0), 0.0, 1.0)
+    let s = std.f64.clamp(sl.num("raster-saturation", blank, 0, zoom, 0.0), -1.0, 1.0)
+    let c = std.f64.clamp(sl.num("raster-contrast", blank, 0, zoom, 0.0), -1.0, 1.0)
+    let low = std.f64.clamp(sl.num("raster-brightness-min", blank, 0, zoom, 0.0), 0.0, 1.0)
+    let high = std.f64.clamp(sl.num("raster-brightness-max", blank, 0, zoom, 1.0), 0.0, 1.0)
+    RasterPaint {
+        opacity: std.f64.round(opacity * 256.0).to_u32()
+        nearest: sl.text("raster-resampling", blank, 0, zoom, "linear") == "nearest"
+        adjust: s != 0.0 || c != 0.0 || low != 0.0 || high != 1.0
+        saturation: if s > 0.0 { 1.0 - 1.0 / (1.001 - s) } else { -s }
+        contrast: if c > 0.0 { 1.0 / (1.0 - std.f64.min(c, 0.999)) } else { 1.0 + c }
+        low
+        high
+    }
+}
+
+/// One channel, from 0 to 1, packed again.
+@inline
+priv fn unit_byte(x: f64) -> u32 { std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 255.0).to_u32() }
+
+/// Premultiplied colour `c` with its saturation, contrast and brightness changed as `rp` asks.
+priv fn adjusted(c: u32, rp: RasterPaint) -> u32 {
+    let a = c >> 24
+    if a == 0 { return 0 }
+    let af = a.to_f64()
+    let r = (c & 0xFF).to_f64() / af
+    let g = ((c >> 8) & 0xFF).to_f64() / af
+    let b = ((c >> 16) & 0xFF).to_f64() / af
+    let mean = (r + g + b) / 3.0
+    r += (mean - r) * rp.saturation
+    g += (mean - g) * rp.saturation
+    b += (mean - b) * rp.saturation
+    r = (r - 0.5) * rp.contrast + 0.5
+    g = (g - 0.5) * rp.contrast + 0.5
+    b = (b - 0.5) * rp.contrast + 0.5
+    let span = rp.high - rp.low
+    let straight = (a << 24) | (unit_byte(rp.low + span * b) << 16) | (unit_byte(rp.low + span * g) << 8) | unit_byte(rp.low + span * r)
+    premultiplied(straight)
+}
+
+/// Colour `c`, read from the picture, as `rp` paints it.
+@inline
+priv fn painted(c: u32, rp: RasterPaint) -> u32 {
+    if c == 0 { return 0 }
+    let d = if rp.adjust { adjusted(c, rp) } else { c }
+    if rp.opacity >= 256 { d } else { mix_px(0, d, rp.opacity) }
+}
+
+/// The colour the picture is painted at (`u`, `v`), in its whole size's pixels, read at size
+/// `k`; 0 off the picture. A picture of the whole world goes on around it.
+priv fn Picture.paint_at(pic: Picture, rp: RasterPaint, k: u64, u: f64, v: f64, world: bool) -> u32 {
+    if !(v >= 0.0 && v < pic.height.to_f64()) { return 0 }
+    if !world && !(u >= 0.0 && u < pic.width.to_f64()) { return 0 }
+    painted(pic.sample(k, u, v, world, rp.nearest), rp)
+}
+
+/// Fixed point: a pixel of the picture is `FIXED` units, a 256th of one `FIXED / 256`.
+priv const FIXED_SHIFT: i64 = 16
+
+/// Paints pixels `x0` to `x1` of the row of `pixels` from byte `row`, which show the picture
+/// from (`u`, `v`) at `x0` on by (`du`, `dv`) a pixel, in its whole size's pixels, read at size
+/// `k`: as `paint_at` paints each, in fixed point.
+priv fn Picture.paint_span(pic: Picture, rp: RasterPaint, k: u64, u: f64, v: f64, du: f64, dv: f64, x0: u64, x1: u64, world: bool, mut pixels: [u8], row: u64) {
+    let l = pic.levels[k]
+    let w = l.w.to_i64()
+    let h = l.h.to_i64()
+    let lw = l.w
+    let one = (1i64 << FIXED_SHIFT).to_f64()
+    // Bilinear reads blend the pixels whose centres are around the place.
+    let half: i64 = if rp.nearest { 0 } else { 1i64 << (FIXED_SHIFT - 1) }
+    let uf = std.f64.round(u * l.sx * one).to_i64() - half
+    let vf = std.f64.round(v * l.sy * one).to_i64() - half
+    let duf = std.f64.round(du * l.sx * one).to_i64()
+    let dvf = std.f64.round(dv * l.sy * one).to_i64()
+    let wlim = w << FIXED_SHIFT
+    let hlim = h << FIXED_SHIFT
+    for x in x0..x1 {
+        let ui = uf
+        let vi = vf
+        uf += duf
+        vf += dvf
+        let vq = vi + half
+        if vq < 0 || vq >= hlim { continue }
+        if !world {
+            let uq = ui + half
+            if uq < 0 || uq >= wlim { continue }
+        }
+        let xi = ui >> FIXED_SHIFT
+        let yi = vi >> FIXED_SHIFT
+        let c = if rp.nearest {
+            l.px[texel(yi, h, false) * lw + texel(xi, w, world)]
+        } else {
+            let tx = ((ui >> (FIXED_SHIFT - 8)) & 255).to_u32()
+            let ty = ((vi >> (FIXED_SHIFT - 8)) & 255).to_u32()
+            if xi >= 0 && yi >= 0 && xi + 1 < w && yi + 1 < h {
+                let at = (yi * w + xi).to_u64()
+                mix_px(mix_px(l.px[at], l.px[at + 1], tx), mix_px(l.px[at + lw], l.px[at + lw + 1], tx), ty)
+            } else {
+                let c0 = texel(xi, w, world)
+                let c1 = texel(xi + 1, w, world)
+                let r0 = texel(yi, h, false) * lw
+                let r1 = texel(yi + 1, h, false) * lw
+                mix_px(mix_px(l.px[r0 + c0], l.px[r0 + c1], tx), mix_px(l.px[r1 + c0], l.px[r1 + c1], tx), ty)
+            }
+        }
+        put_px(mut pixels, row + 4 * x, painted(c, rp))
+    }
+}
+
+/// The size of a picture `n` sizes deep to read where there are `rho` of its whole size's pixels
+/// to a pixel of the map.
+priv fn level_for(rho: f64, n: u64) -> u64 {
+    if !(rho >= 2.0) { return 0 }
+    let k = std.f64.floor(std.f64.log2(rho))
+    if k >= (n - 1).to_f64() { n - 1 } else { k.to_u64() }
+}
+
+/// The projected position at the centre of pixel (`x`, `y`) of the view `a` places.
+@inline
+priv fn pixel_place(a: Affine, x: u64, y: u64) -> gtx.geom.Coord {
+    gtx.geom.xy((x.to_f64() + 0.5 - a.ox) / a.s, (a.oy - y.to_f64() - 0.5) / a.s)
+}
+
+/// `c` over pixel `off` of `pixels`, both packed premultiplied.
+@inline
+priv fn put_px(mut pixels: [u8], off: u64, c: u32) {
+    if c == 0 { return }
+    if c >> 24 == 255 {
+        std.bytes.store_u32_le_slice(mut pixels, off, c)
+    } else {
+        std.bytes.store_u32_le_slice(mut pixels, off, over(std.bytes.load_u32_le(pixels, off), c))
+    }
+}
+
+/// How many of the picture's pixels, across and down, one pixel of the map spans where the
+/// map's pixels a step right and a step down show the differences given, in pixels of the
+/// picture: the square root of the area, or a quarter of the longer side when that is more, so
+/// that a picture seen at a slant blurs less than it would by the longer side alone.
+@inline
+priv fn texels_per_pixel(dux: f64, dvx: f64, duy: f64, dvy: f64) -> f64 {
+    let area = std.f64.sqrt((dux * dvy - duy * dvx).abs())
+    std.f64.max(area, std.f64.max(std.f64.hypot(dux, dvx), std.f64.hypot(duy, dvy)) / 4.0)
+}
+
+/// Paints the picture as `rp` paints it over the canvas, which holds rows `top` and on of view
+/// `v`, projected by `pr`.
+fn Picture.paint(pic: Picture, rp: RasterPaint, pr: Projector, v: Viewport, top: u64, mut p: Painter) {
+    let b = pic.bbox
+    if b.is_empty() || rp.opacity == 0 { return }
+    let width = p.canvas.width
+    let height = p.canvas.height
+    let tu = pic.width.to_f64() / (b.maxx - b.minx)
+    let tv = pic.height.to_f64() / (b.maxy - b.miny)
+    let world = b.maxx - b.minx >= 360.0
+    let nl = pic.levels.len()
+    let whole = v.affine()
+    let aff = Affine { s: whole.s, ox: whole.ox, oy: whole.oy - top.to_f64() }
+    let tol = 0.25 / v.scale
+    let cell = CELL.to_f64()
+    // The places at the corners of each cell, as longitude then latitude; NaN off the map.
+    let gw = (width + CELL - 1) / CELL + 1
+    let gh = (height + CELL - 1) / CELL + 1
+    let nodes = std.mem.take(mut p.nodes)
+    nodes.clear()
+    nodes.reserve(2 * gw * gh)
+    for gy in 0..gh {
+        for gx in 0..gw {
+            if pr.unproject(pixel_place(aff, gx * CELL, gy * CELL), tol) is .Some(c) {
+                nodes.push(c.x)
+                nodes.push(c.y)
+            } else {
+                nodes.push(std.f64.NAN)
+                nodes.push(std.f64.NAN)
+            }
+        }
+    }
+    // The size read where a cell's corners are not all on the map: the picture's pixels to the
+    // map's at the map's centre.
+    let fallback = level_for(tu * pr.deg_per_unit / v.scale, nl)
+    let pixels = p.canvas.pixels.slice_mut(0, p.canvas.pixels.len())
+    for cy in 0..gh - 1 {
+        let y0 = cy * CELL
+        if y0 >= height { break }
+        let y1 = std.num.min(y0 + CELL, height)
+        for cx in 0..gw - 1 {
+            let x0 = cx * CELL
+            if x0 >= width { break }
+            let x1 = std.num.min(x0 + CELL, width)
+            let ia = 2 * (cy * gw + cx)
+            let ib = ia + 2
+            let ic = ia + 2 * gw
+            let id = ic + 2
+            let lat_a = nodes[ia + 1]
+            let lat_b = nodes[ib + 1]
+            let lat_c = nodes[ic + 1]
+            let lat_d = nodes[id + 1]
+            let seen_a = lat_a == lat_a
+            let seen_b = lat_b == lat_b
+            let seen_c = lat_c == lat_c
+            let seen_d = lat_d == lat_d
+            if seen_a && seen_b && seen_c && seen_d {
+                // Longitudes as near corner a's as they go, with a's within the picture's 360°.
+                let lon_a = lon_from(nodes[ia], b.minx)
+                let db = wrap180(nodes[ib] - lon_a)
+                let dc = wrap180(nodes[ic] - lon_a)
+                let dd = wrap180(nodes[id] - lon_a)
+                if db.abs() < 90.0 && dc.abs() < 90.0 && dd.abs() < 90.0 {
+                    let ua = (lon_a - b.minx) * tu
+                    let ub = (lon_a + db - b.minx) * tu
+                    let uc = (lon_a + dc - b.minx) * tu
+                    let ud = (lon_a + dd - b.minx) * tu
+                    let va = (b.maxy - lat_a) * tv
+                    let vb = (b.maxy - lat_b) * tv
+                    let vc = (b.maxy - lat_c) * tv
+                    let vd = (b.maxy - lat_d) * tv
+                    let rho = texels_per_pixel((ub - ua) / cell, (vb - va) / cell, (uc - ua) / cell, (vc - va) / cell)
+                    let k = level_for(rho, nl)
+                    // Interpolate when the cell's centre is where it would be interpolated to.
+                    let fits = if pr.unproject(pixel_place(aff, x0 + CELL / 2, y0 + CELL / 2), tol) is .Some(m) {
+                        let um = (lon_a + wrap180(m.x - lon_a) - b.minx) * tu
+                        let vm = (b.maxy - m.y) * tv
+                        let du = um - (ua + ub + uc + ud) / 4.0
+                        let dv = vm - (va + vb + vc + vd) / 4.0
+                        std.f64.max(du.abs(), dv.abs()) <= WARP_ERROR * std.f64.max(rho, 1e-12)
+                    } else {
+                        false
+                    }
+                    if fits {
+                        for y in y0..y1 {
+                            let fy = (y - y0).to_f64() / cell
+                            let ul = ua + (uc - ua) * fy
+                            let ur = ub + (ud - ub) * fy
+                            let vl = va + (vc - va) * fy
+                            let vr = vb + (vd - vb) * fy
+                            pic.paint_span(rp, k, ul, vl, (ur - ul) / cell, (vr - vl) / cell, x0, x1, world, mut pixels, 4 * y * width)
+                        }
+                        continue
+                    }
+                }
+            } else if !seen_a && !seen_b && !seen_c && !seen_d && pr.unproject(pixel_place(aff, x0 + CELL / 2, y0 + CELL / 2), tol) is .None {
+                continue
+            }
+            // Every pixel of the cell found exactly, read at the size its first pixel on the
+            // map and that pixel's neighbours call for.
+            let k = fallback
+            let sized = false
+            for y in y0..y1 {
+                let row = y * width
+                for x in x0..x1 {
+                    let q = pr.unproject(pixel_place(aff, x, y), tol) ?? continue
+                    let lon = lon_from(q.x, b.minx)
+                    if !sized {
+                        sized = true
+                        if pr.unproject(pixel_place(aff, x + 1, y), tol) is .Some(qr) {
+                            if pr.unproject(pixel_place(aff, x, y + 1), tol) is .Some(qd) {
+                                k = level_for(texels_per_pixel(wrap180(qr.x - lon) * tu, (q.y - qr.y) * tv, wrap180(qd.x - lon) * tu, (q.y - qd.y) * tv), nl)
+                            }
+                        }
+                    }
+                    put_px(mut pixels, 4 * (row + x), pic.paint_at(rp, k, (lon - b.minx) * tu, (b.maxy - q.y) * tv, world))
+                }
+            }
+        }
+    }
+    p.nodes = nodes
+}
+
+/// Longitude `lon` brought to within 360° east of `west`.
+@inline
+priv fn lon_from(lon: f64, west: f64) -> f64 { west + (lon - west) - 360.0 * std.f64.floor((lon - west) / 360.0) }
