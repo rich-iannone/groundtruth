@@ -46,6 +46,17 @@ pub fn menu_bar(s: App) -> ui.Menu<Msg> {
         f.key(ui.keys(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true, opt: true }))
         f.enabled(has_map)
         f.line()
+        f.item("Download an Area…", Msg.DownloadSheet { on: true })
+        f.key(ui.cmd_shift("d"))
+        f.enabled(has_map && s.earth is .Some(_))
+        f.menu("Downloaded Areas") { a =>
+            for at in 0..s.downloads.areas.len() { a.item(s.downloads.areas[at].title, Msg.GoToArea { at }) }
+            if s.downloads.areas.len() == 0 {
+                a.item("None Yet", Msg.DownloadSheet { on: true })
+                a.enabled(false)
+            }
+        }
+        f.line()
         f.item("Show in Finder", Msg.ShowFile)
         f.enabled(has_active && s.files[s.active].path != "")
         f.item("Remove Layer", Msg.Remove { file: s.active })
@@ -96,6 +107,12 @@ pub fn menu_bar(s: App) -> ui.Menu<Msg> {
         v.item("Halo", Msg.Halo { on: !s.halo })
         v.checked(s.halo)
         v.enabled(has_map && s.globe)
+        v.item("Streets", Msg.StreetsOn { on: !s.streets.on })
+        v.checked(s.streets.on)
+        v.enabled(s.earth is .Some(_))
+        v.item("Work Offline", Msg.Offline { on: !s.streets.offline })
+        v.checked(s.streets.offline)
+        v.item("Forget the Streets Kept", Msg.ForgetStreets)
         v.item("Degrees, Minutes and Seconds", Msg.Dms { on: !s.dms })
         v.checked(s.dms)
         v.item("Projection…", Msg.CrsPicker { on: true })
@@ -179,6 +196,15 @@ pub fn context_menu(s: App, x: f64, y: f64) -> ui.Menu<Msg> {
                 m.item("Add All the ${earth_heading(layer)} to the Layers", Msg.AddEarth { layer: layer.clone(), row: .None })
                 m.line()
             }
+            let street = s.street_layer(h.source)
+            if street != "" {
+                let name = if s.map is .Some(map) { street_feature_name(map.sources[h.source].layer, h.row) } else { "" }
+                let called = if name == "" { "the Feature" } else { "“$name”" }
+                m.item("Zoom to $called", Msg.FrameFeature { source: h.source, row: h.row })
+                m.item("Add $called to the Layers", Msg.AddStreet { layer: street.clone(), row: .Some(h.row) })
+                m.item("Add the ${capital_words(street_title(street))} in View to the Layers", Msg.AddStreet { layer: street.clone(), row: .None })
+                m.line()
+            }
         }
     }
     let at = s.lonlat_at(x, y)
@@ -191,9 +217,23 @@ pub fn context_menu(s: App, x: f64, y: f64) -> ui.Menu<Msg> {
     m.enabled(at is .Some(_))
     m.item("Measure from Here", Msg.MeasureFrom { x, y })
     m.enabled(at is .Some(_))
+    if s.earth is .Some(_) {
+        m.line()
+        m.item("Download This View…", Msg.AreaSource { from: .View })
+        m.item("Draw an Area to Download…", Msg.DrawArea)
+    }
     m.line()
     m.item("Zoom to Fit", Msg.Fit)
     m.item("Back", Msg.Back)
     m.enabled(s.back.len() > 0)
     m
+}
+
+/// `text` with each word a capital, as a menu's items are written: "Points of Interest".
+pub fn capital_words(text: str) -> str {
+    let out: Vec<str> = []
+    for w in std.text.split(text, " ") {
+        out.push(if w == "of" || w == "and" { w.clone() } else { capital_first(w) })
+    }
+    std.text.join(out, " ")
 }
