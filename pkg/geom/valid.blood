@@ -1,13 +1,14 @@
 /// Validity checks, after OGC Simple Features with the GeoJSON (RFC 7946) conventions on top.
 ///
 /// Errors make a geometry invalid: non-finite coordinates, too few points, unclosed rings,
-/// self-intersecting rings, crossing rings, holes outside their shell, and overlapping parts of
-/// a multipolygon. Warnings flag things that are legal but likely unintended: repeated points,
+/// self-intersecting rings, crossing rings, holes outside their shell or inside another hole, and
+/// overlapping parts of a multipolygon. Warnings flag things that are legal but likely unintended: repeated points,
 /// clockwise shells (RFC 7946 wants shells counter-clockwise and holes clockwise), geographic
-/// coordinates out of range, and empty geometries.
+/// coordinates out of range, geometries at (0, 0), segments that jump across the antimeridian,
+/// and empty geometries. The codes and their rules follow Pointblank's `col_vals_geo_valid()`.
 ///
-/// Not yet checked: holes nested in holes, and rings that touch in a way that disconnects the
-/// interior. Both need the noded overlay graph that comes with the robust predicates.
+/// Not yet checked: rings that touch in a way that disconnects the interior, which needs the
+/// noded overlay graph that comes with the robust predicates.
 namespace gtx.geom
 
 @derive(Copy, Eq, Show)
@@ -76,6 +77,60 @@ priv fn check_coords(g: Geometry, opts: ValidOptions, mut out: Vec<Issue>) {
     if wide is .Some(c) {
         out.push(issue("out-of-range", .Warning, "a longitude is outside -180..180 or a latitude outside -90..90", .Some(c)))
     }
+    let b = g.bbox()
+    if b.minx == 0.0 && b.miny == 0.0 && b.maxx == 0.0 && b.maxy == 0.0 {
+        out.push(issue("null-island", .Warning, "the geometry is at (0, 0), where a missing location written as zeros ends up", .Some(xy(0.0, 0.0))))
+    }
+    // Only a geometry more than 180 degrees wide can have a segment that long.
+    if opts.geographic && b.width() > 180.0 && antimeridian_jump(g) is .Some(c) {
+        out.push(issue("antimeridian-jump", .Warning, "a segment jumps more than 180 degrees of longitude, the long way round, where it should cross the antimeridian", .Some(c)))
+    }
+}
+
+/// Within this of a pole, a segment's longitudes do not matter.
+priv const POLAR_LATITUDE: f64 = 89.999
+
+/// The start of the first segment of `g`'s lines and rings that spans more than 180 degrees of
+/// longitude, other than one from pole to pole or along the antimeridian, as the edge of a box of
+/// the world runs.
+priv fn antimeridian_jump(g: Geometry) -> Option<Coord> {
+    match g {
+        .LineString(pts) => line_jump(pts),
+        .MultiLineString(lines) => first_jump(lines),
+        .Polygon(rings) => first_jump(rings),
+        .MultiPolygon(polys) => {
+            for p in polys {
+                if first_jump(p) is .Some(c) { return .Some(c) }
+            }
+            .None
+        },
+        .Collection(parts) => {
+            for p in parts {
+                if antimeridian_jump(p) is .Some(c) { return .Some(c) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn first_jump(lines: [Vec<Coord>]) -> Option<Coord> {
+    for l in lines {
+        if line_jump(l) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn line_jump(pts: [Coord]) -> Option<Coord> {
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        if !((b.x - a.x).abs() > 180.0) { continue }
+        if a.y.abs() >= POLAR_LATITUDE && b.y.abs() >= POLAR_LATITUDE { continue }
+        if a.x.abs() == 180.0 && b.x.abs() == 180.0 { continue }
+        return .Some(a)
+    }
+    .None
 }
 
 priv fn check_parts(g: Geometry, mut out: Vec<Issue>) {
@@ -156,6 +211,26 @@ priv fn check_polygon(rings: [Vec<Coord>], mut out: Vec<Issue>) {
             out.push(issue("hole-outside-shell", .Error, "a hole lies outside its shell", .Some(c)))
         }
     }
+    if nested_hole(rings) is .Some(c) { out.push(issue("nested-holes", .Error, "a hole lies inside another hole", .Some(c))) }
+}
+
+priv fn box_within(a: Bbox, b: Bbox) -> bool { a.minx >= b.minx && a.maxx <= b.maxx && a.miny >= b.miny && a.maxy <= b.maxy }
+
+/// A vertex of a hole that is inside another hole. The rings do not cross, so a hole inside
+/// another has a vertex inside it that is not on its boundary.
+priv fn nested_hole(rings: [Vec<Coord>]) -> Option<Coord> {
+    if rings.len() < 3 { return .None }
+    let boxes: Vec<Bbox> = []
+    for r in rings {
+        boxes.push(bbox_of(r))
+    }
+    for i in 1..rings.len() {
+        for j in 1..rings.len() {
+            if i == j || !box_within(boxes[i], boxes[j]) { continue }
+            if inner_vertex(rings[i], [rings[j].clone()]) is .Some(c) { return .Some(c) }
+        }
+    }
+    .None
 }
 
 /// The first vertex of `hole` that is clearly outside `shell`, judged by a vertex that is not on
@@ -354,6 +429,41 @@ test "warnings do not make a geometry invalid" {
     assert codes(far, true) == ["out-of-range"]
     assert codes(far, false).len() == 0
     assert codes(Geometry.Empty, false) == ["empty"]
+}
+
+test "null island and jumps across the antimeridian" {
+    assert codes(Geometry.Point(xy(0.0, 0.0)), false) == ["null-island"]
+    assert codes(Geometry.Point(xy(-0.0, 0.0)), true) == ["null-island"]
+    // Only a geometry wholly at (0, 0): a line through it is somewhere.
+    assert codes(Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0)]), true).len() == 0
+    let jump = Geometry.LineString([xy(179.0, 10.0), xy(-179.0, 11.0)])
+    assert codes(jump, true) == ["antimeridian-jump"]
+    assert jump.validate(ValidOptions { geographic: true })[0].at == .Some(xy(179.0, 10.0))
+    // Only in longitude and latitude.
+    assert codes(jump, false).len() == 0
+    // A box of the world runs along the antimeridian, and a ring around a pole along its latitude.
+    let world = Geometry.Polygon([[xy(-180.0, -90.0), xy(180.0, -90.0), xy(180.0, 90.0), xy(-180.0, 90.0), xy(-180.0, -90.0)]])
+    assert codes(world, true).len() == 0
+    let shell = Geometry.Polygon([[xy(-170.0, 60.0), xy(170.0, 60.0), xy(170.0, 70.0), xy(-170.0, 70.0), xy(-170.0, 60.0)]])
+    assert codes(shell, true) == ["antimeridian-jump"]
+    let parts = Geometry.MultiLineString([[xy(0.0, 0.0), xy(1.0, 0.0)], [xy(-175.0, 5.0), xy(175.0, 5.0)]])
+    assert parts.validate(ValidOptions { geographic: true })[0].at == .Some(xy(-175.0, 5.0))
+}
+
+test "holes inside other holes" {
+    let nested = Geometry.Polygon([sq(0.0, 0.0, 10.0), reversed(sq(1.0, 1.0, 8.0)), reversed(sq(3.0, 3.0, 2.0))])
+    let issues = nested.validate(ValidOptions { geographic: false })
+    assert issues.len() == 1 && issues[0].code == "nested-holes"
+    assert issues[0].at == .Some(xy(3.0, 3.0))
+    // Either way round, and touching the other hole's edge from inside.
+    let touching: Vec<Coord> = [xy(3.0, 1.0), xy(3.0, 3.0), xy(5.0, 3.0), xy(3.0, 1.0)]
+    let outer_last = Geometry.Polygon([sq(0.0, 0.0, 10.0), touching, reversed(sq(1.0, 1.0, 8.0))])
+    assert codes(outer_last, false) == ["nested-holes"]
+    // Two holes side by side, and two that meet at a corner, are fine.
+    let apart = Geometry.Polygon([sq(0.0, 0.0, 10.0), reversed(sq(1.0, 1.0, 2.0)), reversed(sq(5.0, 5.0, 2.0))])
+    assert codes(apart, false).len() == 0
+    let corner = Geometry.Polygon([sq(0.0, 0.0, 10.0), reversed(sq(1.0, 1.0, 2.0)), reversed(sq(3.0, 3.0, 2.0))])
+    assert codes(corner, false).len() == 0
 }
 
 test "crossing rings and overlapping parts" {
