@@ -47,7 +47,7 @@
     src="https://img.shields.io/badge/formats-10%2C_read_and_written-0e7490"
     alt="Ten formats, read and written"></a>
   <a href="#operations"><img
-    src="https://img.shields.io/badge/operations-11-0e7490" alt="Eleven operations"></a>
+    src="https://img.shields.io/badge/operations-14-0e7490" alt="Fourteen operations"></a>
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
     alt="39 named CRSs, the UTM zones and PROJ strings"></a>
@@ -88,8 +88,9 @@
   SQLite or Python at run time, and even the font it labels maps with is built in. GeoPackages
   are read and written without SQLite, and Parquet without Arrow's C++ library.
 - **It checks your data, and it is checked.** `gtx validate` tests every geometry against the
-  OGC Simple Features rules and for coordinates that are suspect without being invalid. Every
-  format is checked against GDAL, and every projection against PROJ. See
+  OGC Simple Features rules and for coordinates that are suspect without being invalid, and
+  `gtx doctor` works out when a layer's CRS is wrong, and how to fix it. Every format is checked
+  against GDAL, every projection against PROJ, and the checks against Pointblank's. See
   [Tested and validated](#tested-and-validated).
 - **Every step is recorded.** Set `GTX_LOG` and each operation adds a line to an op log: the
   command, who ran it, when, where, and the BLAKE3 hash of every file it read and wrote.
@@ -385,9 +386,12 @@ build/GroundTruth countries.geojson lakes.geojson rivers.geojson places.geojson
   Measure view, where its points can be typed in as a latitude and longitude, added to, moved or
   taken out. Keep as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
   export. They are kept between runs, as GeoJSON.
-- **Every operation is a tool.** The Tools view runs `gtx`'s eleven operations on a layer, with a
+- **Every operation is a tool.** The Tools view runs `gtx`'s fourteen operations on a layer, with a
   form for their parameters, and shows the `gtx` command that does the same from a shell, for a
   script or an agent to take up.
+- **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
+  its CRS, as `gtx validate` and `gtx doctor` do, and opens the tool that fixes what it finds,
+  such as swapping x and y, ready to run.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
   the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
@@ -486,9 +490,9 @@ options, to start the window so:
   --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
   --where COND (select the top file's features), --pin LON,LAT,
   --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
-  --table, --panel inspector|measure|style|info|tools|hidden, --palette TEXT,
-  --measure LON,LAT/..., --measure-area, --measurement N (pick the Nth
-  measurement kept), --shortcuts, --toolbar icon-and-text|icon-only|text-only,
+  --table, --health (check the top file), --panel inspector|measure|style|info|tools|hidden,
+  --palette TEXT, --measure LON,LAT/..., --measure-area, --measurement N (pick the
+  Nth measurement kept), --shortcuts, --toolbar icon-and-text|icon-only|text-only,
   --large-areas skipped|found, --theme light|dark
 ```
 
@@ -522,14 +526,31 @@ and gestures.
 ### Check a dataset before you trust it
 
 `gtx validate` finds what breaks spatial operations downstream: self-intersections, rings that
-cross or do not close, holes outside their shells, overlapping parts, too few points, coordinates
-that are NaN or infinite, longitudes and latitudes out of range, repeated points and rings wound the
-wrong way. Errors give status 1 and warnings give 0, so it
-can guard a pipeline:
+cross or do not close, holes outside their shells or inside other holes, overlapping parts, too
+few points and coordinates that are NaN or infinite. It warns of longitudes and latitudes out of
+range, features at (0, 0), lines that jump across the antimeridian, features stacked at the same
+place, repeated points and rings wound the wrong way. When asked, it checks the geometry types,
+the orientation, the precision of the coordinates, how many features may share a place, and that
+they are within the area of use of the CRS. Errors give status 1 and warnings give 0, so it can
+guard a pipeline:
 
 ```bash
-gtx validate parcels.gpkg --json > parcels-report.json || echo "fix the parcels first"
+gtx validate parcels.gpkg --types Polygon,MultiPolygon --crs-area --json > parcels-report.json || echo "fix the parcels first"
 ```
+
+### Fix a file whose CRS is wrong
+
+Some software writes GeoJSON in Web Mercator with no word of it, and some writes latitude
+first. `gtx doctor` sees that the coordinates do not fit the CRS, works out the likely cause from
+the numbers, and gives the command that fixes the layer:
+
+```bash
+gtx doctor web.geojson
+gtx set-crs web.geojson web-3857.fgb --crs EPSG:3857
+```
+
+`set-crs` says which CRS the coordinates are in without moving them, and `swap-xy` puts x and y
+the right way round.
 
 ### Read a corner of a big file on the web
 
@@ -595,10 +616,13 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`select`](https://rich-iannone.github.io/groundtruth/operations/select.html) | `table.select@1` | Keeps only the named fields, in the order given |
 | [`clip`](https://rich-iannone.github.io/groundtruth/operations/clip.html) | `vector.clip@1` | Keeps the parts of features inside a bounding box |
 | [`simplify`](https://rich-iannone.github.io/groundtruth/operations/simplify.html) | `vector.simplify@1` | Simplifies lines and polygons, by Douglas-Peucker or Visvalingam-Whyatt |
-| [`validate`](https://rich-iannone.github.io/groundtruth/operations/validate.html) | `vector.validate@1` | Checks every geometry against the OGC Simple Features rules and for suspect coordinates |
+| [`validate`](https://rich-iannone.github.io/groundtruth/operations/validate.html) | `vector.validate@1` | Checks every geometry against the OGC Simple Features rules and for suspect coordinates, and, when asked, their types, orientation, precision, stacking and area of use |
 | [`centroid`](https://rich-iannone.github.io/groundtruth/operations/centroid.html) | `vector.centroid@1` | Replaces each geometry with its centroid |
 | [`area`](https://rich-iannone.github.io/groundtruth/operations/area.html) | `vector.area@1` | Adds a field with the area of each feature |
 | [`length`](https://rich-iannone.github.io/groundtruth/operations/length.html) | `vector.length@1` | Adds a field with the length of each feature's lines, or the perimeter of its polygons |
+| [`doctor`](https://rich-iannone.github.io/groundtruth/operations/doctor.html) | `crs.doctor@1` | Checks that a layer's coordinates fit its CRS, and when they do not, finds the likely cause and the CRSs they would fit |
+| [`set-crs`](https://rich-iannone.github.io/groundtruth/operations/set-crs.html) | `layer.set_crs@1` | Says which CRS a layer's coordinates are in, without moving them |
+| [`swap-xy`](https://rich-iannone.github.io/groundtruth/operations/swap-xy.html) | `vector.swap_xy@1` | Swaps the x and y of every position, for data written latitude first |
 
 Besides these, `render` draws maps, `log` and `replay` read and check op logs, `ops` lists the
 operations as data, `crs` lists or describes coordinate reference systems, and `help` explains any
@@ -711,8 +735,8 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 
 ## Tested and validated
 
-- **698 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
-  render and ops packages, the command line and the app, all passing.
+- **723 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+  render, ops and validation packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
   read back by them, the files they write are read by `gtx`, and GDAL queries the FlatGeobuf
@@ -726,6 +750,10 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
   such as the poles of Mercator, where `gtx` refuses and PROJ answers with 171,751 km.
 - **CRS definitions generated from PROJ**: every named CRS's parameters, WKT and PROJJSON come
   from PROJ's own database, and parsing them is tested against what PROJ says they mean.
+- **Checks against Pointblank** (`tools/oracle/pointblank_parity.py`): 32 checks on a corpus of
+  layers in `tests/fixtures/checks`, run by `gtx validate` and by Pointblank's `col_vals_geo_*()`
+  steps. They agree on every feature but 11, and the corpus explains each of those: Pointblank
+  rounds differently before comparing, by the kind of column.
 - **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
 
 ## What's inside
@@ -733,7 +761,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 23 packages, about 43,000 lines of code and 12,000 of tests.
+GroundTruth is a Blood workspace of 24 packages, about 45,000 lines of code and 13,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -756,6 +784,7 @@ Blood code can use any of the libraries directly; the
 | `gtx.io.geoparquet` | GeoParquet, of every version from 0.1 to 2.0 |
 | `gtx.io.arrow` | Arrow IPC files and streams, with GeoArrow geometry |
 | `gtx.ops` | The registry of operations and their JSON Schemas |
+| `gtx.validate` | The checks of `gtx validate`, after Pointblank's, and the CRS doctor |
 | `gtx.render` | Maps from MapLibre styles, as SVG and PNG, with the Maki icons, and the app's live map |
 | `cli` | The `gtx` command line |
 | `bin/gtx` | Its entry point, which gives it the network |
