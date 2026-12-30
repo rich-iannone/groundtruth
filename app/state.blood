@@ -130,15 +130,27 @@ pub fn sheet_of(shown: gtx.render.Viewport, view: gtx.render.Viewport) -> Sheet 
     }
 }
 
-/// The panel at the window's right.
+/// The view the panel at the window's right shows, as picked at the toolbar's right.
 @derive(Copy, Eq, Show)
 pub enum Tab {
-    /// The feature pointed at or picked, the selection, and the file.
+    /// The Inspector: the feature under the pointer, or the one locked there by a click, and the
+    /// selection.
     Inspect
-    /// How the file's features are drawn.
-    Style
+    /// The measurement drafted, or the one kept that is picked, and those kept.
+    Measure
+    /// The active file: how its features are drawn, and what it holds.
+    Layer
     /// The operations, to run on the file.
     Tools
+}
+
+/// Which part of the Layer view shows.
+@derive(Copy, Eq, Show)
+pub enum LayerPart {
+    /// How the file's features are drawn.
+    Style
+    /// The file: its format, CRS, extent and fields.
+    Info
 }
 
 /// Which of the file's fields the Style tab offers to pick from.
@@ -281,7 +293,16 @@ pub enum Msg {
     Remove { file: u64 }
     /// Draws a file over the one above it, or under the one below.
     Raise { file: u64, up: bool }
+    /// Shows view `tab` in the panel at the right.
     Tab { tab: Tab }
+    /// The toolbar's button for view `tab`: shows it, or hides the panel if it shows already.
+    Panel { tab: Tab }
+    /// Shows the panel at the right, or hides it.
+    Side { on: bool }
+    /// Shows the Layer view, at part `part`.
+    LayerPart { part: LayerPart }
+    /// Lets go of the feature locked in the Inspector.
+    Unlock
 
     // How the file is drawn.
     Swatch { swatch: u64 }
@@ -325,10 +346,14 @@ pub enum Msg {
     PaletteRun { at: u64 }
 
     // Measuring.
+    /// Starts a measurement; or finishes the one drafted, keeping it if it has points enough.
     Measure { on: bool }
     MeasureUndo
-    /// Saves the measurement drafted, as the last of those kept.
-    MeasureSave
+    /// Takes all the points of the measurement drafted back.
+    MeasureClear
+    /// Finishes the measurement drafted, keeping it as the last of those kept; or stops adding
+    /// points to the one picked.
+    MeasureDone
     /// Measures the area the points close, or the length along them.
     MeasureKind { area: bool }
     /// Picks the measurement kept at `at`, to look at and change in the inspector.
@@ -455,7 +480,8 @@ pub struct App {
     pub marked: Option<gtx.render.Hit>
     pub marked_at: gtx.render.Viewport
     pub hover: Option<gtx.render.Hit>
-    /// The feature last picked: the one the inspector shows when the pointer is on none.
+    /// The feature locked in the Inspector by a click: the one it shows, wherever the pointer is,
+    /// until another click, or Esc, lets go of it.
     pub pinned: Option<gtx.render.Hit>
     /// The features selected, all of one file, their rows in order; and a count of the changes.
     pub sel_file: u64
@@ -495,7 +521,11 @@ pub struct App {
     /// at its left: a window on a Mac's screen.
     pub titlebar: bool
 
+    /// The view the panel at the right shows, the part of the Layer view shown, and whether the
+    /// panel is shown at all.
     pub tab: Tab
+    pub layer_part: LayerPart
+    pub side: bool
     pub picking: Picking
     pub pick_text: str
     /// The condition being written, and what is wrong with it.
@@ -673,6 +703,8 @@ pub fn App.new() -> App {
         note: ""
         titlebar: false
         tab: .Inspect
+        layer_part: .Style
+        side: true
         picking: .Nothing
         pick_text: ""
         draft: ""
@@ -1460,19 +1492,16 @@ priv fn App.select_where(mut s: App) {
     s.select(s.active, rows)
 }
 
-/// Whether the feature under the pointer is marked and inspected as the pointer moves: not while
-/// measuring, nor over the globe, which is for looking about; there, a click picks one.
-pub fn App.hovers(s: App) -> bool { !s.measuring && !s.globe }
+/// Whether the feature under the pointer is inspected as the pointer moves: not in the Measure
+/// view, where clicks measure. Over the globe it is inspected but not marked: see
+/// `App.mark_wanted`.
+pub fn App.hovers(s: App) -> bool { s.tab != .Measure }
 
-/// Picks (and selects) what was clicked at (`x`, `y`): or, with `add`, adds it to the
-/// selection or takes it out.
+/// Picks (and selects) what was clicked at (`x`, `y`), locking it in the Inspector: or, with
+/// `add`, adds it to the selection or takes it out. In the Measure view, a click measures.
 priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
-    if s.measuring {
-        if s.lonlat_at(x, y) is .Some(c) {
-            let pts = s.measure_points()
-            pts.push(c)
-            s.set_measure_points(pts)
-        }
+    if s.tab == .Measure {
+        s.measure_click(x, y, false)
         return
     }
     // A measurement kept, drawn there, before the features under it.
@@ -1480,9 +1509,6 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
         s.pick_measure(at)
         return
     }
-    // A click elsewhere puts down the one picked.
-    s.measures.at = .None
-    s.measures.deleting = .None
     let hit = s.find(x, y)
     if hit is .Some(h) {
         if s.file_of(h.source) is .Some(i) {
@@ -1496,18 +1522,55 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
             s.activate(i)
             return
         }
-        // The Earth's feature, or the streets', is picked, to inspect.
+        // The Earth's feature, or the streets', is locked in the Inspector; the panel stays
+        // hidden, if it was.
         if s.is_base(h.source) {
             if !add { s.clear_selection() }
             s.pinned = hit
-            s.tab = .Inspect
+            s.show_tab(.Inspect)
             return
         }
     }
     if !add { s.clear_selection() }
 }
 
-/// Starts measuring a new measurement, drafted in the inspector.
+/// How near a click on an area's first point is to it to close the area there, in points.
+pub const MEASURE_CLOSE: f64 = 8.0
+
+/// A click in the Measure view: adds a point to what is being measured, or finishes it, when it
+/// is the second of a double click, whose first added the last point, or a click on the first
+/// point of an area of three points or more. When nothing is being measured, it picks the
+/// measurement kept there, or starts a new one.
+priv fn App.measure_click(mut s: App, x: f64, y: f64, double: bool) {
+    if !s.measuring {
+        if s.measure_near(x, y) is .Some(at) {
+            s.pick_measure(at)
+            return
+        }
+        s.start_measuring()
+    }
+    let pts = s.measure_points()
+    let n = pts.len()
+    if double {
+        if measure_values(pts, s.measure_area()) != "" { let _ = s.finish_measure() }
+        return
+    }
+    if s.measure_area() && n >= 3 && s.near_point(pts[0], x, y) {
+        let _ = s.finish_measure()
+        return
+    }
+    if s.lonlat_at(x, y) is .Some(c) {
+        pts.push(c)
+        s.set_measure_points(pts)
+    }
+}
+
+/// Whether (`x`, `y`) in the pane is within `MEASURE_CLOSE` of where `c` is drawn.
+priv fn App.near_point(s: App, c: gtx.geom.Coord, x: f64, y: f64) -> bool {
+    if s.pane_of(c) is .Some(q) { std.f64.hypot(q.x - x, q.y - y) <= MEASURE_CLOSE } else { false }
+}
+
+/// Starts measuring a new measurement, drafted in the Measure view.
 priv fn App.start_measuring(mut s: App) {
     s.measuring = true
     s.measure = []
@@ -1517,13 +1580,37 @@ priv fn App.start_measuring(mut s: App) {
     s.measures.error = ""
     s.measures.deleting = .None
     s.hover = .None
-    s.tab = .Inspect
+    s.tab = .Measure
+    s.picking = .Nothing
 }
 
-/// Picks the measurement kept at `at`, to look at and change in the inspector; the one drafted
-/// is let go.
+/// Finishes what is being measured: keeps the measurement drafted, if it measures something,
+/// picking it to show in the Measure view; or stops adding points to the one picked. Whether a
+/// draft was kept.
+pub fn App.finish_measure(mut s: App) -> bool {
+    if !s.measuring { return false }
+    if s.measures.at is .Some(_) {
+        s.measuring = false
+        return false
+    }
+    if !s.can_save_measure() { return false }
+    s.save_measure()
+    true
+}
+
+/// Finishes what is being measured, as Done does: a draft too short to keep is dropped, and the
+/// Inspector shown again.
+priv fn App.done_measuring(mut s: App) {
+    if !s.measuring { return }
+    let adding = s.measures.at is .Some(_)
+    if !s.finish_measure() && !adding { s.show_tab(.Inspect) }
+}
+
+/// Picks the measurement kept at `at`, to look at and change in the Measure view; the one
+/// drafted is kept first, if it measures something.
 pub fn App.pick_measure(mut s: App, at: u64) {
     if at >= s.measures.kept.len() { return }
+    if s.measuring && s.measures.at == .None { let _ = s.finish_measure() }
     s.measuring = false
     s.measure = []
     s.measures.at = .Some(at)
@@ -1531,8 +1618,42 @@ pub fn App.pick_measure(mut s: App, at: u64) {
     s.measures.adding = ""
     s.measures.error = ""
     if s.measures.deleting != .Some(at) { s.measures.deleting = .None }
-    s.pinned = .None
-    s.tab = .Inspect
+    s.tab = .Measure
+    s.side = true
+    s.picking = .Nothing
+}
+
+/// Shows view `wanted` in the panel at the right, as it is: the Layer view and Tools only with
+/// a file open. Leaving the Measure view keeps the measurement drafted, if it measures something,
+/// and puts down the one picked; coming to it drafts a new one.
+pub fn App.show_tab(mut s: App, wanted: Tab) {
+    let tab = if s.files.len() == 0 && (wanted == .Layer || wanted == .Tools) { Tab.Inspect } else { wanted }
+    if s.tab == .Measure && tab != .Measure {
+        let _ = s.finish_measure()
+        s.measuring = false
+        s.measure = []
+        s.measures.at = .None
+        s.measures.editing = .None
+        s.measures.adding = ""
+        s.measures.error = ""
+        s.measures.deleting = .None
+    }
+    s.tab = tab
+    s.picking = .Nothing
+    if tab == .Measure && s.measures.at == .None && !s.measuring { s.start_measuring() }
+}
+
+/// Keeps the panel's view in order, after any message: the Layer view and Tools only with a
+/// file open, and the Measure view always drafting a measurement or showing one. Hidden, the
+/// Measure view is left once nothing is being measured, as clicks would measure unseen.
+priv fn App.settle_view(mut s: App) {
+    if s.files.len() == 0 && (s.tab == .Layer || s.tab == .Tools) { s.tab = .Inspect }
+    if s.tab != .Measure { return }
+    if !s.side && !s.measuring {
+        s.show_tab(.Inspect)
+    } else if s.measures.at == .None && !s.measuring {
+        s.start_measuring()
+    }
 }
 
 /// Deletes the measurement kept at `at`; the one picked stays picked.
@@ -1553,8 +1674,10 @@ priv fn App.delete_measure(mut s: App, at: u64) {
 /// Why `text`, written for a point measured, is not taken as one.
 priv fn place_error(text: str) -> str { "“${clipped(std.text.trim(text), 40)}” is not a place: write a latitude and a longitude, as 43.6532, -79.3832" }
 
-/// Drops the box being drawn, or closes what is open over the map, or else stops measuring, or
-/// takes away the mark of the place gone to, or else clears the selection.
+/// Drops the box being drawn, or closes what is open over the map; or else, in the Measure
+/// view, takes back the points drafted, stops adding points, puts down the measurement picked,
+/// or goes back to the Inspector; or takes away the mark of the place gone to, or else clears
+/// the selection and lets go of the feature locked in the Inspector.
 priv fn App.escape(mut s: App) {
     let boxing = if s.press is .Some(p) { p.dragged && p.how != .Pan } else { false }
     if boxing {
@@ -1575,12 +1698,17 @@ priv fn App.escape(mut s: App) {
         s.picking = .Nothing
     } else if s.measures.deleting is .Some(_) {
         s.measures.deleting = .None
-    } else if s.measuring {
-        if s.measures.at == .None && s.measure.len() > 0 { s.measure = [] } else { s.measuring = false }
-    } else if s.measures.at is .Some(_) {
-        s.measures.at = .None
-        s.measures.editing = .None
-        s.measures.error = ""
+    } else if s.tab == .Measure {
+        if s.measures.at is .Some(_) {
+            // The view drafts a new one, once the one picked is put down.
+            if s.measuring { s.measuring = false } else { s.measures.at = .None }
+            s.measures.editing = .None
+            s.measures.error = ""
+        } else if s.measure.len() > 0 {
+            s.set_measure_points([])
+        } else {
+            s.show_tab(.Inspect)
+        }
     } else if s.goto_pin is .Some(_) {
         s.goto_pin = .None
     } else {
@@ -1609,6 +1737,8 @@ pub fn App.note_opened(mut s: App, p: str) needs { std.sys.Fs } {
 }
 
 priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // Whether the panel at the right is shown is kept in the settings.
+    let side = s.side
     match move msg {
         .Quit => cmds.quit(),
         .Escape => s.escape(),
@@ -1743,7 +1873,10 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Release { x, y, add } => {
             if s.press is .Some(p) {
                 if !p.dragged {
-                    if p.double && !s.measuring {
+                    // In the Measure view, a double click finishes what is measured.
+                    if p.double && s.tab == .Measure {
+                        s.measure_click(x, y, true)
+                    } else if p.double {
                         s.zoom_at(if p.out { 0.5 } else { 2.0 }, x, y)
                     } else {
                         s.click(x, y, add)
@@ -1774,8 +1907,10 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .CopyCoords { x, y } => if s.lonlat_at(x, y) is .Some(c) { s.copy = .Some(lat_lon_text(c, s.dms)) },
         .MeasureFrom { x, y } => {
             if s.lonlat_at(x, y) is .Some(c) {
+                if s.tab == .Measure { let _ = s.finish_measure() }
                 s.start_measuring()
                 s.measure = [c]
+                s.side = true
             }
         },
         .Dms { on } => s.dms = on,
@@ -1817,9 +1952,24 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Remove { file } => s.remove(file),
         .Raise { file, up } => s.raise(file, up),
         .Tab { tab } => {
-            s.tab = tab
-            s.picking = .Nothing
+            s.show_tab(tab)
+            s.side = true
         },
+        .Panel { tab } => {
+            if s.side && s.tab == tab {
+                s.side = false
+            } else {
+                s.show_tab(tab)
+                s.side = true
+            }
+        },
+        .Side { on } => s.side = on,
+        .LayerPart { part } => {
+            s.layer_part = part
+            s.show_tab(.Layer)
+            s.side = true
+        },
+        .Unlock => s.pinned = .None,
 
         .Swatch { swatch } => s.relook(|mut l| {
             l.swatch = swatch
@@ -1934,10 +2084,12 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
         .Measure { on } => {
             if on {
+                // The draft is kept, if it measures something, before another is started.
+                if s.tab == .Measure { let _ = s.finish_measure() }
                 s.start_measuring()
-            } else {
-                s.measuring = false
-                s.measure = []
+                s.side = true
+            } else if s.tab == .Measure {
+                if s.measuring { s.done_measuring() } else { s.show_tab(.Inspect) }
             }
         },
         .MeasureUndo => {
@@ -1947,7 +2099,8 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                 s.set_measure_points(pts)
             }
         },
-        .MeasureSave => s.save_measure(),
+        .MeasureClear => if s.measuring && s.measures.at == .None { s.set_measure_points([]) },
+        .MeasureDone => s.done_measuring(),
         .MeasureKind { area } => {
             if s.measures.at is .Some(i) {
                 if i < s.measures.kept.len() && s.measures.kept[i].area != area {
@@ -2053,7 +2206,8 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
         .Tool { at } => {
             s.choose_tool(at)
-            s.tab = .Tools
+            s.show_tab(.Tools)
+            s.side = true
         },
         .ToolArg { param, value } => {
             if param < s.tool_args.len() { s.tool_args[param] = value }
@@ -2128,6 +2282,8 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             }
         },
     }
+    s.settle_view()
+    if s.side != side { s.settings_dirty = true }
     s.retable()
     cmds
 }
