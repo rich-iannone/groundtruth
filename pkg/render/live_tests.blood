@@ -173,6 +173,27 @@ test "a box finds the features drawn that it touches" {
     assert m.within(v, 0, 0.0, 0.0, 200.0, 100.0) == none
 }
 
+test "a layer with gtx:pick false is drawn but neither the pointer nor a box finds it" {
+    let st = style_of(r##"{"version":8,"sources":{"towns":{"type":"geojson","data":"towns"}},"layers":[
+        {"id":"under","type":"circle","source":"towns","paint":{"circle-radius":5,"circle-color":"#0000ff"}},
+        {"id":"dots","type":"circle","source":"towns","gtx:pick":false,"paint":{"circle-radius":5,"circle-color":"#ff0000"}}
+    ]}"##)?
+    assert st.layers[0].pickable && !st.layers[1].pickable
+    let m = LiveMap.open(st, [Source { name: "towns", layer: towns() }], .None)?
+    let v = town_view()
+    let p = Painter.new()
+    let _ = m.draw(v, mut p)?
+    let (r, _, b, _) = pixel_at(p, 20, 50)
+    assert r == 255 && b == 0
+    // The layer under it is found instead.
+    assert m.identify(v, 20.0, 50.0) == .Some(Hit { layer: 0, source: 0, row: 2 })
+    m.style.layers[0].visible = false
+    assert m.identify(v, 20.0, 50.0) == .None
+    assert m.within(v, 0, 0.0, 0.0, 200.0, 100.0).len() == 0
+    let bad = style_error(r##"{"version":8,"sources":{"towns":{"type":"geojson","data":"towns"}},"layers":[{"id":"d","type":"circle","source":"towns","gtx:pick":"no"}]}"##)
+    assert bad.code == "style-invalid" && std.text.contains(bad.message, "`gtx:pick` must be true or false")
+}
+
 test "a box finds the areas it is inside, crosses or holds" {
     provide { std.sys.Host } {
         let world = ne_world()?
@@ -527,6 +548,118 @@ test "a live map restyled draws what one opened with its style draws" {
     }
 }
 
+priv fn ortho(lon: f64, lat: f64) -> gtx.crs.Crs fails { Error } {
+    try { gtx.crs.Crs.parse("+proj=ortho +lat_0=$lat +lon_0=$lon +R=6371008.8 +units=m +no_defs")? } catch { e => fail Error { code: "render-crs", message: e.message } }
+}
+
+test "a live map projected again draws what one opened in its new CRS draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = style_of(r##"{"version":8,"sources":{"sphere":{"type":"gtx:sphere"},"grid":{"type":"gtx:graticule","step":15},
+            "countries":{"type":"geojson","data":"countries"},"places":{"type":"geojson","data":"places"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#000000"}},
+            {"id":"sea","type":"fill","source":"sphere","paint":{"fill-color":"#0000ff"}},
+            {"id":"grid","type":"line","source":"grid","paint":{"line-color":"#ffffff","line-width":0.5}},
+            {"id":"land","type":"fill","source":"countries","paint":{"fill-color":"#00ff00","fill-outline-color":"#000000"}},
+            {"id":"towns","type":"circle","source":"places","filter":["<=",["get","SCALERANK"],["zoom"]],"paint":{"circle-radius":2,"circle-color":"#ff0000"}}
+        ]}"##)?
+        let m = LiveMap.open(st, ne_world()?, .Some(ortho(0.0, 0.0)?))?
+        let before = m.fit(300, 300, 0.0, 1.0)?
+        m.reproject(ortho(100.0, 30.0)?)?
+        let fresh = LiveMap.open(st, ne_world()?, .Some(ortho(100.0, 30.0)?))?
+        assert m.crs == fresh.crs && m.extent == fresh.extent && m.warnings == fresh.warnings
+        let v = m.fit(300, 300, 0.0, 1.0)?
+        // The whole globe is framed, from any side.
+        assert v == fresh.fit(300, 300, 0.0, 1.0)? && (v.scale / before.scale - 1.0).abs() < 1e-6
+        let p = Painter.new()
+        let q = Painter.new()
+        let a = m.draw(v, mut p)?
+        let b = fresh.draw(v, mut q)?
+        assert a.features == b.features && a.positions == b.positions && p.rgba == q.rgba
+        // The centre shows the new centre, which is found under the pointer.
+        let c = m.lonlat(v.to_map(150.0, 150.0)) ?? gtx.geom.xy(0.0, 0.0)
+        assert (c.x - 100.0).abs() < 0.01 && (c.y - 30.0).abs() < 0.01
+        assert m.identify(v, 150.0, 150.0) == fresh.identify(v, 150.0, 150.0)
+        // Back where it began, it draws what it drew.
+        m.reproject(ortho(0.0, 0.0)?)?
+        let first = LiveMap.open(st, ne_world()?, .Some(ortho(0.0, 0.0)?))?
+        let _ = m.draw(v, mut p)?
+        let _ = first.draw(v, mut q)?
+        assert p.rgba == q.rgba
+    }
+}
+
+test "a live map projected again by the workers at once is the map projected again one by one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let world = ne_world()?
+        let st = Style.default_for(world, .None)
+        let m = LiveMap.open(st, world, .Some(ortho(0.0, 0.0)?))?
+        let n = LiveMap.open(st, ne_world()?, .Some(ortho(0.0, 0.0)?))?
+        m.reproject(ortho(-60.0, -10.0)?)?
+        n.reproject_at_once(ortho(-60.0, -10.0)?)?
+        assert m.crs == n.crs && m.extent == n.extent && m.warnings == n.warnings
+        let v = m.fit(300, 300, 0.0, 1.0)?
+        let p = Painter.new()
+        let q = Painter.new()
+        let a = m.draw(v, mut p)?
+        let b = n.draw(v, mut q)?
+        assert a.features == b.features && a.positions == b.positions && p.rgba == q.rgba
+        assert m.identify(v, 150.0, 150.0) == n.identify(v, 150.0, 150.0) && m.identify(v, 150.0, 150.0) is .Some(_)
+    }
+}
+
+test "a live map projected roughly draws the sources named, coarsely and unlabelled, until it is projected in full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = style_of(r##"{"version":8,"sources":{"sphere":{"type":"gtx:sphere"},
+            "countries":{"type":"geojson","data":"countries"},"places":{"type":"geojson","data":"places"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#000000"}},
+            {"id":"sea","type":"fill","source":"sphere","paint":{"fill-color":"#0000ff"}},
+            {"id":"land","type":"fill","source":"countries","paint":{"fill-color":"#00ff00","fill-outline-color":"#000000"}},
+            {"id":"towns","type":"circle","source":"places","paint":{"circle-radius":2,"circle-color":"#ff0000"}},
+            {"id":"names","type":"symbol","source":"countries","layout":{"text-field":["get","NAME"],"text-size":10}}
+        ]}"##)?
+        let m = LiveMap.open(st, ne_world()?, .Some(ortho(0.0, 0.0)?))?
+        let warned = m.warnings.clone()
+        let fresh = LiveMap.open(st, ne_world()?, .Some(ortho(100.0, 30.0)?))?
+        let v = fresh.fit(300, 300, 0.0, 1.0)?
+        let p = Painter.new()
+        let full = fresh.draw(v, mut p)?
+        assert !fresh.is_rough() && full.labels > 0
+        m.reproject_roughly(ortho(100.0, 30.0)?, ["countries"], 1.0)?
+        assert m.is_rough() && m.crs == fresh.crs && m.warnings == warned
+        // The countries are drawn, with fewer positions; the places and the names are not.
+        let q = Painter.new()
+        let rough = m.draw(v, mut q)?
+        assert rough.labels == 0 && rough.positions < full.positions && rough.features < full.features && q.rgba != p.rgba
+        let towns = for j in 0..m.sources.len() {
+            if m.sources[j].name == "places" { break j }
+        } else {
+            0
+        }
+        assert m.within(v, towns, 0.0, 0.0, 300.0, 300.0).len() == 0 && fresh.within(v, towns, 0.0, 0.0, 300.0, 300.0).len() > 0
+        assert m.highlight_rows(v, towns, [0, 1, 2], Color.rgb(255, 0, 0), mut q)? == .None
+        // What lies at the centre is found still, among the countries.
+        assert m.identify(v, 150.0, 150.0) is .Some(h) && m.sources[h.source].name == "countries"
+        // Projected in full again, it draws what a map opened in its CRS draws.
+        m.reproject_at_once(ortho(100.0, 30.0)?)?
+        assert !m.is_rough() && m.warnings == fresh.warnings
+        let again = m.draw(v, mut q)?
+        assert again == full && q.rgba == p.rgba
+    }
+}
+
+test "lines and rings are thinned to the positions a step apart, keeping their ends" {
+    let line = gtx.geom.Geometry.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(0.1, 0.0), gtx.geom.xy(0.2, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.05, 0.0), gtx.geom.xy(2.0, 0.0)])
+    assert thinned(line, 0.5) == gtx.geom.Geometry.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(2.0, 0.0)])
+    let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 0.1), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(0.0, 0.0)]
+    let kept: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 1.0), gtx.geom.xy(0.0, 0.0)]
+    assert thinned(gtx.geom.Geometry.MultiPolygon([[ring]]), 0.5) == gtx.geom.Geometry.MultiPolygon([[kept]])
+    // A ring smaller than the step is kept whole, and a point as it is.
+    let small: Vec<gtx.geom.Coord> = [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(0.1, 0.0), gtx.geom.xy(0.1, 0.1), gtx.geom.xy(0.0, 0.1), gtx.geom.xy(0.0, 0.0)]
+    let whole = gtx.geom.Geometry.Polygon([small])
+    assert thinned(whole, 0.5) == whole
+    assert thinned(gtx.geom.Geometry.Point(gtx.geom.xy(3.0, 4.0)), 0.5) == gtx.geom.Geometry.Point(gtx.geom.xy(3.0, 4.0))
+}
+
 test "rows are highlighted together, and framed" {
     provide { std.sys.Host } {
         let world = ne_world()?
@@ -560,5 +693,31 @@ test "rows are highlighted together, and framed" {
         let both = m.fit_rows(a.source, [a.row, b.row], 640, 337, 16.0, 1.0)? ?? (fail Error { code: "test", message: "not framed" })
         assert near.scale > both.scale && both.scale > v.scale
         assert m.fit_rows(a.source, [], 640, 337, 16.0, 1.0)? == .None
+    }
+}
+
+test "some sources are framed, as the whole map is" {
+    provide { std.sys.Host } {
+        let st = style_of(r##"{"version":8,"sources":{"sphere":{"type":"gtx:sphere"},"countries":{"type":"geojson","data":"countries"},
+            "towns":{"type":"geojson","data":"towns"}},"layers":[
+            {"id":"sea","type":"fill","source":"sphere","paint":{"fill-color":"#0000ff"}},
+            {"id":"land","type":"fill","source":"countries","paint":{"fill-color":"#00ff00"}},
+            {"id":"dots","type":"circle","source":"towns","paint":{"circle-radius":2}}
+        ]}"##)?
+        let world = ne_world()?
+        let sources: Vec<Source> = [Source { name: "towns", layer: towns() }]
+        for s in move world { sources.push(s) }
+        let m = LiveMap.open(st, sources, .Some(gtx.crs.Crs.wgs84()))?
+        assert m.sources.len() == 3 && m.sources[2].name == "towns"
+        let whole = m.fit(640, 337, 16.0, 1.0)?
+        // The towns, from 0° to 40° east, are framed closer than the world.
+        let near = m.fit_sources([2], 640, 337, 16.0, 1.0)? ?? (fail Error { code: "test", message: "the towns not framed" })
+        assert near.scale > 4.0 * whole.scale && (near.x - 20.0).abs() < 1e-9 && near.y.abs() < 1e-9
+        // The countries are the world's land, which is about the whole map.
+        let land = m.fit_sources([1], 640, 337, 16.0, 1.0)? ?? (fail Error { code: "test", message: "the countries not framed" })
+        assert (land.scale / whole.scale - 1.0).abs() < 0.2
+        // A sphere, and sources not there, frame nothing.
+        assert m.fit_sources([0, 99], 640, 337, 16.0, 1.0)? == .None
+        assert m.fit_sources([], 640, 337, 16.0, 1.0)? == .None
     }
 }
