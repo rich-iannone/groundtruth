@@ -1,5 +1,5 @@
-/// The command palette (⌘K): every command, file, tool and projection, and the features by name,
-/// found by what is typed.
+/// The command palette (⌘K): every command, file, tool and projection, the files opened lately,
+/// and the features by name, found by what is typed; and the places and scales typed, to go to.
 namespace gtx.app
 
 /// What an item of the palette is.
@@ -7,28 +7,37 @@ namespace gtx.app
 pub enum ItemKind {
     Command
     Layer
+    Recent
     Tool
     Projection
     Feature
+    Place
+    Scale
 }
 
 pub fn ItemKind.name(k: ItemKind) -> str {
     match k {
         .Command => "Command",
         .Layer => "Layer",
+        .Recent => "Recent",
         .Tool => "Tool",
         .Projection => "Projection",
         .Feature => "Feature",
+        .Place => "Place",
+        .Scale => "Scale",
     }
 }
 
 priv fn kind_rank(k: ItemKind) -> u64 {
     match k {
+        .Place => 0,
+        .Scale => 0,
         .Command => 0,
         .Layer => 1,
-        .Tool => 2,
-        .Projection => 3,
-        .Feature => 4,
+        .Recent => 2,
+        .Tool => 3,
+        .Projection => 4,
+        .Feature => 5,
     }
 }
 
@@ -78,8 +87,17 @@ priv fn App.commands(s: App) -> Vec<Item> {
     let out: Vec<Item> = []
     let open = s.files.len() > 0
     out.push(item("Open files…", "⌘O", .Command, Msg.Open))
+    out.push(item("Open the files on the clipboard", "⌘V", .Command, Msg.Paste))
+    if s.recent.len() > 0 { out.push(item("Clear the files opened lately", "", .Command, Msg.ClearRecent)) }
     if open {
-        out.push(item("Fit the map to the window", "0", .Command, Msg.Fit))
+        out.push(item("Fit the map to the window", "⌘0", .Command, Msg.Fit))
+        out.push(item("Zoom in", "⌘=", .Command, Msg.Zoom { factor: 2.0 }))
+        out.push(item("Zoom out", "⌘−", .Command, Msg.Zoom { factor: 0.5 }))
+        out.push(item("Go to coordinates…", "⌘L", .Command, Msg.GoToAsk))
+        let scale = if s.metres_per_point() is .Some(mpp) { scale_text(mpp) } else { "" }
+        out.push(item("Zoom to a scale…", scale, .Command, Msg.Ask { text: "1:" }))
+        if s.back.len() > 0 { out.push(item("Go back to the view before", "⌘[", .Command, Msg.Back)) }
+        if s.ahead.len() > 0 { out.push(item("Go forward to the next view", "⌘]", .Command, Msg.Forward)) }
         out.push(item(if s.table { "Hide the table" } else { "Show the table" }, "T", .Command, Msg.Table { on: !s.table }))
         out.push(item(if s.measuring { "Stop measuring" } else { "Measure distance and area" }, "M", .Command, Msg.Measure { on: !s.measuring }))
         out.push(item("Change the map's projection…", s.crs_title(), .Command, Msg.CrsPicker { on: true }))
@@ -92,6 +110,9 @@ priv fn App.commands(s: App) -> Vec<Item> {
         out.push(item("Select all", "⌘A", .Command, Msg.SelectAll))
         out.push(item("Copy the selection", "⌘C", .Command, Msg.Copy))
         out.push(item("Save the map as a picture…", "⌘⇧E", .Command, Msg.ExportMap))
+        out.push(item("Copy the map as a picture", "⌥⌘C", .Command, Msg.CopyImage))
+        if s.active < s.files.len() && s.files[s.active].path != "" { out.push(item("Show the file in the Finder", s.files[s.active].name, .Command, Msg.ShowFile)) }
+        out.push(item(if s.dms { "Write coordinates in decimal degrees" } else { "Write coordinates in degrees, minutes and seconds" }, "", .Command, Msg.Dms { on: !s.dms }))
         out.push(item("Style the layer", "", .Command, Msg.Tab { tab: .Style }))
         out.push(item("Inspect features", "", .Command, Msg.Tab { tab: .Inspect }))
         out.push(item(if s.globe { "Hide the globe" } else { "Show the globe" }, "", .Command, Msg.Globe { on: !s.globe }))
@@ -103,14 +124,48 @@ priv fn App.commands(s: App) -> Vec<Item> {
     out
 }
 
-/// What the palette lists for what is asked: the best matches first, and of those as good,
-/// commands, then files, tools, projections and features.
+/// Whether the file at `path`, kept as opened lately, is open: by that path, or by one relative
+/// to where the window started that ends it.
+priv fn App.has_open(s: App, path: str) -> bool {
+    for f in s.files {
+        if f.path == "" { continue }
+        if f.path == path || (!f.path.starts_with("/") && path.ends_with("/${f.path}")) { return true }
+    }
+    false
+}
+
+/// The places and the scale what is asked writes, to go to; none before a file is open.
+priv fn App.places_asked(s: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if s.files.len() == 0 { return out }
+    let places = places_in(s.query)
+    for k in 0..places.len() {
+        let c = places[k]
+        let detail = if k == 0 { "latitude, longitude" } else { "the numbers read the other way round" }
+        out.push(item("Go to ${lat_lon_text(c, s.dms)}", detail, .Place, Msg.GoTo { lon: c.x, lat: c.y }))
+    }
+    if scale_in(s.query) is .Some(n) { out.push(item("Zoom to 1:${grouped(std.f64.round(n).to_u64())}", "the map's scale", .Scale, Msg.ZoomScale { n })) }
+    out
+}
+
+/// What the palette lists for what is asked: the places and the scale it writes, then the best
+/// matches, and of those as good, commands, then files, those opened lately, tools, projections
+/// and features. Asking where to go, only the places and the scale.
 pub fn App.palette_items(s: App) -> Vec<Item> {
+    let out: Vec<Item> = s.places_asked()
+    if s.goto { return out }
     let q = std.text.lower(std.text.trim(s.query))
     let found: Vec<(u64, u64, u64, Item)> = []
     let n: u64 = 0
     for it in s.commands() {
         if match_rank(std.text.lower(it.title), q) is .Some(r) { push_found(mut found, it.clone(), r, n) }
+        n += 1
+    }
+    for p in s.recent {
+        if s.files.len() > 0 && q == "" { break }
+        let name = (try { std.path.file_name(p)? }).ok() ?? p.clone()
+        if s.has_open(p) { continue }
+        if match_rank(std.text.lower("open $name"), q) is .Some(r) { push_found(mut found, item("Open $name", home_short(p, s.home), .Recent, Msg.OpenRecent { path: p.clone() }), r, n) }
         n += 1
     }
     for i in s.order {
@@ -160,7 +215,6 @@ pub fn App.palette_items(s: App) -> Vec<Item> {
         }
     }
     found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
-    let out: Vec<Item> = []
     for (_, _, _, it) in move found {
         if out.len() == MOST_ITEMS { break }
         out.push(it)
