@@ -327,6 +327,32 @@ pub enum Msg {
     // Measuring.
     Measure { on: bool }
     MeasureUndo
+    /// Saves the measurement drafted, as the last of those kept.
+    MeasureSave
+    /// Measures the area the points close, or the length along them.
+    MeasureKind { area: bool }
+    /// Picks the measurement kept at `at`, to look at and change in the inspector.
+    MeasurePick { at: u64 }
+    /// Measures on with clicks, adding points to the measurement kept at `at`.
+    MeasureMore { at: u64 }
+    /// Names the measurement picked so.
+    MeasureName { text: str }
+    /// Shows the measurement kept at `at` on the map, or hides it.
+    MeasureShow { at: u64, on: bool }
+    /// What is written for point `at` of those measured; puts the place written there.
+    MeasurePointText { at: u64, text: str }
+    MeasurePointSet { at: u64 }
+    MeasurePointRemove { at: u64 }
+    /// What is written for a point to add; adds it, after the last.
+    MeasureAddText { text: str }
+    MeasurePointAdd
+    /// Frames the measurement kept at `at`; copies it; adds it to the layers.
+    MeasureZoom { at: u64 }
+    MeasureCopy { at: u64 }
+    MeasureLayer { at: u64 }
+    /// Asks to delete the measurement kept at `at`; deletes it, or keeps it, as answered.
+    MeasureDelete { at: u64 }
+    MeasureConfirm { yes: bool }
 
     // Tools.
     Tool { at: u64 }
@@ -366,6 +392,10 @@ pub enum Msg {
     Help { on: bool }
     /// Shows the window in the light theme, or the dark.
     Theme { light: bool }
+    /// Shows the toolbar's tools so; asks for the menu that chooses how, at (`x`, `y`) in the
+    /// toolbar, as a right click on it does.
+    Toolbar { mode: ToolbarMode }
+    ToolbarMenu { x: f64, y: f64 }
 }
 
 /// The window's state.
@@ -491,9 +521,11 @@ pub struct App {
     pub palette_at: u64
     pub items: Vec<Item>
 
-    /// Whether clicks measure, and the longitudes and latitudes clicked.
+    /// Whether clicks measure, and the longitudes and latitudes clicked for the measurement
+    /// drafted; the measurements kept.
     pub measuring: bool
     pub measure: Vec<gtx.geom.Coord>
+    pub measures: Measures
 
     /// The tool chosen, by its place in `gtx.ops.registry()`, its parameters as written, whether
     /// it runs on the selection only, and what running it said.
@@ -554,6 +586,13 @@ pub struct App {
     pub streets_open: bool
     /// The areas downloaded, and the one being.
     pub downloads: Downloads
+    /// How the toolbar shows its tools, and where in it the menu that chooses that is asked for.
+    pub toolbar: ToolbarMode
+    pub bar_menu: Option<gtx.geom.Coord>
+    /// The file the settings are kept in, or "" to keep them nowhere, and whether they have
+    /// changed since.
+    pub settings_path: str
+    pub settings_dirty: bool
 }
 
 /// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
@@ -653,6 +692,7 @@ pub fn App.new() -> App {
         items: []
         measuring: false
         measure: []
+        measures: Measures.new()
         tool: 0
         tool_args: tool_defaults(0)
         tool_selected: false
@@ -688,6 +728,10 @@ pub fn App.new() -> App {
         streets: Streets.new()
         streets_open: false
         downloads: Downloads.new()
+        toolbar: .IconAndText
+        bar_menu: .None
+        settings_path: ""
+        settings_dirty: false
     }
 }
 
@@ -1416,13 +1460,29 @@ priv fn App.select_where(mut s: App) {
     s.select(s.active, rows)
 }
 
+/// Whether the feature under the pointer is marked and inspected as the pointer moves: not while
+/// measuring, nor over the globe, which is for looking about; there, a click picks one.
+pub fn App.hovers(s: App) -> bool { !s.measuring && !s.globe }
+
 /// Picks (and selects) what was clicked at (`x`, `y`): or, with `add`, adds it to the
 /// selection or takes it out.
 priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
     if s.measuring {
-        if s.lonlat_at(x, y) is .Some(c) { s.measure.push(c) }
+        if s.lonlat_at(x, y) is .Some(c) {
+            let pts = s.measure_points()
+            pts.push(c)
+            s.set_measure_points(pts)
+        }
         return
     }
+    // A measurement kept, drawn there, before the features under it.
+    if s.measure_near(x, y) is .Some(at) {
+        s.pick_measure(at)
+        return
+    }
+    // A click elsewhere puts down the one picked.
+    s.measures.at = .None
+    s.measures.deleting = .None
     let hit = s.find(x, y)
     if hit is .Some(h) {
         if s.file_of(h.source) is .Some(i) {
@@ -1447,6 +1507,52 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
     if !add { s.clear_selection() }
 }
 
+/// Starts measuring a new measurement, drafted in the inspector.
+priv fn App.start_measuring(mut s: App) {
+    s.measuring = true
+    s.measure = []
+    s.measures.at = .None
+    s.measures.editing = .None
+    s.measures.adding = ""
+    s.measures.error = ""
+    s.measures.deleting = .None
+    s.hover = .None
+    s.tab = .Inspect
+}
+
+/// Picks the measurement kept at `at`, to look at and change in the inspector; the one drafted
+/// is let go.
+pub fn App.pick_measure(mut s: App, at: u64) {
+    if at >= s.measures.kept.len() { return }
+    s.measuring = false
+    s.measure = []
+    s.measures.at = .Some(at)
+    s.measures.editing = .None
+    s.measures.adding = ""
+    s.measures.error = ""
+    if s.measures.deleting != .Some(at) { s.measures.deleting = .None }
+    s.pinned = .None
+    s.tab = .Inspect
+}
+
+/// Deletes the measurement kept at `at`; the one picked stays picked.
+priv fn App.delete_measure(mut s: App, at: u64) {
+    if at >= s.measures.kept.len() { return }
+    let _ = (try { s.measures.kept.remove(at)? }).ok()
+    s.measures.dirty = true
+    if s.measures.at is .Some(i) {
+        if i == at {
+            s.measures.at = .None
+            s.measuring = false
+        } else if i > at {
+            s.measures.at = .Some(i - 1)
+        }
+    }
+}
+
+/// Why `text`, written for a point measured, is not taken as one.
+priv fn place_error(text: str) -> str { "“${clipped(std.text.trim(text), 40)}” is not a place: write a latitude and a longitude, as 43.6532, -79.3832" }
+
 /// Drops the box being drawn, or closes what is open over the map, or else stops measuring, or
 /// takes away the mark of the place gone to, or else clears the selection.
 priv fn App.escape(mut s: App) {
@@ -1467,8 +1573,14 @@ priv fn App.escape(mut s: App) {
         s.palette = false
     } else if s.picking != .Nothing {
         s.picking = .Nothing
+    } else if s.measures.deleting is .Some(_) {
+        s.measures.deleting = .None
     } else if s.measuring {
-        if s.measure.len() > 0 { s.measure = [] } else { s.measuring = false }
+        if s.measures.at == .None && s.measure.len() > 0 { s.measure = [] } else { s.measuring = false }
+    } else if s.measures.at is .Some(_) {
+        s.measures.at = .None
+        s.measures.editing = .None
+        s.measures.error = ""
     } else if s.goto_pin is .Some(_) {
         s.goto_pin = .None
     } else {
@@ -1623,7 +1735,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                     s.pan(x - p.x, y - p.y)
                     s.gesture(mut cmds)
                 }
-            } else if !s.measuring {
+            } else if s.hovers() {
                 s.hover = s.hover_at(x, y)
             }
             s.pointer = .Some(gtx.geom.xy(x, y))
@@ -1647,7 +1759,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.press = .None
             s.moving = false
             s.pointer = .Some(gtx.geom.xy(x, y))
-            s.hover = if s.measuring { .None } else { s.hover_at(x, y) }
+            s.hover = if s.hovers() { s.hover_at(x, y) } else { .None }
         },
         .Cancel => {
             s.press = .None
@@ -1662,9 +1774,8 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .CopyCoords { x, y } => if s.lonlat_at(x, y) is .Some(c) { s.copy = .Some(lat_lon_text(c, s.dms)) },
         .MeasureFrom { x, y } => {
             if s.lonlat_at(x, y) is .Some(c) {
-                s.measuring = true
+                s.start_measuring()
                 s.measure = [c]
-                s.hover = .None
             }
         },
         .Dms { on } => s.dms = on,
@@ -1822,12 +1933,122 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         },
 
         .Measure { on } => {
-            s.measuring = on
-            s.measure = []
-            s.hover = .None
+            if on {
+                s.start_measuring()
+            } else {
+                s.measuring = false
+                s.measure = []
+            }
         },
         .MeasureUndo => {
-            if s.measure.len() > 0 { s.measure.truncate(s.measure.len() - 1) }
+            let pts = s.measure_points()
+            if pts.len() > 0 {
+                pts.truncate(pts.len() - 1)
+                s.set_measure_points(pts)
+            }
+        },
+        .MeasureSave => s.save_measure(),
+        .MeasureKind { area } => {
+            if s.measures.at is .Some(i) {
+                if i < s.measures.kept.len() && s.measures.kept[i].area != area {
+                    s.measures.kept[i].area = area
+                    s.measures.dirty = true
+                }
+            } else {
+                s.measures.area = area
+            }
+        },
+        .MeasurePick { at } => s.pick_measure(at),
+        .MeasureMore { at } => {
+            if at < s.measures.kept.len() {
+                s.pick_measure(at)
+                s.measuring = true
+                s.measures.kept[at].shown = true
+                s.hover = .None
+            }
+        },
+        .MeasureName { text } => {
+            if s.measures.at is .Some(i) {
+                if i < s.measures.kept.len() {
+                    s.measures.kept[i].name = text
+                    s.measures.dirty = true
+                }
+            }
+        },
+        .MeasureShow { at, on } => {
+            if at < s.measures.kept.len() {
+                s.measures.kept[at].shown = on
+                s.measures.dirty = true
+            }
+        },
+        .MeasurePointText { at, text } => {
+            s.measures.editing = .Some((at, text))
+            s.measures.error = ""
+        },
+        .MeasurePointSet { at } => {
+            let pts = s.measure_points()
+            if s.measures.editing is .Some((i, text)) {
+                if i == at && at < pts.len() {
+                    let found = places_in(text)
+                    if found.len() > 0 {
+                        pts[at] = found[0]
+                        s.set_measure_points(pts)
+                        s.measures.editing = .None
+                    } else {
+                        s.measures.error = place_error(text)
+                    }
+                }
+            }
+        },
+        .MeasurePointRemove { at } => {
+            let pts = s.measure_points()
+            if at < pts.len() {
+                let _ = (try { pts.remove(at)? }).ok()
+                s.set_measure_points(pts)
+                s.measures.editing = .None
+            }
+        },
+        .MeasureAddText { text } => {
+            s.measures.adding = text
+            s.measures.error = ""
+        },
+        .MeasurePointAdd => {
+            let found = places_in(s.measures.adding)
+            if found.len() > 0 {
+                let pts = s.measure_points()
+                pts.push(found[0])
+                s.set_measure_points(pts)
+                s.measures.adding = ""
+            } else if std.text.trim(s.measures.adding) != "" {
+                s.measures.error = place_error(s.measures.adding)
+            }
+        },
+        .MeasureZoom { at } => {
+            if at < s.measures.kept.len() {
+                let b = gtx.geom.Bbox.empty()
+                for c in s.measures.kept[at].points { b = b.add(c) }
+                s.measures.kept[at].shown = true
+                s.frame_lonlat(b)
+            }
+        },
+        .MeasureCopy { at } => {
+            let text = s.measure_copy_text(at)
+            if text != "" { s.copy = .Some(text) }
+        },
+        .MeasureLayer { at } => {
+            if at < s.measures.kept.len() {
+                let layer = measure_layer(s.measures.kept[at])
+                s.globe_chosen = true
+                s.basemap_chosen = true
+                s.add([("", layer)])
+            }
+        },
+        .MeasureDelete { at } => if at < s.measures.kept.len() { s.measures.deleting = .Some(at) },
+        .MeasureConfirm { yes } => {
+            if yes {
+                if s.measures.deleting is .Some(at) { s.delete_measure(at) }
+            }
+            s.measures.deleting = .None
         },
 
         .Tool { at } => {
@@ -1894,6 +2115,11 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         },
 
         .Theme { light } => s.light = light,
+        .Toolbar { mode } => {
+            if s.toolbar != mode { s.settings_dirty = true }
+            s.toolbar = mode
+        },
+        .ToolbarMenu { x, y } => s.bar_menu = .Some(gtx.geom.xy(x, y)),
         .Help { on } => {
             s.help = on
             if on {
