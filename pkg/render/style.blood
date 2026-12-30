@@ -120,7 +120,7 @@ priv fn paint_props(k: LayerKind) -> Vec<str> {
         .Fill => ["fill-color", "fill-opacity", "fill-outline-color"],
         .Line => ["line-color", "line-width", "line-opacity", "line-dasharray"],
         .Circle => ["circle-radius", "circle-color", "circle-opacity", "circle-stroke-width", "circle-stroke-color", "circle-stroke-opacity"],
-        .Symbol => ["text-color", "text-opacity", "text-halo-color", "text-halo-width"],
+        .Symbol => ["text-color", "text-opacity", "text-halo-color", "text-halo-width", "icon-color", "icon-opacity", "icon-halo-color", "icon-halo-width"],
         .Raster => ["raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min", "raster-brightness-max", "raster-resampling", "raster-fade-duration"],
     }
 }
@@ -132,14 +132,16 @@ priv fn layout_props(k: LayerKind) -> Vec<str> {
             "visibility", "text-field", "text-size", "text-max-width", "text-line-height", "text-transform",
             "text-justify", "text-anchor", "text-offset", "text-radial-offset", "text-variable-anchor",
             "text-padding", "text-allow-overlap", "text-ignore-placement", "symbol-sort-key",
-            "symbol-placement", "text-font",
+            "symbol-placement", "symbol-spacing", "text-font", "text-optional", "icon-image", "icon-size",
+            "icon-padding", "icon-allow-overlap", "icon-ignore-placement", "icon-optional",
         ],
         _ => ["visibility"],
     }
 }
 
 /// Properties of the MapLibre style spec that static maps do not draw yet. Any `icon-` property
-/// is one of these too.
+/// not drawn is one of these too: icons are Maki's, by name, on a disc `icon-halo-width` past
+/// them.
 priv fn unsupported_props() -> Vec<str> {
     [
         "background-pattern", "fill-pattern", "fill-translate", "fill-translate-anchor", "fill-antialias",
@@ -148,13 +150,13 @@ priv fn unsupported_props() -> Vec<str> {
         "circle-translate", "circle-translate-anchor", "circle-pitch-scale", "circle-pitch-alignment",
         "circle-sort-key", "text-rotate", "text-letter-spacing", "text-keep-upright", "text-writing-mode",
         "text-pitch-alignment", "text-rotation-alignment", "text-halo-blur", "text-translate",
-        "text-translate-anchor", "text-optional", "text-variable-anchor-offset", "text-max-angle",
-        "symbol-spacing", "symbol-z-order", "symbol-avoid-edges", "raster-hue-rotate",
+        "text-translate-anchor", "text-variable-anchor-offset", "text-max-angle",
+        "symbol-z-order", "symbol-avoid-edges", "raster-hue-rotate",
     ]
 }
 
 priv fn color_props() -> Vec<str> {
-    ["background-color", "fill-color", "fill-outline-color", "line-color", "circle-color", "circle-stroke-color", "text-color", "text-halo-color"]
+    ["background-color", "fill-color", "fill-outline-color", "line-color", "circle-color", "circle-stroke-color", "text-color", "text-halo-color", "icon-color", "icon-halo-color"]
 }
 
 priv fn number_props() -> Vec<str> {
@@ -162,8 +164,8 @@ priv fn number_props() -> Vec<str> {
         "background-opacity", "fill-opacity", "line-width", "line-opacity", "line-miter-limit", "circle-radius",
         "circle-opacity", "circle-stroke-width", "circle-stroke-opacity", "text-size", "text-max-width",
         "text-line-height", "text-radial-offset", "text-padding", "text-opacity", "text-halo-width",
-        "symbol-sort-key", "raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min",
-        "raster-brightness-max", "raster-fade-duration",
+        "symbol-sort-key", "symbol-spacing", "raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min",
+        "raster-brightness-max", "raster-fade-duration", "icon-size", "icon-padding", "icon-opacity", "icon-halo-width",
     ]
 }
 
@@ -210,7 +212,7 @@ priv fn check_literal(name: str, v: Val, what: str) fails { Error } {
         if !(v is .Num(_)) { fail invalid("$what must be a number, not ${v.text()}") }
         return
     }
-    if name == "text-allow-overlap" || name == "text-ignore-placement" {
+    if name == "text-allow-overlap" || name == "text-ignore-placement" || name == "text-optional" || name == "icon-allow-overlap" || name == "icon-ignore-placement" || name == "icon-optional" {
         if !(v is .Bool(_)) { fail invalid("$what must be true or false, not ${v.text()}") }
         return
     }
@@ -251,8 +253,13 @@ priv fn check_literal(name: str, v: Val, what: str) fails { Error } {
 /// Reads a property value.
 priv fn parse_prop(name: str, j: std.json.Value, what: str, mut warnings: Vec<str>) -> Ex fails { Error } {
     let e: Ex = if j is .Object { .. } { parse_function(j, what)? } else { parse_ex(j, what, array_props().contains(name), mut warnings)? }
-    if name == "text-field" {
-        if e is .Lit(.Str(s)) { return tokens(s) }
+    if name == "text-field" || name == "icon-image" {
+        if e is .Lit(.Str(s)) {
+            if name == "icon-image" && !std.text.contains(s, "{") && maki_icon(s) == .None {
+                warnings.push("$what names `$s`, which is not one of Maki's icons, so no icon is drawn")
+            }
+            return tokens(s)
+        }
     }
     if e is .Lit(v) { check_literal(name, v, what)? }
     e
@@ -496,12 +503,18 @@ priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>,
             let e = parse_prop(name, v, pwhat, mut warnings)?
             if name == "visibility" {
                 l.visible = e != .Lit(.Str("none"))
-            } else if name == "symbol-placement" && e != .Lit(.Str("point")) {
-                warnings.push("$what: labels along lines are not supported yet, so they go at the middle of each line")
             } else {
                 l.props.push(Prop { name: name.clone(), value: e })
             }
         }
+    }
+    let along = for p in l.props {
+        if p.name == "symbol-placement" { break p.value != .Lit(.Str("point")) }
+    } else {
+        false
+    }
+    if along && l.sets("icon-image") {
+        warnings.push("$what: icons are drawn only at points, not along lines, so they are left out")
     }
     .Some(l)
 }
