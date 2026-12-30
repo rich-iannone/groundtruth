@@ -1101,3 +1101,131 @@ test "the pointer may pass over areas much larger than the view, for what is und
     let out = Viewport { width: 200, height: 100, x: 50.0, y: 25.0, scale: 2.0, ratio: 1.0 }
     assert m.identify_passing(out, 100.0, 50.0, 8.0) { _h: Hit => true } == .Some(land)
 }
+
+/// A square `side` degrees across with its south-west corner at (`x`, `y`).
+priv fn square_at(x: f64, y: f64, side: f64) -> gtx.geom.Geometry {
+    .Polygon([[gtx.geom.xy(x, y), gtx.geom.xy(x + side, y), gtx.geom.xy(x + side, y + side), gtx.geom.xy(x, y + side), gtx.geom.xy(x, y)]])
+}
+
+/// A small square of 4 people inside a big one of 100, and a line of 9, as layer `p`.
+priv fn middles_layer() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("p", gtx.crs.Crs.wgs84())
+    b.declare("pop", .Int)
+    let rows: Vec<(gtx.geom.Geometry, i64)> = [(square_at(6.0, 4.0, 1.0), 4), (square_at(0.0, 0.0, 10.0), 100), (.LineString([gtx.geom.xy(20.0, 0.0), gtx.geom.xy(30.0, 0.0)]), 9)]
+    for (g, pop) in rows { b.push(g.clone(), .Null, [gtx.table.Prop { key: "pop", value: .Int(pop) }]) }
+    b.finish()
+}
+
+/// The squares in green, with a circle at the middle of each feature as large as the root of its
+/// people, red for the big square and blue for the others; the larger under the smaller when
+/// `keyed`.
+priv fn middles_style(keyed: bool) -> Style fails { Error } {
+    let key = if keyed { r##""layout":{"circle-sort-key":["-",["get","pop"]]},"## } else { "" }
+    style_of(std.text.replace(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[
+        {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+        {"id":"land","type":"fill","source":"p","paint":{"fill-color":"#00ff00"}},
+        {"id":"sized","type":"circle","source":"p","gtx:placement":"center",KEY
+         "paint":{"circle-radius":["sqrt",["get","pop"]],"circle-color":["case",[">",["get","pop"],50],"#ff0000","#0000ff"]}}
+    ]}"##, "KEY", key))?
+}
+
+/// 200 pixels by 100 at 4 pixels a degree, centred on (10, 5): the big square's middle is at
+/// pixel (80, 50), the small one's at (86, 52) and the line's at (160, 70).
+priv fn middles_view() -> Viewport { Viewport { width: 200, height: 100, x: 10.0, y: 5.0, scale: 4.0, ratio: 1.0 } }
+
+test "circles at the middles of features are drawn, found and highlighted there, in the order of their key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = LiveMap.open(middles_style(true)?, [Source { name: "p", layer: middles_layer() }], .Some(gtx.crs.Crs.wgs84()))?
+        let v = middles_view()
+        let p = Painter.new()
+        let d = m.draw(v, mut p)?
+        // Three areas or lines and three circles.
+        assert d.features == 5
+        let land = layer_at(m.style, "land")
+        let sized = layer_at(m.style, "sized")
+        // The small circle is drawn over the big, and found there.
+        assert pixel_at(p, 86, 52) == (0, 0, 255, 255) && pixel_at(p, 75, 50) == (255, 0, 0, 255)
+        assert pixel_at(p, 160, 70) == (0, 0, 255, 255) && pixel_at(p, 64, 40) == (0, 255, 0, 255)
+        assert m.identify(v, 86.0, 52.0) == .Some(Hit { layer: sized, source: 0, row: 0 })
+        assert m.identify(v, 75.0, 50.0) == .Some(Hit { layer: sized, source: 0, row: 1 })
+        assert m.identify(v, 160.0, 70.0) == .Some(Hit { layer: sized, source: 0, row: 2 })
+        assert m.identify(v, 64.0, 40.0) == .Some(Hit { layer: land, source: 0, row: 1 })
+        assert m.identify(v, 160.0, 60.0) == .None
+        // Without the key, the big circle is drawn last, over the small.
+        let unkeyed = LiveMap.open(middles_style(false)?, [Source { name: "p", layer: middles_layer() }], .Some(gtx.crs.Crs.wgs84()))?
+        let _ = unkeyed.draw(v, mut p)?
+        assert pixel_at(p, 86, 52) == (255, 0, 0, 255)
+        assert unkeyed.identify(v, 86.0, 52.0) == .Some(Hit { layer: sized, source: 0, row: 1 })
+        // A box finds a circle by its middle.
+        let two: Vec<u64> = [0, 1]
+        let line: Vec<u64> = [2]
+        assert m.within(v, 0, 84.0, 50.0, 88.0, 54.0) == two
+        assert m.within(v, 0, 158.0, 68.0, 162.0, 72.0) == line
+        assert m.within(v, 0, 158.0, 60.0, 162.0, 62.0).len() == 0
+        // The line is drawn only as its circle, which shows it; the squares as their areas.
+        assert m.layer_of(0, 2) == .Some(sized) && m.layer_of(0, 1) == .Some(land)
+        // A circle's highlight covers the circle, not the square around it.
+        let h = m.highlight(v, Hit { layer: sized, source: 0, row: 1 }, Color.rgb(255, 255, 0), mut p)? ?? (fail Error { code: "test", message: "no highlight" })
+        assert p.width < 40 && h.left < 80 && 80 < h.left + p.width && h.top < 50 && 50 < h.top + p.height
+        let (_, _, _, a) = pixel_at(p, 80 - h.left, 50 - h.top)
+        assert a > 0
+        let _ = m.highlight(v, Hit { layer: land, source: 0, row: 1 }, Color.rgb(255, 255, 0), mut p)?
+        assert p.width > 40
+        let l = m.highlight_rows(v, 0, [2], Color.rgb(255, 255, 0), mut p)? ?? (fail Error { code: "test", message: "no highlight of the line" })
+        assert p.width < 20 && l.left < 160 && 160 < l.left + p.width
+        // Restyled to draw them, they are drawn as by a map opened with that style.
+        let plain = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[{"id":"land","type":"fill","source":"p","paint":{"fill-color":"#00ff00"}}]}"##)?
+        let restyled = LiveMap.open(plain, [Source { name: "p", layer: middles_layer() }], .Some(gtx.crs.Crs.wgs84()))?
+        restyled.restyle(middles_style(true)?)?
+        let q = Painter.new()
+        let _ = m.draw(v, mut p)?
+        let _ = restyled.draw(v, mut q)?
+        assert p.rgba == q.rgba
+        // Projected again, they are where a map opened in that CRS draws them.
+        m.reproject(ortho(10.0, 5.0)?)?
+        let fresh = LiveMap.open(middles_style(true)?, [Source { name: "p", layer: middles_layer() }], .Some(ortho(10.0, 5.0)?))?
+        let g = fresh.fit(200, 100, 8.0, 1.0)?
+        let a1 = m.draw(g, mut p)?
+        let a2 = fresh.draw(g, mut q)?
+        assert a1 == a2 && p.rgba == q.rgba
+        let mid = g.to_pixel(m.pr.point(gtx.geom.xy(6.5, 4.5)) ?? gtx.geom.xy(0.0, 0.0))
+        assert m.identify(g, mid.x, mid.y) == .Some(Hit { layer: sized, source: 0, row: 0 })
+        m.reproject(gtx.crs.Crs.wgs84())?
+        // Added a tile at a time and taken out again, they are drawn as the whole source is.
+        let empty = gtx.table.Builder.new("p", gtx.crs.Crs.wgs84())
+        empty.declare("pop", .Int)
+        let tiled = LiveMap.open(middles_style(true)?, [Source { name: "p", layer: empty.finish() }], .Some(gtx.crs.Crs.wgs84()))?
+        let all = middles_layer()
+        tiled.add_piece("p", 1, all.take([0, 1]), gtx.geom.Bbox.empty())?
+        tiled.add_piece("p", 2, all.take([2]), gtx.geom.Bbox.empty())?
+        let _ = m.draw(v, mut p)?
+        let _ = tiled.draw(v, mut q)?
+        assert p.rgba == q.rgba
+        assert tiled.identify(v, 160.0, 70.0) == .Some(Hit { layer: sized, source: 0, row: 2 })
+        // The line's tile kept, the squares' taken out.
+        tiled.drop_pieces("p", [2])?
+        assert tiled.identify(v, 160.0, 70.0) == .Some(Hit { layer: sized, source: 0, row: 0 })
+        assert tiled.identify(v, 86.0, 52.0) == .None
+    }
+}
+
+test "circles at the middles of the countries draw as render_png draws them" {
+    provide { std.sys.Host } {
+        let st = style_of(r##"{"version":8,"sources":{"countries":{"type":"geojson","data":"countries"}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+            {"id":"land","type":"fill","source":"countries","paint":{"fill-color":"#dddddd"}},
+            {"id":"sized","type":"circle","source":"countries","gtx:placement":"center",
+             "layout":{"circle-sort-key":["-",["get","POP_EST"]]},
+             "paint":{"circle-radius":["*",24,["sqrt",["/",["get","POP_EST"],1400000000]]],"circle-color":"#ff0000","circle-opacity":0.7,"circle-stroke-width":1,"circle-stroke-color":"#ffffff"}}
+        ]}"##)?
+        assert st.warnings.len() == 0
+        let countries: Vec<Source> = [ne_source("countries")?]
+        let surf = png_pixels(st, countries, MapOptions { width: 640, ..MapOptions.defaults() })?
+        let m = LiveMap.open(st, countries, .None)?
+        let v = m.fit(surf.width, surf.height, 16.0, 1.0)?
+        let p = Painter.new()
+        let _ = m.draw(v, mut p)?
+        let (mean, far) = picture_gap(surf.pixels, p.rgba, 32)
+        assert mean < 1.0 && far < 0.002
+    }
+}

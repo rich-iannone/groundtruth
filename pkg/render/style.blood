@@ -6,7 +6,9 @@
 /// projected globe, and `gtx:graticule`, meridians and parallels every `step` degrees. A style
 /// may name its CRS with `gtx:crs`, and a layer may filter with GroundTruth's SQL-like
 /// expressions in `gtx:where`, and with `"gtx:pick": false` be passed over by what a live map
-/// finds under the pointer or in a box.
+/// finds under the pointer or in a box. A circle layer with `"gtx:placement": "center"` draws one
+/// circle for each feature, of any geometry, at its middle (`Geometry.anchor`), rather than one
+/// at each of its points: with `circle-radius` from a field, that is a map of sized symbols.
 ///
 /// `image` sources, pictures of a longitude/latitude box, and the `raster` layers that draw them
 /// are read too; live maps draw them, in any projection, and static maps leave them out.
@@ -97,6 +99,9 @@ pub struct StyleLayer {
     pub visible: bool
     /// Whether the pointer and boxes find its features (`gtx:pick`, true unless false).
     pub pickable: bool
+    /// For a circle layer: whether it draws one circle at the middle of each feature
+    /// (`"gtx:placement": "center"`) rather than one at each of its points (`"points"`).
+    pub centered: bool
     filter: Option<Ex>
     props: Vec<Prop>
 }
@@ -135,6 +140,7 @@ priv fn layout_props(k: LayerKind) -> Vec<str> {
             "symbol-placement", "symbol-spacing", "text-font", "text-optional", "icon-image", "icon-size",
             "icon-padding", "icon-allow-overlap", "icon-ignore-placement", "icon-optional",
         ],
+        .Circle => ["visibility", "circle-sort-key"],
         _ => ["visibility"],
     }
 }
@@ -148,7 +154,7 @@ priv fn unsupported_props() -> Vec<str> {
         "fill-sort-key", "line-blur", "line-gap-width", "line-offset", "line-pattern", "line-gradient",
         "line-translate", "line-translate-anchor", "line-round-limit", "line-sort-key", "circle-blur",
         "circle-translate", "circle-translate-anchor", "circle-pitch-scale", "circle-pitch-alignment",
-        "circle-sort-key", "text-rotate", "text-letter-spacing", "text-keep-upright", "text-writing-mode",
+        "text-rotate", "text-letter-spacing", "text-keep-upright", "text-writing-mode",
         "text-pitch-alignment", "text-rotation-alignment", "text-halo-blur", "text-translate",
         "text-translate-anchor", "text-variable-anchor-offset", "text-max-angle",
         "symbol-z-order", "symbol-avoid-edges", "raster-hue-rotate",
@@ -164,7 +170,7 @@ priv fn number_props() -> Vec<str> {
         "background-opacity", "fill-opacity", "line-width", "line-opacity", "line-miter-limit", "circle-radius",
         "circle-opacity", "circle-stroke-width", "circle-stroke-opacity", "text-size", "text-max-width",
         "text-line-height", "text-radial-offset", "text-padding", "text-opacity", "text-halo-width",
-        "symbol-sort-key", "symbol-spacing", "raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min",
+        "symbol-sort-key", "circle-sort-key", "symbol-spacing", "raster-opacity", "raster-saturation", "raster-contrast", "raster-brightness-min",
         "raster-brightness-max", "raster-fade-duration", "icon-size", "icon-padding", "icon-opacity", "icon-halo-width",
     ]
 }
@@ -428,7 +434,7 @@ priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>,
         let kinds: Vec<str> = ["background", "fill", "line", "circle", "symbol", "raster"]
         fail invalid("$what has type `$t`; layer types are ${one_of(kinds)}${did_you_mean(t, kinds)}")
     }
-    let l = StyleLayer { id: id.clone(), kind, source: "", condition: .None, minzoom: 0.0, maxzoom: 24.0, visible: true, pickable: true, filter: .None, props: [] }
+    let l = StyleLayer { id: id.clone(), kind, source: "", condition: .None, minzoom: 0.0, maxzoom: 24.0, visible: true, pickable: true, centered: false, filter: .None, props: [] }
     // Warnings about a layer whose source is left out are left out with it.
     let before = warnings.len()
     let paint: Option<std.json.Value> = .None
@@ -446,6 +452,15 @@ priv fn parse_layer(j: std.json.Value, sources: [SourceSpec], skipped: Vec<str>,
             l.condition = .Some(v.as_str() ?? (fail invalid("$what: `gtx:where` must be a string, such as \"pop_max > 1000000\"")))
         } else if key == "gtx:pick" {
             l.pickable = v.as_bool() ?? (fail invalid("$what: `gtx:pick` must be true or false"))
+        } else if key == "gtx:placement" {
+            let placements: Vec<str> = ["points", "center"]
+            let p = v.as_str() ?? (fail invalid("$what: `gtx:placement` must be ${one_of(placements)}"))
+            if !placements.contains(p) { fail invalid("$what: `gtx:placement` must be ${one_of(placements)}, not `$p`${did_you_mean(p, placements)}") }
+            if kind == .Circle {
+                l.centered = p == "center"
+            } else {
+                warnings.push("$what: `gtx:placement` places circles, so it is ignored on a `$t` layer")
+            }
         } else if key == "minzoom" {
             l.minzoom = v.as_f64() ?? (fail invalid("$what: `minzoom` must be a number"))
         } else if key == "maxzoom" {
@@ -557,10 +572,11 @@ pub fn StyleLayer.passes(sl: StyleLayer, l: gtx.table.Layer, row: u64, zoom: f64
     true
 }
 
-/// Whether every property the layer sets is the same for every feature, at any one zoom.
+/// Whether every property the layer paints with is the same for every feature, at any one zoom.
+/// The order circles are drawn in is not paint.
 priv fn uniform_paint(sl: StyleLayer) -> bool {
     for p in sl.props {
-        if !ex_uniform(p.value) { return false }
+        if p.name != "circle-sort-key" && !ex_uniform(p.value) { return false }
     }
     true
 }

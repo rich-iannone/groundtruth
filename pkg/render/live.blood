@@ -572,6 +572,21 @@ priv fn project_shapes_at_once(l: gtx.table.Layer, pr: Projector, outlines: bool
     (s, t.warnings.clone())
 }
 
+/// Anchors `at`, of a layer in `crs` (as `centers_of` finds them), projected: a source of single
+/// points, one for each feature, indexed.
+priv fn project_anchors(at: [gtx.geom.Coord], crs: gtx.crs.Crs, pr: Projector) -> Shapes fails { Error } {
+    let t = try { gtx.crs.Transformer.new(crs, pr.geographic)? } catch { e => fail crs_error(e) }
+    let s = Shapes.new(true, at.len())
+    for c in at {
+        let q: Option<gtx.geom.Coord> = if c.is_finite() { pr.point(t.apply(c)) } else { .None }
+        let p = q ?? gtx.geom.xy(std.f64.NAN, std.f64.NAN)
+        s.xy.push(p.x)
+        s.xy.push(p.y)
+    }
+    s.index()
+    s
+}
+
 /// The whole map's outline, filled and stroked as one feature.
 priv fn sphere_shapes(pr: Projector) -> Shapes {
     let s = Shapes.new(false, 1)
@@ -1441,6 +1456,11 @@ pub struct LiveMap {
     blank: gtx.table.Layer
     /// For each source: whether its shapes have its polygons' outlines.
     outlined: Vec<bool>
+    /// For each source: whether a layer draws a circle at the middle of each of its features, and
+    /// if so where, in the source's CRS, then projected as a source of single points.
+    with_anchors: Vec<bool>
+    anchor_at: Vec<Vec<gtx.geom.Coord>>
+    anchors: Vec<Shapes>
     /// What reading and projecting the sources found, for the warnings of each style after.
     read_notes: Vec<str>
     /// The pictures given for `image` sources, and for each source, the one it draws.
@@ -1538,13 +1558,23 @@ pub fn LiveMap.open_with(style: Style, move sources: Vec<Source>, move pictures:
     let frame = data_frame(extent, target, pr)?
     let outlined: Vec<bool> = []
     for j in 0..drawn.len() { outlined.push(kinds[j] == .GeoJson && wants_outlines(style, drawn[j].name)) }
+    let with_anchors: Vec<bool> = []
+    let anchor_at: Vec<Vec<gtx.geom.Coord>> = []
+    let anchors: Vec<Shapes> = []
+    for j in 0..drawn.len() {
+        let wanted = kinds[j] == .GeoJson && wants_anchors(style, drawn[j].name)
+        let at: Vec<gtx.geom.Coord> = if wanted { centers_of(drawn[j].layer) } else { [] }
+        anchors.push(if wanted { project_anchors(at, drawn[j].layer.crs, pr)? } else { Shapes.new(true, 0) })
+        with_anchors.push(wanted)
+        anchor_at.push(at)
+    }
     let (source_of, keep, zoomed) = bind(style, drawn, mut warnings)?
     let blank = lone_layer("", pr.geographic)
     let left: Vec<bool> = Vec.filled(drawn.len(), false)
     let tiled: Vec<bool> = Vec.filled(drawn.len(), false)
     let pieces: Vec<Vec<Piece>> = []
     for _ in 0..drawn.len() { pieces.push([]) }
-    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank, outlined, read_notes, pictures, picture_of, pr, rough: false, left, tiled, pieces }
+    LiveMap { style: style.clone(), crs: target, warnings, sources: drawn, kinds, extent: frame, shapes, source_of, keep, zoomed, back, blank, outlined, with_anchors, anchor_at, anchors, read_notes, pictures, picture_of, pr, rough: false, left, tiled, pieces }
 }
 
 /// Where the picture for source `name` is among `pictures`.
@@ -1620,6 +1650,13 @@ pub fn LiveMap.restyle(mut m: LiveMap, style: Style) fails { Error } {
         let (sh, _) = project_shapes(m.sources[j].layer, pr, true, 0.0, m.pieces[j])?
         m.shapes[j] = sh
         m.outlined[j] = true
+    }
+    for j in 0..m.sources.len() {
+        if m.kinds[j] != .GeoJson || m.with_anchors[j] || !wants_anchors(style, m.sources[j].name) { continue }
+        let at = centers_of(m.sources[j].layer)
+        m.anchors[j] = project_anchors(at, m.sources[j].layer.crs, m.pr)?
+        m.anchor_at[j] = at
+        m.with_anchors[j] = true
     }
     for spec in style.sources {
         if spec.kind != .Image { continue }
@@ -1705,6 +1742,7 @@ pub fn LiveMap.add_piece(mut m: LiveMap, name: str, key: u64, move rows: gtx.tab
     let j = m.features_named(name)?
     m.put_piece(j, key, move rows, cut)?
     m.shapes[j].index()
+    if m.with_anchors[j] { m.anchors[j].index() }
 }
 
 /// Adds tiles to source `name` as `add_piece` adds each, by key, features and cut, finding the
@@ -1714,6 +1752,7 @@ pub fn LiveMap.add_pieces(mut m: LiveMap, name: str, move tiles: Vec<(u64, gtx.t
     if tiles.len() == 0 { return }
     for (key, rows, cut) in move tiles { m.put_piece(j, key, move rows, cut)? }
     m.shapes[j].index()
+    if m.with_anchors[j] { m.anchors[j].index() }
 }
 
 /// Takes the tiles of source `name` out of the map, as `add_pieces` takes them: each by its key,
@@ -1761,6 +1800,12 @@ priv fn LiveMap.put_piece(mut m: LiveMap, j: u64, key: u64, move rows: gtx.table
         m.sources[j].layer.fields[c].kind = m.sources[j].layer.fields[c].kind.widen(rows.fields[c].kind)
         for v in move std.mem.take(mut rows.columns[c]) { m.sources[j].layer.columns[c].push(v) }
     }
+    if m.with_anchors[j] {
+        let at = centers_of(rows)
+        let more = project_anchors(at, rows.crs, m.pr)?
+        if from == 0 { m.anchors[j] = more } else { m.anchors[j].append(more) }
+        if from == 0 { m.anchor_at[j] = at } else { for c in at { m.anchor_at[j].push(c) } }
+    }
     for g in move std.mem.take(mut rows.geoms) { m.sources[j].layer.geoms.push(g) }
     for id in move std.mem.take(mut rows.ids) { m.sources[j].layer.ids.push(id) }
     if from == 0 {
@@ -1804,6 +1849,11 @@ priv fn LiveMap.drop_at(mut m: LiveMap, j: u64, keep: [u64]) {
     }
     m.sources[j].layer = m.sources[j].layer.take(rows)
     m.shapes[j] = m.shapes[j].take(rows)
+    if m.with_anchors[j] {
+        m.anchors[j] = m.anchors[j].take(rows)
+        let was = std.mem.take(mut m.anchor_at[j])
+        for r in rows { m.anchor_at[j].push(was[r]) }
+    }
     for i in 0..m.style.layers.len() {
         if m.source_of[i] != .Some(j) || m.keep[i].len() == 0 { continue }
         let was = std.mem.take(mut m.keep[i])
@@ -1890,6 +1940,11 @@ priv fn LiveMap.reprojected(mut m: LiveMap, crs: gtx.crs.Crs, move pr: Projector
         shapes.push(sh)
         j += 1
     }
+    // The anchors of the sources projected anew, projected with them.
+    let anchors: Vec<Shapes> = []
+    for k in 0..m.sources.len() {
+        anchors.push(if m.with_anchors[k] && !left[k] { project_anchors(m.anchor_at[k], m.sources[k].layer.crs, pr)? } else { Shapes.new(true, 0) })
+    }
     let frame = data_frame(extent, crs, pr)?
     let read_notes: Vec<str> = []
     for (w, names) in source_notes { note(mut read_notes, "${sources_text(names)}: $w") }
@@ -1909,6 +1964,9 @@ priv fn LiveMap.reprojected(mut m: LiveMap, crs: gtx.crs.Crs, move pr: Projector
     // of when it was last projected in full.
     for k in 0..left.len() {
         if left[k] { std.mem.swap(mut shapes[k], mut m.shapes[k]) }
+    }
+    for k in 0..left.len() {
+        if m.with_anchors[k] && !left[k] { std.mem.swap(mut anchors[k], mut m.anchors[k]) }
     }
     if !rough {
         m.warnings = warnings
@@ -2003,9 +2061,19 @@ priv fn LiveMap.keeps(m: LiveMap, i: u64, l: gtx.table.Layer, r: u64, zoom: f64)
     !m.zoomed[i] || m.style.layers[i].passes(l, r, zoom)
 }
 
-/// The features of source `j` that style layer `i` draws at `zoom` whose boxes meet `b`.
+/// Whether style layer `i` draws a circle at the middle of each feature of its source, where
+/// `anchors` has it, rather than at each of its points.
+priv fn LiveMap.centers(m: LiveMap, i: u64) -> bool {
+    let sl = m.style.layers[i]
+    if sl.kind != .Circle || !sl.centered { return false }
+    if m.source_of[i] is .Some(j) { m.with_anchors[j] } else { false }
+}
+
+/// The features of source `j` that style layer `i` draws at `zoom` whose boxes meet `b`: for a
+/// layer that `centers`, those whose middles are in `b`.
 priv fn LiveMap.rows_in(m: LiveMap, i: u64, j: u64, b: gtx.geom.Bbox, zoom: f64) -> Vec<u64> {
     let l = m.sources[j].layer
+    if m.centers(i) { return m.anchors[j].rows_meeting(b) { r: u64 => m.keeps(i, l, r, zoom) } }
     m.shapes[j].rows_meeting(b) { r: u64 => m.keeps(i, l, r, zoom) }
 }
 
@@ -2203,40 +2271,11 @@ priv fn LiveMap.draw_rows(m: LiveMap, v: Viewport, top: u64, height: u64, labels
                 p.dash.clear()
             }
         } else if sl.kind == .Circle {
-            let stamp: Option<u64> = if fixed { p.stamp_for(paint) } else { .None }
-            if stamp is .Some(k) && rows.len() > p.dense {
-                if (paint.radius > 0.0 || paint.width > 0.0) && (paint.fill != 0 || (paint.width > 0.0 && paint.stroke != 0)) {
-                    out.positions += p.dots_under(s, rows, k, aff, clip)
-                    for r in rows {
-                        if !s.meets(r, prior) { out.features += 1 }
-                    }
-                }
-                continue
-            }
-            for r in rows {
-                let pa = if fixed { paint } else { paint_of(sl, l, r, zoom, v.ratio) }
-                if pa.radius == 0.0 && pa.width == 0.0 { continue }
-                if pa.fill == 0 && (pa.width == 0.0 || pa.stroke == 0) { continue }
-                let st = if fixed { stamp } else { p.stamp_for(pa) }
-                if s.points {
-                    let x = aff.ox + s.xy[2 * r] * aff.s
-                    let y = aff.oy - s.xy[2 * r + 1] * aff.s
-                    if !clip.contains(gtx.geom.xy(x, y)) { continue }
-                    p.dot(st, x, y, pa)
-                    out.positions += 1
-                } else {
-                    for k in s.feature_at[r]..s.feature_at[r + 1] {
-                        if s.kinds[k] != RUN_POINTS { continue }
-                        for q in s.run_at[k]..s.run_at[k + 1] {
-                            let x = aff.ox + s.xy[2 * q] * aff.s
-                            let y = aff.oy - s.xy[2 * q + 1] * aff.s
-                            if !clip.contains(gtx.geom.xy(x, y)) { continue }
-                            p.dot(st, x, y, pa)
-                            out.positions += 1
-                        }
-                    }
-                }
-                if !s.meets(r, prior) { out.features += 1 }
+            let ordered = drawing_order(sl, l, move rows, zoom)
+            if m.centers(i) {
+                p.circles(sl, l, m.anchors[j], ordered, zoom, v.ratio, aff, clip, prior, mut out)
+            } else {
+                p.circles(sl, l, s, ordered, zoom, v.ratio, aff, clip, prior, mut out)
             }
         }
     }
@@ -2244,6 +2283,47 @@ priv fn LiveMap.draw_rows(m: LiveMap, v: Viewport, top: u64, height: u64, labels
     out
 }
 
+/// Draws the circles style layer `sl` draws for features `rows` of `l`, in that order, at the
+/// positions `s` has for them, as `draw_rows` does, and adds what it drew to `out`.
+priv fn Painter.circles(mut p: Painter, sl: StyleLayer, l: gtx.table.Layer, s: Shapes, rows: [u64], zoom: f64, ratio: f64, aff: Affine, clip: gtx.geom.Bbox, prior: gtx.geom.Bbox, mut out: Drawing) {
+    let fixed = uniform_paint(sl)
+    let paint = paint_of(sl, l, rows[0], zoom, ratio)
+    let stamp: Option<u64> = if fixed { p.stamp_for(paint) } else { .None }
+    if stamp is .Some(k) && rows.len() > p.dense {
+        if (paint.radius > 0.0 || paint.width > 0.0) && (paint.fill != 0 || (paint.width > 0.0 && paint.stroke != 0)) {
+            out.positions += p.dots_under(s, rows, k, aff, clip)
+            for r in rows {
+                if !s.meets(r, prior) { out.features += 1 }
+            }
+        }
+        return
+    }
+    for r in rows {
+        let pa = if fixed { paint } else { paint_of(sl, l, r, zoom, ratio) }
+        if pa.radius == 0.0 && pa.width == 0.0 { continue }
+        if pa.fill == 0 && (pa.width == 0.0 || pa.stroke == 0) { continue }
+        let st = if fixed { stamp } else { p.stamp_for(pa) }
+        if s.points {
+            let x = aff.ox + s.xy[2 * r] * aff.s
+            let y = aff.oy - s.xy[2 * r + 1] * aff.s
+            if !clip.contains(gtx.geom.xy(x, y)) { continue }
+            p.dot(st, x, y, pa)
+            out.positions += 1
+        } else {
+            for k in s.feature_at[r]..s.feature_at[r + 1] {
+                if s.kinds[k] != RUN_POINTS { continue }
+                for q in s.run_at[k]..s.run_at[k + 1] {
+                    let x = aff.ox + s.xy[2 * q] * aff.s
+                    let y = aff.oy - s.xy[2 * q + 1] * aff.s
+                    if !clip.contains(gtx.geom.xy(x, y)) { continue }
+                    p.dot(st, x, y, pa)
+                    out.positions += 1
+                }
+            }
+        }
+        if !s.meets(r, prior) { out.features += 1 }
+    }
+}
 
 /// A strip of a view, drawn by its own painter.
 priv struct Strip {
@@ -2521,35 +2601,51 @@ pub fn LiveMap.identify(m: LiveMap, v: Viewport, px: f64, py: f64) -> Option<Hit
 /// it is passed over, and a lake in it, or a country as small, is found.
 pub fn LiveMap.identify_passing(m: LiveMap, v: Viewport, px: f64, py: f64, most: f64, large: |Hit| -> bool) -> Option<Hit> {
     let zoom = m.zoom(v)
-    // The view's area, in projected units.
-    let seen = v.width.to_f64() * v.height.to_f64() / (v.scale * v.scale)
-    let sized = most < std.f64.INFINITY && seen > 0.0
-    let aff = v.affine()
-    let at = v.to_map(px, py)
     let i = m.style.layers.len()
     while i > 0 {
         i -= 1
         let sl = m.style.layers[i]
         if sl.kind == .Background || sl.kind == .Symbol || sl.kind == .Raster || !sl.pickable || !m.drawable(i, zoom) { continue }
         let j = m.source_of[i] ?? continue
-        let s = m.shapes[j]
-        let l = m.sources[j].layer
-        if s.len() == 0 { continue }
-        let fixed = uniform_paint(sl)
-        let paint = paint_of(sl, l, 0, zoom, v.ratio)
-        // Look as far as the layer draws past a feature's box, which with paint that varies
-        // may be as far as the margin features are drawn in.
-        let d = (if fixed { reach_of(sl.kind, paint, v.ratio) } else { MARGIN * v.ratio }) / v.scale
-        let near = gtx.geom.Bbox.of(at.x - d, at.y - d, at.x + d, at.y + d)
-        let found = s.last_meeting(near) { r: u64 =>
-            if !m.keeps(i, l, r, zoom) { return false }
-            let pa = if fixed { paint } else { paint_of(sl, l, r, zoom, v.ratio) }
-            if !s.hits(r, sl.kind, aff, px, py, at, reach_of(sl.kind, pa, v.ratio)) { return false }
-            !(sized && sl.kind == .Fill && large(Hit { layer: i, source: j, row: r }) && s.area_under(r, at) > most * seen)
-        }
+        let found = if m.centers(i) { m.top_hit(i, j, m.anchors[j], v, px, py, most, large) } else { m.top_hit(i, j, m.shapes[j], v, px, py, most, large) }
         if found is .Some(r) { return .Some(Hit { layer: i, source: j, row: r }) }
     }
     .None
+}
+
+/// The feature of source `j` that style layer `i` draws on top at pixel (`px`, `py`) of view
+/// `v`, at the positions `s` has for them, as `identify_passing` finds it.
+priv fn LiveMap.top_hit(m: LiveMap, i: u64, j: u64, s: Shapes, v: Viewport, px: f64, py: f64, most: f64, large: |Hit| -> bool) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let sl = m.style.layers[i]
+    let l = m.sources[j].layer
+    let zoom = m.zoom(v)
+    // The view's area, in projected units.
+    let seen = v.width.to_f64() * v.height.to_f64() / (v.scale * v.scale)
+    let sized = most < std.f64.INFINITY && seen > 0.0
+    let aff = v.affine()
+    let at = v.to_map(px, py)
+    let fixed = uniform_paint(sl)
+    let paint = paint_of(sl, l, 0, zoom, v.ratio)
+    // Look as far as the layer draws past a feature's box, which with paint that varies
+    // may be as far as the margin features are drawn in.
+    let d = (if fixed { reach_of(sl.kind, paint, v.ratio) } else { MARGIN * v.ratio }) / v.scale
+    let near = gtx.geom.Bbox.of(at.x - d, at.y - d, at.x + d, at.y + d)
+    s.topmost(sl, l, near, zoom) { r: u64 =>
+        if !m.keeps(i, l, r, zoom) { return false }
+        let pa = if fixed { paint } else { paint_of(sl, l, r, zoom, v.ratio) }
+        if !s.hits(r, sl.kind, aff, px, py, at, reach_of(sl.kind, pa, v.ratio)) { return false }
+        !(sized && sl.kind == .Fill && large(Hit { layer: i, source: j, row: r }) && s.area_under(r, at) > most * seen)
+    }
+}
+
+/// Of the features of `s` whose boxes meet `b` that `hit` holds for, the one style layer `sl`
+/// draws last, over the others: the last, or of circles drawn in the order of a key, the last
+/// in that order.
+priv fn Shapes.topmost(s: Shapes, sl: StyleLayer, l: gtx.table.Layer, b: gtx.geom.Bbox, zoom: f64, hit: |u64| -> bool) -> Option<u64> {
+    if sl.kind != .Circle || !sl.sets("circle-sort-key") { return s.last_meeting(b) { r: u64 => hit(r) } }
+    let ordered = drawing_order(sl, l, s.rows_meeting(b) { r: u64 => hit(r) }, zoom)
+    if ordered.len() == 0 { .None } else { .Some(ordered[ordered.len() - 1]) }
 }
 
 /// Whether the segment from (`ax`, `ay`) to (`bx`, `by`) meets box `b`: when the boxes around
@@ -2615,8 +2711,10 @@ pub fn LiveMap.within(m: LiveMap, v: Viewport, j: u64, x0: f64, y0: f64, x1: f64
     for i in 0..m.style.layers.len() {
         let sl = m.style.layers[i]
         if sl.kind == .Background || sl.kind == .Symbol || sl.kind == .Raster || !sl.pickable || m.source_of[i] != .Some(j) || !m.drawable(i, zoom) { continue }
+        // A circle at a feature's middle is in the box when its middle is.
+        let centered = m.centers(i)
         for r in m.rows_in(i, j, b, zoom) {
-            if s.meets_box(r, b) { out.push(r) }
+            if centered || s.meets_box(r, b) { out.push(r) }
         }
     }
     out.sort()
@@ -2649,23 +2747,28 @@ priv fn Shapes.layer_kind(s: Shapes, r: u64) -> LayerKind {
 }
 
 /// The style layer that draws feature `r` of source `j`, as `identify` would find it: the
-/// topmost shown that draws its kind of geometry and keeps it, or else the topmost that draws
-/// that kind at all.
+/// topmost shown that draws its kind of geometry and keeps it, or else the topmost shown that
+/// draws a circle at its middle and keeps it, or else the topmost that draws its kind at all.
 pub fn LiveMap.layer_of(m: LiveMap, j: u64, r: u64) -> Option<u64> {
     if j >= m.shapes.len() || r >= m.shapes[j].len() { return .None }
     let want = m.shapes[j].layer_kind(r)
+    let circled: Option<u64> = .None
     let fallback: Option<u64> = .None
     let i = m.style.layers.len()
     while i > 0 {
         i -= 1
         if m.source_of[i] != .Some(j) { continue }
         let sl = m.style.layers[i]
-        if sl.kind != want { continue }
         let kept = m.keep[i]
-        if sl.visible && (kept.len() == 0 || kept[r]) { return .Some(i) }
+        let shown = sl.visible && (kept.len() == 0 || kept[r])
+        if sl.kind != want {
+            if shown && circled == .None && m.centers(i) { circled = .Some(i) }
+            continue
+        }
+        if shown { return .Some(i) }
         if fallback == .None { fallback = .Some(i) }
     }
-    fallback
+    if circled is .Some(_) { circled } else { fallback }
 }
 
 /// How feature `r` of source `j` is highlighted: the kind of layer it is drawn as, its paint,
@@ -2723,8 +2826,9 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
     let zoom = m.zoom(v)
     let aff = v.affine()
     let seen = v.bounds(MARGIN * v.ratio)
-    // The rows in view, each with its layer, and the pixels they cover.
-    let drawn: Vec<(u64, LayerKind, Paint)> = []
+    // The rows in view, each with its layer, whether that draws a circle at its middle, and the
+    // pixels they cover.
+    let drawn: Vec<(u64, LayerKind, Paint, bool)> = []
     let under = m.style.layers.len()
     let x0 = std.f64.INFINITY
     let y0 = std.f64.INFINITY
@@ -2732,16 +2836,17 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
     let y1 = -std.f64.INFINITY
     for r in rows {
         if r >= s.len() { continue }
-        let b = s.bbox(r)
-        if b.is_empty() || !s.meets(r, seen) { continue }
         let at = if layer is .Some(i) { Option<u64>.Some(i) } else { m.layer_of(j, r) }
+        let centered = if at is .Some(i) { m.centers(i) } else { false }
+        let b = if centered { m.anchors[j].bbox(r) } else { s.bbox(r) }
+        if b.is_empty() || !b.intersects(seen) { continue }
         let (kind, pa, pad) = m.highlight_paint(j, r, at, zoom, v.ratio)
         under = std.num.min(under, if at is .Some(i) { i + 1 } else { 0 })
         x0 = std.f64.min(x0, std.f64.floor(aff.ox + b.minx * aff.s - pad))
         y0 = std.f64.min(y0, std.f64.floor(aff.oy - b.maxy * aff.s - pad))
         x1 = std.f64.max(x1, std.f64.ceil(aff.ox + b.maxx * aff.s + pad))
         y1 = std.f64.max(y1, std.f64.ceil(aff.oy - b.miny * aff.s + pad))
-        drawn.push((r, kind, pa))
+        drawn.push((r, kind, pa, centered))
     }
     if drawn.len() == 0 { return .None }
     x0 = std.f64.max(x0, 0.0)
@@ -2753,7 +2858,9 @@ priv fn LiveMap.highlight_at(m: LiveMap, v: Viewport, j: u64, rows: [u64], layer
     let a = Affine { s: aff.s, ox: aff.ox - x0, oy: aff.oy - y0 }
     let margin = MARGIN * v.ratio
     let clip = gtx.geom.Bbox.of(-margin, -margin, x1 - x0 + margin, y1 - y0 + margin)
-    for (r, kind, pa) in drawn { p.highlight_one(s, r, kind, pa, a, clip, color, v.ratio) }
+    for (r, kind, pa, centered) in drawn {
+        if centered { p.highlight_one(m.anchors[j], r, kind, pa, a, clip, color, v.ratio) } else { p.highlight_one(s, r, kind, pa, a, clip, color, v.ratio) }
+    }
     p.finish()
     .Some(Highlight { left: x0.to_u64(), top: y0.to_u64(), under })
 }

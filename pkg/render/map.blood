@@ -242,6 +242,55 @@ priv fn wants_outlines(style: Style, name: str) -> bool {
     false
 }
 
+/// Whether a layer draws one circle at the middle of each feature of source `name`.
+priv fn wants_anchors(style: Style, name: str) -> bool {
+    for sl in style.layers {
+        if sl.kind == .Circle && sl.centered && sl.source == name { return true }
+    }
+    false
+}
+
+/// Where a layer that draws one circle for each feature of `l` draws it, in `l`'s CRS: NaN where
+/// the feature has no position.
+priv fn centers_of(l: gtx.table.Layer) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(l.len())
+    for g in l.geoms { out.push(g.anchor() ?? gtx.geom.xy(std.f64.NAN, std.f64.NAN)) }
+    out
+}
+
+/// The anchors of `l`'s features, projected by `pr` and placed by `aff`, each as a point; empty
+/// where a feature has none, or it is off the map or outside `clip`.
+priv fn anchor_pixels(l: gtx.table.Layer, pr: Projector, aff: Affine, clip: gtx.geom.Bbox) -> Vec<gtx.geom.Geometry> fails { Error } {
+    let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
+    let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
+    for c in centers_of(l) {
+        let q: Option<gtx.geom.Coord> = if c.is_finite() { pr.point(t.apply(c)) } else { .None }
+        let g: gtx.geom.Geometry = .Empty
+        if q is .Some(p) {
+            let a = aff.apply(p)
+            if clip.contains(a) { g = .Point(a) }
+        }
+        out.push(g)
+    }
+    out
+}
+
+/// Rows `rows` of `l` in the order layer `sl` draws them: for a circle layer with a
+/// `circle-sort-key`, by it, the lowest first and so the highest on top, and then as they come;
+/// otherwise as they come.
+priv fn drawing_order(sl: StyleLayer, l: gtx.table.Layer, move rows: Vec<u64>, zoom: f64) -> Vec<u64> {
+    if sl.kind != .Circle || !sl.sets("circle-sort-key") { return rows }
+    let keyed: Vec<(f64, u64)> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let k = sl.num("circle-sort-key", l, r, zoom, 0.0)
+        keyed.push((if k.is_nan() { 0.0 } else { k }, r))
+    }
+    keyed.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<u64> = Vec.with_capacity(keyed.len())
+    for (_, r) in keyed { out.push(r) }
+    out
+}
+
 /// One SVG element: what places it, and how it is painted.
 priv struct Shape {
     geom: str
@@ -615,6 +664,9 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
         for g in d.outlines { opx.push(to_pixels(g, aff, clip)) }
         opxs.push(opx)
     }
+    // Where the layers that draw a circle for each feature draw it, by source.
+    let centers: Vec<Vec<gtx.geom.Geometry>> = []
+    for d in drawn { centers.push(if d.kind == .GeoJson && wants_anchors(style, d.name) { anchor_pixels(d.layer, pr, aff, clip)? } else { [] }) }
     // Which features each layer draws.
     let blank = lone_layer("", pr.geographic)
     let n = style.layers.len()
@@ -636,13 +688,15 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
             let d = drawn[j]
             let l = d.layer
             let cond = layer_condition(sl, d.name, l, mut warnings)?
+            let centered = sl.kind == .Circle && sl.centered && centers[j].len() == l.len()
             for r in 0..l.len() {
-                if pxs[j][r] is .Empty { continue }
+                if (if centered { centers[j][r] is .Empty } else { pxs[j][r] is .Empty }) { continue }
                 if cond is .Some(c) {
                     if !c.holds(l, r) { continue }
                 }
                 if sl.passes(l, r, zoom) { rows.push(r) }
             }
+            rows = drawing_order(sl, l, move rows, zoom)
         }
         source_of.push(at)
         rows_of.push(rows)
@@ -766,7 +820,7 @@ priv fn render(style: Style, sources: [Source], options: MapOptions, png: bool) 
                 shapes.push(Shape { geom: "d=\"$path\"", paint })
             } else if sl.kind == .Circle {
                 let pts: Vec<gtx.geom.Coord> = []
-                points_of(g, mut pts)
+                if sl.centered && centers[j].len() == l.len() { points_of(centers[j][r], mut pts) } else { points_of(g, mut pts) }
                 if pts.len() == 0 { continue }
                 let radius = std.f64.max(sl.num("circle-radius", l, r, zoom, 5.0), 0.0)
                 let fill = sl.color("circle-color", l, r, zoom, Color.black()).fade(sl.num("circle-opacity", l, r, zoom, 1.0))

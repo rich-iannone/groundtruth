@@ -439,3 +439,67 @@ test "properties a source lacks warn with a hint" {
     // The default radius is used.
     assert std.text.contains(r.svg, " r=\"5\"")
 }
+
+/// The `cx`, `cy` and `r` of each circle `svg` draws, in order.
+priv fn circles_in(svg: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let parts = std.text.split(svg, "<circle ")
+    for k in 1..parts.len() {
+        let at = parts[k]
+        let cx = std.text.split(std.text.split(at, "cx=\"")[1], "\"")[0]
+        let cy = std.text.split(std.text.split(at, "cy=\"")[1], "\"")[0]
+        let r = std.text.split(std.text.split(at, " r=\"")[1], "\"")[0]
+        out.push((cx.clone(), cy.clone(), r.clone()))
+    }
+    out
+}
+
+test "circles drawn at the middles of features, in the order of a key" {
+    let text = r##"{"version":8,"sources":{"p":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"pop":4},"geometry":{"type":"Polygon","coordinates":[[[20,0],[22,0],[22,2],[20,2],[20,0]]]}},
+            {"type":"Feature","properties":{"pop":100},"geometry":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]]]}},
+            {"type":"Feature","properties":{"pop":9},"geometry":{"type":"LineString","coordinates":[[0,20],[10,20]]}},
+            {"type":"Feature","properties":{"pop":16},"geometry":{"type":"MultiPoint","coordinates":[[30,0],[30,10]]}},
+            {"type":"Feature","properties":{"pop":1},"geometry":null}]}}},
+        "layers":[
+            {"id":"c","type":"circle","source":"p","gtx:placement":"PLACE",
+             "layout":{"circle-sort-key":["-",["get","pop"]]},
+             "paint":{"circle-radius":["sqrt",["get","pop"]],"circle-color":"#f00"}}
+        ]}"##
+    let st = style_of(std.text.replace(text, "PLACE", "center"))?
+    assert st.warnings.len() == 0 && st.layers[0].centered
+    let no_sources: Vec<Source> = []
+    let r = render_svg(st, no_sources, MapOptions.defaults())?
+    // One circle for each feature with a place, whatever its kind; the largest drawn first, so
+    // that the smaller are drawn over it.
+    let cs = circles_in(r.svg)
+    assert cs.len() == 4
+    assert cs[0].2 == "10" && cs[1].2 == "4" && cs[2].2 == "3" && cs[3].2 == "2"
+    // The square's middle is above the middle of the line under it, and the two points' mean
+    // is level with it.
+    assert cs[0].0 == cs[2].0 && cs[0].1 == cs[1].1
+    // At each point, as before, only the points have circles, in the order of the key too.
+    let points = style_of(std.text.replace(text, "PLACE", "points"))?
+    assert !points.layers[0].centered
+    let pr = render_svg(points, no_sources, MapOptions.defaults())?
+    let ps = circles_in(pr.svg)
+    assert ps.len() == 2 && ps[0].2 == "4" && ps[0].0 == ps[1].0
+    // Without a key they are drawn in the order of the features.
+    let unkeyed = style_of(std.text.replace(std.text.replace(text, "PLACE", "center"), r##""layout":{"circle-sort-key":["-",["get","pop"]]},"##, ""))?
+    let ur = render_svg(unkeyed, no_sources, MapOptions.defaults())?
+    let us = circles_in(ur.svg)
+    assert us.len() == 4 && us[0].2 == "2" && us[1].2 == "10"
+}
+
+test "gtx:placement is read on circle layers and checked" {
+    let bad = style_error(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[{"id":"c","type":"circle","source":"p","gtx:placement":"centre"}]}"##)
+    assert bad.code == "style-invalid"
+    assert bad.message == "layer `c`: `gtx:placement` must be `points` or `center`, not `centre`; did you mean `center`?"
+    let kind = style_error(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[{"id":"c","type":"circle","source":"p","gtx:placement":1}]}"##)
+    assert kind.message == "layer `c`: `gtx:placement` must be `points` or `center`"
+    let fill = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[{"id":"f","type":"fill","source":"p","gtx:placement":"center"}]}"##)?
+    assert fill.warnings == ["layer `f`: `gtx:placement` places circles, so it is ignored on a `fill` layer"]
+    // A sort key on another kind of layer is not one GroundTruth knows.
+    let line = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":"p"}},"layers":[{"id":"l","type":"line","source":"p","layout":{"circle-sort-key":1}}]}"##)?
+    assert line.warnings.len() == 1
+}
