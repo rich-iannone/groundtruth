@@ -83,6 +83,16 @@ pub struct Looks {
     pub tool_icon: ui.StyleId
     pub tool_icon_on: ui.StyleId
     pub tool_pill: ui.StyleId
+    /// The views of the panel at the right, in the toolbar: one over its name, and that one
+    /// picked, with its name; an icon alone, picked.
+    pub view: ui.StyleId
+    pub view_on: ui.StyleId
+    pub view_label_on: ui.StyleId
+    pub view_seg_on: ui.StyleId
+    /// A segmented control: its track, and a segment, and the segment picked.
+    pub seg: ui.StyleId
+    pub seg_item: ui.StyleId
+    pub seg_item_on: ui.StyleId
 }
 
 /// Under a Mac's title bar, how tall the bar is, and how much of its left the window's buttons
@@ -188,6 +198,9 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
     let float_ink = ink(34, 36, 40)
     let well = ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(text) }
     let well_on = ui.Style { radius: 6.0, bg: .Some(p.lit_well), hover_bg: .Some(p.lit_hover), pressed_bg: .Some(p.lit_hover), color: .Some(p.lit) }
+    // A segment picked is raised from its track.
+    let raised = if light { p.raised } else { ink(76, 79, 87) }
+    let seg_item = ui.Style { pad: ui.Insets.xy(10.0, 4.0), radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.chip_hover), pressed_bg: .Some(p.chip_pressed), color: .Some(faint), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) }
     Looks {
         ink: text
         light
@@ -256,6 +269,13 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
         tool_icon: v.style(well)
         tool_icon_on: v.style(well_on)
         tool_pill: v.style(ui.Style { radius: 8.0, bg: .Some(p.pill) })
+        view: v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) })
+        view_on: v.style(ui.Style { radius: 7.0, bg: .Some(p.pressed), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.pressed) })
+        view_label_on: v.style(ui.Style { inherit_hover: true, color: .Some(text), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+        view_seg_on: v.style(ui.Style { radius: 6.0, bg: .Some(raised), border_w: p.edge_w, border: .Some(p.edge), color: .Some(text) })
+        seg: v.style(ui.Style { radius: 7.0, bg: .Some(p.chip) })
+        seg_item: v.style(seg_item)
+        seg_item_on: v.style(ui.Style { bg: .Some(raised), hover_bg: .Some(raised), pressed_bg: .Some(raised), border_w: p.edge_w, border: .Some(p.edge), color: .Some(text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), ..seg_item })
     }
 }
 
@@ -275,8 +295,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                     map_pane(s, k, mut v)
                     if s.table && open { table_drawer(s, k, mut v) }
                 }
-                // Before a file is open, the panel shows the Earth's feature picked.
-                if open || s.base_pinned() is .Some(_) || s.measuring || s.measures.at is .Some(_) { side_panel(s, k, mut v) }
+                if s.side && s.map is .Some(_) { side_panel(s, k, mut v) }
             }
             status_bar(s, k, mut v)
         }
@@ -333,14 +352,18 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Up, plain, Msg.Nudge { dx: 0.0, dy: 0.25 })
     v.key(ui.KeyIn.Down, plain, Msg.Nudge { dx: 0.0, dy: -0.25 })
     v.key(ui.KeyIn.Char { ch: 103u32 }, plain, Msg.GlobeView { on: !s.globe })
-    v.key(ui.KeyIn.Char { ch: 109u32 }, plain, Msg.Measure { on: !s.measuring })
+    v.key(ui.KeyIn.Char { ch: 109u32 }, plain, Msg.Measure { on: s.tab != .Measure })
+    // The panel's views, by their places in the toolbar; and the panel shown or hidden, with ⌥
+    // giving "ˆ" for the I on a Mac's keyboard.
+    for (ch, tab) in [(49u32, Tab.Inspect), (50u32, Tab.Measure), (51u32, Tab.Layer), (52u32, Tab.Tools)] { v.key(ui.KeyIn.Char { ch }, cmd, Msg.Tab { tab }) }
+    for ch in [105u32, 710u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.Side { on: !s.side }) }
     v.key(ui.KeyIn.Char { ch: 108u32 }, plain, Msg.Labels { on: !s.labels })
     v.key(ui.KeyIn.Char { ch: 112u32 }, plain, Msg.CrsPicker { on: true })
     if s.measuring {
         v.key(ui.KeyIn.Backspace, plain, Msg.MeasureUndo)
         v.key(ui.KeyIn.Delete, plain, Msg.MeasureUndo)
     }
-    if s.can_save_measure() { v.key(ui.KeyIn.Enter, plain, Msg.MeasureSave) }
+    if s.can_save_measure() || (s.measuring && s.measures.at is .Some(_)) { v.key(ui.KeyIn.Enter, plain, Msg.MeasureDone) }
 }
 
 priv fn map_pane(s: App, k: Looks, mut v: ui.View<Msg>) {
@@ -691,16 +714,18 @@ priv fn map_chrome(s: App, k: Looks, mut v: ui.View<Msg>) {
             if s.measuring {
                 let area = s.measure_area()
                 let draft = s.measures.at == .None
+                // Done keeps what is drafted, when it measures something: lit, then, as Return does it.
+                let keeps = s.can_save_measure() || !draft
                 v.row("measured", ui.Box { w: .Hug, style: k.float, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { v =>
                     v.row("kind", ui.Box { w: .Hug, gap: 0.0 }) { v =>
                         v.button_styled("line", "Line", if area { k.float_chip } else { k.float_chip_on }, Msg.MeasureKind { area: false })
                         v.button_styled("area", "Area", if area { k.float_chip_on } else { k.float_chip }, Msg.MeasureKind { area: true })
                     }
                     v.text("what", s.measure_text(), k.float_text)
-                    if s.can_save_measure() { v.button_styled("save", "Save", k.float_chip_on, Msg.MeasureSave) }
                     if s.measure_points().len() > 0 { v.button_styled("undo", "Undo", k.float_chip, Msg.MeasureUndo) }
-                    if draft && s.measure.len() > 0 { v.button_styled("clear", "Clear", k.float_chip, Msg.Measure { on: true }) }
-                    v.button_styled("done", "Done", k.float_chip, Msg.Measure { on: false })
+                    if draft && s.measure.len() > 0 { v.button_styled("clear", "Clear", k.float_chip, Msg.MeasureClear) }
+                    v.button_styled("done", "Done", if keeps { k.float_chip_on } else { k.float_chip }, Msg.MeasureDone)
+                    v.describe_click_label(if draft { if keeps { "Keep the measurement (Return)" } else { "Stop measuring" } } else { "Stop adding points (Return)" })
                 }
             }
             if s.downloads.drawing {
@@ -788,8 +813,17 @@ priv fn zoom_button(key: str, label: str, icon: u8, k: Looks, mut v: ui.View<Msg
     }
 }
 
-/// The feature shown in the inspector: the one under the pointer, or else the one picked.
-pub fn App.inspected(s: App) -> Option<gtx.render.Hit> { if s.hover != .None { s.hover } else { s.pinned } }
+/// The feature shown in the Inspector: the one locked there, or else the one under the pointer.
+pub fn App.inspected(s: App) -> Option<gtx.render.Hit> { if s.pinned != .None { s.pinned } else { s.hover } }
+
+/// The feature marked on the map: the Earth's or the streets' feature locked in the Inspector, as
+/// its card shows (a file's is marked as selected); or else, on the flat map, the one under the
+/// pointer. The globe, which is for looking about, marks nothing the pointer passes over.
+pub fn App.mark_wanted(s: App) -> Option<gtx.render.Hit> {
+    let locked = s.base_pinned()
+    if locked != .None { return locked }
+    if s.globe { .None } else { s.hover }
+}
 
 priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
     v.row("status", ui.Box { style: k.bar, gap: 16.0, align: .Center, pad: ui.Insets.xy(12.0, 3.0) }) { v =>
