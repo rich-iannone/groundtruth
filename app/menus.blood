@@ -1,0 +1,175 @@
+/// The app's menus: those of the menu bar, and the one a right click on the map shows. Each item
+/// sends the window a message, as its key or button does.
+namespace gtx.app
+
+/// The first item of the menu at the pointer: its items come after the menu bar's, however many.
+pub const CONTEXT_BASE: u32 = 10000u32
+
+/// The most files opened lately Open Recent lists.
+priv const RECENT_LISTED: u64 = 10
+
+priv fn plain_key(ch: u32) -> ui.KeyChord { ui.keys(ui.KeyIn.Char { ch }, ui.Mods {}) }
+
+/// The menus of the menu bar, for the window as it is now: File, Map, Select, Layers and Help.
+/// The system puts File after the app's menu, Help last, and the others before Window. ⌘V, ⌘A
+/// and ⌘C are shown in the Edit menu the system gives, so not again here.
+pub fn menu_bar(s: App) -> ui.Menu<Msg> {
+    let open = s.files.len() > 0
+    let has_map = s.map is .Some(_)
+    let has_active = s.active < s.files.len()
+    let selected = s.sel_rows.len() > 0
+    let m = ui.Menu.new<Msg>()
+    m.menu("File") { f =>
+        f.item("Open…", Msg.Open)
+        f.key(ui.cmd("o"))
+        f.menu("Open Recent") { r =>
+            for i in 0..std.num.min(s.recent.len(), RECENT_LISTED) {
+                let p = s.recent[i]
+                let name = (try { std.path.file_name(p)? }).ok() ?? p.clone()
+                r.item(name, Msg.OpenRecent { path: p.clone() })
+            }
+            if s.recent.len() > 0 { r.line() }
+            r.item("Clear Menu", Msg.ClearRecent)
+            r.enabled(s.recent.len() > 0)
+        }
+        f.item("Open Files on the Clipboard", Msg.Paste)
+        f.line()
+        f.item("Export Layer…", Msg.ExportLayer)
+        f.key(ui.cmd("e"))
+        f.enabled(has_active)
+        f.item("Export Selected Features…", Msg.ExportSelection)
+        f.enabled(selected)
+        f.item("Save Map as PNG…", Msg.ExportMap)
+        f.key(ui.cmd_shift("e"))
+        f.enabled(has_map)
+        f.item("Copy Map as Picture", Msg.CopyImage)
+        f.key(ui.keys(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true, opt: true }))
+        f.enabled(has_map)
+        f.line()
+        f.item("Show in Finder", Msg.ShowFile)
+        f.enabled(has_active && s.files[s.active].path != "")
+        f.item("Remove Layer", Msg.Remove { file: s.active })
+        f.enabled(has_active)
+    }
+    m.menu("Map") { v =>
+        v.item("Zoom In", Msg.Zoom { factor: 2.0 })
+        v.key(ui.cmd("="))
+        v.enabled(has_map)
+        v.item("Zoom Out", Msg.Zoom { factor: 0.5 })
+        v.key(ui.cmd("-"))
+        v.enabled(has_map)
+        v.item("Zoom to Fit", Msg.Fit)
+        v.key(ui.cmd("0"))
+        v.enabled(has_map)
+        v.line()
+        v.item("Back", Msg.Back)
+        v.key(ui.cmd("["))
+        v.enabled(has_map && s.back.len() > 0)
+        v.item("Forward", Msg.Forward)
+        v.key(ui.cmd("]"))
+        v.enabled(has_map && s.ahead.len() > 0)
+        v.line()
+        v.item("Go to Coordinates…", Msg.GoToAsk)
+        v.key(ui.cmd("l"))
+        v.enabled(has_map)
+        v.item("Zoom to Scale…", Msg.Ask { text: "1:" })
+        v.enabled(has_map)
+        v.line()
+        v.item("Labels", Msg.Labels { on: !s.labels })
+        v.key(plain_key(108u32))
+        v.checked(s.labels)
+        v.enabled(open)
+        v.item("Globe", Msg.Globe { on: !s.globe })
+        v.checked(s.globe)
+        v.enabled(open)
+        v.item("Degrees, Minutes and Seconds", Msg.Dms { on: !s.dms })
+        v.checked(s.dms)
+        v.item("Projection…", Msg.CrsPicker { on: true })
+        v.key(plain_key(112u32))
+        v.enabled(open)
+        v.line()
+        v.item("Measure", Msg.Measure { on: !s.measuring })
+        v.key(plain_key(109u32))
+        v.checked(s.measuring)
+        v.enabled(open)
+        v.item("Table", Msg.Table { on: !s.table })
+        v.key(plain_key(116u32))
+        v.checked(s.table)
+        v.enabled(open)
+        v.line()
+        v.item("Light Theme", Msg.Theme { light: !s.light })
+        v.checked(s.light)
+    }
+    m.menu("Select") { e =>
+        e.item("Select All", Msg.SelectAll)
+        e.enabled(has_active)
+        e.item("Clear Selection", Msg.ClearSelection)
+        e.enabled(selected)
+        e.item("Zoom to Selection", Msg.ZoomSelection)
+        e.enabled(selected)
+        e.item("Copy Selected Features", Msg.Copy)
+        e.enabled(selected || s.pinned is .Some(_))
+        e.line()
+        e.item("List Only the Selected", Msg.SelectedOnly { on: !s.selected_only })
+        e.checked(s.selected_only)
+        e.enabled(selected || s.selected_only)
+    }
+    m.menu("Layers") { l =>
+        for i in s.order {
+            l.item(s.files[i].name, Msg.Show { file: i, on: !s.files[i].shown })
+            l.checked(s.files[i].shown)
+        }
+        if open { l.line() }
+        let name = if has_active { "“${s.files[s.active].name}”" } else { "Layer" }
+        l.item("Zoom to $name", Msg.ZoomTo { file: s.active })
+        l.enabled(has_active)
+        l.item("Raise $name", Msg.Raise { file: s.active, up: true })
+        l.enabled(has_active && s.order.len() > 1 && s.order[0] != s.active)
+        l.item("Lower $name", Msg.Raise { file: s.active, up: false })
+        l.enabled(has_active && s.order.len() > 1 && s.order[s.order.len() - 1] != s.active)
+        l.line()
+        l.item("Style…", Msg.Tab { tab: .Style })
+        l.enabled(has_active)
+        l.item("Tools…", Msg.Tab { tab: .Tools })
+        l.enabled(has_active)
+    }
+    m.menu("Help") { h =>
+        h.item("Keyboard Shortcuts", Msg.Help { on: true })
+        h.key(plain_key(63u32))
+        h.item("Command Palette", Msg.Palette { on: true })
+        h.key(ui.cmd("k"))
+    }
+    m
+}
+
+/// The menu of what may be done at (`x`, `y`) in the pane, as a right click shows it: with the
+/// feature there, and the place.
+pub fn context_menu(s: App, x: f64, y: f64) -> ui.Menu<Msg> {
+    let m = ui.Menu.with_base_id<Msg>(CONTEXT_BASE)
+    let hit: Option<gtx.render.Hit> = if s.measuring { .None } else { s.find(x, y) }
+    if hit is .Some(h) {
+        if s.file_of(h.source) is .Some(i) {
+            let name = if s.map is .Some(map) { feature_name(map.sources[h.source].layer, h.row) } else { "feature ${h.row + 1}" }
+            m.item("Select “$name”", Msg.Pick { file: i, row: h.row, add: false })
+            let chosen = s.selected(i, h.row)
+            m.item(if chosen { "Take “$name” out of the Selection" } else { "Add “$name” to the Selection" }, Msg.Pick { file: i, row: h.row, add: true })
+            m.item("Zoom to “$name”", Msg.Reveal { file: i, row: h.row })
+            m.line()
+        }
+    }
+    let at = s.lonlat_at(x, y)
+    m.item("Zoom In Here", Msg.ZoomAt { x, y, factor: 2.0 })
+    m.item("Zoom Out Here", Msg.ZoomAt { x, y, factor: 0.5 })
+    m.item("Centre the Map Here", Msg.CenterAt { x, y })
+    m.line()
+    let place = if at is .Some(c) { lat_lon_text(c, s.dms) } else { "" }
+    m.item(if place == "" { "Copy the Latitude and Longitude" } else { "Copy $place" }, Msg.CopyCoords { x, y })
+    m.enabled(at is .Some(_))
+    m.item("Measure from Here", Msg.MeasureFrom { x, y })
+    m.enabled(at is .Some(_))
+    m.line()
+    m.item("Zoom to Fit", Msg.Fit)
+    m.item("Back", Msg.Back)
+    m.enabled(s.back.len() > 0)
+    m
+}
