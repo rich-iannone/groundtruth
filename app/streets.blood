@@ -1,0 +1,1126 @@
+/// The streets: OpenStreetMap's roads, buildings, land and water, names and points of interest,
+/// in OpenMapTiles' vector tiles as OpenFreeMap serves them, fetched as the map is zoomed in past
+/// `STREETS_FROM` and drawn over the Earth. The window asks a worker for the tiles the view
+/// shows; the worker reads each from an area downloaded, from those it read lately, from those it
+/// kept on disk, or else from OpenFreeMap, and the window puts them on the map a few at a time,
+/// once nothing moves it.
+///
+/// Only public tiles are fetched, with no credentials, and the files opened stay on this
+/// computer: what the window opens, it still opens with `gtx.vfs.Net.Off`.
+namespace gtx.app
+
+/// What the map's sources of the streets are named after.
+pub const STREETS_PREFIX: str = "gtx-streets-"
+
+/// The streets' land: a square for each tile on the map, under its features.
+pub const STREETS_LAND: str = "gtx-streets-land"
+
+/// The web map zoom the streets are drawn from.
+pub const STREETS_FROM: f64 = 6.0
+
+/// Where OpenFreeMap says which tiles it serves, and where each of them is.
+pub const STREETS_TILEJSON: str = "https://tiles.openfreemap.org/planet"
+priv const STREETS_HOST: str = "https://tiles.openfreemap.org/"
+
+/// What a map drawn from the streets' tiles is to say.
+pub const STREETS_CREDIT: str = "OpenFreeMap © OpenMapTiles © OpenStreetMap contributors"
+
+/// The most tiles the map holds for a view, and how far a tile's features reach past its sides,
+/// as a share of a side, so that no seam shows between tiles.
+pub const MOST_TILES: u64 = 48
+priv const TILE_MARGIN: f64 = 0.001
+
+/// How long, in ns, a tile that could not be read waits to be asked for again.
+priv const RETRY_NS: u64 = 30000000000
+
+/// How long, in ns, a tile that came waits for the others the view shows, before the map shows it.
+priv const GATHER_NS: u64 = 250000000
+
+/// The source of the streets' layer `name`, as OpenMapTiles names it: "gtx-streets-building".
+pub fn street_source(name: str) -> str { "$STREETS_PREFIX$name" }
+
+/// Whether the source called `name` is the streets'.
+pub fn is_street(name: str) -> bool { name.starts_with(STREETS_PREFIX) }
+
+/// The streets' layer that source `name` holds, as OpenMapTiles names it: "building".
+pub fn street_layer_of(name: str) -> str { if is_street(name) { "${name[STREETS_PREFIX.len()..]}" } else { name.clone() } }
+
+/// The streets' layer `name` as a person reads it: "buildings", "points of interest".
+pub fn street_title(name: str) -> str {
+    if name == "building" { return "buildings" }
+    if name == "transportation" { return "roads and paths" }
+    if name == "transportation_name" { return "road names" }
+    if name == "poi" { return "points of interest" }
+    if name == "place" { return "places" }
+    if name == "landcover" { return "land cover" }
+    if name == "landuse" { return "land use" }
+    if name == "waterway" { return "rivers and streams" }
+    if name == "aeroway" { return "airport grounds" }
+    if name == "aerodrome_label" { return "airports" }
+    if name == "mountain_peak" { return "peaks" }
+    if name == "housenumber" { return "house numbers" }
+    if name == "water_name" { return "names of waters" }
+    if name == "boundary" { return "borders" }
+    if name == "park" { return "parks" }
+    if name == "water" { return "water" }
+    name.clone()
+}
+
+/// The names of the map's sources of the streets: one for each layer of the tiles, and the land.
+pub fn street_sources() -> Vec<str> {
+    let out: Vec<str> = []
+    for w in gtx.tiles.omt_wanted() { out.push(street_source(w.name)) }
+    out.push(STREETS_LAND.clone())
+    out
+}
+
+/// The streets' sources as the map opens with them: with no features, which come a tile at a time.
+pub fn empty_streets() -> Vec<gtx.render.Source> {
+    let out: Vec<gtx.render.Source> = []
+    for w in gtx.tiles.omt_wanted() {
+        let l = gtx.table.Layer.new(w.name.clone(), gtx.crs.Crs.wgs84())
+        l.fields = w.fields.clone()
+        for _ in w.fields { l.columns.push([]) }
+        out.push(gtx.render.Source { name: street_source(w.name), layer: l })
+    }
+    out.push(gtx.render.Source { name: STREETS_LAND.clone(), layer: gtx.table.Layer.new("land", gtx.crs.Crs.wgs84()) })
+    out
+}
+
+/// The land of tile `t`: a square over it, as far as its features reach, with its sides bent as
+/// a map that is not Mercator's bends them.
+pub fn land_of(t: gtx.tiles.TileId) -> gtx.table.Layer {
+    let b = gtx.tiles.cut_box(t, TILE_MARGIN)
+    let ring: Vec<gtx.geom.Coord> = []
+    let n: u64 = 8
+    for i in 0..n { ring.push(gtx.geom.xy(b.minx + (b.maxx - b.minx) * i.to_f64() / n.to_f64(), b.miny)) }
+    for i in 0..n { ring.push(gtx.geom.xy(b.maxx, b.miny + (b.maxy - b.miny) * i.to_f64() / n.to_f64())) }
+    for i in 0..n { ring.push(gtx.geom.xy(b.maxx - (b.maxx - b.minx) * i.to_f64() / n.to_f64(), b.maxy)) }
+    for i in 0..n { ring.push(gtx.geom.xy(b.minx, b.maxy - (b.maxy - b.miny) * i.to_f64() / n.to_f64())) }
+    ring.push(gtx.geom.xy(b.minx, b.miny))
+    let l = gtx.table.Layer.new("land", gtx.crs.Crs.wgs84())
+    l.geoms.push(gtx.geom.Geometry.Polygon([ring]))
+    l.ids.push(gtx.table.Value.Null)
+    l
+}
+
+/// Where the streets' tiles are kept on this computer: in the Caches of the Library on a Mac,
+/// and else in `XDG_CACHE_HOME`, or `~/.cache`; "" without a home to keep them in.
+pub fn tile_cache(home: str) -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1u8 { return if home == "" { "" } else { "$home/Library/Caches/GroundTruth/tiles" } }
+    let caches = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if std.text.starts_with(caches, "/") { return "$caches/groundtruth/tiles" }
+    if home == "" { "" } else { "$home/.cache/groundtruth/tiles" }
+}
+
+/// Where areas are downloaded to: in Application Support on a Mac, and else in `XDG_DATA_HOME`,
+/// or `~/.local/share`; "" without a home.
+pub fn areas_dir(home: str) -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1u8 { return if home == "" { "" } else { "$home/Library/Application Support/GroundTruth/Areas" } }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if std.text.starts_with(data, "/") { return "$data/groundtruth/areas" }
+    if home == "" { "" } else { "$home/.local/share/groundtruth/areas" }
+}
+
+/// The zoom of the tiles drawn at web map zoom `z` at latitude `lat`: those whose side is drawn
+/// from 512 to 1024 points, as a web map draws its tiles, and no nearer than they are cut.
+pub fn street_zoom(z: f64, lat: f64) -> u64 {
+    let shrink = std.f64.max(std.f64.cos(lat * std.f64.PI / 180.0), 0.05)
+    let tz = std.f64.floor(z + std.f64.log2(shrink))
+    std.f64.clamp(tz, 0.0, gtx.tiles.OMT_MAX_ZOOM.to_f64()).to_u64()
+}
+
+/// The tiles of the streets that view `v` of map `m` shows, those nearest its middle first, at
+/// most `MOST_TILES`; none when it is further out than `STREETS_FROM`.
+pub fn street_tiles(m: gtx.render.LiveMap, v: gtx.render.Viewport) -> Vec<gtx.tiles.TileId> {
+    let out: Vec<gtx.tiles.TileId> = []
+    if v.width == 0 || v.height == 0 { return out }
+    let z = m.zoom(v)
+    if !(z >= STREETS_FROM) { return out }
+    let w = v.width.to_f64()
+    let h = v.height.to_f64()
+    let mid = m.lonlat(v.to_map(w / 2.0, h / 2.0)) ?? return out
+    let tz = street_zoom(z, mid.y)
+    // Where points across the pane fall among the tiles' columns and rows: the columns about the
+    // middle's, so that a view across the antimeridian is one run of them.
+    let lo_x: f64 = 1e300
+    let hi_x: f64 = -1e300
+    let lo_y: f64 = 1e300
+    let hi_y: f64 = -1e300
+    let n: u64 = 8
+    for i in 0..n + 1 {
+        for k in 0..n + 1 {
+            let c = m.lonlat(v.to_map(w * i.to_f64() / n.to_f64(), h * k.to_f64() / n.to_f64())) ?? continue
+            let col = gtx.tiles.column_at(mid.x + wrapped(c.x - mid.x), tz)
+            let row = gtx.tiles.row_at(c.y, tz)
+            lo_x = std.f64.min(lo_x, col)
+            hi_x = std.f64.max(hi_x, col)
+            lo_y = std.f64.min(lo_y, row)
+            hi_y = std.f64.max(hi_y, row)
+        }
+    }
+    let side = gtx.tiles.side(tz).to_f64()
+    let cx = gtx.tiles.column_at(mid.x, tz)
+    let cy = std.f64.clamp(gtx.tiles.row_at(mid.y, tz), 0.0, side - 0.5)
+    // No further than eight tiles from the middle, however wide the view.
+    let reach = 8.0
+    let x_from = std.f64.floor(std.f64.min(std.f64.max(lo_x, cx - reach), cx))
+    let x_to = std.f64.floor(std.f64.max(std.f64.min(hi_x, cx + reach), cx))
+    let y_from = std.f64.floor(std.f64.clamp(std.f64.min(std.f64.max(lo_y, cy - reach), cy), 0.0, side - 1.0))
+    let y_to = std.f64.floor(std.f64.clamp(std.f64.max(std.f64.min(hi_y, cy + reach), cy), 0.0, side - 1.0))
+    let found: Vec<(u64, gtx.tiles.TileId)> = []
+    let cols = (x_to - x_from).to_u64() + 1
+    let rows = (y_to - y_from).to_u64() + 1
+    for i in 0..cols {
+        let col = x_from + i.to_f64()
+        let x = col - side * std.f64.floor(col / side)
+        for k in 0..rows {
+            let row = y_from + k.to_f64()
+            let dx = col + 0.5 - cx
+            let dy = row + 0.5 - cy
+            let t = gtx.tiles.tile(tz, std.f64.min(x, side - 1.0).to_u64(), row.to_u64())
+            let seen = for f in found {
+                if f.1 == t { break true }
+            } else {
+                false
+            }
+            if !seen { found.push((std.f64.round((dx * dx + dy * dy) * 1000.0).to_u64(), t)) }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, t) in found {
+        if out.len() == MOST_TILES { break }
+        out.push(t)
+    }
+    out
+}
+
+// ---- the window's side
+
+/// Where a tile was read from.
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    /// An area downloaded.
+    Area
+    /// The tiles the worker read lately.
+    Memory
+    /// The tiles kept on disk.
+    Disk
+    /// OpenFreeMap, just now.
+    Net
+    /// Nowhere: it could not be read.
+    Nowhere
+}
+
+/// A tile of the streets as the worker read it: its layers, in the order `gtx.tiles.omt_wanted`
+/// gives them, in longitude and latitude; or why it could not.
+pub struct StreetTile {
+    pub tile: gtx.tiles.TileId
+    pub layers: Vec<gtx.table.Layer>
+    pub origin: Origin
+    pub error: str
+    /// When the window heard of it, in ns of `std.perf.now_ns`.
+    pub at: u64
+}
+
+/// What the window asks of the streets' worker.
+pub enum StreetAsk {
+    /// To read these tiles, the first first, and no others it was asked for before; only from
+    /// what is kept on this computer when `offline`.
+    Want { tiles: Vec<gtx.tiles.TileId>, offline: bool }
+    /// To forget the tiles it keeps on disk.
+    Forget
+    /// To look again at the areas downloaded.
+    Areas
+}
+
+/// What the streets' worker tells the window.
+pub enum StreetWord {
+    /// A tile it read, or could not.
+    Tile { got: StreetTile }
+    /// How many tiles it is fetching from OpenFreeMap.
+    Fetching { n: u64 }
+    /// That it forgot the tiles it kept, `bytes` of them, or why it could not.
+    Forgot { bytes: u64, error: str }
+}
+
+/// What the window knows of the streets.
+pub struct Streets {
+    /// Whether the map draws the streets, and whether it reads them only from what is kept on
+    /// this computer.
+    pub on: bool
+    pub offline: bool
+    /// The tiles the view shows, nearest its middle first; and the view, and the place the globe
+    /// faced, they were found for.
+    pub wanted: Vec<gtx.tiles.TileId>
+    pub wanted_for: gtx.render.Viewport
+    pub wanted_centre: gtx.geom.Coord
+    /// The tiles that came, to go on the map; those asked for that have not; and those that
+    /// could not be read, with when.
+    pub ready: Vec<StreetTile>
+    pub asked: Vec<gtx.tiles.TileId>
+    pub failed: Vec<(gtx.tiles.TileId, u64)>
+    /// How many tiles the worker is fetching from OpenFreeMap.
+    pub fetching: u64
+    /// Why tiles could not be read, lately; "" once one could.
+    pub problem: str
+    /// Whether the map has streets' tiles on it, over the Earth's names.
+    pub covering: bool
+    /// When tiles were last put on the map, in ns.
+    pub applied: u64
+    /// What to ask the worker next.
+    pub outbox: Vec<StreetAsk>
+}
+
+pub fn Streets.new() -> Streets {
+    Streets {
+        on: true
+        offline: false
+        wanted: []
+        wanted_for: no_view()
+        wanted_centre: gtx.geom.xy(0.0, 0.0)
+        ready: []
+        asked: []
+        failed: []
+        fetching: 0
+        problem: ""
+        covering: false
+        applied: 0
+        outbox: []
+    }
+}
+
+/// Where tile `t` is among those that came.
+priv fn Streets.ready_at(st: Streets, t: gtx.tiles.TileId) -> Option<u64> {
+    for i in 0..st.ready.len() {
+        if st.ready[i].tile == t { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether tile `t` could not be read lately, as of `now`.
+priv fn Streets.failed_lately(st: Streets, t: gtx.tiles.TileId, now: u64) -> bool {
+    for (u, at) in st.failed {
+        if u == t && now < at + RETRY_NS { return true }
+    }
+    false
+}
+
+/// Takes tile `t` from those asked for.
+priv fn Streets.came(mut st: Streets, t: gtx.tiles.TileId) {
+    if !st.asked.contains(t) { return }
+    let rest: Vec<gtx.tiles.TileId> = []
+    for u in st.asked {
+        if u != t { rest.push(u) }
+    }
+    st.asked = rest
+}
+
+/// Whether the streets are still coming: tiles asked for, or come and not yet on the map.
+pub fn App.streets_busy(s: App) -> bool { s.streets.asked.len() > 0 || s.streets.ready.len() > 0 }
+
+/// The streets' tiles on the map.
+pub fn App.street_tiles_shown(s: App) -> Vec<gtx.tiles.TileId> {
+    let out: Vec<gtx.tiles.TileId> = []
+    if s.map is .Some(m) {
+        for k in m.pieces(STREETS_LAND) { out.push(gtx.tiles.TileId.from_key(k)) }
+    }
+    out
+}
+
+/// Takes what the streets' worker said, at `now`.
+pub fn App.heard(mut s: App, move w: StreetWord, now: u64) {
+    match move w {
+        .Tile { got } => {
+            s.streets.came(got.tile)
+            if got.error != "" {
+                let rest: Vec<(gtx.tiles.TileId, u64)> = []
+                for f in s.streets.failed {
+                    if f.0 != got.tile { rest.push(f) }
+                }
+                rest.push((got.tile, now))
+                s.streets.failed = rest
+                s.streets.problem = got.error.clone()
+            } else {
+                if got.origin == .Net { s.streets.problem = "" }
+                got.at = now
+                if s.streets.ready_at(got.tile) == .None { s.streets.ready.push(got) }
+            }
+        },
+        .Fetching { n } => s.streets.fetching = n,
+        .Forgot { bytes, error } => {
+            s.note = if error != "" { "cannot forget the streets kept on this computer: $error" } else { "forgot the ${size_of_bytes(bytes)} of streets kept on this computer" }
+        },
+    }
+}
+
+/// `n` bytes, as a person reads them: "12.5 MB".
+pub fn size_of_bytes(n: u64) -> str {
+    if n < 1000 { return "$n bytes" }
+    if n < 1000000 { return "${std.text.fmt_f64_fixed(n.to_f64() / 1000.0, 0)} KB" }
+    if n < 1000000000 { return "${std.text.fmt_f64_fixed(n.to_f64() / 1000000.0, 1)} MB" }
+    "${std.text.fmt_f64_fixed(n.to_f64() / 1000000000.0, 2)} GB"
+}
+
+/// Works offline, reading the streets only from what is kept on this computer, or not: the
+/// tiles that could not be read are asked for again.
+pub fn App.set_offline(mut s: App, on: bool) {
+    s.streets.offline = on
+    s.streets.failed = []
+    s.streets.asked = []
+    s.streets.problem = ""
+    s.streets.wanted_for = no_view()
+}
+
+/// Forgets the streets kept on this computer, and those that could not be read.
+pub fn App.forget_streets(mut s: App) {
+    s.streets.outbox.push(StreetAsk.Forget)
+    s.streets.failed = []
+    s.streets.asked = []
+    s.streets.wanted_for = no_view()
+}
+
+/// Keeps the map's streets to what the view shows, at `now`: asks the worker for the tiles not
+/// on the map, and puts on the map those that came, and takes off those it shows no longer, once
+/// nothing moves the map and no picture of it is being drawn (`drawing`). Whether it changed the
+/// map.
+pub fn App.streets_turn(mut s: App, now: u64, drawing: bool) -> bool {
+    if !s.base.streets || s.map is .None {
+        if s.streets.asked.len() > 0 { s.streets.outbox.push(StreetAsk.Want { tiles: [], offline: s.streets.offline }) }
+        s.streets.wanted = []
+        s.streets.asked = []
+        s.streets.ready = []
+        s.streets.wanted_for = no_view()
+        return false
+    }
+    let v = s.target()
+    if v != s.streets.wanted_for || s.turned != s.streets.wanted_centre {
+        let found: Vec<gtx.tiles.TileId> = []
+        if s.map is .Some(m) { found = street_tiles(m, v) }
+        s.streets.wanted = found
+        s.streets.wanted_for = v
+        s.streets.wanted_centre = s.turned
+    }
+    let shown = s.street_tiles_shown()
+    // Those the view shows that are neither on the map, nor come, nor failed lately; asked for
+    // again when any of them was not, or when any asked for is no longer among them.
+    let missing: Vec<gtx.tiles.TileId> = []
+    let ask = false
+    for t in s.streets.wanted {
+        if shown.contains(t) || s.streets.ready_at(t) != .None || s.streets.failed_lately(t, now) { continue }
+        missing.push(t)
+        if !s.streets.asked.contains(t) { ask = true }
+    }
+    for t in s.streets.asked {
+        if !missing.contains(t) { ask = true }
+    }
+    if ask {
+        s.streets.outbox.push(StreetAsk.Want { tiles: missing.clone(), offline: s.streets.offline })
+        s.streets.asked = missing
+    }
+    if drawing || s.moving || s.flight != .None || s.press != .None || (s.globe && s.centre != s.turned) { return false }
+    if s.map is .Some(m) { if m.is_rough() { return false } }
+    s.apply_streets(shown, now)
+}
+
+/// Puts on the map the tiles that came that the view shows, and takes off those on it that it
+/// does not, at `now`. A tile replaces a coarser one over it once all those under that one have
+/// come; a tile stays while the finer ones it covers have not come, or the coarser one over it.
+/// Whether it changed the map.
+priv fn App.apply_streets(mut s: App, shown: Vec<gtx.tiles.TileId>, now: u64) -> bool {
+    let wanted = s.streets.wanted.clone()
+    let adds: Vec<u64> = []
+    let waiting = false
+    let oldest = now
+    for t in wanted {
+        if shown.contains(t) { continue }
+        let i = s.streets.ready_at(t) ?? {
+            if !s.streets.failed_lately(t, now) { waiting = true }
+            continue
+        }
+        let cover = for a in shown {
+            if a.z < t.z && a.holds(t) { break Option.Some(a) }
+        } else {
+            Option<gtx.tiles.TileId>.None
+        }
+        if cover is .Some(a) {
+            let all = for u in wanted {
+                if a.holds(u) && !shown.contains(u) && s.streets.ready_at(u) == .None && !s.streets.failed_lately(u, now) { break false }
+            } else {
+                true
+            }
+            if !all { continue }
+        }
+        adds.push(i)
+        oldest = std.num.min(oldest, s.streets.ready[i].at)
+    }
+    // Tiles come a few at a time: those that came wait a moment for the rest.
+    if adds.len() > 0 && waiting && now < oldest + GATHER_NS { adds = [] }
+    let after: Vec<gtx.tiles.TileId> = shown.clone()
+    for i in adds { after.push(s.streets.ready[i].tile) }
+    let keep: Vec<u64> = []
+    let dropping = false
+    for t in shown {
+        let kept = wanted.contains(t) || for u in wanted {
+            if u != t && (t.holds(u) || u.holds(t)) && !after.contains(u) { break true }
+        } else {
+            false
+        }
+        if kept { keep.push(t.key()) } else { dropping = true }
+    }
+    // Those that came the view no longer shows are let go.
+    if adds.len() == 0 && !dropping {
+        s.forget_unwanted(adds)
+        return false
+    }
+    let taken = s.map.take()
+    let m = taken ?? return false
+    // Where the feature picked is, so that it is still picked once the rows have moved.
+    let pin: Option<(u64, u64, u64)> = .None
+    if s.pinned is .Some(h) {
+        if h.source < m.sources.len() && is_street(m.sources[h.source].name) {
+            if m.piece_of(h.source, h.row) is .Some(key) {
+                if m.piece_rows(h.source, key) is .Some((from, _)) { pin = .Some((h.source, key, h.row - from)) }
+            }
+        }
+    }
+    let names = street_sources()
+    let failed = ""
+    if dropping {
+        for name in names {
+            let r = try {
+                m.drop_pieces(name, keep)?
+                ""
+            } catch {
+                e => e.message.clone(),
+            }
+            if r != "" { failed = r }
+        }
+    }
+    if adds.len() > 0 {
+        let per: Vec<Vec<(u64, gtx.table.Layer, gtx.geom.Bbox)>> = []
+        for _ in names { per.push([]) }
+        let land = names.len() - 1
+        for i in adds {
+            let t = s.streets.ready[i].tile
+            let layers = std.mem.take(mut s.streets.ready[i].layers)
+            if layers.len() != land { continue }
+            let cut = gtx.tiles.cut_box(t, TILE_MARGIN)
+            let k: u64 = 0
+            for l in move layers {
+                per[k].push((t.key(), l, cut))
+                k += 1
+            }
+            per[land].push((t.key(), land_of(t), cut))
+        }
+        for k in 0..names.len() {
+            let r = try {
+                m.add_pieces(names[k], move std.mem.take(mut per[k]))?
+                ""
+            } catch {
+                e => e.message.clone(),
+            }
+            if r != "" { failed = r }
+        }
+    }
+    if pin is .Some((j, key, offset)) {
+        let at = m.piece_rows(j, key)
+        s.pinned = .None
+        if at is .Some((from, _)) {
+            if m.layer_of(j, from + offset) is .Some(l) { s.pinned = .Some(gtx.render.Hit { layer: l, source: j, row: from + offset }) }
+        }
+    } else if s.pinned is .Some(h) {
+        if h.source < m.sources.len() && is_street(m.sources[h.source].name) { s.pinned = .None }
+    }
+    let covering = m.pieces(STREETS_LAND).len() > 0
+    s.map = .Some(m)
+    s.forget_unwanted(adds)
+    if failed != "" { s.note = "cannot draw the streets: $failed" }
+    s.streets.applied = now
+    s.hover = .None
+    s.marked = .None
+    if covering != s.streets.covering {
+        s.streets.covering = covering
+        s.show()
+    } else {
+        s.stale = true
+    }
+    true
+}
+
+/// Lets go of the tiles that came that were put on the map, `put`, and of those the view no
+/// longer shows.
+priv fn App.forget_unwanted(mut s: App, put: Vec<u64>) {
+    let rest: Vec<StreetTile> = []
+    let all = std.mem.take(mut s.streets.ready)
+    let i: u64 = 0
+    for t in move all {
+        if !put.contains(i) && s.streets.wanted.contains(t.tile) { rest.push(t) }
+        i += 1
+    }
+    s.streets.ready = rest
+}
+
+/// Whom the map's picture is to credit, as it is saved or copied: the streets' makers, when it
+/// shows them; else "".
+pub fn App.picture_credit(s: App) -> str { if s.base.streets && s.streets.covering { STREETS_CREDIT } else { "" } }
+
+/// The streets' layer that source `j` of the map holds, as OpenMapTiles names it; "" when it is
+/// not the streets'.
+pub fn App.street_layer(s: App, j: u64) -> str {
+    if s.map is .Some(m) {
+        if j < m.sources.len() && is_street(m.sources[j].name) && m.sources[j].name != STREETS_LAND && m.kinds[j] == .GeoJson { return street_layer_of(m.sources[j].name) }
+    }
+    ""
+}
+
+/// The name of feature `row` of the streets' layer `l`: in English where it has one, else as it
+/// is written there; a house's number, or a road's; or "".
+pub fn street_feature_name(l: gtx.table.Layer, row: u64) -> str {
+    for key in ["name_en", "name", "housenumber", "ref"] {
+        if l.field_index(key) is .Some(c) {
+            if l.columns[c][row] is .Str(text) {
+                if text != "" { return text.clone() }
+            }
+        }
+    }
+    ""
+}
+
+/// What feature `row` of the streets' layer `l` is, as a person reads it: "restaurant", "primary
+/// road"; or "".
+pub fn street_feature_kind(l: gtx.table.Layer, row: u64) -> str {
+    let class = text_of(l, "class", row)
+    let sub = text_of(l, "subclass", row)
+    let what = if sub != "" && sub != class { sub } else { class }
+    std.text.replace(what, "_", " ")
+}
+
+/// Field `key` of feature `row` of `l`, as text; "" without it.
+priv fn text_of(l: gtx.table.Layer, key: str, row: u64) -> str {
+    if l.field_index(key) is .Some(c) {
+        if l.columns[c][row] is .Str(text) { return text.clone() }
+    }
+    ""
+}
+
+/// Adds the streets' feature `row` of their layer `name` to the layers, as a file of its own;
+/// or, without a row, all of that layer in the view.
+pub fn App.add_street(mut s: App, name: str, row: Option<u64>) {
+    let made: Option<gtx.table.Layer> = .None
+    let j: Option<u64> = .None
+    if s.map is .Some(m) {
+        for k in 0..m.sources.len() {
+            if m.sources[k].name == street_source(name) && m.kinds[k] == .GeoJson { j = .Some(k) }
+        }
+        if j is .Some(k) {
+            let l = m.sources[k].layer
+            if row is .Some(r) {
+                if r < l.len() {
+                    let one = l.take([r])
+                    let called = street_feature_name(l, r)
+                    one.name = if called == "" { street_title(name) } else { called }
+                    made = .Some(one)
+                }
+            } else {
+                let rows = m.within(s.view, k, 0.0, 0.0, s.view.width.to_f64(), s.view.height.to_f64())
+                if rows.len() > 0 {
+                    let all = l.take(rows)
+                    all.name = street_title(name)
+                    made = .Some(all)
+                }
+            }
+        }
+    }
+    let layer = made ?? {
+        s.note = "the map shows none of the streets' ${street_title(name)} here"
+        return
+    }
+    s.globe_chosen = true
+    s.basemap_chosen = true
+    s.pinned = .None
+    s.add([("", layer)])
+}
+
+// ---- the worker
+
+/// How many tiles are fetched from OpenFreeMap at once.
+priv const IN_FLIGHT: u64 = 4
+
+/// The most bytes of a tile fetched, as it comes packed.
+priv const MOST_TILE_BYTES: u64 = 8388608
+
+/// How many tiles the worker keeps in memory.
+priv const MEMORY_TILES: u64 = 96
+
+/// How long, in ns, the network is left alone after it failed.
+priv const DOWN_NS: u64 = 15000000000
+
+/// How long, in ns, OpenFreeMap's TileJSON is kept before it is read again.
+priv const TILEJSON_NS: i64 = 86400000000000
+
+/// The most bytes of tiles kept on disk; once there are more, the least lately read go.
+pub const CACHE_MOST: u64 = 500000000
+
+/// How many bytes are written to the disk between tidyings of it.
+priv const TIDY_BYTES: u64 = 50000000
+
+/// An area downloaded: its street map, opened, and the box and zooms it holds.
+priv struct AreaTiles {
+    path: str
+    archive: gtx.tiles.Archive
+    bounds: gtx.geom.Bbox
+    min_zoom: u64
+    max_zoom: u64
+}
+
+/// What the streets' worker keeps as it reads tiles.
+struct Fetcher {
+    /// Where tiles are kept on disk ("" to keep none), and where areas are downloaded to.
+    cache: str
+    areas_at: str
+    areas: Vec<AreaTiles>
+    /// Where each tile is, with `{z}`, `{x}` and `{y}` in it; and the tiles' version, as that
+    /// names it: "" until OpenFreeMap's TileJSON is read.
+    template: str
+    version: str
+    /// Whether the TileJSON is to be read from OpenFreeMap again, not from the disk.
+    reread: bool
+    /// Why tiles could not be fetched, lately.
+    problem: str
+    /// The tiles read lately, as they came packed, by key, each with when it was last read.
+    memory: Vec<(u64, Vec<u8>, u64)>
+    tick: u64
+    /// Until when, in ns of `Clock.now`, the network is left alone after it failed.
+    down_until: u64
+    /// Bytes written to the disk since it was tidied, and whether it is to be.
+    written: u64
+    tidy_due: bool
+    /// The tiles asked for, the first first, and whether only from what is kept.
+    queue: Vec<gtx.tiles.TileId>
+    offline: bool
+    /// How many tiles the window was last told are being fetched.
+    told: u64
+    wanted: Vec<gtx.tiles.Wanted>
+}
+
+fn Fetcher.new(cache: str, areas_at: str) -> Fetcher {
+    Fetcher {
+        cache: cache.clone()
+        areas_at: areas_at.clone()
+        areas: []
+        template: ""
+        version: ""
+        reread: false
+        problem: ""
+        memory: []
+        tick: 0
+        down_until: 0
+        written: 0
+        tidy_due: true
+        queue: []
+        offline: false
+        told: 0
+        wanted: gtx.tiles.omt_wanted()
+    }
+}
+
+/// Reads the streets' tiles the window asks for in `asks`, and tells it of each in `words`: from
+/// an area downloaded to `areas`, from those read lately, from those kept in `cache`, or else from
+/// OpenFreeMap, `IN_FLIGHT` at a time, then kept in `cache`. Offline, or for a while after the
+/// network failed, it reads only what is kept, the tiles of earlier versions too. It stops once
+/// `asks` is closed.
+pub fn fetch_streets(asks: std.sync.Channel<StreetAsk>, words: std.sync.Channel<StreetWord>, cache: str, areas: str) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let f = Fetcher.new(cache, areas)
+    f.find_areas()
+    loop {
+        if f.queue.len() == 0 {
+            f.tell_fetching(0, words)
+            if f.tidy_due {
+                f.tidy_due = false
+                tidy_cache(f.cache, CACHE_MOST)
+            }
+            let a = (try { asks.recv()? }).ok() ?? return
+            f.take(move a, words)
+            continue
+        }
+        // Of what was asked since, the latest wins.
+        let closed = false
+        loop {
+            match asks.try_recv() {
+                .Ok(a) => f.take(move a, words),
+                .Err(e) => {
+                    closed = e is .Closed
+                    break
+                },
+            }
+        }
+        if closed { return }
+        if f.queue.len() == 0 { continue }
+        let t = f.queue[0]
+        let rest = f.queue[1..].to_vec()
+        let kept = f.kept(t)
+        if move kept is .Some((bytes, origin)) {
+            f.queue = rest
+            let _ = words.send(StreetWord.Tile { got: read_tile(t, bytes, origin, f.wanted) })
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if f.offline || now < f.down_until {
+            f.queue = rest
+            let _ = words.send(StreetWord.Tile { got: f.kept_before(t, if f.offline { "working offline, and it is not kept on this computer" } else { f.problem }) })
+            continue
+        }
+        // Up to `IN_FLIGHT` tiles not kept, the first first, fetched at once.
+        let batch: Vec<gtx.tiles.TileId> = [t]
+        let left: Vec<gtx.tiles.TileId> = []
+        for u in rest {
+            if batch.len() < IN_FLIGHT && !f.keeps(u) { batch.push(u) } else { left.push(u) }
+        }
+        f.queue = left
+        f.tell_fetching(batch.len() + f.queue.len(), words)
+        f.fetch(batch, words)
+    }
+}
+
+/// Takes what the window asked.
+fn Fetcher.take(mut f: Fetcher, move a: StreetAsk, words: std.sync.Channel<StreetWord>) needs { std.sys.Fs } {
+    match move a {
+        .Want { tiles, offline } => {
+            f.queue = tiles
+            f.offline = offline
+            if !offline { f.down_until = 0 }
+        },
+        .Forget => {
+            let (bytes, error) = forget_cache(f.cache)
+            f.memory = []
+            let _ = words.send(StreetWord.Forgot { bytes, error })
+        },
+        .Areas => f.find_areas(),
+    }
+}
+
+/// Tells the window how many tiles are being fetched, if that changed.
+fn Fetcher.tell_fetching(mut f: Fetcher, n: u64, words: std.sync.Channel<StreetWord>) {
+    if n == f.told { return }
+    f.told = n
+    let _ = words.send(StreetWord.Fetching { n })
+}
+
+/// Finds the areas downloaded, each with its street map.
+fn Fetcher.find_areas(mut f: Fetcher) needs { std.sys.Fs } {
+    f.areas = []
+    if f.areas_at == "" { return }
+    let entries = (try { std.sys.Fs.list(f.areas_at)? }).ok() ?? return
+    for e in entries {
+        if e.kind != .Dir || e.hidden { continue }
+        let path = "${f.areas_at}/${e.name}/streets.pmtiles"
+        let read = try {
+            let a = provide { gtx.vfs.Source.File(path.clone()) } { gtx.tiles.Archive.open()? }
+            let h = a.header
+            Option.Some(AreaTiles { path: path.clone(), bounds: h.bounds, min_zoom: h.min_zoom, max_zoom: h.max_zoom, archive: a })
+        } catch {
+            gtx.tiles.Error { .. } => Option<AreaTiles>.None,
+            gtx.vfs.Error { .. } => Option<AreaTiles>.None,
+        }
+        if move read is .Some(a) { f.areas.push(a) }
+    }
+}
+
+/// The tile's path on disk in version `version` of the tiles.
+fn Fetcher.path_of(f: Fetcher, version: str, t: gtx.tiles.TileId) -> str { "${f.cache}/$version/${t.z}/${t.x}/${t.y}.pbf" }
+
+/// Whether tile `t` is kept: in memory, or on disk, or in an area that covers it.
+fn Fetcher.keeps(f: Fetcher, t: gtx.tiles.TileId) -> bool needs { std.sys.Fs } {
+    let key = t.key()
+    for e in f.memory {
+        if e.0 == key { return true }
+    }
+    if f.covering_area(t) != .None { return true }
+    if f.cache == "" || f.version == "" { return false }
+    (try { std.sys.Fs.exists(f.path_of(f.version, t))? }).ok() ?? false
+}
+
+/// The area whose street map covers tile `t`, by where it is among them.
+fn Fetcher.covering_area(f: Fetcher, t: gtx.tiles.TileId) -> Option<u64> {
+    for i in 0..f.areas.len() {
+        let a = f.areas[i]
+        if t.z >= a.min_zoom && t.z <= a.max_zoom && a.bounds.intersects(t.bbox()) { return .Some(i) }
+    }
+    .None
+}
+
+/// Tile `t` as it is kept, and where: in an area downloaded, in memory, or on disk, in the
+/// version of the tiles fetched.
+fn Fetcher.kept(mut f: Fetcher, t: gtx.tiles.TileId) -> Option<(Vec<u8>, Origin)> needs { std.sys.Fs } {
+    for i in 0..f.areas.len() {
+        let a = f.areas[i]
+        if t.z < a.min_zoom || t.z > a.max_zoom || !a.bounds.intersects(t.bbox()) { continue }
+        let got = try { provide { gtx.vfs.Source.File(f.areas[i].path.clone()) } { f.areas[i].archive.tile(t)? } } catch {
+            gtx.tiles.Error { .. } => Option<Vec<u8>>.None,
+            gtx.vfs.Error { .. } => Option<Vec<u8>>.None,
+        }
+        if move got is .Some(b) { return .Some((b, Origin.Area)) }
+    }
+    let key = t.key()
+    f.tick += 1
+    for i in 0..f.memory.len() {
+        if f.memory[i].0 == key {
+            f.memory[i].2 = f.tick
+            return .Some((f.memory[i].1.clone(), Origin.Memory))
+        }
+    }
+    if f.cache == "" { return .None }
+    if f.version == "" && f.offline { f.read_template_kept() }
+    if f.version == "" { return .None }
+    let path = f.path_of(f.version, t)
+    let read = (try { Option.Some(std.sys.Fs.read(path)?) }).ok() ?? .None
+    if move read is .Some(b) {
+        f.remember(t, b.clone())
+        return .Some((b, Origin.Disk))
+    }
+    .None
+}
+
+/// Tile `t` as an earlier version of the tiles kept it, when it could not be fetched `because`;
+/// or the tile, failed so.
+fn Fetcher.kept_before(f: Fetcher, t: gtx.tiles.TileId, because: str) -> StreetTile needs { std.sys.Fs } {
+    if f.cache != "" {
+        let entries = (try { std.sys.Fs.list(f.cache)? }).ok() ?? []
+        let versions: Vec<str> = []
+        for e in entries {
+            if e.kind == .Dir && e.name != f.version && safe_version(e.name) { versions.push(e.name.clone()) }
+        }
+        versions.sort()
+        versions.reverse()
+        for v in versions {
+            let read = (try { Option.Some(std.sys.Fs.read(f.path_of(v, t))?) }).ok() ?? .None
+            if move read is .Some(b) {
+                let got = read_tile(t, b, .Disk, f.wanted)
+                if got.error == "" { return got }
+            }
+        }
+    }
+    StreetTile { tile: t, layers: [], origin: .Nowhere, error: if because == "" { "cannot reach OpenFreeMap" } else { because.clone() }, at: 0 }
+}
+
+/// Keeps tile `t`, as it came packed, in memory: in place of the least lately read, when there
+/// are `MEMORY_TILES`.
+fn Fetcher.remember(mut f: Fetcher, t: gtx.tiles.TileId, move bytes: Vec<u8>) {
+    f.tick += 1
+    if f.memory.len() < MEMORY_TILES {
+        f.memory.push((t.key(), bytes, f.tick))
+        return
+    }
+    let oldest: u64 = 0
+    for i in 1..f.memory.len() {
+        if f.memory[i].2 < f.memory[oldest].2 { oldest = i }
+    }
+    f.memory[oldest] = (t.key(), bytes, f.tick)
+}
+
+/// Keeps tile `t` on disk, as it came packed: written beside, then put in its place, so that no
+/// tile is kept half written.
+fn Fetcher.store(mut f: Fetcher, t: gtx.tiles.TileId, bytes: [u8]) needs { std.sys.Fs } {
+    if f.cache == "" || f.version == "" { return }
+    if !write_whole("${f.cache}/${f.version}/${t.z}/${t.x}", f.path_of(f.version, t), bytes) { return }
+    f.written += bytes.len()
+    if f.written >= TIDY_BYTES {
+        f.written = 0
+        f.tidy_due = true
+    }
+}
+
+/// Writes `bytes` to `path`, in directory `dir`, made if need be: beside it, then put in its place,
+/// so that no file is left half written. Whether it was.
+pub fn write_whole(dir: str, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    (try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$path.part", bytes.to_vec())?
+        std.sys.Fs.rename("$path.part", path)?
+        true
+    }).ok() ?? false
+}
+
+/// Fetches the tiles of `batch` from OpenFreeMap at once, and tells the window of each.
+fn Fetcher.fetch(mut f: Fetcher, batch: [gtx.tiles.TileId], words: std.sync.Channel<StreetWord>) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if f.template == "" || f.reread { f.find_template() }
+    if f.template == "" {
+        f.down_until = std.sys.Clock.now() + DOWN_NS
+        for t in batch { let _ = words.send(StreetWord.Tile { got: f.kept_before(t, f.problem) }) }
+        return
+    }
+    let urls: Vec<str> = []
+    for t in batch { urls.push(tile_url(f.template, t)) }
+    let got = gtx.net.fetch_all(urls, .Gzip, IN_FLIGHT, MOST_TILE_BYTES)
+    for i in 0..got.len() {
+        let t = batch[i]
+        // A tile with nothing on it may come as no content.
+        if got[i].ok() || got[i].status == 204 {
+            let bytes = std.mem.take(mut got[i].bytes)
+            let tile = read_tile(t, bytes, .Net, f.wanted)
+            if tile.error == "" {
+                f.store(t, bytes)
+                f.remember(t, bytes)
+            }
+            let _ = words.send(StreetWord.Tile { got: tile })
+            continue
+        }
+        f.problem = got[i].error.clone()
+        // No answer: the network is down. A tile not found: the version may be gone.
+        if got[i].status == 0 { f.down_until = std.sys.Clock.now() + DOWN_NS }
+        if got[i].status == 404 { f.reread = true }
+        let _ = words.send(StreetWord.Tile { got: f.kept_before(t, f.problem) })
+    }
+}
+
+/// Finds where OpenFreeMap's tiles are, from its TileJSON: as kept on disk within a day, or else
+/// fetched, or else as kept, however old.
+fn Fetcher.find_template(mut f: Fetcher) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let path = "${f.cache}/planet.json"
+    let kept: Option<(Vec<u8>, i64)> = .None
+    if f.cache != "" && !f.reread {
+        kept = (try {
+            let st = std.sys.Fs.stat(path)?
+            Option.Some((std.sys.Fs.read(path)?, std.sys.Clock.wall().ns - st.modified.ns))
+        }).ok() ?? .None
+    }
+    if kept is .Some((bytes, age)) {
+        if age < TILEJSON_NS && f.use_tilejson(bytes) { return }
+    }
+    f.reread = false
+    let got = gtx.net.fetch_all([STREETS_TILEJSON], .Plain, 1, 1048576)
+    if got[0].ok() && f.use_tilejson(got[0].bytes) {
+        if f.cache != "" { let _ = write_whole(f.cache, path, got[0].bytes) }
+        return
+    }
+    if kept is .Some((bytes, _)) {
+        if f.use_tilejson(bytes) { return }
+    }
+    f.problem = if got[0].error != "" { got[0].error.clone() } else { "OpenFreeMap's TileJSON does not say where its tiles are" }
+}
+
+/// Reads the TileJSON kept on disk, however old, to find the version of the tiles kept: offline.
+fn Fetcher.read_template_kept(mut f: Fetcher) needs { std.sys.Fs } {
+    let bytes = (try { Option.Some(std.sys.Fs.read("${f.cache}/planet.json")?) }).ok() ?? .None
+    if bytes is .Some(b) { let _ = f.use_tilejson(b) }
+}
+
+/// Takes where the tiles are from TileJSON `bytes`, as `tilejson_template` finds it. Whether it
+/// did.
+fn Fetcher.use_tilejson(mut f: Fetcher, bytes: [u8]) -> bool {
+    let (template, version) = tilejson_template(bytes) ?? return false
+    f.template = template
+    f.version = version
+    true
+}
+
+/// Where the tiles are, and their version, from TileJSON `bytes`, if it says so as OpenFreeMap
+/// does: a URL on its own host, with the tiles' version in its path, and `{z}/{x}/{y}` after.
+pub fn tilejson_template(bytes: [u8]) -> Option<(str, str)> {
+    let url = (try {
+        let c = std.json.Cursor.new(bytes)
+        Option.Some(c.field("tiles")?.index(0)?.as_str()?)
+    }).ok() ?? .None
+    let u = url ?? return .None
+    let version = tile_version(u) ?? return .None
+    .Some((u.clone(), version))
+}
+
+/// The version of the tiles that URL template `u` names: the part of its path before
+/// `{z}/{x}/{y}`, on OpenFreeMap's host; `.None` when it is not such a template.
+pub fn tile_version(u: str) -> Option<str> {
+    if !u.starts_with(STREETS_HOST) || !std.text.contains(u, "/{z}/{x}/{y}") { return .None }
+    let at = (try { std.text.find(u, "/{z}/{x}/{y}")? }).ok() ?? return .None
+    let parts = std.text.split("${u[STREETS_HOST.len()..at]}", "/")
+    if parts.len() == 0 { return .None }
+    let v = parts[parts.len() - 1]
+    if !safe_version(v) { return .None }
+    .Some(v.clone())
+}
+
+/// Whether `v` may name a directory of tiles: letters, digits, `_`, `-` and `.`, not only dots.
+pub fn safe_version(v: str) -> bool {
+    if v == "" || v.starts_with(".") { return false }
+    for c in v.chars() {
+        if !(std.text.is_alphanumeric(c) || c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+/// Where tile `t` is, by URL template `template`.
+pub fn tile_url(template: str, t: gtx.tiles.TileId) -> str {
+    std.text.replace(std.text.replace(std.text.replace(template, "{z}", "${t.z}"), "{x}", "${t.x}"), "{y}", "${t.y}")
+}
+
+/// Tile `t` read from `bytes`, as they came packed, from `origin`: its layers, as `wanted` names
+/// them; or why it could not be. No bytes are a tile with nothing on it.
+pub fn read_tile(t: gtx.tiles.TileId, bytes: [u8], origin: Origin, wanted: [gtx.tiles.Wanted]) -> StreetTile {
+    try {
+        let layers = gtx.tiles.decode(gtx.tiles.unpacked(bytes)?, t, wanted, TILE_MARGIN)?
+        StreetTile { tile: t, layers, origin, error: "", at: 0 }
+    } catch {
+        gtx.tiles.Error { message, .. } => StreetTile { tile: t, layers: [], origin: .Nowhere, error: "cannot read tile ${t.text()}: $message", at: 0 },
+    }
+}
+
+/// The files of tiles kept under `cache`: each with when it was last changed, its path and size.
+priv fn cached_files(cache: str) -> Vec<(i64, str, u64)> needs { std.sys.Fs } {
+    let out: Vec<(i64, str, u64)> = []
+    if cache == "" { return out }
+    for v in (try { std.sys.Fs.list(cache)? }).ok() ?? [] {
+        if v.kind != .Dir || !safe_version(v.name) { continue }
+        let vd = "$cache/${v.name}"
+        for z in (try { std.sys.Fs.list(vd)? }).ok() ?? [] {
+            if z.kind != .Dir { continue }
+            let zd = "$vd/${z.name}"
+            for x in (try { std.sys.Fs.list(zd)? }).ok() ?? [] {
+                if x.kind != .Dir { continue }
+                let xd = "$zd/${x.name}"
+                for y in (try { std.sys.Fs.list(xd)? }).ok() ?? [] {
+                    if y.kind != .File { continue }
+                    let p = "$xd/${y.name}"
+                    let st = (try { Option.Some(std.sys.Fs.stat(p)?) }).ok() ?? .None
+                    if st is .Some(s) { out.push((s.modified.ns, p, s.len)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Keeps no more than `most` bytes of tiles under `cache`: once there are more, the least lately
+/// changed go, to four fifths of `most`.
+priv fn tidy_cache(cache: str, most: u64) needs { std.sys.Fs } {
+    let files = cached_files(cache)
+    let total: u64 = 0
+    for f in files { total += f.2 }
+    if total <= most { return }
+    files.sort_by { a, b => a.0.cmp(b.0) }
+    let goal = most / 5 * 4
+    for f in files {
+        if total <= goal { break }
+        let gone = (try {
+            std.sys.Fs.remove(f.1)?
+            true
+        }).ok() ?? false
+        if gone { total -= f.2 }
+    }
+}
+
+/// Forgets the tiles kept under `cache`: how many bytes they were, or why they could not be.
+priv fn forget_cache(cache: str) -> (u64, str) needs { std.sys.Fs } {
+    // Only the app's own directory of tiles.
+    if cache == "" || !cache.ends_with("/tiles") || !std.text.contains(std.text.lower(cache), "groundtruth") { return (0, "") }
+    let total: u64 = 0
+    for f in cached_files(cache) { total += f.2 }
+    let there = (try { std.sys.Fs.exists(cache)? }).ok() ?? false
+    if !there { return (0, "") }
+    let failed = try {
+        std.sys.Fs.remove_tree(cache)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    (total, failed)
+}
