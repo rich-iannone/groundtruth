@@ -1,0 +1,382 @@
+/// The Earth the map draws under the files: Natural Earth's countries, places, waters and the
+/// rest, and NASA's Blue Marble relief, read from the folder the app carries them in; and the
+/// places they name, to go to by name.
+namespace gtx.app
+
+/// What the map draws under the files.
+@derive(Copy, Eq, Show)
+pub enum Basemap {
+    /// The Blue Marble's relief, with borders and names over it.
+    Imagery
+    /// An atlas's map: land, waters, borders and names.
+    Map
+    /// Nothing: the files alone.
+    Off
+}
+
+pub fn Basemap.name(b: Basemap) -> str {
+    match b {
+        .Imagery => "Imagery",
+        .Map => "Map",
+        .Off => "None",
+    }
+}
+
+/// The basemap `text` names, as the command line does: "imagery", "map" or "none".
+pub fn basemap_named(text: str) -> Option<Basemap> {
+    let t = std.text.lower(text)
+    if t == "imagery" { return .Some(.Imagery) }
+    if t == "map" { return .Some(.Map) }
+    if t == "none" || t == "off" { return .Some(.Off) }
+    .None
+}
+
+/// The Earth's layers, bottom first, by their files' names.
+pub fn earth_layers() -> Vec<str> {
+    let out: Vec<str> = ["countries", "lakes", "rivers", "states", "borders", "places", "airports", "peaks", "regions", "seas", "country_points"]
+    out
+}
+
+/// The start of the names of the Earth's sources in the map's style, which no file's name has.
+pub const EARTH_PREFIX: str = "gtx-earth-"
+
+/// The source of the relief picture.
+pub const RELIEF: str = "gtx-earth-relief"
+
+/// The name of the source for the Earth's layer `name`.
+pub fn earth_source(name: str) -> str { "$EARTH_PREFIX$name" }
+
+/// Whether the source called `name` is the Earth's.
+pub fn is_earth(name: str) -> bool { name.starts_with(EARTH_PREFIX) }
+
+/// The Earth's layer source `name` draws, as its file is named: "countries".
+pub fn earth_layer_of(name: str) -> str { if is_earth(name) { "${name[EARTH_PREFIX.len()..]}" } else { name.clone() } }
+
+/// The Earth's layer `name` as a person reads it: "countries", "populated places".
+pub fn earth_title(name: str) -> str {
+    if name == "places" { return "populated places" }
+    if name == "country_points" { return "country label points" }
+    if name == "states" { return "state and province lines" }
+    if name == "borders" { return "country borders" }
+    if name == "seas" { return "seas and oceans" }
+    if name == "regions" { return "capes, islands, poles and falls" }
+    if name == "peaks" { return "peaks" }
+    std.text.replace(name, "_", " ")
+}
+
+/// The Earth's layer `name` as a menu names it: "Countries", "Populated Places".
+pub fn earth_heading(name: str) -> str {
+    let words: Vec<str> = []
+    for w in std.text.split(earth_title(name), " ") { words.push(if w == "and" { w.clone() } else { capital(w) }) }
+    std.text.join(words, " ")
+}
+
+/// A place the Earth names, to go to.
+pub struct Named {
+    pub title: str
+    /// What it is and where: "Country · Western Europe", "City · Ontario, Canada".
+    pub detail: str
+    /// Its names to search by, in lower case: its own, its plain and long ones, and its codes.
+    pub keys: Vec<str>
+    /// Where to look: its middle, or a country's label point.
+    pub at: gtx.geom.Coord
+    /// The longitude/latitude box to frame; empty to go to `at`, at `zoom`.
+    pub bbox: gtx.geom.Bbox
+    pub zoom: f64
+}
+
+/// The Earth, as read.
+pub struct Earth {
+    pub dir: str
+    /// Its layers, as sources of the map, named by `earth_source`.
+    pub layers: Vec<gtx.render.Source>
+    /// The relief, decoded, until a map that draws it takes it.
+    pub relief: Option<gtx.render.Picture>
+    /// The relief as read, to decode again should a map lose the picture.
+    pub relief_jpeg: Vec<u8>
+    /// The places the layers name, most known first.
+    pub places: Vec<Named>
+    /// What could not be read.
+    pub notes: Vec<str>
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.exists(path)? }).ok() ?? false }
+
+/// The folder the Earth is read from: `GROUNDTRUTH_EARTH` if it is set (to "none" for no Earth),
+/// or else the one the app carries, beside it or in its bundle, or else the one built here.
+pub fn earth_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("GROUNDTRUTH_EARTH") is .Some(d) {
+        if d == "" || std.text.lower(d) == "none" { return .None }
+        return .Some(d.clone())
+    }
+    let tries: Vec<str> = []
+    if std.os.argv0_bytes() is .Some(b) {
+        let me = b.into_str_lossy()
+        let resolved = (try { std.sys.Fs.resolve(me)? }).ok() ?? me.clone()
+        if (try { std.path.parent(resolved)? }).ok() is .Some(bin) {
+            tries.push(std.path.join(std.path.join(std.path.join(bin, ".."), "Resources"), "earth"))
+            tries.push(std.path.join(bin, "earth"))
+            // Built in the repository, beside its Earth.
+            tries.push(std.path.join(std.path.join(std.path.join(bin, ".."), "assets"), "earth"))
+        }
+    }
+    tries.push("assets/earth")
+    for d in tries {
+        if exists(std.path.join(d, "countries.fgb")) { return .Some(d.clone()) }
+    }
+    .None
+}
+
+/// Reads the Earth in `dir`: each of its layers as FlatGeobuf, or else GeoJSON, those it has, and
+/// its relief, `relief.jpg`, if it has one. `.None` when it has no layer.
+pub fn Earth.load(dir: str) -> Option<Earth> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let layers: Vec<gtx.render.Source> = []
+    let notes: Vec<str> = []
+    let names = earth_layers()
+    let exts: Vec<str> = [".fgb", ".geojson"]
+    for name in names {
+        for ext in exts {
+            let path = std.path.join(dir, "$name$ext")
+            if !exists(path) { continue }
+            let read = try { Option.Some(gtx.cli.open_layer(path)?) } catch { e => { notes.push("cannot read the Earth's $name: ${e.message}"); .None } }
+            if move read is .Some(o) { layers.push(gtx.render.Source { name: earth_source(name), layer: o.layer }) }
+            break
+        }
+    }
+    if layers.len() == 0 { return .None }
+    let jpeg: Vec<u8> = []
+    let relief: Option<gtx.render.Picture> = .None
+    let path = std.path.join(dir, "relief.jpg")
+    if exists(path) {
+        jpeg = (try { std.sys.Fs.read(path)? }).ok() ?? []
+        relief = try { Option.Some(gtx.render.Picture.decode(RELIEF, jpeg.view_of())?) } catch { e => { notes.push("cannot read the Earth's relief: ${e.message}"); .None } }
+    }
+    let places = gazetteer(layers)
+    .Some(Earth { dir: dir.clone(), layers, relief, relief_jpeg: jpeg, places, notes })
+}
+
+/// The layer of the Earth's called `name`, as its file is.
+pub fn Earth.layer(e: Earth, name: str) -> Option<u64> { layer_named(e.layers, name) }
+
+// ---- the places the Earth names
+
+/// The text of field `name` of feature `r`; empty without one.
+priv fn text_at(l: gtx.table.Layer, r: u64, name: str) -> str {
+    let v = l.value(r, name)
+    if v.is_null() { "" } else { std.text.trim(v.to_text()) }
+}
+
+/// The number in field `name` of feature `r`, if it is one.
+priv fn number_at(l: gtx.table.Layer, r: u64, name: str) -> Option<f64> { l.value(r, name).as_f64() }
+
+/// `text` with its first letter a capital: "Sea", "Waterfall".
+priv fn capital(text: str) -> str {
+    if text == "" { return "" }
+    let b: [u8] = text
+    if b[0] >= 'a' && b[0] <= 'z' { return "${std.text.upper("${text[0..1]}")}${text[1..]}" }
+    text.clone()
+}
+
+/// The area a ring encloses, in square degrees each shrunk as its latitude shrinks a degree of
+/// longitude; to weigh parts of a shape against one another.
+priv fn ring_area(ring: [gtx.geom.Coord]) -> f64 {
+    if ring.len() < 3 { return 0.0 }
+    let a = 0.0
+    let lat = 0.0
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        a += p.x * q.y - q.x * p.y
+        lat += p.y
+    }
+    std.f64.abs(a) / 2.0 * std.f64.cos(lat / ring.len().to_f64() * std.f64.PI / 180.0)
+}
+
+priv fn ring_box(ring: [gtx.geom.Coord]) -> gtx.geom.Bbox {
+    let b = gtx.geom.Bbox.empty()
+    for c in ring { b = b.add(c) }
+    b
+}
+
+/// The box around the main parts of shape `g`, those at least a fifth the size of the largest,
+/// which leaves out far islands and territories; and the largest part's box.
+priv fn main_boxes(g: gtx.geom.Geometry) -> (gtx.geom.Bbox, gtx.geom.Bbox) {
+    match g {
+        .MultiPolygon(ps) => {
+            let areas: Vec<f64> = []
+            let most = 0.0
+            let biggest = gtx.geom.Bbox.empty()
+            for p in ps {
+                let a = if p.len() > 0 { ring_area(p[0]) } else { 0.0 }
+                if a > most && p.len() > 0 {
+                    most = a
+                    biggest = ring_box(p[0])
+                }
+                areas.push(a)
+            }
+            let b = gtx.geom.Bbox.empty()
+            for i in 0..ps.len() {
+                if areas[i] >= most * 0.2 && ps[i].len() > 0 { b = b.union(ring_box(ps[i][0])) }
+            }
+            (b, biggest)
+        },
+        _ => (g.bbox(), g.bbox()),
+    }
+}
+
+priv fn middle(b: gtx.geom.Bbox) -> gtx.geom.Coord { gtx.geom.xy((b.minx + b.maxx) / 2.0, (b.miny + b.maxy) / 2.0) }
+
+/// The point a feature is at: a point's own, or a shape's first.
+priv fn point_of(g: gtx.geom.Geometry) -> Option<gtx.geom.Coord> {
+    match g {
+        .Point(c) => .Some(c),
+        _ => {
+            let b = g.bbox()
+            if b.is_empty() { .None } else { .Some(middle(b)) }
+        },
+    }
+}
+
+/// The lower-case keys of `names`, those not empty, each once.
+priv fn keys_of(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let k = std.text.lower(std.text.trim(n))
+        if k != "" && k != "-99" && !out.contains(k) { out.push(k) }
+    }
+    out
+}
+
+/// A named place framing `b`; one too wide to frame, across the antimeridian, goes to `at`.
+priv fn framed_place(title: str, detail: str, move keys: Vec<str>, at: gtx.geom.Coord, b: gtx.geom.Bbox, zoom: f64) -> Named {
+    let wide = b.is_empty() || b.width() > 180.0
+    Named { title: title.clone(), detail: detail.clone(), keys, at, bbox: if wide { gtx.geom.Bbox.empty() } else { b }, zoom }
+}
+
+/// Where the Earth's layer `name` is among `layers`.
+priv fn layer_named(layers: [gtx.render.Source], name: str) -> Option<u64> {
+    let want = earth_source(name)
+    for j in 0..layers.len() {
+        if layers[j].name == want { return .Some(j) }
+    }
+    .None
+}
+
+/// The places the Earth's `layers` name, most known first: countries by people, then cities by
+/// people, then seas, lakes, rivers, capes, islands and falls, peaks and airports.
+pub fn gazetteer(layers: [gtx.render.Source]) -> Vec<Named> {
+    let out: Vec<Named> = []
+    // Countries, at their label points where the Earth has them.
+    if layer_named(layers, "countries") is .Some(j) {
+        let l = layers[j].layer
+        let points: Option<u64> = layer_named(layers, "country_points")
+        let order: Vec<(f64, u64)> = []
+        for r in 0..l.len() { order.push((-(number_at(l, r, "POP_EST") ?? 0.0), r)) }
+        order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for (_, r) in order {
+            let name = text_at(l, r, "NAME")
+            if name == "" { continue }
+            let (main, biggest) = main_boxes(l.geoms[r])
+            let label: Option<gtx.geom.Coord> = if number_at(l, r, "LABEL_X") is .Some(x) && number_at(l, r, "LABEL_Y") is .Some(y) { .Some(gtx.geom.xy(x, y)) } else { .None }
+            if label == .None && points is .Some(k) {
+                let a3 = text_at(l, r, "ADM0_A3")
+                let pl = layers[k].layer
+                for q in 0..pl.len() {
+                    if text_at(pl, q, "ADM0_A3") == a3 {
+                        label = point_of(pl.geoms[q])
+                        break
+                    }
+                }
+            }
+            let b = if main.width() > 180.0 { biggest } else { main }
+            let at = label ?? middle(b)
+            let sub = text_at(l, r, "SUBREGION")
+            let place = if sub == "" { text_at(l, r, "CONTINENT") } else { sub }
+            let kind = if std.text.contains(text_at(l, r, "TYPE"), "Dependency") { "Territory" } else { "Country" }
+            let names: Vec<str> = [name.clone(), text_at(l, r, "NAME_LONG"), text_at(l, r, "FORMAL_EN"), text_at(l, r, "ISO_A3"), text_at(l, r, "ADM0_A3")]
+            out.push(framed_place(name, if place == "" { kind } else { "$kind · $place" }, keys_of(names), at, b, 5.0))
+        }
+    }
+    // Cities and towns, by people.
+    if layer_named(layers, "places") is .Some(j) {
+        let l = layers[j].layer
+        let order: Vec<(f64, u64)> = []
+        for r in 0..l.len() { order.push((-(number_at(l, r, "pop_max") ?? 0.0), r)) }
+        order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for (pop, r) in order {
+            let name = text_at(l, r, "name")
+            let at = point_of(l.geoms[r]) ?? continue
+            if name == "" { continue }
+            let country = text_at(l, r, "adm0name")
+            let state = text_at(l, r, "adm1name")
+            let capital = (number_at(l, r, "adm0cap") ?? 0.0) >= 1.0
+            let detail = if capital { "Capital · $country" } else if state != "" && state != name { "City · $state, $country" } else { "City · $country" }
+            let names: Vec<str> = [name.clone(), text_at(l, r, "nameascii")]
+            out.push(Named { title: name, detail, keys: keys_of(names), at, bbox: gtx.geom.Bbox.empty(), zoom: if -pop > 1e6 { 9.0 } else { 10.0 } })
+        }
+    }
+    // Waters and lands named for what they are.
+    let areas: Vec<(str, str)> = [("seas", "Sea"), ("lakes", "Lake"), ("rivers", "River")]
+    for (layer, kind) in areas {
+        let j = layer_named(layers, layer) ?? continue
+        let l = layers[j].layer
+        for r in 0..l.len() {
+            let name = text_at(l, r, "name")
+            if name == "" { continue }
+            let (main, biggest) = main_boxes(l.geoms[r])
+            let b = if main.width() > 180.0 { biggest } else { main }
+            if b.is_empty() { continue }
+            let cla = std.text.lower(text_at(l, r, "featurecla"))
+            let what = capital(cla)
+            let names: Vec<str> = [name.clone()]
+            out.push(framed_place(name, if layer == "seas" && what != "" { what } else { kind }, keys_of(names), middle(b), b, 4.0))
+        }
+    }
+    let points: Vec<(str, str, f64)> = [("regions", "", 9.0), ("peaks", "Peak", 10.0), ("airports", "Airport", 12.0)]
+    for (layer, kind, zoom) in points {
+        let j = layer_named(layers, layer) ?? continue
+        let l = layers[j].layer
+        for r in 0..l.len() {
+            let name = text_at(l, r, "name")
+            let at = point_of(l.geoms[r]) ?? continue
+            if name == "" { continue }
+            let what = if kind == "" { capital(std.text.lower(text_at(l, r, "featurecla"))) } else { kind.clone() }
+            let names: Vec<str> = [name.clone()]
+            let detail = if layer == "peaks" {
+                if number_at(l, r, "elevation") is .Some(m) { "Peak · ${grouped(std.f64.round(m).to_u64())} m" } else { what }
+            } else if layer == "airports" {
+                let code = text_at(l, r, "iata_code")
+                names.push(code.clone())
+                names.push(text_at(l, r, "gps_code"))
+                if code == "" { what } else { "Airport · $code" }
+            } else {
+                what
+            }
+            out.push(Named { title: name, detail, keys: keys_of(names), at, bbox: gtx.geom.Bbox.empty(), zoom })
+        }
+    }
+    out
+}
+
+/// The most places the palette lists from the Earth.
+pub const MOST_PLACES: u64 = 20
+
+/// The places named `q`, in lower case, as well as each matches and most known first: each with
+/// how well it matches, as `match_rank` finds, and where it is among the Earth's places.
+pub fn Earth.search(e: Earth, q: str) -> Vec<(u64, u64)> {
+    let hits: Vec<(u64, u64)> = []
+    if std.text.char_count(q) < 2 { return hits }
+    for k in 0..e.places.len() {
+        let best: u64 = 99
+        for key in e.places[k].keys {
+            if match_rank(key, q) is .Some(r) {
+                if r < best { best = r }
+                if r == 0 { break }
+            }
+        }
+        if best < 99 { hits.push((best, k)) }
+    }
+    hits.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    if hits.len() > MOST_PLACES { hits.truncate(MOST_PLACES) }
+    hits
+}
