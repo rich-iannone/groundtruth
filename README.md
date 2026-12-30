@@ -33,7 +33,7 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-723_passing-2ea44f" alt="723 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-745_passing-2ea44f" alt="745 tests, all passing"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/GDAL_oracle-876_checks-5a9b3e" alt="876 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
@@ -52,7 +52,7 @@
     src="https://img.shields.io/badge/formats-10%2C_read_and_written-0e7490"
     alt="Ten formats, read and written"></a>
   <a href="#operations"><img
-    src="https://img.shields.io/badge/operations-14-0e7490" alt="Fourteen operations"></a>
+    src="https://img.shields.io/badge/operations-17-0e7490" alt="Seventeen operations"></a>
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
     alt="39 named CRSs, the UTM zones and PROJ strings"></a>
@@ -230,8 +230,9 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 - **Open files your way.** Pick them, drop them on the window, paste them with ⌘V, open them
   from the Finder, or pick one from **Open Recent** or the list the window starts with.
 - **Style by any field.** Colour a layer by a field, in three to seven classes by quantile,
-  equal or natural breaks, from six ramps, with the legend drawn for it; set its opacity and its
-  labels.
+  equal or natural breaks, from six ramps, with the legend drawn for it; size circles at the
+  middles of its features by a field of numbers, their areas in proportion; set its opacity and
+  its labels.
 - **Point, click, select.** Point at a feature to see its fields in the Inspector; click to lock
   it there and select it, shift-click to add more, ⌘-drag a box over some, or select every feature that meets a condition such as
   `POP_EST > 10000000 and CONTINENT = 'Africa'`. Selected features are drawn in front, labels
@@ -244,12 +245,16 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   Measure view, where its points can be typed in as a latitude and longitude, added to, moved or
   taken out. Keep as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
   export. They are kept between runs, as GeoJSON.
-- **Every operation is a tool.** The Tools view runs `gtx`'s fourteen operations on a layer, with a
+- **Bookmark a view.** ⌘D keeps the view by name, the globe or the flat map at its place and
+  zoom, to go back to from the layers panel, the Map menu or the palette, from one run to the
+  next.
+- **Every operation is a tool.** The Tools view runs `gtx`'s seventeen operations on a layer,
+  calculating a field, repairing geometry and splitting multipart features among them, with a
   form for their parameters, and shows the `gtx` command that does the same from a shell, for a
   script or an agent to take up.
 - **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
   its CRS, as `gtx validate` and `gtx doctor` do, and opens the tool that fixes what it finds,
-  such as swapping x and y, ready to run.
+  such as repairing the geometry or swapping x and y, ready to run.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
   the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
@@ -541,6 +546,22 @@ guard a pipeline:
 gtx validate parcels.gpkg --types Polygon,MultiPolygon --crs-area --json > parcels-report.json || echo "fix the parcels first"
 ```
 
+`gtx repair` then mends what can be mended without reshaping a geometry: rings left open or
+wound the wrong way, repeated and non-finite positions, lines and rings too small to keep, and
+spikes. It mends both of Natural Earth's flaws, and says which features it could not:
+
+```bash
+gtx repair countries.geojson fixed.geojson
+```
+
+```text
+changed 177 of 177 features
+  duplicate-points: dropped 5 repeated positions
+  wrong-orientation: turned 289 rings round
+  self-intersection: cut 3 spikes
+wrote fixed.geojson (177 features)
+```
+
 ### Fix a file whose CRS is wrong
 
 Some software writes GeoJSON in Web Mercator with no word of it, and some writes latitude
@@ -626,11 +647,14 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`doctor`](https://rich-iannone.github.io/groundtruth/operations/doctor.html) | `crs.doctor@1` | Checks that a layer's coordinates fit its CRS, and when they do not, finds the likely cause and the CRSs they would fit |
 | [`set-crs`](https://rich-iannone.github.io/groundtruth/operations/set-crs.html) | `layer.set_crs@1` | Says which CRS a layer's coordinates are in, without moving them |
 | [`swap-xy`](https://rich-iannone.github.io/groundtruth/operations/swap-xy.html) | `vector.swap_xy@1` | Swaps the x and y of every position, for data written latitude first |
+| [`repair`](https://rich-iannone.github.io/groundtruth/operations/repair.html) | `vector.repair@1` | Repairs what can be put right without reshaping a geometry: open rings, rings wound the wrong way, repeated positions, parts too small to keep and spikes |
+| [`explode`](https://rich-iannone.github.io/groundtruth/operations/explode.html) | `vector.explode@1` | Splits each multipart feature into a feature for each part, with the same fields |
+| [`calc`](https://rich-iannone.github.io/groundtruth/operations/calc.html) | `table.calculate@1` | Sets a field to the value of an expression for each feature, adding it when the layer has none |
 
 Besides these, `render` draws maps, `log` and `replay` read and check op logs, `ops` lists the
 operations as data, `crs` lists or describes coordinate reference systems, and `help` explains any
-command. `--where` takes a small SQL-like language: comparisons, `and`/`or`/`not`, `in`, `between`,
-`like`, `is null`, arithmetic and functions of the geometry.
+command. `--where`, and `calc`'s `--expr`, take a small SQL-like language: comparisons,
+`and`/`or`/`not`, `in`, `between`, `like`, `is null`, arithmetic and functions of the geometry.
 
 ## Formats
 
@@ -738,7 +762,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 
 ## Tested and validated
 
-- **723 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+- **745 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
   render, ops and validation packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
