@@ -776,6 +776,27 @@ pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Re
     Read { layer: l, warnings, total: f.rows }
 }
 
+/// How much of the file `o` was opened from `read_opened` would read for `bbox`: the rows of the
+/// row groups whose statistics do not put their geometry outside it, and their bytes.
+pub fn Opened.reach(o: Opened, bbox: Option<gtx.geom.Bbox>) -> (u64, u64) {
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    for g in 0..o.f.row_groups.len() {
+        let misses = if bbox is .Some(q) {
+            if o.boxes.len() > g && o.boxes[g] is .Some(b) { !b.intersects(q) } else { false }
+        } else {
+            false
+        }
+        if misses { continue }
+        rows += o.f.row_groups[g].rows
+        for i in 0..o.f.schema.children.len() {
+            let (_, len) = gtx.parquet.field_span(o.f, g, i)
+            bytes += len
+        }
+    }
+    (rows, bytes)
+}
+
 /// The items of top-level column `field` in row group `group`, one for each row, from `src`,
 /// the file's bytes from `base` on.
 priv fn read_items(src: [u8], base: u64, f: gtx.parquet.File, group: u64, field: u64) -> Vec<gtx.parquet.Item> fails { Error } {
