@@ -1760,6 +1760,78 @@ pub fn LiveMap.identify(m: LiveMap, v: Viewport, px: f64, py: f64) -> Option<Hit
     .None
 }
 
+/// Whether the segment from (`ax`, `ay`) to (`bx`, `by`) meets box `b`: when the boxes around
+/// them meet and the box's corners are not all on one side of the segment's line.
+priv fn segment_meets(ax: f64, ay: f64, bx: f64, by: f64, b: gtx.geom.Bbox) -> bool {
+    if std.f64.max(ax, bx) < b.minx || std.f64.min(ax, bx) > b.maxx || std.f64.max(ay, by) < b.miny || std.f64.min(ay, by) > b.maxy { return false }
+    let dx = bx - ax
+    let dy = by - ay
+    let c1 = dx * (b.miny - ay) - dy * (b.minx - ax)
+    let c2 = dx * (b.miny - ay) - dy * (b.maxx - ax)
+    let c3 = dx * (b.maxy - ay) - dy * (b.minx - ax)
+    let c4 = dx * (b.maxy - ay) - dy * (b.maxx - ax)
+    !((c1 > 0.0 && c2 > 0.0 && c3 > 0.0 && c4 > 0.0) || (c1 < 0.0 && c2 < 0.0 && c3 < 0.0 && c4 < 0.0))
+}
+
+/// Whether feature `r` meets box `b`, in projected units: a position of it is in the box, a
+/// line or a ring of it crosses the box's edge, or the box is inside the area it fills.
+priv fn Shapes.meets_box(s: Shapes, r: u64, b: gtx.geom.Bbox) -> bool {
+    if s.points { return s.meets(r, b) }
+    let cx = (b.minx + b.maxx) / 2.0
+    let cy = (b.miny + b.maxy) / 2.0
+    let inside = false
+    for k in s.feature_at[r]..s.feature_at[r + 1] {
+        let rk = s.kinds[k]
+        // An outline goes along the rings.
+        if rk == RUN_OUTLINE { continue }
+        let a = s.run_at[k]
+        let e = s.run_at[k + 1]
+        for i in a..e {
+            let x = s.xy[2 * i]
+            let y = s.xy[2 * i + 1]
+            if x >= b.minx && x <= b.maxx && y >= b.miny && y <= b.maxy { return true }
+            if i > a && rk != RUN_POINTS && segment_meets(s.xy[2 * i - 2], s.xy[2 * i - 1], x, y, b) { return true }
+        }
+        if (rk == RUN_POLYGON || rk == RUN_RING) && e > a {
+            if segment_meets(s.xy[2 * e - 2], s.xy[2 * e - 1], s.xy[2 * a], s.xy[2 * a + 1], b) { return true }
+            // Even-odd, over every ring of the feature, as it is filled.
+            let j = e - 1
+            for i in a..e {
+                let xi = s.xy[2 * i]
+                let yi = s.xy[2 * i + 1]
+                let xj = s.xy[2 * j]
+                let yj = s.xy[2 * j + 1]
+                if (yi > cy) != (yj > cy) && cx < (xj - xi) * (cy - yi) / (yj - yi) + xi { inside = !inside }
+                j = i
+            }
+        }
+    }
+    inside
+}
+
+/// The features of source `j` drawn in view `v` that meet the box from pixel (`x0`, `y0`) to
+/// (`x1`, `y1`), in order: those a layer shown draws, as `identify` would find them, that the
+/// box touches (labels are not found).
+pub fn LiveMap.within(m: LiveMap, v: Viewport, j: u64, x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if j >= m.shapes.len() { return out }
+    let zoom = m.zoom(v)
+    let lo = v.to_map(std.f64.min(x0, x1), std.f64.max(y0, y1))
+    let hi = v.to_map(std.f64.max(x0, x1), std.f64.min(y0, y1))
+    let b = gtx.geom.Bbox.of(lo.x, lo.y, hi.x, hi.y)
+    let s = m.shapes[j]
+    for i in 0..m.style.layers.len() {
+        let sl = m.style.layers[i]
+        if sl.kind == .Background || sl.kind == .Symbol || m.source_of[i] != .Some(j) || !m.drawable(i, zoom) { continue }
+        for r in m.rows_in(i, j, b, zoom) {
+            if s.meets_box(r, b) { out.push(r) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
 /// A picture of one feature for showing over a view, and where it goes.
 @derive(Copy, Eq, Show)
 pub struct Highlight {
