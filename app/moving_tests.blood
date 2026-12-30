@@ -1,0 +1,736 @@
+namespace gtx.app
+
+// Moving about the map: double clicks, boxes, pinches, Back and Forward, flights, places and
+// scales; the menus; what the system hands the window; and the files opened lately.
+
+/// Whether `a` and `b` differ by no more than `tol`.
+priv fn close(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+/// Whether `a` and `b` are the same place, to `tol`.
+priv fn same_place(a: gtx.geom.Coord, b: gtx.geom.Coord, tol: f64) -> bool { close(a.x, b.x, tol) && close(a.y, b.y, tol) }
+
+/// What is at the pane's centre.
+priv fn middle_of(s: App) -> Option<gtx.geom.Coord> { s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0) }
+
+/// Clicks the window at the middle of `id`: whether it is there to click.
+priv fn click_on(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id) -> bool {
+    let r = w.rect_of(id) ?? return false
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Down { x, y }, draw, on)
+    w.input_with(mut s, .Up { x, y }, draw, on)
+    true
+}
+
+/// The item of `m` labelled `want`: its id, and whether it is enabled and checked.
+priv fn item_of(m: ui.Menu<Msg>, want: str) -> Option<(u32, bool, bool)> {
+    for n in m.nodes() {
+        match n {
+            .Item { id, label, chord, enabled, checked } => if label == want { return .Some((id, enabled, checked)) },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Whether the item of `m` labelled `want` is there and enabled.
+priv fn enabled_in(m: ui.Menu<Msg>, want: str) -> bool { item_of(m, want) is .Some((_, on, _)) && on }
+
+/// Whether the item of `m` labelled `want` is there and checked.
+priv fn checked_in(m: ui.Menu<Msg>, want: str) -> bool { item_of(m, want) is .Some((_, _, on)) && on }
+
+/// What the item of `m` labelled `want` sends.
+priv fn sends(mut m: ui.Menu<Msg>, want: str) -> Option<Msg> {
+    let (id, _, _) = item_of(m, want) ?? return .None
+    m.take(id)
+}
+
+/// The labels of the items in the menu `menu` of `m`, those of its own menus too; or of the
+/// whole of `m`, for "".
+priv fn labels_in(m: ui.Menu<Msg>, menu: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let inside = menu == ""
+    for n in m.nodes() {
+        match n {
+            .SubmenuStart { label } => {
+                if inside { depth += 1 } else if label == menu {
+                    inside = true
+                    depth = 0
+                }
+            },
+            .SubmenuEnd => if inside && menu != "" {
+                if depth == 0 { return out }
+                depth -= 1
+            },
+            .Item { id, label, chord, enabled, checked } => if inside { out.push(label.clone()) },
+            .Line => {},
+        }
+    }
+    out
+}
+
+/// The shortcuts the items of `m` show.
+priv fn chords_in(m: ui.Menu<Msg>) -> Vec<ui.KeyChord> {
+    let out: Vec<ui.KeyChord> = []
+    for n in m.nodes() {
+        match n {
+            .Item { id, label, chord, enabled, checked } => if chord is .Some(c) { out.push(c) },
+            _ => {},
+        }
+    }
+    out
+}
+
+test "a double click zooms in about where it is, or out with ⌥; measuring, it adds a point" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        s.stale = false
+        let z = s.zoom()
+        let at = s.lonlat_at(300.0, 200.0)
+        // The first click of the two selects, as any click does; the second zooms.
+        let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0, double: true })
+        let _ = sent(mut s, Msg.Release { x: 300.0, y: 200.0, add: false })
+        assert close(s.zoom(), z + 1.0, 1e-9) && near(s.lonlat_at(300.0, 200.0), at, 1e-9)
+        assert s.back.len() == 1 && s.stale && s.press == .None
+        let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0, double: true, out: true })
+        let _ = sent(mut s, Msg.Release { x: 300.0, y: 200.0, add: false })
+        assert close(s.zoom(), z, 1e-9) && near(s.lonlat_at(300.0, 200.0), at, 1e-9) && s.back.len() == 2
+        // A double click that drags is a drag.
+        let view = s.view
+        let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0, double: true })
+        let _ = sent(mut s, Msg.Move { x: 340.0, y: 200.0 })
+        let _ = sent(mut s, Msg.Release { x: 340.0, y: 200.0, add: false })
+        assert close(s.zoom(), z, 1e-9) && near(s.lonlat_at(340.0, 200.0), at, 1e-9) && s.view != view
+        // Measuring, each click is a point.
+        let _ = sent(mut s, Msg.Measure { on: true })
+        let z2 = s.zoom()
+        let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0 })
+        let _ = sent(mut s, Msg.Release { x: 300.0, y: 200.0, add: false })
+        let _ = sent(mut s, Msg.Press { x: 300.0, y: 200.0, double: true })
+        let _ = sent(mut s, Msg.Release { x: 300.0, y: 200.0, add: false })
+        assert s.measure.len() == 2 && close(s.zoom(), z2, 1e-12)
+    }
+}
+
+test "two clicks at one place, one soon after the other, zoom the window's map in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = App.new()
+        let pics = Pictures.new()
+        s.open(args_of([COUNTRIES]))
+        settle(mut s, mut sh, mut w, mut pics)
+        let f = s.view.scale
+        let brazil = pane_point(s, -52.0, -8.0)
+        let at = s.lonlat_at(brazil.x, brazil.y)
+        // The first click selects Brazil; the second zooms in on it, and keeps it selected.
+        pointer(mut w, mut s, 0, brazil.x, brazil.y)
+        pointer(mut w, mut s, 2, brazil.x, brazil.y)
+        assert s.sel_rows.len() == 1 && close(s.view.scale, f, 1e-12)
+        pointer(mut w, mut s, 0, brazil.x, brazil.y)
+        pointer(mut w, mut s, 2, brazil.x, brazil.y)
+        assert close(s.view.scale / f, 2.0, 1e-12) && near(s.lonlat_at(brazil.x, brazil.y), at, 1e-4) && s.sel_rows.len() == 1
+        // A third, so soon, is a click; a fourth zooms again.
+        pointer(mut w, mut s, 0, brazil.x, brazil.y)
+        pointer(mut w, mut s, 2, brazil.x, brazil.y)
+        assert close(s.view.scale / f, 2.0, 1e-12) && s.sel_rows.len() == 1
+        pointer(mut w, mut s, 0, brazil.x, brazil.y)
+        pointer(mut w, mut s, 2, brazil.x, brazil.y)
+        assert close(s.view.scale / f, 4.0, 1e-12) && s.sel_rows.len() == 1
+    }
+}
+
+test "a box drawn with ⇧ zooms to it, with ⌘ selects what it touches, and ⌘⇧ adds that" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let f = s.view.scale
+        let view = s.view
+        let mid = s.lonlat_at(250.0, 200.0)
+        // Drawn, the box is from the press to the pointer, over a map that stays put.
+        let _ = sent(mut s, Msg.Press { x: 200.0, y: 150.0, how: .ZoomBox })
+        let _ = sent(mut s, Msg.Move { x: 202.0, y: 151.0 })
+        assert s.boxing() == .None
+        let _ = sent(mut s, Msg.Move { x: 300.0, y: 250.0 })
+        assert s.boxing() == .Some((gtx.geom.xy(200.0, 150.0), gtx.geom.xy(300.0, 250.0), false)) && s.view == view && s.hover == .None
+        // Let go, the box fills the pane as far as it can.
+        let _ = sent(mut s, Msg.Release { x: 300.0, y: 250.0, add: false })
+        assert close(s.view.scale / f, 5.2, 1e-9) && near(middle_of(s), mid, 1e-6)
+        assert s.boxing() == .None && s.press == .None && s.back.len() == 1 && s.sel_rows.len() == 0
+        let _ = sent(mut s, Msg.Back)
+        assert s.view == view
+        // A box in Brazil selects Brazil, and with ⌘⇧ one in Peru adds Peru.
+        let brazil = pane_point(s, -52.0, -8.0)
+        let peru = pane_point(s, -75.0, -10.0)
+        let b = s.find(brazil.x, brazil.y)
+        let p = s.find(peru.x, peru.y)
+        assert b is .Some(_) && p is .Some(_)
+        let rb = if b is .Some(h) { h.row } else { 0 }
+        let rp = if p is .Some(h) { h.row } else { 0 }
+        s.pinned = b
+        let _ = sent(mut s, Msg.Press { x: brazil.x - 4.0, y: brazil.y - 4.0, how: .SelectBox })
+        let _ = sent(mut s, Msg.Move { x: brazil.x + 4.0, y: brazil.y + 4.0 })
+        assert s.boxing() is .Some((_, _, true))
+        let _ = sent(mut s, Msg.Release { x: brazil.x + 4.0, y: brazil.y + 4.0, add: true })
+        assert s.sel_file == 0 && s.sel_rows == [rb] && s.pinned == .None && s.view == view
+        let _ = sent(mut s, Msg.Press { x: peru.x - 2.0, y: peru.y - 2.0, how: .AddBox })
+        let _ = sent(mut s, Msg.Move { x: peru.x + 2.0, y: peru.y + 2.0 })
+        let _ = sent(mut s, Msg.Release { x: peru.x + 2.0, y: peru.y + 2.0, add: true })
+        let both: Vec<u64> = if rb < rp { [rb, rp] } else { [rp, rb] }
+        assert s.sel_rows == both
+        // ⌘ alone selects afresh; a box over the whole pane, nearly every country.
+        let _ = sent(mut s, Msg.Press { x: 1.0, y: 1.0, how: .SelectBox })
+        let _ = sent(mut s, Msg.Move { x: s.pane_w - 1.0, y: s.pane_h - 1.0 })
+        let _ = sent(mut s, Msg.Release { x: s.pane_w - 1.0, y: s.pane_h - 1.0, add: true })
+        assert s.sel_rows.len() > 170
+        // Escape drops a box being drawn, and nothing else.
+        let _ = sent(mut s, Msg.Press { x: 100.0, y: 100.0, how: .SelectBox })
+        let _ = sent(mut s, Msg.Move { x: 200.0, y: 200.0 })
+        assert sent(mut s, Msg.Escape) == 0 && s.press == .None && s.boxing() == .None && s.sel_rows.len() > 170
+        let _ = sent(mut s, Msg.Release { x: 200.0, y: 200.0, add: false })
+        assert s.sel_rows.len() > 170 && s.view == view
+        // Pressed with ⇧ or ⌘, the keys say what a drag does.
+        assert drag_of(ui.Mods {}) == .Pan && drag_of(ui.Mods { shift: true }) == .ZoomBox
+        assert drag_of(ui.Mods { cmd: true }) == .SelectBox && drag_of(ui.Mods { cmd: true, shift: true }) == .AddBox
+    }
+}
+
+test "pinching zooms about the fingers, and is one move for Back; a smart zoom zooms in" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let view = s.view
+        let f = s.view.scale
+        let at = s.lonlat_at(200.0, 150.0)
+        assert sent(mut s, Msg.Pinch { factor: 1.25, x: 200.0, y: 150.0 }) == 1
+        assert sent(mut s, Msg.Pinch { factor: 1.25, x: 200.0, y: 150.0 }) == 1
+        assert close(s.view.scale / f, 1.5625, 1e-12) && near(s.lonlat_at(200.0, 150.0), at, 1e-9)
+        assert s.back.len() == 1 && s.moving && s.gestures == 2 && s.pointer == .Some(gtx.geom.xy(200.0, 150.0))
+        // Over once it settles; the next is another move.
+        let _ = sent(mut s, Msg.Settle { gesture: 2 })
+        assert !s.moving && s.stale
+        let _ = sent(mut s, Msg.Pinch { factor: 0.8, x: 200.0, y: 150.0 })
+        assert close(s.view.scale / f, 1.25, 1e-12) && s.back.len() == 2
+        let _ = sent(mut s, Msg.Back)
+        assert close(s.view.scale / f, 1.5625, 1e-12)
+        let _ = sent(mut s, Msg.Back)
+        assert s.view == view && s.ahead.len() == 2
+        let _ = sent(mut s, Msg.SmartZoom { x: 200.0, y: 150.0 })
+        assert close(s.view.scale / f, 2.0, 1e-12) && near(s.lonlat_at(200.0, 150.0), at, 1e-9) && s.ahead.len() == 0
+    }
+}
+
+test "Back and Forward go through the views moved to, as many as are kept" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let v0 = s.view
+        assert s.back.len() == 0
+        // Back with nowhere to go does nothing.
+        let _ = sent(mut s, Msg.Back)
+        let _ = sent(mut s, Msg.Forward)
+        assert s.view == v0
+        let _ = sent(mut s, Msg.Zoom { factor: 2.0 })
+        let v1 = s.view
+        let _ = sent(mut s, Msg.Nudge { dx: 0.25, dy: 0.0 })
+        let v2 = s.view
+        assert s.back.len() == 2 && v1 != v0 && v2 != v1
+        let _ = sent(mut s, Msg.Back)
+        assert s.view == v1 && s.back.len() == 1 && s.ahead.len() == 1
+        let _ = sent(mut s, Msg.Back)
+        assert s.view == v0 && s.back.len() == 0 && s.ahead.len() == 2
+        let _ = sent(mut s, Msg.Back)
+        assert s.view == v0
+        let _ = sent(mut s, Msg.Forward)
+        assert s.view == v1
+        let _ = sent(mut s, Msg.Forward)
+        assert s.view == v2 && s.ahead.len() == 0
+        let _ = sent(mut s, Msg.Back)
+        // A move forgets the views ahead.
+        let _ = sent(mut s, Msg.CenterAt { x: 100.0, y: 100.0 })
+        assert s.ahead.len() == 0 && s.back.len() == 2
+        let _ = sent(mut s, Msg.Forward)
+        assert s.back.len() == 2
+        // Fitting the map is a move too.
+        let _ = sent(mut s, Msg.Fit)
+        assert s.back.len() == 3 && s.refit
+        // So many and no more.
+        for k in 0..(MOST_BACK + 10) { let _ = sent(mut s, Msg.Nudge { dx: if k % 2 == 0 { 0.1 } else { -0.05 }, dy: 0.0 }) }
+        assert s.back.len() == MOST_BACK
+        // A view of the map in one projection is none of it in another.
+        let _ = sent(mut s, Msg.Back)
+        assert s.ahead.len() == 1
+        let _ = sent(mut s, Msg.PickCrs { code: "EPSG:8857" })
+        assert s.back.len() == 0 && s.ahead.len() == 0
+    }
+}
+
+test "the view flies to the next a key asks for, and a gesture stops it where it is" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        s.motion = true
+        let v0 = s.view
+        let middle = middle_of(s)
+        let _ = sent(mut s, Msg.Zoom { factor: 2.0 })
+        // Under way, the view starts where it was, and the flight starts at its first step.
+        assert s.flight is .Some(f) && f.from == v0 && close(f.to.scale, v0.scale * 2.0, 1e-9) && f.start_ns == 0
+        assert s.view == v0 && s.target() != v0 && s.back.len() == 1
+        let to = s.target()
+        assert s.step_flight(1000) && s.flight is .Some(g) && g.start_ns == 1000 && s.view == v0
+        // Eased: most of the way there by half its time; the zoom by equal factors, about the
+        // middle, which stays put.
+        assert s.step_flight(1000 + FLIGHT_NS / 2)
+        assert close(s.view.scale / v0.scale, std.f64.pow(2.0, 0.875), 1e-9) && near(middle_of(s), middle, 1e-9)
+        s.stale = false
+        assert s.step_flight(1000 + FLIGHT_NS) && s.flight == .None && s.view == to && s.stale
+        assert !s.step_flight(2000 + FLIGHT_NS)
+        // Another key on the way lands the first flight and flies on from where the view was.
+        let _ = sent(mut s, Msg.Zoom { factor: 2.0 })
+        assert s.step_flight(10) && s.step_flight(10 + FLIGHT_NS / 4)
+        let partway = s.view
+        let _ = sent(mut s, Msg.Zoom { factor: 2.0 })
+        assert s.flight is .Some(h) && h.from == partway && close(h.to.scale, v0.scale * 8.0, 1e-9) && s.view == partway
+        // A gesture stops it where it is, and moves on from there.
+        let _ = sent(mut s, Msg.Wheel { x: 380.0, y: 260.0, dx: 0.0, dy: -3.0, precise: false, zoom: false })
+        assert s.flight == .None && close(s.view.scale, partway.scale * 2.0, 1e-9)
+        // A pan alone goes evenly; and a flight is between the views it is from and to.
+        let a = v0
+        let b = v0.panned(100.0, -40.0)
+        let half = flown(a, b, 0.5)
+        assert close(half.x, (a.x + b.x) / 2.0, 1e-9) && close(half.y, (a.y + b.y) / 2.0, 1e-9) && half.scale == a.scale
+        let c = v0.zoomed(4.0, 100.0, 100.0)
+        let start = flown(a, c, 0.0)
+        let end = flown(a, c, 1.0)
+        assert close(start.scale, a.scale, 1e-9) && close(start.x, a.x, 1e-6) && close(start.y, a.y, 1e-6)
+        assert close(end.scale, c.scale, 1e-9) && close(end.x, c.x, 1e-6) && close(end.y, c.y, 1e-6)
+        assert close(flown(a, c, 0.5).scale, a.scale * 2.0, 1e-9)
+        // Without motion, or between views of other sizes, there is no flight.
+        s.motion = false
+        let _ = sent(mut s, Msg.Zoom { factor: 0.5 })
+        assert s.flight == .None
+        s.motion = true
+        let here = s.view
+        assert !s.fly(v0.resized(100, 100, 2.0)) && !s.fly(here)
+    }
+}
+
+test "places are read as people write them, and written so" {
+    let paris = gtx.geom.xy(2.3522, 48.8566)
+    let found = places_in("48.8566, 2.3522")
+    assert found.len() == 2 && found[0] == paris && found[1] == gtx.geom.xy(48.8566, 2.3522)
+    // Without a comma, or with a semicolon.
+    assert places_in("48.8566 2.3522") == found && places_in("48.8566; 2.3522") == found
+    // Only one way round fits on the world.
+    assert places_in("-33.8688, 151.2093") == [gtx.geom.xy(151.2093, -33.8688)]
+    assert places_in("151.2093, -33.8688") == [gtx.geom.xy(151.2093, -33.8688)]
+    assert places_in("100, 200").len() == 0
+    // Degrees, minutes and seconds, with the sides after, or before.
+    let dms = places_in("48°51′24″N 2°21′08″E")
+    assert dms.len() == 1 && same_place(dms[0], gtx.geom.xy(2.0 + 21.0 / 60.0 + 8.0 / 3600.0, 48.0 + 51.0 / 60.0 + 24.0 / 3600.0), 1e-12)
+    assert places_in("N 48.8566 E 2.3522") == [paris] && places_in("n48.8566 e2.3522") == [paris]
+    // The sides say which is which, whichever comes first.
+    assert places_in("2.3522 E, 48.8566 N") == [paris]
+    assert places_in("33 52 S 151 12 E") == [gtx.geom.xy(151.0 + 12.0 / 60.0, 0.0 - 33.0 - 52.0 / 60.0)]
+    assert places_in("W 43.1729 S 22.9068") == [gtx.geom.xy(-43.1729, -22.9068)]
+    // Equal numbers are one place.
+    assert places_in("10, 10") == [gtx.geom.xy(10.0, 10.0)]
+    // Not places: a word, one number, two latitudes, minutes of 60, a minus with a side, three
+    // halves.
+    for t in ["Paris", "48.8566", "", "N 10 N 20", "10 60 0, 20", "-10 S, 20", "1, 2, 3", "10, 20 x"] { assert places_in(t).len() == 0 }
+    // Scales.
+    assert scale_in("1:50000") == .Some(50000.0) && scale_in("1:50,000") == .Some(50000.0) && scale_in(" 1 : 25 000 ") == .Some(25000.0)
+    assert scale_in("1:50.000") == .Some(50000.0) && scale_in("1:1") == .Some(1.0)
+    for t in ["", "1:", "1:0", "2:100", "10000", "1:abc", "1:1e6", "1:20000000000", ":100"] { assert scale_in(t) == .None }
+    // Written.
+    assert dms_text(48.8566, "N", "S") == "48°51′23.8″ N" && dms_text(-33.8688, "N", "S") == "33°52′07.7″ S"
+    assert dms_text(0.0, "N", "S") == "0°00′00.0″ N" && dms_text(-0.00001, "E", "W") == "0°00′00.0″ E"
+    assert dms_text(10.99999, "E", "W") == "11°00′00.0″ E"
+    assert lat_lon_text(paris, false) == "48.85660, 2.35220" && lat_lon_text(paris, true) == "48°51′23.8″ N, 2°21′07.9″ E"
+    assert lat_lon_text(gtx.geom.xy(-43.1729, -22.9068), false) == "-22.90680, -43.17290"
+    assert lat_lon_text(gtx.geom.xy(-43.1729, -22.9068), true) == "22°54′24.5″ S, 43°10′22.4″ W"
+    // What is written reads back.
+    assert places_in(lat_lon_text(paris, false))[0] == paris
+    assert same_place(places_in(lat_lon_text(paris, true))[0], paris, 0.1 / 3600.0)
+}
+
+test "going to a place centres it, zoomed in to a town, and pins it until Escape" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let paris = gtx.geom.xy(2.3522, 48.8566)
+        let _ = sent(mut s, Msg.GoTo { lon: paris.x, lat: paris.y })
+        assert s.goto_pin == .Some(paris) && near(middle_of(s), .Some(paris), 1e-9) && close(s.zoom(), GOTO_ZOOM, 1e-9) && s.back.len() == 1
+        // Further in already, the zoom stays.
+        let _ = sent(mut s, Msg.Zoom { factor: 4.0 })
+        let z = s.zoom()
+        let berlin = gtx.geom.xy(13.405, 52.52)
+        let _ = sent(mut s, Msg.GoTo { lon: berlin.x, lat: berlin.y })
+        assert close(s.zoom(), z, 1e-9) && near(middle_of(s), .Some(berlin), 1e-9) && s.goto_pin == .Some(berlin)
+        // Escape takes the pin away first, and then the selection.
+        s.select(0, [3])
+        let _ = sent(mut s, Msg.Escape)
+        assert s.goto_pin == .None && s.sel_rows == [3]
+        let _ = sent(mut s, Msg.Escape)
+        assert s.sel_rows.len() == 0
+        // A scale: 1 point to 1,000,000 of them on the ground, at the pane's middle.
+        let _ = sent(mut s, Msg.ZoomScale { n: 1000000.0 })
+        assert s.metres_per_point() is .Some(mpp) && close(mpp / (1000000.0 * POINT_METRES), 1.0, 1e-3)
+        let _ = sent(mut s, Msg.ZoomScale { n: 250000.0 })
+        assert s.metres_per_point() is .Some(m2) && close(m2 / (250000.0 * POINT_METRES), 1.0, 1e-5) && scale_text(m2) == "1:250,000"
+        let view = s.view
+        let _ = sent(mut s, Msg.ZoomScale { n: 0.5 })
+        assert s.view == view
+        // Nothing open, nowhere to go.
+        let none = App.new()
+        let _ = sent(mut none, Msg.GoTo { lon: 0.0, lat: 0.0 })
+        assert none.goto_pin == .None && none.note == ""
+    }
+}
+
+test "the palette asks where to go, and lists the places and the scale written" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        assert sent(mut s, Msg.GoToAsk) == 1 && s.palette && s.goto && s.query == "" && s.items.len() == 0
+        let _ = sent(mut s, Msg.Query { text: "48.8566, 2.3522" })
+        assert s.items.len() == 2 && s.items[0].kind == .Place && s.items[0].title == "Go to 48.85660, 2.35220" && s.items[0].detail == "latitude, longitude"
+        assert s.items[1].title == "Go to 2.35220, 48.85660" && s.items[1].detail == "the numbers read the other way round"
+        assert s.items[0].msg == Msg.GoTo { lon: 2.3522, lat: 48.8566 }
+        // Asking where to go lists no commands.
+        let _ = sent(mut s, Msg.Query { text: "zoom" })
+        assert s.items.len() == 0
+        let _ = sent(mut s, Msg.Query { text: "48.8566, 2.3522" })
+        let _ = sent(mut s, Msg.PaletteRun { at: 0 })
+        assert !s.palette && !s.goto && s.goto_pin == .Some(gtx.geom.xy(2.3522, 48.8566))
+        // In degrees, minutes and seconds, as the window writes them.
+        let _ = sent(mut s, Msg.Dms { on: true })
+        let _ = sent(mut s, Msg.Ask { text: "1:" })
+        assert s.palette && s.goto && s.query == "1:" && s.items.len() == 0
+        let _ = sent(mut s, Msg.Query { text: "1:250000" })
+        assert s.items.len() == 1 && s.items[0].kind == .Scale && s.items[0].title == "Zoom to 1:250,000" && s.items[0].msg == Msg.ZoomScale { n: 250000.0 }
+        let _ = sent(mut s, Msg.Query { text: "-33.8688, 151.2093" })
+        assert s.items.len() == 1 && s.items[0].title == "Go to 33°52′07.7″ S, 151°12′33.5″ E"
+        // The palette as it is lists places first, then what else matches.
+        let _ = sent(mut s, Msg.Palette { on: true })
+        assert !s.goto
+        let _ = sent(mut s, Msg.Query { text: "10, 20" })
+        assert s.items.len() >= 2 && s.items[0].kind == .Place && s.items[1].kind == .Place
+        // With no file open, there is nowhere to go.
+        let e = App.new()
+        let _ = sent(mut e, Msg.Palette { on: true })
+        let _ = sent(mut e, Msg.Query { text: "10, 20" })
+        for it in e.items { assert it.kind != .Place && it.kind != .Scale }
+    }
+}
+
+test "the palette offers the files opened lately, but not those open" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let countries = (try { std.sys.Fs.resolve(COUNTRIES)? }).ok() ?? ""
+        assert s.recent == [countries.clone()]
+        s.recent = ["/data/lakes.geojson", countries.clone()]
+        s.home = "/data"
+        // Not until something is typed, with a file open.
+        let _ = sent(mut s, Msg.Palette { on: true })
+        for it in s.items { assert it.kind != .Recent }
+        let _ = sent(mut s, Msg.Query { text: "lakes" })
+        let found: Option<Item> = .None
+        for it in s.items { if it.kind == .Recent { found = .Some(it.clone()) } }
+        assert found == .Some(Item { title: "Open lakes.geojson", detail: "~/lakes.geojson", kind: .Recent, msg: Msg.OpenRecent { path: "/data/lakes.geojson" } })
+        let _ = sent(mut s, Msg.Query { text: "countries" })
+        for it in s.items { assert it.kind != .Recent }
+        // With none open, they are listed at once.
+        let e = App.new()
+        e.recent = ["/data/lakes.geojson"]
+        let _ = sent(mut e, Msg.Palette { on: true })
+        assert e.items.len() > 0
+        let listed = false
+        for it in e.items { if it.kind == .Recent { listed = true } }
+        assert listed
+        // Paths are shown from the home directory.
+        assert home_short("/Users/me/data/a.geojson", "/Users/me") == "~/data/a.geojson" && home_short("/Users/me", "/Users/me") == "~"
+        assert home_short("/Users/meg/a.geojson", "/Users/me") == "/Users/meg/a.geojson" && home_short("/tmp/a", "") == "/tmp/a" && home_short("/tmp/a", "/") == "/tmp/a"
+    }
+}
+
+test "the buttons over the map zoom in, out and to fit, and select nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = App.new()
+        let pics = Pictures.new()
+        s.open(args_of([COUNTRIES]))
+        settle(mut s, mut sh, mut w, mut pics)
+        let fitted = s.view
+        let f = s.view.scale
+        let zoom = pane_id().child("chrome").child("top").child("zoom")
+        assert click_on(mut w, mut s, zoom.child("in").child("button"))
+        assert close(s.view.scale / f, 2.0, 1e-12) && s.press == .None && s.pinned == .None && s.sel_rows.len() == 0
+        assert click_on(mut w, mut s, zoom.child("in").child("button"))
+        assert close(s.view.scale / f, 4.0, 1e-12)
+        assert click_on(mut w, mut s, zoom.child("out").child("button"))
+        assert close(s.view.scale / f, 2.0, 1e-12) && s.back.len() == 3
+        settle(mut s, mut sh, mut w, mut pics)
+        assert click_on(mut w, mut s, zoom.child("fit").child("button"))
+        assert s.refit && s.sel_rows.len() == 0
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.view == fitted && s.shown == fitted && s.pinned == .None
+        // The way back is there still.
+        assert s.back.len() == 4
+    }
+}
+
+test "the menu bar's items are there when they can be done, checked as things are, and do it" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let none = menu_bar(App.new())
+        assert !none.overflowed() && enabled_in(none, "Open…") && enabled_in(none, "Open Files on the Clipboard")
+        for label in ["Zoom In", "Zoom Out", "Zoom to Fit", "Back", "Forward", "Go to Coordinates…", "Export Layer…", "Save Map as PNG…", "Copy Map as Picture", "Show in Finder", "Remove Layer", "Select All", "Clear Selection", "Measure", "Table", "Zoom to Layer"] {
+            assert item_of(none, label) is .Some((_, false, _))
+        }
+        assert labels_in(none, "Open Recent") == ["Clear Menu"] && !enabled_in(none, "Clear Menu")
+        assert labels_in(none, "Help") == ["Keyboard Shortcuts", "Command Palette"]
+        assert enabled_in(none, "Light Theme") && !checked_in(none, "Light Theme")
+        // The shortcuts the system's Edit menu shows are not shown again; and no two are alike.
+        let chords = chords_in(none)
+        for c in chords { assert c != ui.cmd("v") && c != ui.cmd("a") && c != ui.cmd("c") && c.key_code != 0u32 }
+        for i in 0..chords.len() {
+            for j in (i + 1)..chords.len() { assert chords[i] != chords[j] }
+        }
+        assert item_of(none, "Zoom In") is .Some(_) && chords.len() >= 15
+
+        let s = framed(args_of([COUNTRIES, LAKES]))
+        s.recent = ["/data/a.geojson", "/data/b.shp"]
+        let m = menu_bar(s)
+        assert labels_in(m, "Open Recent") == ["a.geojson", "b.shp", "Clear Menu"] && enabled_in(m, "Clear Menu")
+        for label in ["Zoom In", "Zoom Out", "Zoom to Fit", "Go to Coordinates…", "Zoom to Scale…", "Export Layer…", "Save Map as PNG…", "Show in Finder", "Remove Layer", "Select All", "Measure", "Table", "Projection…"] { assert enabled_in(m, label) }
+        for label in ["Back", "Forward", "Export Selected Features…", "Clear Selection", "Zoom to Selection", "Copy Selected Features"] { assert item_of(m, label) is .Some((_, false, _)) }
+        assert checked_in(m, "Labels") && checked_in(m, "Globe") && !checked_in(m, "Measure") && !checked_in(m, "Table") && !checked_in(m, "Degrees, Minutes and Seconds")
+        // The Layers menu lists the files, from the top of the map down, and names the active one.
+        let layers = labels_in(m, "Layers")
+        let name = s.files[s.active].name.clone()
+        assert layers.len() == 7 && layers[0] == s.files[s.order[0]].name && layers[1] == s.files[s.order[1]].name && layers[2] == "Zoom to “$name”"
+        assert checked_in(m, "countries") && checked_in(m, "lakes")
+        // Each does what it says.
+        assert sends(mut m, "Zoom In") == .Some(Msg.Zoom { factor: 2.0 }) && sends(mut m, "Back") == .Some(Msg.Back)
+        assert sends(mut m, "a.geojson") == .Some(Msg.OpenRecent { path: "/data/a.geojson" }) && sends(mut m, "Clear Menu") == .Some(Msg.ClearRecent)
+        assert sends(mut m, "Labels") == .Some(Msg.Labels { on: false }) && sends(mut m, "countries") == .Some(Msg.Show { file: 0, on: false })
+        assert sends(mut m, "Zoom to Scale…") == .Some(Msg.Ask { text: "1:" })
+        // Once only.
+        assert sends(mut m, "Zoom In") == .None
+        // As things change, so do the menus.
+        s.select(0, [1, 2])
+        let _ = sent(mut s, Msg.Zoom { factor: 2.0 })
+        let _ = sent(mut s, Msg.Table { on: true })
+        let _ = sent(mut s, Msg.Show { file: 1, on: false })
+        let after = menu_bar(s)
+        for label in ["Back", "Export Selected Features…", "Clear Selection", "Zoom to Selection", "Copy Selected Features", "List Only the Selected"] { assert enabled_in(after, label) }
+        assert checked_in(after, "Table") && !checked_in(after, "lakes") && !enabled_in(after, "Forward")
+        assert sends(mut after, "lakes") == .Some(Msg.Show { file: 1, on: true })
+    }
+}
+
+test "the menu at the pointer offers what may be done with the feature there, and the place" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let brazil = pane_point(s, -52.0, -8.0)
+        let at = s.lonlat_at(brazil.x, brazil.y)
+        let place = if at is .Some(c) { lat_lon_text(c, false) } else { "" }
+        let row = if s.find(brazil.x, brazil.y) is .Some(h) { h.row } else { 0 }
+        let m = context_menu(s, brazil.x, brazil.y)
+        assert labels_in(m, "") == ["Select “Brazil”", "Add “Brazil” to the Selection", "Zoom to “Brazil”", "Zoom In Here", "Zoom Out Here", "Centre the Map Here", "Copy $place", "Measure from Here", "Zoom to Fit", "Back"]
+        assert item_of(m, "Select “Brazil”") is .Some((id, true, _)) && id == CONTEXT_BASE && !enabled_in(m, "Back")
+        let pick = sends(mut m, "Select “Brazil”") ?? Msg.Quit
+        assert pick == Msg.Pick { file: 0, row, add: false }
+        let _ = sent(mut s, pick)
+        assert s.sel_rows == [row] && s.pinned != .None
+        // Selected, it is offered to take out; Add puts it in or takes it out.
+        let again = context_menu(s, brazil.x, brazil.y)
+        assert enabled_in(again, "Take “Brazil” out of the Selection")
+        let _ = sent(mut s, sends(mut again, "Take “Brazil” out of the Selection") ?? Msg.Quit)
+        assert s.sel_rows.len() == 0 && s.pinned == .None
+        // The place: copied as it is written, in degrees, minutes and seconds too.
+        let _ = sent(mut s, sends(mut m, "Copy $place") ?? Msg.Quit)
+        assert s.copy == .Some(place)
+        s.dms = true
+        let dms = if at is .Some(c) { lat_lon_text(c, true) } else { "" }
+        let m2 = context_menu(s, brazil.x, brazil.y)
+        let _ = sent(mut s, sends(mut m2, "Copy $dms") ?? Msg.Quit)
+        assert s.copy == .Some(dms)
+        // Zooming there keeps it there; centring moves it to the middle.
+        let f = s.view.scale
+        let _ = sent(mut s, sends(mut m, "Zoom In Here") ?? Msg.Quit)
+        assert close(s.view.scale / f, 2.0, 1e-12) && near(s.lonlat_at(brazil.x, brazil.y), at, 1e-9)
+        let _ = sent(mut s, sends(mut m, "Centre the Map Here") ?? Msg.Quit)
+        assert near(middle_of(s), at, 1e-9)
+        assert enabled_in(context_menu(s, brazil.x, brazil.y), "Back")
+        // Measuring starts there, and then the menu offers nothing of the feature under it.
+        let middle = gtx.geom.xy(s.pane_w / 2.0, s.pane_h / 2.0)
+        let m3 = context_menu(s, middle.x, middle.y)
+        let _ = sent(mut s, sends(mut m3, "Measure from Here") ?? Msg.Quit)
+        assert s.measuring && s.measure.len() == 1 && near(.Some(s.measure[0]), at, 1e-9)
+        assert labels_in(context_menu(s, middle.x, middle.y), "")[0] == "Zoom In Here"
+        // Over the sea, nothing to select either.
+        let _ = sent(mut s, Msg.Measure { on: false })
+        let _ = sent(mut s, Msg.Fit)
+        s.fit()
+        let sea = pane_point(s, -30.0, -30.0)
+        assert labels_in(context_menu(s, sea.x, sea.y), "")[0] == "Zoom In Here"
+        // A right click, or one with ⌃, asks for it, and ends the press.
+        let _ = sent(mut s, Msg.Press { x: sea.x, y: sea.y })
+        let _ = sent(mut s, Msg.Context { x: sea.x, y: sea.y })
+        assert s.context == .Some(sea) && s.press == .None
+    }
+}
+
+test "what the system hands the window waits for it, and is done as the window's own inputs are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = App.new()
+        let pics = Pictures.new()
+        s.open(args_of([COUNTRIES]))
+        settle(mut s, mut sh, mut w, mut pics)
+        let f = s.view.scale
+        let (px, py) = pane_corner(w)
+        let bar = menu_bar(s)
+        let popped = context_menu(s, 100.0, 100.0)
+        // A pinch over the map, in the window's points, is one in the pane's.
+        take_event(mut s, w, .Pinch { factor: 1.5, x: px.to_f64() + 200.0, y: py.to_f64() + 100.0 }, mut bar, mut popped)
+        assert s.inbox == [Msg.Pinch { factor: 1.5, x: 200.0, y: 100.0 }]
+        // Not over the map: nothing.
+        take_event(mut s, w, .Pinch { factor: 1.5, x: 4.0, y: 4.0 }, mut bar, mut popped)
+        take_event(mut s, w, .SmartZoom { x: px.to_f64() - 10.0, y: py.to_f64() + 100.0 }, mut bar, mut popped)
+        assert s.inbox.len() == 1
+        // A menu's item picked, of the bar or of the menu at the pointer.
+        let (zoom_out, _, _) = item_of(bar, "Zoom Out") ?? (0u32, false, false)
+        take_event(mut s, w, .Menu { id: zoom_out }, mut bar, mut popped)
+        take_event(mut s, w, .Menu { id: zoom_out }, mut bar, mut popped)
+        take_event(mut s, w, .Menu { id: CONTEXT_BASE }, mut bar, mut popped)
+        take_event(mut s, w, .Menu { id: 99999u32 }, mut bar, mut popped)
+        assert s.inbox.len() == 3 && s.inbox[1] == Msg.Zoom { factor: 0.5 } && s.inbox[2] == Msg.ZoomAt { x: 100.0, y: 100.0, factor: 2.0 }
+        // Read, as any key is.
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        assert s.inbox.len() == 0 && close(s.view.scale / f, 1.5, 1e-12) && s.back.len() == 3
+        // A palette opened from there has the keyboard, and what comes next still arrives.
+        s.inbox = [Msg.Palette { on: true }]
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.palette && w.focused() == palette_field_id()
+        s.inbox = [Msg.Zoom { factor: 2.0 }]
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        assert s.inbox.len() == 0 && close(s.view.scale / f, 3.0, 1e-12)
+        // With the shortcuts shown, too; and nothing is pinched under them.
+        s.inbox = [Msg.Help { on: true }]
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.help && !s.palette
+        take_event(mut s, w, .Pinch { factor: 1.5, x: px.to_f64() + 200.0, y: py.to_f64() + 100.0 }, mut bar, mut popped)
+        assert s.inbox.len() == 0
+        s.inbox = [Msg.Zoom { factor: 0.5 }]
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        assert s.inbox.len() == 0 && close(s.view.scale / f, 1.5, 1e-12)
+        // Files dragged over the window say where they go.
+        let _ = sent(mut s, Msg.Help { on: false })
+        take_event(mut s, w, .DragOver { x: 10.0, y: 10.0 }, mut bar, mut popped)
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.dropping && w.rect_of(pane_id().child("drop")) is .Some(_)
+        take_event(mut s, w, .DragOver { x: 12.0, y: 10.0 }, mut bar, mut popped)
+        assert s.inbox.len() == 0
+        take_event(mut s, w, .DragDone, mut bar, mut popped)
+        s.inbox.push(Msg.OpenRecent { path: LAKES })
+        key(mut w, mut s, .Hotkey { id: INBOX_KEY }, ui.Mods {})
+        settle(mut s, mut sh, mut w, mut pics)
+        assert !s.dropping && w.rect_of(pane_id().child("drop")) == .None && s.files.len() == 2 && s.files[1].name == "lakes"
+    }
+}
+
+test "the files opened lately are kept, the latest first, each once, and so many" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let s = App.new()
+            for n in 0..12 {
+                let p = "/data/f$n.geojson"
+                let b: [u8] = "{}"
+                std.sys.Fs.write(p, b.to_vec())?
+                s.note_opened(p)
+            }
+            assert s.recent.len() == MOST_RECENT && s.recent[0] == "/data/f11.geojson" && s.recent[9] == "/data/f2.geojson"
+            assert s.to_note.len() == 12 && s.recent_dirty
+            // Opened again, a file comes first, and is kept once.
+            s.note_opened("/data/f5.geojson")
+            assert s.recent.len() == MOST_RECENT && s.recent[0] == "/data/f5.geojson" && s.recent[1] == "/data/f11.geojson"
+            let fives: u64 = 0
+            for p in s.recent { if p == "/data/f5.geojson" { fives += 1 } }
+            assert fives == 1
+            // Kept in a file, a line each, and read back: those still there, once each.
+            let path = "/home/Library/Application Support/GroundTruth/recent"
+            assert write_recent(path, s.recent)
+            assert read_recent(path) == s.recent
+            let text: [u8] = "/data/f1.geojson\n\n/gone.geojson\n  /data/f1.geojson  \n/data/f3.geojson\n"
+            std.sys.Fs.write(path, text.to_vec())?
+            assert read_recent(path) == ["/data/f1.geojson", "/data/f3.geojson"]
+            assert read_recent("/nowhere/recent").len() == 0 && read_recent("").len() == 0
+            // Cleared.
+            s.recent_dirty = false
+            let _ = sent(mut s, Msg.ClearRecent)
+            assert s.recent.len() == 0 && s.recent_dirty
+            // Open Recent opens it again.
+            let _ = sent(mut s, Msg.OpenRecent { path: "/data/f3.geojson" })
+            assert s.opening == ["/data/f3.geojson"]
+        }
+    }
+}
+
+test "before a file is open, the window lists those opened lately, to open again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let lakes = std.sys.Fs.resolve(LAKES)?
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = App.new()
+        s.recent = [lakes.clone()]
+        let pics = Pictures.new()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert w.rect_of(pane_id().child("hint").child("recents")) is .Some(_)
+        assert click_on(mut w, mut s, pane_id().child("hint").child("recents").index(0).child("name"))
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.files.len() == 1 && s.files[0].name == "lakes" && s.recent == [lakes] && s.note == ""
+        assert w.rect_of(pane_id().child("hint")) == .None
+    }
+}
+
+test "files on the clipboard are opened, the map copied as a picture, and its file shown in the Finder" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.write("/countries.geojson", countries)?
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let s = App.new()
+            s.recent_path = "/home/Library/Application Support/GroundTruth/recent"
+            let pics = Pictures.new()
+            settle(mut s, mut sh, mut w, mut pics)
+            // Nothing there, nothing opened.
+            let _ = sent(mut s, Msg.Paste)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.note == "there are no files on the clipboard" && s.files.len() == 0
+            // ⌘V opens what is there, and the file is kept as opened lately.
+            ui.desktop.MemoryDesktopCtrl.set_clipboard_files(args_of(["/countries.geojson"]))
+            s.note = ""
+            key(mut w, mut s, .Char { ch: 118u32 }, ui.Mods { cmd: true })
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.files.len() == 1 && s.note == "" && s.recent == ["/countries.geojson"] && !s.recent_dirty
+            assert read_recent(s.recent_path) == ["/countries.geojson"]
+            // The map, as a PNG.
+            key(mut w, mut s, .Char { ch: 99u32 }, ui.Mods { cmd: true, opt: true })
+            settle(mut s, mut sh, mut w, mut pics)
+            let pngs = ui.desktop.MemoryDesktopCtrl.clipboard_png_history()
+            assert s.note == "copied the map as a picture" && pngs.len() == 1 && pngs[0].len() > 1000 && pngs[0][0] == 0x89u8 && pngs[0][1] == 'P'
+            // The file, in the Finder.
+            let _ = sent(mut s, Msg.ShowFile)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert ui.desktop.MemoryDesktopCtrl.revealed_files() == ["/countries.geojson"]
+            // A layer made here has no file to show.
+            s.files[0].path = ""
+            let _ = sent(mut s, Msg.ShowFile)
+            assert !s.revealing
+        }
+    }
+}
