@@ -1,5 +1,5 @@
 /// `GroundTruth --bench`: how fast the app reads, draws and shows its files, for spike S1 (ADR
-/// 0001), or, with none, the Earth and the globe. It writes what it measured to standard output as
+/// 0001); with none, the Earth and the globe; or, with `--at`, the streets of a place. It writes what it measured to standard output as
 /// JSON. The window it measures frames in is offscreen, unless `--live`.
 namespace gtx.app
 
@@ -199,12 +199,11 @@ priv fn time_draws(m: gtx.render.LiveMap, v: gtx.render.Viewport, n: u64, mut pa
     (spread(times), drawn)
 }
 
-/// Times redrawing all of `m` at 1440p, framed and zoomed in, in one piece and in strips at once,
-/// and identifying and highlighting what is under the pointer over a grid of places. Why it
+/// Times redrawing `m` at 1440p, at view `fitted` and zoomed in, in one piece and in strips at
+/// once, and identifying and highlighting what is under the pointer over a grid of places. Why it
 /// could not, or "".
-priv fn measure_map(mut m: gtx.render.LiveMap, mut redraws: Vec<str>, mut by_strips: Vec<str>, mut ids: Vec<f64>, mut lights: Vec<f64>, mut hits: u64) -> str needs { std.tasks.Tasks } {
-    // Redrawing the whole map at 1440p, framed and zoomed in, and framed without its labels.
-    let fitted = try { m.fit(BENCH_W, BENCH_H, FIT_PADDING * BENCH_RATIO, BENCH_RATIO)? } catch { e => return e.message.clone() }
+priv fn measure_map(mut m: gtx.render.LiveMap, fitted: gtx.render.Viewport, mut redraws: Vec<str>, mut by_strips: Vec<str>, mut ids: Vec<f64>, mut lights: Vec<f64>, mut hits: u64) -> str needs { std.tasks.Tasks } {
+    // Redrawing the map at 1440p, at the view and zoomed in, and at the view without its labels.
     let painter = gtx.render.Painter.new()
     let strips = gtx.render.Strips.new()
     let shown: Vec<bool> = []
@@ -401,44 +400,134 @@ priv fn bench_earth() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
     if wrote("$out\n") { 0 } else { 1 }
 }
 
+/// `GroundTruth --bench --at LON,LAT,ZOOM`: the map over the Earth at that place and zoom, at
+/// 1440p, with the streets the view shows read from the tiles kept on this computer, as working
+/// offline reads them: each tile read and decoded, and then the map given them all. What was
+/// read goes into `files`, as `bench` reports a file's, and how each tile went into `streets`.
+/// Why it could not, or "", and the milliseconds the map took to be given the tiles.
+priv fn open_streets(mut app: App, o: Options, c: gtx.geom.Coord, zoom: f64, mut files: Vec<str>, mut streets: str) -> (str, f64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gtx.vfs.Net } {
+    let dir = earth_dir() ?? return ("there is no Earth to draw the streets over", 0.0)
+    let e = Earth.load(dir) ?? return ("cannot read the Earth in `$dir`", 0.0)
+    app.earth = .Some(e)
+    if o.globe is .Some(g) {
+        app.globe = g
+        app.globe_chosen = true
+    }
+    if o.basemap is .Some(b) {
+        app.basemap = b
+        app.basemap_chosen = true
+    }
+    app.pane_w = BENCH_W.to_f64() / BENCH_RATIO
+    app.pane_h = BENCH_H.to_f64() / BENCH_RATIO
+    app.ratio = BENCH_RATIO
+    app.rebuild([], true)
+    if app.map is .None { return (app.note.clone(), 0.0) }
+    app.fit()
+    app.go_to_zoom(c.x, c.y, zoom, false)
+    app.land()
+    if app.globe { let _ = app.face_in_full() }
+    app.home = std.sys.Env.var("HOME") ?? ""
+    app.set_offline(true)
+    let now = std.perf.now_ns()
+    let _ = app.streets_turn(now, false)
+    let wanted = app.streets.wanted.clone()
+    if wanted.len() == 0 { return ("the map draws no streets at zoom ${num(zoom)}: zoom in further", 0.0) }
+    let f = Fetcher.new(tile_cache(app.home), areas_dir(app.home))
+    f.find_areas()
+    f.offline = true
+    let reads: Vec<f64> = []
+    let bytes: u64 = 0
+    let features: u64 = 0
+    let coords: u64 = 0
+    let t_read = std.perf.now_ns()
+    for t in wanted {
+        let t0 = std.perf.now_ns()
+        let kept = f.kept(t)
+        if move kept is .Some((b, origin)) {
+            bytes += b.len()
+            let got = read_tile(t, b, origin, gtx.tiles.omt_wanted())
+            reads.push(ms_since(t0))
+            if got.error != "" { return (got.error.clone(), 0.0) }
+            for l in got.layers {
+                features += l.len()
+                coords += coords_of(l)
+            }
+            app.heard(StreetWord.Tile { got }, now)
+        }
+    }
+    let read_ms = ms_since(t_read)
+    if reads.len() == 0 { return ("none of the ${wanted.len()} tiles of the streets there are kept on this computer: tools/bench/app_bench.py keeps them", 0.0) }
+    let t_open = std.perf.now_ns()
+    let _ = app.streets_turn(now + GATHER_NS, false)
+    let open_ms = ms_since(t_open)
+    if app.street_tiles_shown().len() != reads.len() { return ("the map was given ${app.street_tiles_shown().len()} of the ${reads.len()} tiles read", 0.0) }
+    files.push(object([("path", quoted("OpenFreeMap's tiles, version ${f.version}")), ("features", "$features"), ("coords", "$coords"), ("read_ms", num(read_ms))]))
+    streets = object([
+        ("version", quoted(f.version)),
+        ("zoom", "${wanted[0].z}"),
+        ("wanted", "${wanted.len()}"),
+        ("kept", "${reads.len()}"),
+        ("bytes", "$bytes"),
+        ("read", spread_json(spread(reads))),
+    ])
+    ("", open_ms)
+}
+
 priv fn bench(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gtx.vfs.Net, ui.WindowHost, ui.desktop.Host } {
-    if o.files.len() == 0 && o.points == 0 { return bench_earth() }
+    if o.files.len() == 0 && o.points == 0 && o.at == .None { return bench_earth() }
+    if o.at != .None && (o.files.len() > 0 || o.points > 0) {
+        std.sys.Stdio.eprintln("error: `--bench --at` measures the streets over the Earth: name no files, nor `--points`")
+        return 2
+    }
     let started = std.perf.now_ns()
-    // Reading.
     let files: Vec<str> = []
-    let read: Vec<(str, gtx.table.Layer)> = []
-    for p in o.files {
-        let t0 = std.perf.now_ns()
-        let opened = try { Option.Some(gtx.cli.open_layer(p)?) } catch {
-            gtx.cli.OpenError { code, message } => {
-                std.sys.Stdio.eprintln("error[$code]: $message")
-                return 1
-            },
-        }
-        if move opened is .Some(r) {
-            let ms = ms_since(t0)
-            files.push(object([("path", quoted(p)), ("features", "${r.layer.len()}"), ("coords", "${coords_of(r.layer)}"), ("read_ms", num(ms))]))
-            read.push((p.clone(), r.layer))
-        }
-    }
-    if o.points > 0 {
-        let t0 = std.perf.now_ns()
-        let l = random_points(o.points)
-        let ms = ms_since(t0)
-        files.push(object([("path", quoted("random")), ("features", "${l.len()}"), ("coords", "${coords_of(l)}"), ("read_ms", num(ms))]))
-        read.push(("random", l))
-    }
-    let rss_read = std.perf.rss_bytes()
+    let streets = ""
     let app = App.new()
     app.titlebar = under_titlebar(!o.live)
-    let t_open = std.perf.now_ns()
-    app.add(move read)
-    let open_ms = ms_since(t_open)
-    let rss_open = std.perf.rss_bytes()
-    if app.note != "" {
-        std.sys.Stdio.eprintln("error: ${app.note}")
-        return 1
+    let open_ms: f64 = 0.0
+    let rss_read: Option<u64> = .None
+    if o.at is .Some((c, zoom)) {
+        let (failed, ms) = open_streets(mut app, o, c, zoom, mut files, mut streets)
+        if failed != "" {
+            std.sys.Stdio.eprintln("error: $failed")
+            return 1
+        }
+        open_ms = ms
+        rss_read = std.perf.rss_bytes()
+    } else {
+        // Reading.
+        let read: Vec<(str, gtx.table.Layer)> = []
+        for p in o.files {
+            let t0 = std.perf.now_ns()
+            let opened = try { Option.Some(gtx.cli.open_layer(p)?) } catch {
+                gtx.cli.OpenError { code, message } => {
+                    std.sys.Stdio.eprintln("error[$code]: $message")
+                    return 1
+                },
+            }
+            if move opened is .Some(r) {
+                let ms = ms_since(t0)
+                files.push(object([("path", quoted(p)), ("features", "${r.layer.len()}"), ("coords", "${coords_of(r.layer)}"), ("read_ms", num(ms))]))
+                read.push((p.clone(), r.layer))
+            }
+        }
+        if o.points > 0 {
+            let t0 = std.perf.now_ns()
+            let l = random_points(o.points)
+            let ms = ms_since(t0)
+            files.push(object([("path", quoted("random")), ("features", "${l.len()}"), ("coords", "${coords_of(l)}"), ("read_ms", num(ms))]))
+            read.push(("random", l))
+        }
+        rss_read = std.perf.rss_bytes()
+        let t_open = std.perf.now_ns()
+        app.add(move read)
+        open_ms = ms_since(t_open)
+        if app.note != "" {
+            std.sys.Stdio.eprintln("error: ${app.note}")
+            return 1
+        }
     }
+    let rss_open = std.perf.rss_bytes()
     let features: u64 = 0
     let coords: u64 = 0
     let redraws: Vec<str> = []
@@ -453,7 +542,13 @@ priv fn bench(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
             features += src.layer.len()
             coords += coords_of(src.layer)
         }
-        let failed = measure_map(mut m, mut redraws, mut by_strips, mut ids, mut lights, mut hits)
+        // The view the streets were read for, or the map framed.
+        let at: Option<gtx.render.Viewport> = if o.at != .None { .Some(app.view) } else { (try { Option.Some(m.fit(BENCH_W, BENCH_H, FIT_PADDING * BENCH_RATIO, BENCH_RATIO)?) }).ok() ?? .None }
+        let v = at ?? {
+            std.sys.Stdio.eprintln("error: cannot frame the map")
+            return 1
+        }
+        let failed = measure_map(mut m, v, mut redraws, mut by_strips, mut ids, mut lights, mut hits)
         rss_drawn = std.perf.rss_bytes()
         app.map = .Some(m)
         if failed != "" {
@@ -506,8 +601,8 @@ priv fn bench(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
     let pane_draw_ms = app.draw_ms
 
     // Hover: what is under the pointer found, highlighted, uploaded and shown, from one frame to
-    // the next, across the pane.
-    app.refit = true
+    // the next, across the pane: framed, or, for the streets, where the zoom left it.
+    if o.at == .None { app.refit = true }
     let _ = frame(mut b, mut app)
     let hovers: Vec<f64> = []
     let hovered: u64 = 0
@@ -563,6 +658,7 @@ priv fn bench(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
         ("app", quoted(VERSION)),
         ("mode", quoted(if o.live { "live" } else { "offscreen" })),
         ("files", array(files)),
+        ("streets", if streets == "" { "null" } else { streets }),
         ("features", "$features"),
         ("coords", "$coords"),
         ("open_ms", num(open_ms)),
