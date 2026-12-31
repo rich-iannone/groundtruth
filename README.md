@@ -33,7 +33,7 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-787_passing-2ea44f" alt="787 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-854_passing-2ea44f" alt="854 tests, all passing"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/GDAL_oracle-876_checks-5a9b3e" alt="876 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
@@ -55,7 +55,7 @@
     src="https://img.shields.io/badge/formats-10%2C_read_and_written-0e7490"
     alt="Ten formats, read and written"></a>
   <a href="#operations"><img
-    src="https://img.shields.io/badge/operations-21-0e7490" alt="Twenty-one operations"></a>
+    src="https://img.shields.io/badge/operations-35-0e7490" alt="Thirty-five operations"></a>
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
     alt="39 named CRSs, the UTM zones and PROJ strings"></a>
@@ -73,7 +73,7 @@
   <a href="https://rich-iannone.github.io/groundtruth/"><img
     src="https://img.shields.io/badge/docs-project_website-blue.svg" alt="Documentation"></a>
   <a href="https://rich-iannone.github.io/groundtruth/user-guide/introduction.html"><img
-    src="https://img.shields.io/badge/User_Guide-15_chapters-blue" alt="User Guide"></a>
+    src="https://img.shields.io/badge/User_Guide-16_chapters-blue" alt="User Guide"></a>
   <a href="https://github.com/rich-iannone/groundtruth/commits/main"><img
     src="https://img.shields.io/github/last-commit/rich-iannone/groundtruth" alt="Last commit"></a>
 </p>
@@ -255,9 +255,11 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 - **Bookmark a view.** ⌘D keeps the view by name, the globe or the flat map at its place and
   zoom, to go back to from the layers panel, the Map menu or the palette, from one run to the
   next.
-- **Every operation is a tool.** The Tools view runs `gtx`'s twenty-one operations on a layer,
-  buffering, clipping to or erasing another layer's shapes, dissolving, selecting by location,
-  calculating a field and repairing geometry among them. Each has a form for its parameters,
+- **Every operation is a tool.** The Tools view runs `gtx`'s thirty-five operations on a layer,
+  in seven groups: overlaying it with another layer, joining by location, buffering it at one
+  distance or several, finding the nearest features, drawing hulls, Voronoi polygons and Delaunay
+  triangles, splitting it by polygons, summarizing what is within them, dissolving, calculating a
+  field and repairing geometry among them. Each has a form for its parameters,
   with the other layer picked from the files open or the Earth's own, and shows the `gtx` command
   that does the same from a shell, for a script or an agent to take up.
 - **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
@@ -314,7 +316,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-tools.dark.webp">
-    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has Select by location picked among its twenty-one tools, and its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. The status bar says 17 selected.">
+    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has the Proximity group open, among the names of the seven groups, and Select by location picked among its six tools, with its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. Under Run and Copy command is the same, in a shell: the gtx spatial-filter command for the places, with rivers.geojson and the distance 100 km. The status bar says 17 selected.">
   </picture>
 </p>
 
@@ -497,9 +499,9 @@ errors
   feature 4 "United States of America": self-intersection: a ring crosses or touches itself at -140.986, 69.712
   feature 14 "Sudan": self-intersection: a ring crosses or touches itself at 33.963393, 9.464285
 warnings
-  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 "Fiji"
+  wrong-orientation: the shell runs clockwise; RFC 7946 wants counterclockwise: 177 features, the first feature 0 "Fiji"
   duplicate-points: consecutive positions repeat: 4 features, the first feature 4 "United States of America"
-  wrong-orientation: a hole runs counter-clockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
+  wrong-orientation: a hole runs counterclockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
 ```
 
 Keep Africa's countries, as a GeoPackage. Measure their areas on the globe, into GeoParquet.
@@ -712,6 +714,20 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`erase`](https://rich-iannone.github.io/groundtruth/operations/erase.html) | `vector.erase@1` | Takes away the parts of features inside the polygons of another layer |
 | [`dissolve`](https://rich-iannone.github.io/groundtruth/operations/dissolve.html) | `vector.dissolve@1` | Merges the features that share the values of some fields into one each, with sums, means and other statistics of their fields |
 | [`spatial-filter`](https://rich-iannone.github.io/groundtruth/operations/spatial-filter.html) | `vector.spatial_filter@1` | Keeps the features that meet, lie within or have another spatial relation to a feature of another layer, or are within a distance of one |
+| [`intersect`](https://rich-iannone.github.io/groundtruth/operations/intersect.html) | `vector.intersect@1` | Cuts the features into the pieces where they meet the features of another layer, each piece with the fields of both |
+| [`union`](https://rich-iannone.github.io/groundtruth/operations/union.html) | `vector.union@1` | Overlays two layers of polygons, keeping the pieces where they overlap, with the fields of both, and the rest of each |
+| [`identity`](https://rich-iannone.github.io/groundtruth/operations/identity.html) | `vector.identity@1` | Cuts the features by the polygons of another layer and keeps them all, the pieces inside a polygon with its fields too |
+| [`symmetric-difference`](https://rich-iannone.github.io/groundtruth/operations/symmetric-difference.html) | `vector.symmetric_difference@1` | Keeps the parts of two layers of polygons that the other does not cover |
+| [`spatial-join`](https://rich-iannone.github.io/groundtruth/operations/spatial-join.html) | `vector.spatial_join@1` | Adds to each feature the fields of the features of another layer it meets, lies within, contains or is nearest to, or summaries of them |
+| [`ring-buffer`](https://rich-iannone.github.io/groundtruth/operations/ring-buffer.html) | `vector.ring_buffer@1` | Draws rings round each feature at several distances |
+| [`near`](https://rich-iannone.github.io/groundtruth/operations/near.html) | `vector.near@1` | Adds to each feature the row of the nearest feature of another layer, and how far it is |
+| [`near-table`](https://rich-iannone.github.io/groundtruth/operations/near-table.html) | `vector.near_table@1` | Makes a line from each feature to each of its nearest features in another layer, with their rank and distance |
+| [`voronoi`](https://rich-iannone.github.io/groundtruth/operations/voronoi.html) | `vector.voronoi@1` | Draws the Voronoi (Thiessen) polygon of each point, cut to a box or to a layer's polygons |
+| [`delaunay`](https://rich-iannone.github.io/groundtruth/operations/delaunay.html) | `vector.delaunay@1` | Joins the positions of the features into Delaunay triangles, or their edges |
+| [`hull`](https://rich-iannone.github.io/groundtruth/operations/hull.html) | `vector.hull@1` | Replaces each feature, each group of them or all of them with their convex or concave hull |
+| [`split`](https://rich-iannone.github.io/groundtruth/operations/split.html) | `vector.split@1` | Splits a layer by the polygons of another, into a layer for each value of a field of theirs |
+| [`summarize-within`](https://rich-iannone.github.io/groundtruth/operations/summarize-within.html) | `vector.summarize_within@1` | Adds to each polygon the number of features of another layer that meet it, their length or area inside it, and summaries of their fields |
+| [`boundary`](https://rich-iannone.github.io/groundtruth/operations/boundary.html) | `vector.boundary@1` | Replaces polygons with their outlines, or makes each edge between them, or theirs alone, a line with the polygons on either side |
 
 Besides these, `render` draws maps, `log` and `replay` read and check op logs, `ops` lists the
 operations as data, `crs` lists or describes coordinate reference systems, and `help` explains any
@@ -822,11 +838,25 @@ two outputs were read back by `ogrinfo`, and had to have the same features:
 - `gtx` does not stream yet, so its peak memory can be up to ten times `ogr2ogr`'s. Streaming is
   next on the list.
 
-The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench.py`.
+The analysis commands were timed too, against GDAL and GeoPandas, on 20 jobs with the same
+layers and Natural Earth's lakes, by `tools/bench/analysis_bench.py`:
+
+- **All 20 jobs took less than one and a half times the faster tool's time**, and the geometric
+  mean of `gtx`'s time over the faster's was 0.37.
+- Intersecting the 56,600 roads with the countries, finding their identity, splitting them by
+  continent and summarizing them within the countries took 1.6 to 3.4 s each, where GDAL and
+  GeoPandas took 53 to 397 s: `gtx` nodes each road only against the parts of the countries near
+  it.
+- The slowest, compared, were the ring buffers, the near table and the borders found with their
+  neighbors, at 1.26 to 1.43 times GeoPandas's time.
+
+[How Fast](https://rich-iannone.github.io/groundtruth/user-guide/analysis.html#how-fast) has every
+job. The bench for converting is `tools/bench/bench.py`; the app has its own,
+`tools/bench/app_bench.py`.
 
 ## Tested and validated
 
-- **787 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+- **854 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
   render, ops and validation packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
@@ -845,11 +875,14 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
   layers in `tests/fixtures/checks`, run by `gtx validate` and by Pointblank's `col_vals_geo_*()`
   steps. They agree on every feature but 11, and the corpus explains each of those: Pointblank
   rounds differently before comparing, by the kind of column.
-- **Geometry against GEOS 3.14.1** (`tools/oracle/geos.py`, through shapely 2.2.0): 63,259 cases
-  of spatial relations, overlay, buffers, validity and making geometry valid, on Natural Earth,
-  the built-in Earth and shapes made to be awkward. All agree but 3 DE-9IM matrices, and each of
-  those is explained: two where GEOS misses a point of the boundary of lines that meet end to end,
-  and one of two stars 10⁻¹⁵ apart.
+- **Geometry against GEOS 3.14.1** (`tools/oracle/geos.py`, through shapely 2.2.0): 81,592 cases
+  of spatial relations, overlay, buffers, validity, making geometry valid, boundaries, hulls,
+  Delaunay triangles, Voronoi polygons and distances, on Natural Earth, the built-in Earth and
+  shapes made to be awkward. All agree but 38, and each of those is explained. Three are DE-9IM
+  matrices: two where GEOS misses a point of the boundary of lines that meet end to end, and one
+  of two stars 10⁻¹⁵ apart. The other 35 are triangulations, and the Voronoi polygons and concave
+  hulls made from them, where the in-circle test worked exactly shows GEOS's has edges that are
+  not Delaunay, or where four points on one circle let either diagonal be right.
 - **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
 
 ## What's inside
@@ -857,7 +890,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 25 packages, about 54,000 lines of code and 14,000 of tests.
+GroundTruth is a Blood workspace of 25 packages, about 62,000 lines of code and 16,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -893,9 +926,9 @@ Blood code can use any of the libraries directly; the
 
 ## Documentation
 
-The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 15
-chapters, from installation and a quickstart through each kind of operation, coordinate reference
-systems, drawing maps and writing styles, scripting, the op log and the app. There is a page for
+The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 16
+chapters, from installation and a quickstart through each kind of operation, analysis, coordinate
+reference systems, drawing maps and writing styles, scripting, the op log and the app. There is a page for
 every operation, with its parameters and examples, an API reference for every library, and the
 [Playground](https://rich-iannone.github.io/groundtruth/playground/), which runs `gtx` in the
 browser.
