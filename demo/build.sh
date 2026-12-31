@@ -129,10 +129,10 @@ HTML
 echo "maps" >&2
 section maps "Maps" "<code>gtx render</code> draws GeoJSON and CSV layers as SVG or PNG. A MapLibre style says how; <code>demo/world/style.json</code> is the one most of these use, and <code>--crs</code> redraws it in any projection GroundTruth has. Click a map to see it at full size." maps
 map equal-earth.svg "Equal Earth, from a style" \
-  "The style in <code>demo/world/style.json</code>: its <code>gtx:sphere</code> and <code>gtx:graticule</code> sources, countries coloured by <code>MAPCOLOR7</code> with a <code>match</code> expression, capitals filtered with <code>gtx:where</code>, and labels that give way to each other by rank. Its <code>gtx:crs</code> is Equal Earth." \
+  "The style in <code>demo/world/style.json</code>: its <code>gtx:sphere</code> and <code>gtx:graticule</code> sources, countries colored by <code>MAPCOLOR7</code> with a <code>match</code> expression, capitals filtered with <code>gtx:where</code>, and labels that give way to each other by rank. Its <code>gtx:crs</code> is Equal Earth." \
   "gtx render --style ../world/style.json -o maps/equal-earth.svg --width 1200"
 map globe.png "An orthographic globe, as PNG" \
-  "The same style, from a PROJ string. The data is cut at the horizon, and countries just past it are not labelled. PNG labels are drawn from the built-in font." \
+  "The same style, from a PROJ string. The data is cut at the horizon, and countries just past it are not labeled. PNG labels are drawn from the built-in font." \
   "gtx render --style ../world/style.json -o maps/globe.png --crs \"+proj=ortho +lat_0=30 +lon_0=10\" --width 800"
 map europe.svg "Europe in LAEA" \
   "EPSG:3035, the equal-area CRS for European statistics, framed with a longitude/latitude box." \
@@ -146,14 +146,14 @@ map arctic.svg "The Arctic" "EPSG:3995, polar stereographic, framed from 50°N."
 map antarctic.svg "The Antarctic" "EPSG:3031, with Antarctica closed around the pole." \
   "gtx render --style ../world/style.json -o maps/antarctic.svg --crs EPSG:3031 --bbox -180,-90,180,-55 --width 700"
 map default.svg "Without a style" \
-  "Each INPUT is drawn in plain colours by its kind of geometry, lakes as water because of the file's name, and labelled from a name-like field." \
+  "Each INPUT is drawn in plain colors by its kind of geometry, lakes as water because of the file's name, and labeled from a name-like field." \
   "gtx render countries.geojson lakes.geojson rivers.geojson places.geojson -o maps/default.svg --crs EPSG:8857"
 map big-cities.svg "Commands piped together" \
   "<code>filter</code> keeps the cities of more than ten million, <code>reproject</code> writes them in Mollweide, and <code>render</code> reads that back, CRS and all." \
   "gtx filter places.geojson --where \"pop_max > 1e7\" | gtx reproject - big-cities.geojson --to ESRI:54009" \
   "gtx render countries.geojson big-cities.geojson -o maps/big-cities.svg --crs ESRI:54009"
 map africa.svg "Clipped to a box" \
-  "<code>clip</code> keeps what is inside a box and cuts what crosses its edge, here drawn in an azimuthal equal-area projection centred on Africa." \
+  "<code>clip</code> keeps what is inside a box and cuts what crosses its edge, here drawn in an azimuthal equal-area projection centered on Africa." \
   "gtx clip countries.geojson africa.geojson --bbox -20,-36,55,38" \
   "gtx render africa.geojson -o maps/africa.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --width 700"
 map coarse.svg "Simplified" \
