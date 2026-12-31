@@ -4,7 +4,7 @@
 /// worker to download an area, and the worker tells it how far it got, and which areas are kept.
 ///
 /// Only public data is fetched, with no credentials. Overture's files are read only where its
-/// catalogue says they are, on its own hosts, and only the parts of them the area needs.
+/// catalog says they are, on its own hosts, and only the parts of them the area needs.
 namespace gtx.app
 
 /// The most tiles, and bytes, of an area's street map; and the most its first tiles may promise
@@ -19,7 +19,7 @@ pub const OVERTURE_MOST_BYTES: u64 = 150000000
 pub const OVERTURE_MOST_ROWS: u64 = 1000000
 pub const OVERTURE_MOST_DEGREES: f64 = 1.0
 
-/// Where Overture's catalogue is, and where its files are.
+/// Where Overture's catalog is, and where its files are.
 pub const OVERTURE_STAC: str = "https://stac.overturemaps.org/"
 pub const OVERTURE_DATA: str = "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release/"
 
@@ -102,13 +102,13 @@ pub fn AreaKind.overture(k: AreaKind) -> (str, str) {
 }
 
 /// Under what terms kind `k` is had, and whom to credit.
-pub fn AreaKind.licence(k: AreaKind) -> str {
+pub fn AreaKind.license(k: AreaKind) -> str {
     match k {
         .Streets => "© OpenStreetMap contributors, under the ODbL; tiles © OpenMapTiles, served by OpenFreeMap",
         .Places => "Overture Maps Foundation, under CDLA Permissive 2.0; credit each place's `sources`",
         .Buildings => "© OpenStreetMap contributors and others, via Overture, under the ODbL",
         .Roads => "© OpenStreetMap contributors and others, via Overture, under the ODbL",
-        .Addresses => "Overture Maps Foundation, under the open licences each address's `sources` names",
+        .Addresses => "Overture Maps Foundation, under the open licenses each address's `sources` names",
     }
 }
 
@@ -368,7 +368,7 @@ pub fn estimate_text(e: AreaEstimate, kinds: [AreaKind]) -> str {
     for k in kinds {
         if k != .Streets { overture = true }
     }
-    if overture { parts.push("Overture's data is sized once its catalogue is read, and is at most ${size_of_bytes(OVERTURE_MOST_BYTES)} of each kind.") }
+    if overture { parts.push("Overture's data is sized once its catalog is read, and is at most ${size_of_bytes(OVERTURE_MOST_BYTES)} of each kind.") }
     std.text.join(parts, " ")
 }
 
@@ -686,7 +686,7 @@ pub fn delete_area_dir(dir: str, name: str) -> (str, str) needs { std.sys.Fs } {
     (title, failed)
 }
 
-// ---- Overture's catalogue
+// ---- Overture's catalog
 
 /// The bytes at `url`, all of them, through `gtx.vfs.Net`.
 priv fn fetch_whole(url: str) -> Vec<u8> needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
@@ -704,11 +704,11 @@ priv fn fetch_json(url: str) -> std.json.Value needs { gtx.vfs.Net } fails { gtx
 /// Whether `v` may name a release of Overture's: letters, digits, `-` and `.`, as "2026-12-16.0".
 priv fn safe_release(v: str) -> bool { safe_version(v) && !std.text.contains(v, "_") }
 
-/// Overture's latest release, as its catalogue says.
+/// Overture's latest release, as its catalog says.
 pub fn overture_release() -> str needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
     let v = fetch_json("${OVERTURE_STAC}catalog.json")?
     let latest = json_str(v, "latest")
-    if !safe_release(latest) { fail gtx.vfs.Error { code: "net-reply", message: "Overture's catalogue does not say which release is the latest" } }
+    if !safe_release(latest) { fail gtx.vfs.Error { code: "net-reply", message: "Overture's catalog does not say which release is the latest" } }
     latest
 }
 
@@ -765,14 +765,14 @@ pub fn overture_file_ok(href: str, release: str) -> bool {
     !std.text.contains(rest, "..") && !std.text.contains(rest, "?") && !std.text.contains(rest, "#") && !std.text.contains(rest, "@") && rest.ends_with(".parquet")
 }
 
-/// Where Overture's files of `theme` and `kind` in `release` are, of those its catalogue says meet
+/// Where Overture's files of `theme` and `kind` in `release` are, of those its catalog says meet
 /// box `b`.
 pub fn overture_files(release: str, theme: str, kind: str, b: gtx.geom.Bbox) -> Vec<str> needs { gtx.vfs.Net } fails { gtx.vfs.Error } {
     let base = "$OVERTURE_STAC$release/$theme/$kind/"
     let collection = fetch_json("${base}collection.json")?
     let out: Vec<str> = []
     for (item, near) in collection_items(collection, base) {
-        // Only the catalogue's own items.
+        // Only the catalog's own items.
         if !item.starts_with(base) || std.text.contains("${item[base.len()..]}", "..") { continue }
         if near is .Some(nb) {
             if !nb.intersects(b) { continue }
@@ -817,8 +817,8 @@ priv struct Job {
     version: str
 }
 
-/// How much work reading Overture's catalogue is, the street map, and each of Overture's kinds.
-priv const CATALOGUE_WORK: f64 = 1.0
+/// How much work reading Overture's catalog is, the street map, and each of Overture's kinds.
+priv const CATALOG_WORK: f64 = 1.0
 priv const STREETS_WORK: f64 = 4.0
 priv const OVERTURE_WORK: f64 = 2.0
 
@@ -897,7 +897,7 @@ pub fn download_area(title: str, b: gtx.geom.Bbox, kinds: [AreaKind], date: str,
         if k != .Streets { overture.push(k) }
     }
     let streets = has_kind(kinds, AreaKind.Streets)
-    let total = (if overture.len() > 0 { CATALOGUE_WORK } else { 0.0 }) + (if streets { STREETS_WORK } else { 0.0 }) + OVERTURE_WORK * overture.len().to_f64()
+    let total = (if overture.len() > 0 { CATALOG_WORK } else { 0.0 }) + (if streets { STREETS_WORK } else { 0.0 }) + OVERTURE_WORK * overture.len().to_f64()
     let j = Job { title: title.clone(), bbox: b, part: part.clone(), done: 0.0, total, bytes: 0, files: [], notes: [], release: "", version: "" }
     let failed = j.run(streets, overture, cache, dir, asks, words)
     if failed == "" { failed = j.finish(date, "$dir/$name") }
@@ -923,7 +923,7 @@ priv fn Job.run(mut j: Job, streets: bool, overture: [AreaKind], cache: str, dir
         if why.starts_with("too much") { return why }
         if why != "" { failures.push(why) }
         found = files
-        j.done += CATALOGUE_WORK
+        j.done += CATALOG_WORK
     }
     if streets {
         let why = j.get_streets(cache, dir, asks, words)
@@ -956,15 +956,15 @@ priv fn Job.run(mut j: Job, streets: bool, overture: [AreaKind], cache: str, dir
 /// read; or why they could not be found, or are too much to read (saying "too much").
 priv fn Job.find_overture(mut j: Job, kinds: [AreaKind], dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> (Vec<OvertureFile>, str) needs { std.sys.Fs, gtx.vfs.Net } {
     let out: Vec<OvertureFile> = []
-    j.tell("Reading Overture's catalogue", 0.0, CATALOGUE_WORK, words)
+    j.tell("Reading Overture's catalog", 0.0, CATALOG_WORK, words)
     let release = try { overture_release()? } catch {
-        gtx.vfs.Error { message, .. } => return (out, "Overture's data: cannot read its catalogue: $message"),
+        gtx.vfs.Error { message, .. } => return (out, "Overture's data: cannot read its catalog: $message"),
     }
     j.release = release.clone()
     for i in 0..kinds.len() {
         let k = kinds[i]
         if stopped(asks, words, dir) { return (out, STOPPED) }
-        j.tell("Finding Overture's ${std.text.lower(k.title())}", i.to_f64() / kinds.len().to_f64(), CATALOGUE_WORK, words)
+        j.tell("Finding Overture's ${std.text.lower(k.title())}", i.to_f64() / kinds.len().to_f64(), CATALOG_WORK, words)
         let (theme, kind) = k.overture()
         let rows: u64 = 0
         let bytes: u64 = 0
@@ -1170,7 +1170,7 @@ priv fn Job.finish(j: Job, date: str, to: str) -> str needs { std.sys.Fs } {
     let lines: Vec<str> = []
     for (k, _) in j.files {
         keys.push(std.json.encode(k.key()))
-        lines.push("${k.file()}: ${k.title()}. ${k.licence()}.")
+        lines.push("${k.file()}: ${k.title()}. ${k.license()}.")
     }
     let corners = "${std.text.fmt_f64_fixed(b.minx, 6)},${std.text.fmt_f64_fixed(b.miny, 6)},${std.text.fmt_f64_fixed(b.maxx, 6)},${std.text.fmt_f64_fixed(b.maxy, 6)}"
     let about = "{\"title\":${std.json.encode(j.title)},\"bbox\":[$corners],\"date\":${std.json.encode(date)},\"kinds\":[${std.text.join(keys, ",")}],\"overture\":${std.json.encode(j.release)},\"tiles\":${std.json.encode(j.version)}}\n"
