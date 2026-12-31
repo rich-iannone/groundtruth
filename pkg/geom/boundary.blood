@@ -1,0 +1,285 @@
+/// Boundaries: the rings of polygons as lines, the ends of lines as points, and the edges polygons
+/// share, each once, with which polygon is on either side.
+namespace gtx.geom
+
+/// The boundary of `g`, as GEOS gives it: a polygon's rings as a line, or lines for more than
+/// one; the ends of lines that are not closed, as points, an end that several lines share counted
+/// once for each (the mod-2 rule), in order of X and then Y. Points, and collections of mixed
+/// kinds, have no boundary.
+pub fn Geometry.boundary(g: Geometry) -> Geometry {
+    match g {
+        .Polygon(rings) => rings_as_lines(rings),
+        .MultiPolygon(polys) => {
+            let lines: Vec<Vec<Coord>> = []
+            for p in polys {
+                for r in p {
+                    lines.push(r.clone())
+                }
+            }
+            .MultiLineString(lines)
+        },
+        .LineString(pts) => line_ends([pts.clone()]),
+        .MultiLineString(lines) => line_ends(lines),
+        _ => .Empty,
+    }
+}
+
+priv fn rings_as_lines(rings: [Vec<Coord>]) -> Geometry {
+    if rings.len() == 1 { return .LineString(rings[0].clone()) }
+    .MultiLineString(rings.to_vec())
+}
+
+/// The ends of `lines` that an odd number of them end at, and that are not the ends of a closed
+/// line.
+priv fn line_ends(lines: [Vec<Coord>]) -> Geometry {
+    let ends: Vec<Coord> = []
+    for l in lines {
+        if l.len() < 2 { continue }
+        ends.push(l[0])
+        ends.push(l[l.len() - 1])
+    }
+    ends.sort_by_key { c => (c.x, c.y) }
+    let out: Vec<Coord> = []
+    let k: u64 = 0
+    while k < ends.len() {
+        let run: u64 = 1
+        while k + run < ends.len() && ends[k + run].same_xy(ends[k]) {
+            run += 1
+        }
+        if run % 2 == 1 { out.push(ends[k]) }
+        k += run
+    }
+    .MultiPoint(out)
+}
+
+/// An edge of one or two polygons: a line with the polygon `left` of it on its left and `right`
+/// on its right, `NIL` for neither.
+@derive(Show)
+pub struct SharedEdge {
+    pub line: Vec<Coord>
+    pub left: u64
+    pub right: u64
+}
+
+/// The edges of `polys`, each once: where two polygons meet, one line with both of them, and
+/// elsewhere a line with one of them and `NIL` for the outside, or for a polygon that `polys`
+/// overlap, the lowest of them that holds it. Each line runs as far as it keeps the same two
+/// polygons, a closed ring when it goes all the way round. Positions that are not numbers are
+/// left out, and so are edges of no length.
+///
+/// The edges come in order of their left polygon, then their right, then where they start.
+pub fn shared_edges(polys: [Geometry]) -> Vec<SharedEdge> {
+    // Every ring, with its polygon on its left: shells counterclockwise and holes clockwise.
+    let segs: Vec<Piece> = []
+    let owner: Vec<u64> = []
+    for f in 0..polys.len() {
+        each_polygon(polys[f]) { rings =>
+            for r in 0..rings.len() {
+                let ring = rings[r]
+                let turned = ring_is_ccw(ring) != (r == 0)
+                let path = owner.len()
+                owner.push(f)
+                if turned {
+                    let back: Vec<Coord> = ring.clone()
+                    back.reverse()
+                    path_pieces(back, path, mut segs)
+                } else {
+                    path_pieces(ring, path, mut segs)
+                }
+            }
+        }
+    }
+    let pieces = noded(segs)
+    // Each edge, from its lower end to its higher, with the polygons on its left and its right.
+    let edges: std.Map<((f64, f64), (f64, f64)), (u64, u64)> = std.Map.new()
+    let keys: Vec<((f64, f64), (f64, f64))> = []
+    for p in pieces {
+        let a = (p.a.x, p.a.y)
+        let b = (p.b.x, p.b.y)
+        let forward = a < b
+        let key = if forward { (a, b) } else { (b, a) }
+        let f = owner[p.path]
+        let sides = edges.get(key) ?? (NIL, NIL)
+        if sides == (NIL, NIL) && !edges.contains(key) { keys.push(key) }
+        let (l, r) = sides
+        if forward {
+            if l == NIL || f < l { l = f }
+        } else if r == NIL || f < r {
+            r = f
+        }
+        edges.insert(key, (l, r))
+    }
+    keys.sort()
+    // An edge with a polygon on one side only may be inside another.
+    let boxes: Vec<Bbox> = []
+    for g in polys {
+        boxes.push(g.bbox())
+    }
+    let tree = box_tree(boxes)
+    // The polygons ready for locating positions in, once an edge needs them.
+    let prepared: Vec<Prepared> = []
+    let list: Vec<(Coord, Coord, u64, u64)> = Vec.with_capacity(keys.len())
+    for key in keys {
+        let (l, r) = edges.get(key) ?? (NIL, NIL)
+        let a = xy(key.0.0, key.0.1)
+        let b = xy(key.1.0, key.1.1)
+        if l == NIL || r == NIL {
+            let have = if l == NIL { r } else { l }
+            let mid = xy((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+            let holder = NIL
+            box_search(tree, Bbox.of(mid.x, mid.y, mid.x, mid.y)) { j =>
+                if j != have && (holder == NIL || j < holder) {
+                    if prepared.len() == 0 {
+                        for g in polys {
+                            prepared.push(g.prepare())
+                        }
+                    }
+                    if inside_polygons(polys[j], prepared[j], mid) { holder = j }
+                }
+                true
+            }
+            if l == NIL { l = holder } else { r = holder }
+        }
+        // Each edge runs with its left polygon on its left: the lower first when they are NIL.
+        if l == NIL || (r != NIL && r < l) {
+            list.push((b, a, r, l))
+        } else {
+            list.push((a, b, l, r))
+        }
+    }
+    chain_edges(list)
+}
+
+/// Calls `f` with the rings of each polygon of `g`.
+priv fn each_polygon(g: Geometry, f: |[Vec<Coord>]| -> ()) {
+    match g {
+        .Polygon(rings) => f(rings),
+        .MultiPolygon(polys) => for p in polys { f(p) },
+        .Collection(parts) => for p in parts { each_polygon(p, f) },
+        _ => {},
+    }
+}
+
+/// Whether `p` is inside a polygon of `g`, and not on its boundary, found from `prepared`, which
+/// is `g` prepared, when `g` has nothing but polygons.
+priv fn inside_polygons(g: Geometry, prepared: Prepared, p: Coord) -> bool {
+    if prepared.parts.lines.len() == 0 && prepared.parts.points.len() == 0 { return locate_prepared(p, prepared) == .Inside }
+    let inside = false
+    each_polygon(g) { rings =>
+        if locate_in_polygon(p, rings) == .Inside { inside = true }
+    }
+    inside
+}
+
+/// The `edges` joined into lines wherever one ends where only one other begins, with the same
+/// polygons either side.
+priv fn chain_edges(edges: [(Coord, Coord, u64, u64)]) -> Vec<SharedEdge> {
+    // How many edges meet at each position, and which edge starts there.
+    let degree: std.Map<(f64, f64), u64> = std.Map.new()
+    let starting: std.Map<(f64, f64), u64> = std.Map.new()
+    for k in 0..edges.len() {
+        let (a, b, _, _) = edges[k]
+        degree.insert((a.x, a.y), (degree.get((a.x, a.y)) ?? 0) + 1)
+        degree.insert((b.x, b.y), (degree.get((b.x, b.y)) ?? 0) + 1)
+        starting.insert((a.x, a.y), k)
+    }
+    // The edge that carries on from edge `k`, or NIL.
+    let after: Vec<u64> = Vec.filled(edges.len(), NIL)
+    let carried: Vec<bool> = Vec.filled(edges.len(), false)
+    for k in 0..edges.len() {
+        let (_, b, l, r) = edges[k]
+        if (degree.get((b.x, b.y)) ?? 0) != 2 { continue }
+        let j = starting.get((b.x, b.y)) ?? NIL
+        if j == NIL || j == k { continue }
+        let (_, _, jl, jr) = edges[j]
+        if jl == l && jr == r {
+            after[k] = j
+            carried[j] = true
+        }
+    }
+    let out: Vec<SharedEdge> = []
+    let used: Vec<bool> = Vec.filled(edges.len(), false)
+    // Lines with ends first, and then the closed rings left over.
+    for pass in 0..2 {
+        for k in 0..edges.len() {
+            if used[k] || (pass == 0 && carried[k]) { continue }
+            let (a, _, l, r) = edges[k]
+            let line: Vec<Coord> = [a]
+            let at = k
+            while at != NIL && !used[at] {
+                used[at] = true
+                line.push(edges[at].1)
+                at = after[at]
+            }
+            out.push(SharedEdge { line, left: l, right: r })
+        }
+    }
+    out.sort_by_key { e => (e.left, e.right, e.line[0].x, e.line[0].y) }
+    out
+}
+
+// --- Tests ---
+
+priv fn shape(text: str) -> Geometry { (try { Geometry.from_wkt(text)? }).ok() ?? .Empty }
+
+test "the boundary of polygons is their rings, and of lines their ends" {
+    let square = shape("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 1 2, 2 2, 1 1))")
+    assert square.boundary() == shape("MULTILINESTRING ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 1 2, 2 2, 1 1))")
+    assert shape("POLYGON ((0 0, 1 0, 0 1, 0 0))").boundary() == shape("LINESTRING (0 0, 1 0, 0 1, 0 0)")
+    assert shape("LINESTRING (3 0, 1 1, 0 0)").boundary() == shape("MULTIPOINT ((0 0), (3 0))")
+    assert shape("LINESTRING (0 0, 1 0, 1 1, 0 0)").boundary() == shape("MULTIPOINT EMPTY")
+    // Three lines end at (1 1): an odd number, so it is kept.
+    let star = shape("MULTILINESTRING ((0 0, 1 1), (1 1, 2 0), (1 1, 1 2), (5 5, 6 6))")
+    assert star.boundary() == shape("MULTIPOINT ((0 0), (1 1), (1 2), (2 0), (5 5), (6 6))")
+    assert shape("MULTILINESTRING ((0 0, 1 1), (1 1, 2 0))").boundary() == shape("MULTIPOINT ((0 0), (2 0))")
+    assert shape("POINT (1 1)").boundary().is_empty()
+}
+
+test "two squares share one edge, with each on its own side" {
+    let a = shape("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))")
+    let b = shape("POLYGON ((2 0, 4 0, 4 2, 2 2, 2 0))")
+    let edges = shared_edges([a, b])
+    assert edges.len() == 3
+    // The shared edge, with polygon 0 on its left, so running up x = 2.
+    let shared = edges[0]
+    assert shared.left == 0 && shared.right == 1
+    assert shared.line == [xy(2.0, 0.0), xy(2.0, 2.0)]
+    // Each square's outer edge, all the way round from the shared edge's ends.
+    assert edges[1].left == 0 && edges[1].right == NIL
+    assert edges[1].line.len() == 4
+    assert edges[2].left == 1 && edges[2].right == NIL
+    let total = 0.0
+    for e in edges {
+        total += path_length(e.line)
+    }
+    assert total == 14.0
+}
+
+test "a lone polygon is one closed ring, and a hole's edge has its island beyond it" {
+    let lone = shared_edges([shape("POLYGON ((0 0, 3 0, 3 3, 0 3, 0 0))")])
+    assert lone.len() == 1
+    assert lone[0].line.len() == 5 && lone[0].line[0].same_xy(lone[0].line[4])
+    assert lone[0].left == 0 && lone[0].right == NIL
+    let donut = shape("POLYGON ((0 0, 6 0, 6 6, 0 6, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))")
+    let island = shape("POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))")
+    let edges = shared_edges([donut, island])
+    assert edges.len() == 2
+    assert edges[0].left == 0 && edges[0].right == 1
+    assert edges[1].left == 0 && edges[1].right == NIL
+    // A T-junction: the edge along a longer one is cut where the other ends.
+    let tall = shape("POLYGON ((0 0, 2 0, 2 4, 0 4, 0 0))")
+    let low = shape("POLYGON ((2 0, 4 0, 4 2, 2 2, 2 0))")
+    let cut = shared_edges([tall, low])
+    assert cut.len() == 3
+    assert cut[0].left == 0 && cut[0].right == 1 && path_length(cut[0].line) == 2.0
+}
+
+test "an edge inside another polygon has that polygon beyond it" {
+    let big = shape("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))")
+    let small = shape("POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))")
+    let edges = shared_edges([big, small])
+    assert edges.len() == 2
+    // The small square's edge, with the big one outside it.
+    assert edges[0].left == 0 && edges[0].right == 1
+    assert edges[1].left == 0 && edges[1].right == NIL
+}
