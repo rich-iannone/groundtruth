@@ -3,7 +3,7 @@
 ///
 /// Buffers are built as JTS builds them, which GEOS shares. Each ring and line is first offset by
 /// the distance into a raw curve: runs alongside each segment, joined round the outside of each
-/// corner by an arc, a mitre or a bevel, cut short where they meet inside one, and ended with
+/// corner by an arc, a miter or a bevel, cut short where they meet inside one, and ended with
 /// caps. Wherever the distance is wider than the shape is narrow the raw curves cross themselves
 /// and each other. They are noded together into one arrangement, and the buffer is where they
 /// wind round a place a positive number of times. Every curve runs with the buffer on its left,
@@ -11,18 +11,18 @@
 /// round.
 ///
 /// An arc has `quadrant_segments` segments to a quarter circle, 8 unless set, as in GEOS. Before a
-/// line is offset, vertices that bend it inwards and lie within a hundredth of the distance of the
+/// line is offset, vertices that bend it inward and lie within a hundredth of the distance of the
 /// vertex before are left out, as GEOS leaves them out; they could not move the buffer by more
 /// than that.
 ///
-/// `buffer_geographic` buffers a geometry in longitude and latitude by metres on the mean sphere.
-/// Each part is projected about its centre with the azimuthal equidistant projection, in which
-/// distances from the centre are true, buffered in the plane, and projected back. Segments are
+/// `buffer_geographic` buffers a geometry in longitude and latitude by meters on the mean sphere.
+/// Each part is projected about its center with the azimuthal equidistant projection, in which
+/// distances from the center are true, buffered in the plane, and projected back. Segments are
 /// cut, on the way there and back, wherever following them straight in one would stray from the
 /// other by more than a thousandth of the distance. Distances across the projection grow with
-/// the distance from its centre, by 0.1% at 500 km, so lines and the rings of polygons longer than
-/// 1,000 km are buffered in pieces, each about its own centre, and the pieces merged; a polygon
-/// buffered inwards is projected whole. A buffer that crosses the antimeridian is cut there, and
+/// the distance from its center, by 0.1% at 500 km, so lines and the rings of polygons longer than
+/// 1,000 km are buffered in pieces, each about its own center, and the pieces merged; a polygon
+/// buffered inward is projected whole. A buffer that crosses the antimeridian is cut there, and
 /// one that holds a pole reaches it.
 namespace gtx.geom
 
@@ -42,8 +42,8 @@ pub enum BufferCap {
 pub enum BufferJoin {
     /// An arc round the corner.
     Round
-    /// The offset sides carried on until they meet, and cut off at the mitre limit.
-    Mitre
+    /// The offset sides carried on until they meet, and cut off at the miter limit.
+    Miter
     /// A straight cut across the corner.
     Bevel
 }
@@ -55,8 +55,8 @@ pub struct BufferOptions {
     pub quadrant_segments: u64 = 8
     pub cap: BufferCap = .Round
     pub join: BufferJoin = .Round
-    /// How far a mitre may reach from its corner, in distances.
-    pub mitre_limit: f64 = 5.0
+    /// How far a miter may reach from its corner, in distances.
+    pub miter_limit: f64 = 5.0
 }
 
 /// The area within `distance` of `g`, or, for a `distance` below 0, the part of `g`'s polygons
@@ -186,18 +186,18 @@ priv fn add_point_curve(c: Coord, d: f64, o: BufferOptions, mut out: Vec<Vec<Coo
 }
 
 /// Whether ring `ring` would be buffered away entirely by `d`, as JTS judges it: a triangle by
-/// how far its incentre lies from its sides, and a longer ring by the narrower side of its box.
+/// how far its incenter lies from its sides, and a longer ring by the narrower side of its box.
 priv fn eroded_completely(ring: [Coord], d: f64) -> bool {
     if ring.len() < 4 { return d < 0.0 }
     if ring.len() == 4 {
-        let c = in_centre(ring[0], ring[1], ring[2])
+        let c = in_center(ring[0], ring[1], ring[2])
         return point_seg_distance(c, ring[0], ring[1]) < d.abs()
     }
     let b = bbox_of(ring)
     d < 0.0 && 2.0 * d.abs() > std.f64.min(b.width(), b.height())
 }
 
-priv fn in_centre(a: Coord, b: Coord, c: Coord) -> Coord {
+priv fn in_center(a: Coord, b: Coord, c: Coord) -> Coord {
     let la = pt_distance(b, c)
     let lb = pt_distance(a, c)
     let lc = pt_distance(a, b)
@@ -256,7 +256,7 @@ priv fn turn_sign(a: Coord, b: Coord, c: Coord) -> i64 {
 
 /// `pts` with the shallow inward bends left out, as JTS's `BufferInputLineSimplifier` leaves them:
 /// a vertex that turns the way `tol`'s sign says (counter-clockwise for a positive one), lies
-/// within `|tol|` of the line between its neighbours, and passes JTS's sampled test. The ends are
+/// within `|tol|` of the line between its neighbors, and passes JTS's sampled test. The ends are
 /// always kept.
 priv fn simplify_for_buffer(pts: [Coord], tol: f64) -> Vec<Coord> {
     let n = pts.len()
@@ -322,11 +322,11 @@ priv struct OffsetGen {
     distance: f64
     /// The angle of each segment of an arc.
     quantum: f64
-    /// How far towards an inside corner the curve reaches round it where the offsets do not meet.
+    /// How far toward an inside corner the curve reaches round it where the offsets do not meet.
     closing: f64
     min_gap: f64
     join: BufferJoin
-    mitre_limit: f64
+    miter_limit: f64
     pts: Vec<Coord>
     s0: Coord
     s1: Coord
@@ -348,7 +348,7 @@ priv fn offset_gen(d: f64, o: BufferOptions) -> OffsetGen {
         closing: if o.quadrant_segments >= 8 && o.join == .Round { 80.0 } else { 1.0 },
         min_gap: d * 1e-6,
         join: o.join,
-        mitre_limit: o.mitre_limit,
+        miter_limit: o.miter_limit,
         pts: [],
         s0: z,
         s1: z,
@@ -451,7 +451,7 @@ priv fn OffsetGen.add_outside_turn(mut g: OffsetGen, turn: i64, add_start: bool)
         return
     }
     match g.join {
-        .Mitre => g.add_mitre(),
+        .Miter => g.add_miter(),
         .Bevel => {
             g.add_pt(a)
             g.add_pt(b)
@@ -485,7 +485,7 @@ priv fn OffsetGen.add_inside_turn(mut g: OffsetGen) {
         },
         .Disjoint => {},
     }
-    // The offsets do not meet: join them by a short way in towards the corner, which the
+    // The offsets do not meet: join them by a short way in toward the corner, which the
     // buffer's edge never follows but which keeps the curve close to it.
     g.add_pt(b0)
     if pt_distance(b0, a1) < g.distance * 1e-3 { return }
@@ -496,9 +496,9 @@ priv fn OffsetGen.add_inside_turn(mut g: OffsetGen) {
     g.add_pt(a1)
 }
 
-priv fn OffsetGen.add_mitre(mut g: OffsetGen) {
+priv fn OffsetGen.add_miter(mut g: OffsetGen) {
     let corner = g.s1
-    let limit = g.mitre_limit * g.distance
+    let limit = g.miter_limit * g.distance
     let a0 = g.o0a
     let b0 = g.o0b
     let a1 = g.o1a
@@ -513,7 +513,7 @@ priv fn OffsetGen.add_mitre(mut g: OffsetGen) {
         g.add_pt(a1)
         return
     }
-    // A mitre cut off at the limit, square to the corner's bisector.
+    // A miter cut off at the limit, square to the corner's bisector.
     let s0 = g.s0
     let s2 = g.s2
     let dir0 = angle_to(corner, s0)
@@ -591,7 +591,7 @@ priv fn OffsetGen.add_corner_fillet(mut g: OffsetGen, p: Coord, p0: Coord, p1: C
     g.add_pt(p1)
 }
 
-/// The vertices of an arc round `p` from angle `start` towards `end`, the last left out.
+/// The vertices of an arc round `p` from angle `start` toward `end`, the last left out.
 priv fn OffsetGen.add_fillet(mut g: OffsetGen, p: Coord, start: f64, end: f64, cw: bool, radius: f64) {
     let dir = if cw { -1.0 } else { 1.0 }
     let total = (start - end).abs()
@@ -688,17 +688,17 @@ priv fn line_curve(pts: [Coord], d: f64, o: BufferOptions, start: BufferCap, end
 
 // On the sphere.
 
-/// The longest line or ring buffered in one piece on the sphere, in metres.
+/// The longest line or ring buffered in one piece on the sphere, in meters.
 priv const SPHERE_PIECE: f64 = 1000000.0
 
-/// `g`, in degrees of longitude and latitude, buffered by `metres` on the mean sphere: the area
+/// `g`, in degrees of longitude and latitude, buffered by `meters` on the mean sphere: the area
 /// within that distance of it, or, below 0, the part of its polygons further than that inside
 /// their edges.
-pub fn Geometry.buffer_geographic(g: Geometry, metres: f64, options: BufferOptions) -> Geometry {
-    if !metres.is_finite() { return .Empty }
-    if metres == 0.0 { return g.buffer(0.0, options) }
+pub fn Geometry.buffer_geographic(g: Geometry, meters: f64, options: BufferOptions) -> Geometry {
+    if !meters.is_finite() { return .Empty }
+    if meters == 0.0 { return g.buffer(0.0, options) }
     let pieces: Vec<Geometry> = []
-    let d = metres
+    let d = meters
     let o = options
     for part in g.clone().singles() {
         match part {
@@ -707,7 +707,7 @@ pub fn Geometry.buffer_geographic(g: Geometry, metres: f64, options: BufferOptio
             .Polygon(rings) => {
                 if rings.len() == 0 { continue }
                 if d > 0.0 && sphere_span(bbox_of(rings[0])) > SPHERE_PIECE {
-                    // A polygon grown outwards is itself and its rings' buffers.
+                    // A polygon grown outward is itself and its rings' buffers.
                     pieces.push(.Polygon(rings.clone()))
                     for r in rings {
                         sphere_line(closed_ring(r), d, o, mut pieces)
@@ -724,7 +724,7 @@ pub fn Geometry.buffer_geographic(g: Geometry, metres: f64, options: BufferOptio
     union_all(pieces)
 }
 
-/// The great-circle length of a box's diagonal, in metres.
+/// The great-circle length of a box's diagonal, in meters.
 priv fn sphere_span(b: Bbox) -> f64 { haversine(xy(b.minx, b.miny), xy(b.maxx, b.maxy)) }
 
 /// The buffers of line `pts` on the sphere, in pieces of no more than `SPHERE_PIECE` each. The
@@ -756,7 +756,7 @@ priv fn sphere_line(pts: [Coord], d: f64, o: BufferOptions, mut out: Vec<Geometr
     }
 }
 
-/// `pts` with positions put in along segments longer than `most` metres, straight in longitude and
+/// `pts` with positions put in along segments longer than `most` meters, straight in longitude and
 /// latitude.
 priv fn sphere_densified(pts: [Coord], most: f64) -> Vec<Coord> {
     let out: Vec<Coord> = Vec.with_capacity(pts.len())
@@ -777,7 +777,7 @@ priv fn sphere_densified(pts: [Coord], most: f64) -> Vec<Coord> {
     out
 }
 
-/// The runs `(first, last)` of vertices `pts` is cut into: each `limit` metres long or less but
+/// The runs `(first, last)` of vertices `pts` is cut into: each `limit` meters long or less but
 /// for at least two segments, and each starting at the last segment of the one before.
 priv fn path_chunks(pts: [Coord], limit: f64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
@@ -799,7 +799,7 @@ priv fn path_chunks(pts: [Coord], limit: f64) -> Vec<(u64, u64)> {
     out
 }
 
-/// The azimuthal equidistant projection about a centre, in metres on the mean sphere.
+/// The azimuthal equidistant projection about a center, in meters on the mean sphere.
 @derive(Copy)
 priv struct Aeqd {
     lon0: f64
@@ -827,7 +827,7 @@ priv fn Aeqd.forward(p: Aeqd, c: Coord) -> Coord {
     xy(EARTH_RADIUS * k * ex, EARTH_RADIUS * k * ny)
 }
 
-/// The position projected at `c`, its longitude within 180° of the centre's.
+/// The position projected at `c`, its longitude within 180° of the center's.
 priv fn Aeqd.inverse(p: Aeqd, c: Coord) -> Coord {
     let rho = std.f64.hypot(c.x, c.y)
     if rho == 0.0 { return xy(p.lon0, p.lat0) }
@@ -839,12 +839,12 @@ priv fn Aeqd.inverse(p: Aeqd, c: Coord) -> Coord {
     xy(p.lon0 + lam * 180.0 / std.f64.PI, std.f64.clamp(phi * 180.0 / std.f64.PI, -90.0, 90.0))
 }
 
-/// Part `part` buffered by `d` metres in the projection about its centre, and projected back.
+/// Part `part` buffered by `d` meters in the projection about its center, and projected back.
 priv fn sphere_buffer(part: Geometry, d: f64, o: BufferOptions, start: BufferCap, end: BufferCap) -> Geometry {
     let b = part.bbox()
     let lon0 = (b.minx + b.maxx) / 2.0
     if b.width() > 180.0 {
-        // A part across the antimeridian is centred there.
+        // A part across the antimeridian is centered there.
         let lo = std.f64.INFINITY
         let hi = std.f64.NEG_INFINITY
         part.each_coord { c =>
@@ -969,7 +969,7 @@ priv fn within_longitudes(move polys: Vec<Vec<Vec<Coord>>>) -> Geometry {
         if b.maxx <= shift - 180.0 || b.minx >= shift + 180.0 { continue }
         let cut = g.intersection(.Polygon([box_ring(shift - 180.0, -90.0, shift + 180.0, 90.0)]))
         let kept = parts_of(cut)
-        // Rounded to a micrometre or so, so that where pieces meet across a cut they meet exactly.
+        // Rounded to a micrometer or so, so that where pieces meet across a cut they meet exactly.
         pieces.push(assemble(kept.polys.clone(), [], []).map_coords { c => xy(on_grid(c.x - shift), on_grid(c.y)) })
     }
     union_all(pieces)
@@ -1017,10 +1017,10 @@ test "polygons grow with their joins and shrink with sharp corners" {
     let round = sq.buffer(1.0, BufferOptions {})
     assert (round.area() - (140.0 + circle)).abs() < 1e-9
     assert round.is_valid(PLANAR)
-    assert (sq.buffer(1.0, BufferOptions { join: .Mitre }).area() - 144.0).abs() < 1e-9
+    assert (sq.buffer(1.0, BufferOptions { join: .Miter }).area() - 144.0).abs() < 1e-9
     assert (sq.buffer(1.0, BufferOptions { join: .Bevel }).area() - 142.0).abs() < 1e-9
-    // A mitre limit of 1 cuts each corner square to the diagonal at 1 from it.
-    let cut = sq.buffer(1.0, BufferOptions { join: .Mitre, mitre_limit: 1.0 })
+    // A miter limit of 1 cuts each corner square to the diagonal at 1 from it.
+    let cut = sq.buffer(1.0, BufferOptions { join: .Miter, miter_limit: 1.0 })
     let corner = 1.0 - (std.f64.sqrt(2.0) - 1.0) * (std.f64.sqrt(2.0) - 1.0)
     assert (cut.area() - (140.0 + 4.0 * corner)).abs() < 1e-9
     let shrunk = sq.buffer(-1.0, BufferOptions {})
@@ -1034,10 +1034,10 @@ test "polygons grow with their joins and shrink with sharp corners" {
 
 test "a ring is offset the way it runs, as GEOS offsets it" {
     // Natural Earth's Rwanda, clockwise, with a bend 3e-5 long in its south-east side. Run this
-    // way, the simplifier keeps the bend and its mitre reaches out; run the other way, the bend
+    // way, the simplifier keeps the bend and its miter reaches out; run the other way, the bend
     // goes. GEOS gives 5.902728419648548 and 5.832201708272544.
     let ring: Vec<Coord> = [xy(30.419105, -1.134659), xy(30.816135, -1.698914), xy(30.758309, -2.28725), xy(30.46967, -2.41383), xy(30.469674, -2.413855), xy(29.938359, -2.348487), xy(29.632176, -2.917858), xy(29.024926, -2.839258), xy(29.117479, -2.292211), xy(29.254835, -2.21511), xy(29.291887, -1.620056), xy(29.579466, -1.341313), xy(29.821519, -1.443322), xy(30.419105, -1.134659)]
-    let o = BufferOptions { join: .Mitre }
+    let o = BufferOptions { join: .Miter }
     let cw = Geometry.Polygon([ring.clone()])
     assert (cw.buffer(0.5, o).area() - 5.902728419648548).abs() < 1e-9
     let back = ring.clone()
