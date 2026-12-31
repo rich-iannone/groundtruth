@@ -1,0 +1,215 @@
+/// Building geometries from an arrangement: the polygons whose interiors are a chosen set of its
+/// faces, and the lines along a chosen set of its edges.
+///
+/// Polygons are traced as JTS's OverlayNG traces them, mirrored, since here areas lie on the left
+/// of their rings. A boundary half-edge has a chosen face on its left and one not chosen on its
+/// right. The boundary half-edges are first linked into maximal rings, each turning clockwise
+/// round its end, through chosen faces, to the next: the walk round the edge of the chosen area.
+/// Each maximal ring is then cut into minimal rings by linking each of its half-edges to the
+/// nearest of its own counter-clockwise round its end instead, across faces not chosen, so that a
+/// ring that touches itself at a node becomes rings that touch there. Counter-clockwise rings are
+/// shells and clockwise ones holes; a hole belongs to the shell of the connected run of chosen
+/// faces it bounds.
+namespace gtx.geom
+
+/// The polygons whose interiors are the faces `keep` marks, shells counter-clockwise and holes
+/// clockwise.
+priv fn faces_polygons(arr: Arrangement, keep: [bool]) -> Vec<Vec<Vec<Coord>>> {
+    let nh = arr.face.len()
+    let bnd: Vec<bool> = Vec.filled(nh, false)
+    let any = false
+    for h in 0..nh {
+        if keep[arr.face[h]] && !keep[arr.face[h ^ 1]] {
+            bnd[h] = true
+            any = true
+        }
+    }
+    if !any { return [] }
+    let max_next: Vec<u64> = Vec.filled(nh, NIL)
+    for h in 0..nh {
+        if !bnd[h] { continue }
+        let v = half_to(arr, h)
+        let base = arr.first[v]
+        let deg = arr.first[v + 1] - base
+        let at = arr.place[h ^ 1] - base
+        for k in 1..deg {
+            let g = arr.around[base + (at + deg - k) % deg]
+            if bnd[g] {
+                max_next[h] = g
+                break
+            }
+        }
+    }
+    let max_ring: Vec<u64> = Vec.filled(nh, NIL)
+    let rings: u64 = 0
+    for h in 0..nh {
+        if !bnd[h] || max_ring[h] != NIL { continue }
+        let g = h
+        while g != NIL && max_ring[g] == NIL {
+            max_ring[g] = rings
+            g = max_next[g]
+        }
+        rings += 1
+    }
+    let min_next: Vec<u64> = Vec.filled(nh, NIL)
+    for h in 0..nh {
+        if !bnd[h] { continue }
+        let v = half_to(arr, h)
+        let base = arr.first[v]
+        let deg = arr.first[v + 1] - base
+        let at = arr.place[h ^ 1] - base
+        for k in 1..deg {
+            let g = arr.around[base + (at + k) % deg]
+            if bnd[g] && max_ring[g] == max_ring[h] {
+                min_next[h] = g
+                break
+            }
+        }
+    }
+
+    // The connected runs of chosen faces.
+    let parent: Vec<u64> = Vec.with_capacity(arr.faces)
+    for f in 0..arr.faces {
+        parent.push(f)
+    }
+    for e in 0..arr.edges.len() {
+        let l = arr.face[2 * e]
+        let r = arr.face[2 * e + 1]
+        if keep[l] && keep[r] { uf_join(mut parent, l, r) }
+    }
+    let polys: Vec<Vec<Vec<Coord>>> = []
+    let home: Vec<u64> = Vec.filled(arr.faces, NIL)
+    let shells_in: Vec<u64> = Vec.filled(arr.faces, 0)
+    let holes: Vec<Vec<Coord>> = []
+    let hole_run: Vec<u64> = []
+    let done: Vec<bool> = Vec.filled(nh, false)
+    for h in 0..nh {
+        if !bnd[h] || done[h] { continue }
+        let ring: Vec<Coord> = []
+        let g = h
+        while g != NIL && !done[g] {
+            done[g] = true
+            ring.push(arr.nodes[half_from(arr, g)])
+            g = min_next[g]
+        }
+        if ring.len() < 3 { continue }
+        ring.push(ring[0])
+        let run = uf_find(mut parent, arr.face[h])
+        if ring_turns_left(ring) {
+            shells_in[run] += 1
+            if home[run] == NIL { home[run] = polys.len() }
+            polys.push([ring])
+        } else {
+            holes.push(ring)
+            hole_run.push(run)
+        }
+    }
+    for i in 0..holes.len() {
+        let run = hole_run[i]
+        let at = if shells_in[run] == 1 { home[run] } else { shell_holding(polys, holes[i]) }
+        if at != NIL { polys[at].push(holes[i].clone()) }
+    }
+    polys
+}
+
+/// Whether closed ring `ring` runs counter-clockwise, judged exactly by the turn at its lowest
+/// corner when it passes there once, and by its signed area if not.
+priv fn ring_turns_left(ring: [Coord]) -> bool {
+    let n = ring.len() - 1
+    let low: u64 = 0
+    for i in 1..n {
+        if lower(ring[i], ring[low]) { low = i }
+    }
+    let times: u64 = 0
+    for i in 0..n {
+        if ring[i].same_xy(ring[low]) { times += 1 }
+    }
+    if times == 1 {
+        let o = orient2d(ring[(low + n - 1) % n], ring[low], ring[(low + 1) % n])
+        if o != 0.0 { return o > 0.0 }
+    }
+    ring_signed_area(ring) > 0.0
+}
+
+/// The polygon of `polys` with the smallest shell that holds `hole`, or `NIL`.
+priv fn shell_holding(polys: [Vec<Vec<Coord>>], hole: [Coord]) -> u64 {
+    let best = NIL
+    let best_area = 0.0
+    let hb = bbox_of(hole)
+    for i in 0..polys.len() {
+        let shell = polys[i][0]
+        if !box_within(hb, bbox_of(shell)) { continue }
+        let inside = false
+        let decided = false
+        for c in hole {
+            match locate_in_ring(c, shell) {
+                .Inside => {
+                    inside = true
+                    decided = true
+                },
+                .Outside => decided = true,
+                .Boundary => {},
+            }
+            if decided { break }
+        }
+        if !inside { continue }
+        let area = ring_signed_area(shell).abs()
+        if best == NIL || area < best_area {
+            best = i
+            best_area = area
+        }
+    }
+    best
+}
+
+/// The lines along the edges `keep` marks, joined end to end through nodes where no other marked
+/// edge meets them, each running the way most of the lines along its edges ran.
+priv fn edges_lines(arr: Arrangement, keep: [bool]) -> Vec<Vec<Coord>> {
+    let n = arr.nodes.len()
+    let deg: Vec<u64> = Vec.filled(n, 0)
+    for e in 0..arr.edges.len() {
+        if keep[e] {
+            deg[arr.edges[e].n0] += 1
+            deg[arr.edges[e].n1] += 1
+        }
+    }
+    let used: Vec<bool> = Vec.filled(arr.edges.len(), false)
+    let out: Vec<Vec<Coord>> = []
+    for v in 0..n {
+        if deg[v] == 0 || deg[v] == 2 { continue }
+        for i in arr.first[v]..arr.first[v + 1] {
+            let h = arr.around[i]
+            if keep[h / 2] && !used[h / 2] { out.push(walk_line(arr, keep, deg, mut used, h)) }
+        }
+    }
+    for e in 0..arr.edges.len() {
+        if keep[e] && !used[e] { out.push(walk_line(arr, keep, deg, mut used, 2 * e)) }
+    }
+    out
+}
+
+priv fn walk_line(arr: Arrangement, keep: [bool], deg: [u64], mut used: Vec<bool>, start: u64) -> Vec<Coord> {
+    let pts: Vec<Coord> = [arr.nodes[half_from(arr, start)]]
+    let h = start
+    let along: i64 = 0
+    loop {
+        used[h / 2] = true
+        let e = arr.edges[h / 2]
+        if e.la + e.lb > 0 { along += if (h % 2 == 0) != e.back { 1 } else { -1 } }
+        let v = half_to(arr, h)
+        pts.push(arr.nodes[v])
+        if deg[v] != 2 { break }
+        let next = NIL
+        for i in arr.first[v]..arr.first[v + 1] {
+            let g = arr.around[i]
+            if keep[g / 2] && !used[g / 2] {
+                next = g
+                break
+            }
+        }
+        if next == NIL { break }
+        h = next
+    }
+    if along < 0 { pts.reverse() }
+    pts
+}

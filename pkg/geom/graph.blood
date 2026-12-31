@@ -1,0 +1,520 @@
+/// The arrangement one or two geometries make once noded: the plane cut into nodes, the edges
+/// between them and the faces the edges bound, each labelled with where it lies in each geometry.
+/// Overlay, relations and buffers read their answers off it.
+///
+/// Each edge is a pair of half-edges, one each way: half-edge `2e` runs from edge `e`'s first node
+/// to its second and `2e + 1` runs back. The half-edges leaving a node are kept in
+/// counter-clockwise order, compared with the exact orientation test. Following each half-edge
+/// by the next one clockwise round its end traces the cycles that bound faces. The outer cycle of
+/// each connected part of the edges is then placed in the face it lies in by shooting a ray down
+/// from its lowest point, again compared exactly. Last, every face is given each geometry's winding
+/// number there, the times the geometry's rings wind round it, by walking out from the unbounded
+/// face across edges. Rings run with their area on their left, so a face inside an area has a
+/// winding number of 1 or more.
+namespace gtx.geom
+
+priv const NIL: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Which geometry a path belongs to, 0 or 1, and whether it is a ring, with the area it bounds
+/// on its left, or a line.
+@derive(Copy, Eq, Show)
+priv struct Role {
+    input: u64
+    ring: bool
+}
+
+/// An edge between nodes `n0` and `n1`, `n0 < n1`, with what runs along it.
+@derive(Copy, Show)
+priv struct Edge {
+    n0: u64
+    n1: u64
+    /// For each geometry, the times its rings run along the edge from `n0` to `n1`, less the
+    /// times they run back.
+    da: i64 = 0
+    db: i64 = 0
+    /// Whether a ring of each geometry runs along it, either way.
+    ra: bool = false
+    rb: bool = false
+    /// The times each geometry's lines run along it.
+    la: u64 = 0
+    lb: u64 = 0
+    /// Whether the first line to run along it ran from `n1` to `n0`.
+    back: bool = false
+}
+
+priv struct Arrangement {
+    nodes: Vec<Coord>
+    edges: Vec<Edge>
+    /// The half-edges leaving each node, counter-clockwise from east: those leaving node `n` are
+    /// `around[first[n]..first[n + 1]]`.
+    first: Vec<u64>
+    around: Vec<u64>
+    /// Where each half-edge is in `around`.
+    place: Vec<u64>
+    /// The face on the left of each half-edge; face 0 is the unbounded one.
+    face: Vec<u64>
+    faces: u64
+    /// Each face's winding numbers in the two geometries.
+    wa: Vec<i64>
+    wb: Vec<i64>
+    /// How many of each geometry's lines end at each node.
+    ends_a: Vec<u64>
+    ends_b: Vec<u64>
+    /// Whether the winding numbers agree across every edge. They fail to only when the noding
+    /// left edges that cross.
+    ok: bool
+}
+
+priv fn half_from(arr: Arrangement, h: u64) -> u64 { if h % 2 == 0 { arr.edges[h / 2].n0 } else { arr.edges[h / 2].n1 } }
+
+priv fn half_to(arr: Arrangement, h: u64) -> u64 { if h % 2 == 0 { arr.edges[h / 2].n1 } else { arr.edges[h / 2].n0 } }
+
+/// The next half-edge round the face on the left of `h`: the one leaving `h`'s end just
+/// clockwise of the way back.
+priv fn half_next(first: [u64], around: [u64], place: [u64], to: u64, h: u64) -> u64 {
+    let base = first[to]
+    let deg = first[to + 1] - base
+    let at = place[h ^ 1] - base
+    around[base + (at + deg - 1) % deg]
+}
+
+/// Which quarter the way from `o` to `p` points into, counter-clockwise from east: 0 for east
+/// up to north, 1 for north up to west, 2 for west up to south and 3 for south up to east.
+priv fn quarter(o: Coord, p: Coord) -> u64 {
+    let dx = p.x - o.x
+    let dy = p.y - o.y
+    if dx > 0.0 && dy >= 0.0 { 0 } else if dx <= 0.0 && dy > 0.0 { 1 } else if dx < 0.0 && dy <= 0.0 { 2 } else { 3 }
+}
+
+/// How the ways from `o` to `p` and to `q` compare, counter-clockwise from east.
+priv fn turn_order(o: Coord, p: Coord, q: Coord) -> std.Ordering {
+    let a = quarter(o, p)
+    let b = quarter(o, q)
+    if a != b { return a.cmp(b) }
+    let t = orient2d(o, p, q)
+    if t > 0.0 { .Less } else if t < 0.0 { .Greater } else { .Equal }
+}
+
+priv fn node_at(mut at: Map<(f64, f64), u64>, mut nodes: Vec<Coord>, c: Coord) -> u64 {
+    let key = (c.x + 0.0, c.y + 0.0)
+    match at.lookup(key) {
+        .Some(n) => n,
+        .None => {
+            let n = nodes.len()
+            nodes.push(c)
+            at.insert(key, n)
+            n
+        },
+    }
+}
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r {
+        r = parent[r]
+    }
+    let y = x
+    while parent[y] != r {
+        let up = parent[y]
+        parent[y] = r
+        y = up
+    }
+    r
+}
+
+priv fn uf_join(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra != rb { parent[std.num.max(ra, rb)] = std.num.min(ra, rb) }
+}
+
+/// The arrangement of `pieces`, noded, whose paths have the roles `roles`.
+priv fn arrange(pieces: [Piece], roles: [Role]) -> Arrangement {
+    let at: Map<(f64, f64), u64> = Map.new()
+    let nodes: Vec<Coord> = []
+    let edge_at: Map<(u64, u64), u64> = Map.new()
+    let edges: Vec<Edge> = []
+    let start: Vec<u64> = Vec.filled(roles.len(), NIL)
+    let end: Vec<u64> = Vec.filled(roles.len(), NIL)
+    for p in pieces {
+        let u = node_at(mut at, mut nodes, p.a)
+        let v = node_at(mut at, mut nodes, p.b)
+        if u == v { continue }
+        if start[p.path] == NIL { start[p.path] = u }
+        end[p.path] = v
+        let key = (std.num.min(u, v), std.num.max(u, v))
+        let e = match edge_at.lookup(key) {
+            .Some(e) => e,
+            .None => {
+                let e = edges.len()
+                edges.push(Edge { n0: key.0, n1: key.1 })
+                edge_at.insert(key, e)
+                e
+            },
+        }
+        let r = roles[p.path]
+        let step: i64 = if u < v { 1 } else { -1 }
+        if r.ring {
+            if r.input == 0 {
+                edges[e].da += step
+                edges[e].ra = true
+            } else {
+                edges[e].db += step
+                edges[e].rb = true
+            }
+        } else {
+            if edges[e].la == 0 && edges[e].lb == 0 { edges[e].back = u > v }
+            if r.input == 0 { edges[e].la += 1 } else { edges[e].lb += 1 }
+        }
+    }
+    let n = nodes.len()
+    let ends_a: Vec<u64> = Vec.filled(n, 0)
+    let ends_b: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..roles.len() {
+        if roles[i].ring || start[i] == NIL { continue }
+        if roles[i].input == 0 {
+            ends_a[start[i]] += 1
+            ends_a[end[i]] += 1
+        } else {
+            ends_b[start[i]] += 1
+            ends_b[end[i]] += 1
+        }
+    }
+
+    // The half-edges round each node, in order.
+    let nh = 2 * edges.len()
+    let first: Vec<u64> = Vec.filled(n + 1, 0)
+    for e in edges {
+        first[e.n0 + 1] += 1
+        first[e.n1 + 1] += 1
+    }
+    for i in 0..n {
+        first[i + 1] += first[i]
+    }
+    let fill: Vec<u64> = first.clone()
+    let around: Vec<u64> = Vec.filled(nh, 0)
+    for k in 0..edges.len() {
+        around[fill[edges[k].n0]] = 2 * k
+        fill[edges[k].n0] += 1
+        around[fill[edges[k].n1]] = 2 * k + 1
+        fill[edges[k].n1] += 1
+    }
+    let tos: Vec<u64> = Vec.filled(nh, 0)
+    for k in 0..edges.len() {
+        tos[2 * k] = edges[k].n1
+        tos[2 * k + 1] = edges[k].n0
+    }
+    for v in 0..n {
+        let base = first[v]
+        let deg = first[v + 1] - base
+        if deg < 2 { continue }
+        let o = nodes[v]
+        if deg <= 8 {
+            for i in 1..deg {
+                let h = around[base + i]
+                let j = i
+                while j > 0 && turn_order(o, nodes[tos[h]], nodes[tos[around[base + j - 1]]]) == .Less {
+                    around[base + j] = around[base + j - 1]
+                    j -= 1
+                }
+                around[base + j] = h
+            }
+        } else {
+            let star: Vec<u64> = []
+            for i in 0..deg {
+                star.push(around[base + i])
+            }
+            star.sort_by { g, h => turn_order(o, nodes[tos[g]], nodes[tos[h]]) }
+            for i in 0..deg {
+                around[base + i] = star[i]
+            }
+        }
+    }
+    let place: Vec<u64> = Vec.filled(nh, 0)
+    for i in 0..nh {
+        place[around[i]] = i
+    }
+
+    // The cycles round faces.
+    let cycle: Vec<u64> = Vec.filled(nh, NIL)
+    let cycles: u64 = 0
+    for h in 0..nh {
+        if cycle[h] != NIL { continue }
+        let g = h
+        loop {
+            cycle[g] = cycles
+            g = half_next(first, around, place, tos[g], g)
+            if g == h { break }
+        }
+        cycles += 1
+    }
+
+    // The connected parts, each with its lowest node (the leftmost of the lowest), whose last
+    // half-edge counter-clockwise has the unbounded side on its left.
+    let parent: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        parent.push(i)
+    }
+    for e in edges {
+        uf_join(mut parent, e.n0, e.n1)
+    }
+    let low: Vec<u64> = Vec.filled(n, NIL)
+    for v in 0..n {
+        let r = uf_find(mut parent, v)
+        if low[r] == NIL || lower(nodes[v], nodes[low[r]]) { low[r] = v }
+    }
+    let lows: Vec<u64> = []
+    for r in 0..n {
+        if parent[r] == r && first[low[r] + 1] > first[low[r]] { lows.push(low[r]) }
+    }
+    lows.sort_by { a, b =>
+        let p = nodes[a]
+        let q = nodes[b]
+        if p.y != q.y { p.y.cmp(q.y) } else { p.x.cmp(q.x) }
+    }
+    let outer: Vec<bool> = Vec.filled(cycles, false)
+    for v in lows {
+        outer[cycle[around[first[v + 1] - 1]]] = true
+    }
+    let face_of: Vec<u64> = Vec.filled(cycles, NIL)
+    let faces: u64 = 1
+    for c in 0..cycles {
+        if !outer[c] {
+            face_of[c] = faces
+            faces += 1
+        }
+    }
+    let boxes: Vec<Bbox> = Vec.with_capacity(edges.len())
+    for e in edges {
+        boxes.push(Bbox.empty().add(nodes[e.n0]).add(nodes[e.n1]))
+    }
+    let tree = box_tree(boxes)
+    for v in lows {
+        let hit = hit_below(nodes, edges, tree, nodes[v])
+        let f: u64 = match hit {
+            .Nothing => 0,
+            .OnEdge(e) => face_of[cycle[if nodes[edges[e].n0].x < nodes[edges[e].n1].x { 2 * e } else { 2 * e + 1 }]],
+            .AtNode(w) => face_of[cycle[north_of(nodes, first, around, tos, w)]],
+        }
+        face_of[cycle[around[first[v + 1] - 1]]] = f
+    }
+    let face: Vec<u64> = Vec.filled(nh, 0)
+    for h in 0..nh {
+        face[h] = face_of[cycle[h]]
+    }
+
+    // Winding numbers, out from the unbounded face.
+    let face_first: Vec<u64> = Vec.filled(faces + 1, 0)
+    for h in 0..nh {
+        face_first[face[h] + 1] += 1
+    }
+    for f in 0..faces {
+        face_first[f + 1] += face_first[f]
+    }
+    let face_fill = face_first.clone()
+    let by_face: Vec<u64> = Vec.filled(nh, 0)
+    for h in 0..nh {
+        by_face[face_fill[face[h]]] = h
+        face_fill[face[h]] += 1
+    }
+    let wa: Vec<i64> = Vec.filled(faces, 0)
+    let wb: Vec<i64> = Vec.filled(faces, 0)
+    let seen: Vec<bool> = Vec.filled(faces, false)
+    let queue: Vec<u64> = [0]
+    seen[0] = true
+    let ok = true
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let f = queue[qi]
+        qi += 1
+        for k in face_first[f]..face_first[f + 1] {
+            let h = by_face[k]
+            let g = face[h ^ 1]
+            let e = edges[h / 2]
+            let sign: i64 = if h % 2 == 0 { 1 } else { -1 }
+            let xa = wa[f] - sign * e.da
+            let xb = wb[f] - sign * e.db
+            if !seen[g] {
+                seen[g] = true
+                wa[g] = xa
+                wb[g] = xb
+                queue.push(g)
+            } else if wa[g] != xa || wb[g] != xb {
+                ok = false
+            }
+        }
+    }
+    Arrangement { nodes, edges, first, around, place, face, faces, wa, wb, ends_a, ends_b, ok }
+}
+
+/// Whether `p` is lower than `q`, or as low and further left.
+priv fn lower(p: Coord, q: Coord) -> bool { p.y < q.y || (p.y == q.y && p.x < q.x) }
+
+/// What a ray shot straight down from a point hits first.
+@derive(Copy, Eq, Show)
+priv enum Below {
+    Nothing
+    AtNode(u64)
+    OnEdge(u64)
+}
+
+/// The first node or edge below `p`, of those that do not touch it.
+priv fn hit_below(nodes: [Coord], edges: [Edge], tree: BoxTree, p: Coord) -> Below {
+    let best: Below = .Nothing
+    box_search(tree, Bbox.of(p.x, std.f64.NEG_INFINITY, p.x, p.y)) { e =>
+        let s = edges[e].n0
+        let t = edges[e].n1
+        let l = if nodes[s].x <= nodes[t].x { s } else { t }
+        let r = if l == s { t } else { s }
+        let lc = nodes[l]
+        let rc = nodes[r]
+        let hit: Below = .Nothing
+        if lc.x == rc.x {
+            let top = if lc.y > rc.y { l } else { r }
+            if nodes[top].y < p.y { hit = .AtNode(top) }
+        } else if lc.x == p.x {
+            if lc.y < p.y { hit = .AtNode(l) }
+        } else if rc.x == p.x {
+            if rc.y < p.y { hit = .AtNode(r) }
+        } else if lc.x < p.x && p.x < rc.x && orient2d(lc, rc, p) > 0.0 {
+            hit = .OnEdge(e)
+        }
+        if hit != .Nothing && (best == .Nothing || higher(nodes, edges, hit, best)) { best = hit }
+        true
+    }
+    best
+}
+
+/// Whether hit `a` lies above hit `b` on the same upright line.
+priv fn higher(nodes: [Coord], edges: [Edge], a: Below, b: Below) -> bool {
+    match (a, b) {
+        (.AtNode(u), .AtNode(v)) => nodes[u].y > nodes[v].y,
+        (.AtNode(u), .OnEdge(e)) => {
+            let (l, r) = edge_ends(nodes, edges[e])
+            orient2d(l, r, nodes[u]) > 0.0
+        },
+        (.OnEdge(e), .AtNode(v)) => {
+            let (l, r) = edge_ends(nodes, edges[e])
+            orient2d(l, r, nodes[v]) < 0.0
+        },
+        (.OnEdge(e), .OnEdge(f)) => {
+            let (l1, r1) = edge_ends(nodes, edges[e])
+            let (l2, r2) = edge_ends(nodes, edges[f])
+            edge_above(l1, r1, l2, r2)
+        },
+        _ => false,
+    }
+}
+
+/// An edge's ends, the left one first.
+priv fn edge_ends(nodes: [Coord], e: Edge) -> (Coord, Coord) {
+    let a = nodes[e.n0]
+    let b = nodes[e.n1]
+    if a.x <= b.x { (a, b) } else { (b, a) }
+}
+
+/// Whether edge `l1 r1` lies above edge `l2 r2` where both span the same x, given that they do
+/// not cross.
+priv fn edge_above(l1: Coord, r1: Coord, l2: Coord, r2: Coord) -> bool {
+    if l2.x >= l1.x && l2.x <= r1.x {
+        let o = orient2d(l1, r1, l2)
+        if o != 0.0 { return o < 0.0 }
+    }
+    if r2.x >= l1.x && r2.x <= r1.x {
+        let o = orient2d(l1, r1, r2)
+        if o != 0.0 { return o < 0.0 }
+    }
+    if l1.x >= l2.x && l1.x <= r2.x {
+        let o = orient2d(l2, r2, l1)
+        if o != 0.0 { return o > 0.0 }
+    }
+    if r1.x >= l2.x && r1.x <= r2.x {
+        let o = orient2d(l2, r2, r1)
+        if o != 0.0 { return o > 0.0 }
+    }
+    false
+}
+
+/// The half-edge leaving node `w` whose left side holds the way straight up.
+priv fn north_of(nodes: [Coord], first: [u64], around: [u64], tos: [u64], w: u64) -> u64 {
+    let o = nodes[w]
+    let best = around[first[w + 1] - 1]
+    for i in first[w]..first[w + 1] {
+        let h = around[i]
+        if quarter(o, nodes[tos[h]]) == 0 { best = h }
+    }
+    best
+}
+
+/// A graph's paths for `arrange`: the rings and lines of `polys` and `lines`, as geometry
+/// `input`, added to `segs` and `roles`. Shells are turned counter-clockwise and holes clockwise,
+/// so that each has its area on its left.
+priv fn add_paths(polys: [Vec<Vec<Coord>>], lines: [Vec<Coord>], input: u64, mut segs: Vec<Piece>, mut roles: Vec<Role>) {
+    for rings in polys {
+        for k in 0..rings.len() {
+            let ring = closed_ring(rings[k])
+            if ring.len() < 4 { continue }
+            let ccw = ring_signed_area(ring) > 0.0
+            if ccw != (k == 0) { ring.reverse() }
+            path_pieces(ring, roles.len(), mut segs)
+            roles.push(Role { input, ring: true })
+        }
+    }
+    for line in lines {
+        path_pieces(line, roles.len(), mut segs)
+        roles.push(Role { input, ring: false })
+    }
+}
+
+/// `ring` with its repeats and positions that are not numbers left out, and closed.
+priv fn closed_ring(ring: [Coord]) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(ring.len() + 1)
+    for c in ring {
+        if !c.is_finite() { continue }
+        if out.len() == 0 || !out[out.len() - 1].same_xy(c) { out.push(c) }
+    }
+    if out.len() > 0 && !out[0].same_xy(out[out.len() - 1]) { out.push(out[0]) }
+    out
+}
+
+test "two overlapping squares make three bounded faces" {
+    let segs: Vec<Piece> = []
+    let roles: Vec<Role> = []
+    let a: Vec<Vec<Vec<Coord>>> = [[[xy(0.0, 0.0), xy(2.0, 0.0), xy(2.0, 2.0), xy(0.0, 2.0), xy(0.0, 0.0)]]]
+    let b: Vec<Vec<Vec<Coord>>> = [[[xy(1.0, 1.0), xy(3.0, 1.0), xy(3.0, 3.0), xy(1.0, 3.0), xy(1.0, 1.0)]]]
+    add_paths(a, [], 0, mut segs, mut roles)
+    add_paths(b, [], 1, mut segs, mut roles)
+    let arr = arrange(noded(segs), roles)
+    assert arr.ok
+    assert arr.faces == 4
+    assert arr.nodes.len() == 10
+    let both: u64 = 0
+    let only_a: u64 = 0
+    let only_b: u64 = 0
+    for f in 1..arr.faces {
+        if arr.wa[f] == 1 && arr.wb[f] == 1 { both += 1 }
+        if arr.wa[f] == 1 && arr.wb[f] == 0 { only_a += 1 }
+        if arr.wa[f] == 0 && arr.wb[f] == 1 { only_b += 1 }
+    }
+    assert both == 1 && only_a == 1 && only_b == 1
+    assert arr.wa[0] == 0 && arr.wb[0] == 0
+}
+
+test "a square inside another is placed in the face it lies in" {
+    let segs: Vec<Piece> = []
+    let roles: Vec<Role> = []
+    let outer: Vec<Vec<Vec<Coord>>> = [[[xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]]]
+    // An island inside, and a hole round it in the second geometry.
+    let inner: Vec<Vec<Vec<Coord>>> = [[[xy(2.0, 2.0), xy(8.0, 2.0), xy(8.0, 8.0), xy(2.0, 8.0), xy(2.0, 2.0)], [xy(4.0, 4.0), xy(6.0, 4.0), xy(6.0, 6.0), xy(4.0, 6.0), xy(4.0, 4.0)]]]
+    add_paths(outer, [], 0, mut segs, mut roles)
+    add_paths(inner, [], 1, mut segs, mut roles)
+    let arr = arrange(noded(segs), roles)
+    assert arr.ok
+    assert arr.faces == 4
+    let seen: Vec<(i64, i64)> = []
+    for f in 0..arr.faces {
+        seen.push((arr.wa[f], arr.wb[f]))
+    }
+    seen.sort()
+    assert seen == [(0, 0), (1, 0), (1, 0), (1, 1)]
+}
