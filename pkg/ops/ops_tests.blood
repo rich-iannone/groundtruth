@@ -37,7 +37,7 @@ priv fn u_shape() -> gtx.geom.Geometry {
     ]])
 }
 
-/// A box's ring, counter-clockwise.
+/// A box's ring, counterclockwise.
 priv fn ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<gtx.geom.Coord> {
     [gtx.geom.xy(x0, y0), gtx.geom.xy(x1, y0), gtx.geom.xy(x1, y1), gtx.geom.xy(x0, y1), gtx.geom.xy(x0, y0)]
 }
@@ -81,7 +81,7 @@ priv fn find_error(name: str) -> Error {
     }
 }
 
-priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+priv fn about(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
 
 priv fn point_of(g: gtx.geom.Geometry) -> gtx.geom.Coord {
     if g is .Point(c) { c } else { gtx.geom.xy(std.f64.NAN, std.f64.NAN) }
@@ -273,14 +273,14 @@ test "reproject transforms coordinates and warns where it should" {
     let m = run("reproject", t.clone(), [("to", "EPSG:3857")])?
     assert m.layer.crs.code == "EPSG:3857" && m.warnings.len() == 0
     let di = point_of(m.layer.geoms[3])
-    assert near(di.x, 6378137.0 * 40.0 * std.f64.PI / 180.0, 1e-6) && near(di.y, 0.0, 1e-6)
+    assert about(di.x, 6378137.0 * 40.0 * std.f64.PI / 180.0, 1e-6) && about(di.y, 0.0, 1e-6)
     assert std.text.contains(m.report, "\"crs\":\"EPSG:3857\",\"emptied\":0")
     let back = run("reproject", m.layer, [("to", "OGC:CRS84")])?
     let di2 = point_of(back.layer.geoms[3])
-    assert near(di2.x, 40.0, 1e-9) && near(di2.y, 0.0, 1e-9)
+    assert about(di2.x, 40.0, 1e-9) && about(di2.y, 0.0, 1e-9)
     // `from` says what the coordinates are when the data has it wrong: these are meters.
     let from = run("reproject", t.clone(), [("to", "OGC:CRS84"), ("from", "EPSG:3857")])?
-    assert near(point_of(from.layer.geoms[3]).x, 40.0 / 6378137.0 * 180.0 / std.f64.PI, 1e-12)
+    assert about(point_of(from.layer.geoms[3]).x, 40.0 / 6378137.0 * 180.0 / std.f64.PI, 1e-12)
     // Europe's CRS is meant for Europe.
     let laea = run("reproject", t.clone(), [("to", "EPSG:3035")])?
     let beyond = for w in laea.warnings {
@@ -338,7 +338,7 @@ test "validate finds errors and sums up warnings" {
         assert countries.text.starts_with("countries: 177 features, 2 with errors, 177 with warnings\n")
         assert std.text.contains(countries.text, "  feature 4 \"United States of America\": self-intersection")
         assert std.text.contains(countries.text, "  feature 14 \"Sudan\": self-intersection")
-        assert std.text.contains(countries.text, "  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 \"Fiji\"\n")
+        assert std.text.contains(countries.text, "  wrong-orientation: the shell runs clockwise; RFC 7946 wants counterclockwise: 177 features, the first feature 0 \"Fiji\"\n")
         // Clipping orients what it cuts, and makes nothing invalid.
         let europe = run("clip", ne("countries")?, [("bbox", "-10,35,30,60")])?
         let checked = run("validate", europe.layer, [])?
@@ -439,7 +439,7 @@ test "centroids, and points inside for labels" {
     let s = run("centroid", shapes(), [])?
     assert point_of(s.layer.geoms[1]) == gtx.geom.xy(0.5, 0.0)
     let c = point_of(s.layer.geoms[0])
-    assert near(c.x, 0.5, 1e-12) && near(c.y, 0.5, 1e-12)
+    assert about(c.x, 0.5, 1e-12) && about(c.y, 0.5, 1e-12)
     assert s.warnings.len() == 1 && s.warnings[0].starts_with("centroids are found in longitude/latitude as if it were flat")
     // Points have nothing to warn about.
     assert run("centroid", towns(), [])?.warnings.len() == 0
@@ -461,11 +461,11 @@ test "area and length are measured on the globe or in the plane" {
     let a = run("area", s.clone(), [("unit", "km2")])?
     let sq = a.layer.value(0, "area").as_f64() ?? 0.0
     // A degree square at the equator is about 12,364 km2 on the mean sphere.
-    assert near(sq, 12364.0, 5.0)
+    assert about(sq, 12364.0, 5.0)
     assert a.layer.value(1, "area") == .Float(0.0)
     assert std.text.contains(a.report, "\"field\":\"area\",\"unit\":\"km2\",\"method\":\"geodesic\",\"total\":")
     let l = run("length", s.clone(), [("unit", "km"), ("field", "len")])?
-    assert near(l.layer.value(1, "len").as_f64() ?? 0.0, gtx.geom.EARTH_RADIUS * std.f64.PI / 180.0 / 1000.0, 1e-9)
+    assert about(l.layer.value(1, "len").as_f64() ?? 0.0, gtx.geom.EARTH_RADIUS * std.f64.PI / 180.0 / 1000.0, 1e-9)
     assert l.text.starts_with("added `len` (km, geodesic); the total is ")
     let planar = op_error("area", s, [("method", "planar")])
     assert planar.code == "measure-planar"
@@ -473,11 +473,11 @@ test "area and length are measured on the globe or in the plane" {
     // In Web Mercator the plane stretches the square; measured on the globe it is the same.
     let m = run("reproject", s.clone(), [("to", "EPSG:3857")])?.layer
     let flat = run("area", m.clone(), [("unit", "km2"), ("method", "planar")])?.layer.value(0, "area").as_f64() ?? 0.0
-    assert near(flat, 12392.8, 1.0)
+    assert about(flat, 12392.8, 1.0)
     let round = run("area", m.clone(), [("unit", "km2")])?.layer.value(0, "area").as_f64() ?? 0.0
-    assert near(round, sq, sq * 1e-9)
+    assert about(round, sq, sq * 1e-9)
     let ha = run("area", s.clone(), [("unit", "ha")])?.layer.value(0, "area").as_f64() ?? 0.0
-    assert near(ha, sq * 100.0, 1e-6)
+    assert about(ha, sq * 100.0, 1e-6)
     provide { std.sys.Host } {
         // The land, Antarctica included: about 147 million km2 at this scale.
         let world = run("area", ne("countries")?, [("unit", "km2")])?
@@ -519,7 +519,7 @@ test "repair mends what it can and rebuilds the rest" {
     assert r.layer.geoms[3] == .Empty
     // The bow tie is its two triangles, wound as RFC 7946 asks.
     let bow = r.layer.geoms[2]
-    assert bow.kind() == .MultiPolygon && near(bow.area(), 2.0, 1e-12)
+    assert bow.kind() == .MultiPolygon && about(bow.area(), 2.0, 1e-12)
     for part in move bow.clone().singles() {
         if part is .Polygon(rings) { assert gtx.geom.ring_is_ccw(rings[0]) }
     }
@@ -657,11 +657,11 @@ test "clip keeps what is inside the polygons of a mask" {
     let twice = layer_of("twice", gtx.crs.Crs.wgs84(), [.Polygon([ring(0.0, 0.0, 1.0, 1.0)]), .Polygon([ring(0.5, 0.0, 1.5, 1.0)])])
     let big = layer_of("big", gtx.crs.Crs.wgs84(), [.Polygon([ring(-1.0, -1.0, 3.0, 3.0)])])
     let once = run_with("clip", big, [("mask", "twice.geojson")], [("mask", twice)])?
-    assert near(once.layer.geoms[0].area(), 1.5, 1e-12) && once.layer.geoms[0].kind() == .Polygon
+    assert about(once.layer.geoms[0].area(), 1.5, 1e-12) && once.layer.geoms[0].kind() == .Polygon
     // A mask in another CRS is put in the layer's.
     let merc = run("reproject", m.clone(), [("to", "EPSG:3857")])?.layer
     let moved = run_with("clip", shapes(), [("mask", "box.geojson")], [("mask", merc)])?
-    assert near(moved.layer.geoms[0].area(), 0.5, 1e-9)
+    assert about(moved.layer.geoms[0].area(), 0.5, 1e-9)
     // The mask's points and lines mask nothing.
     let mixed = layer_of("mixed", gtx.crs.Crs.wgs84(), [.Polygon([ring(0.5, -1.0, 2.0, 2.0)]), .Point(gtx.geom.xy(0.0, 0.0))])
     let warned = run_with("clip", shapes(), [("mask", "mixed.geojson")], [("mask", mixed)])?
@@ -727,7 +727,7 @@ test "erase takes away what is inside the polygons of a mask" {
         for i in 0..countries.len() {
             if dry.layer.geoms[i] == countries.geoms[i] { continue }
             let whole = countries.geoms[i].area()
-            assert near(dry.layer.geoms[i].area() + wet.layer.geoms[k].area(), whole, 1e-9 * whole)
+            assert about(dry.layer.geoms[i].area() + wet.layer.geoms[k].area(), whole, 1e-9 * whole)
             k += 1
         }
         assert k == 17
@@ -739,7 +739,7 @@ test "distances are read with their units" {
     let widths: Vec<(str, f64)> = [("100", 100.0), ("100 m", 100.0), ("0.1km", 100.0), ("0.1 KM", 100.0), ("1 mi", 1609.344), ("1000 ft", 304.8), (" 25 m ", 25.0)]
     for (d, meters) in widths {
         let b = run("buffer", p.clone(), [("distance", d.clone())])?.layer.geoms[0].bbox()
-        assert near(b.maxx, meters, 1e-9 * meters)
+        assert about(b.maxx, meters, 1e-9 * meters)
     }
     for d in ["ten km", "10 kms", "km", "", "1e400 m", "nan"] {
         let e = op_error("buffer", p, [("distance", d.clone())])
@@ -754,24 +754,24 @@ test "buffer reaches out by a distance, on the ground or in the plane" {
     let circle = round.layer.geoms[0]
     // Eight segments a quarter circle.
     if circle is .Polygon(rings) { assert rings.len() == 1 && rings[0].len() == 33 } else { assert false }
-    assert near(circle.area(), 16.0 * 10000.0 * std.f64.sin(std.f64.PI / 16.0), 1e-6)
+    assert about(circle.area(), 16.0 * 10000.0 * std.f64.sin(std.f64.PI / 16.0), 1e-6)
     assert round.text == "buffered 1 feature by 100 m\n" && round.warnings.len() == 0
     assert std.text.contains(round.report, ",\"distance\":100,\"unit\":\"m\",\"emptied\":0")
     let bare = run("buffer", p.clone(), [("distance", "100")])?
     assert bare.layer.geoms == round.layer.geoms && bare.text == "buffered 1 feature by 100 meters\n" && bare.warnings.len() == 0
     let coarse = run("buffer", p.clone(), [("distance", "100"), ("segments", "1"), ("join", "miter")])?
-    assert near(coarse.layer.geoms[0].area(), 20000.0, 1e-6)
+    assert about(coarse.layer.geoms[0].area(), 20000.0, 1e-6)
     // Lines end as asked.
     let line = layer_of("l", merc, [.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(100.0, 0.0)])])
-    assert near(run("buffer", line.clone(), [("distance", "10"), ("cap", "flat")])?.layer.geoms[0].area(), 2000.0, 1e-9)
-    assert near(run("buffer", line.clone(), [("distance", "10"), ("cap", "square")])?.layer.geoms[0].area(), 2400.0, 1e-9)
+    assert about(run("buffer", line.clone(), [("distance", "10"), ("cap", "flat")])?.layer.geoms[0].area(), 2000.0, 1e-9)
+    assert about(run("buffer", line.clone(), [("distance", "10"), ("cap", "square")])?.layer.geoms[0].area(), 2400.0, 1e-9)
     // In longitude and latitude, a distance with a unit is on the ground: about a ninth of a
     // degree each way at the equator.
     let t = run("buffer", towns(), [("distance", "10 km")])?
     assert t.text == "buffered 4 features by 10 km\n" && t.warnings.len() == 0
     let di = t.layer.geoms[3].bbox()
     let reach = 10000.0 / gtx.geom.EARTH_RADIUS * 180.0 / std.f64.PI
-    assert near(di.maxx - 40.0, reach, 1e-4) && near(di.maxy, reach, 1e-4) && near(40.0 - di.minx, reach, 1e-4)
+    assert about(di.maxx - 40.0, reach, 1e-4) && about(di.maxy, reach, 1e-4) && about(40.0 - di.minx, reach, 1e-4)
     assert t.layer.geoms[3].is_valid(gtx.geom.ValidOptions { geographic: true })
     // A number alone is in degrees, which is warned of.
     let deg = run("buffer", shapes(), [("distance", "-0.25")])?
