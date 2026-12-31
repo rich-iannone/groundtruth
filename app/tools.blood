@@ -229,10 +229,20 @@ pub fn App.run_tool(mut s: App) {
     let ops = gtx.ops.registry()
     let o = ops[s.tool]
     let j = s.src(s.active) ?? return
+    let on_selection = s.tool_selected && s.sel_file == s.active && s.sel_rows.len() > 0
+    // A layer made from files is made as `gtx` makes it, for the op log to record, once the
+    // window is drawn.
+    if o.output == .Layer && o.command != "spatial-filter" && !on_selection {
+        if s.tool_job_for(o) is .Some(job) {
+            s.tool_job = .Some(job)
+            s.tool_error = ""
+            return
+        }
+    }
     let input: Option<gtx.table.Layer> = .None
     if s.map is .Some(m) {
         let l = m.sources[j].layer
-        input = .Some(if s.tool_selected && s.sel_file == s.active && s.sel_rows.len() > 0 { l.take(s.sel_rows) } else { l.clone() })
+        input = .Some(if on_selection { l.take(s.sel_rows) } else { l.clone() })
     }
     let layer = input ?? return
     let args = s.tool_params(o)
@@ -281,7 +291,206 @@ pub fn App.run_tool(mut s: App) {
     if s.files.len() > n {
         s.note = "added `${s.files[s.active].name}`"
         s.sel_rows = []
+        s.record_as("${tool_title(o)}: $name", .None)
     }
+}
+
+/// A tool to run as the op log records it, once the window is drawn: operation `op` of the
+/// registry, on the file `file`, by its id, with `params`, as `tool_params` gives them; the layer
+/// parameters among them, by their names, each with the id of the file it names.
+@derive(Eq, Show)
+pub struct ToolJob {
+    pub op: u64
+    pub file: u64
+    pub params: Vec<(str, str)>
+    pub layers: Vec<(str, u64)>
+}
+
+/// Whether the op log can record a run of a tool on `f`: it is a file on this computer, or one
+/// the project keeps.
+pub fn logged_file(f: File) -> bool { (f.path != "" && !gtx.vfs.is_url(f.path)) || f.data != "" }
+
+/// The run of `o` on the active file to record in the op log, as the Tools view has it: when it
+/// and the layers its parameters name are files the op log can name, given all of their features.
+priv fn App.tool_job_for(s: App, o: gtx.ops.Op) -> Option<ToolJob> {
+    if s.active >= s.files.len() || !logged_file(s.files[s.active]) { return .None }
+    let layers: Vec<(str, u64)> = []
+    for i in 0..o.params.len() {
+        let param = o.params[i]
+        let token = std.text.trim(s.tool_arg(i))
+        if param.kind != .Layer || token == "" { continue }
+        if s.tool_other && s.tool_other_file(i) != .None { return .None }
+        let f = s.file_named(token) ?? return .None
+        if !logged_file(s.files[f]) { return .None }
+        layers.push((param.name.clone(), s.files[f].id))
+    }
+    .Some(ToolJob { op: s.tool, file: s.files[s.active].id, params: s.tool_params(o), layers })
+}
+
+/// The file whose id is `id`.
+pub fn App.file_of_id(s: App, id: u64) -> Option<u64> {
+    for i in 0..s.files.len() {
+        if s.files[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// What the op log calls `f`: where the project keeps it, as `data/rivers.geojson`, or its
+/// absolute path.
+priv fn log_path(f: File) -> str needs { std.sys.Fs } {
+    if f.data != "" { return f.data.clone() }
+    (try { std.sys.Fs.resolve(f.path)? }).ok() ?? f.path.clone()
+}
+
+/// The files of the layer the project keeps at `f.data`, each by its path in the project's
+/// folder, with its bytes: what the tools made, held until it is saved; or what is in the folder,
+/// with, beside a shapefile, its other files. None when it cannot be found.
+pub fn App.data_files(s: App, f: File) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    for (p, b) in s.held {
+        if p == f.data { return [(p.clone(), b.clone())] }
+    }
+    let at = if f.path != "" { f.path.clone() } else if s.project is .Some(p) { "${p.dir}/${f.data}" } else { return [] }
+    let folder = (try { std.path.parent(f.data)? }).ok() ?? gtx.project.DATA_DIR
+    let out: Vec<(str, Vec<u8>)> = []
+    for p in gtx.cli.source_files(at) {
+        let b = (try { std.sys.Fs.read(p)? }).ok() ?? continue
+        let base = (try { std.path.file_name(p)? }).ok() ?? continue
+        out.push((if p == at { f.data.clone() } else { "$folder/$base" }, b))
+    }
+    out
+}
+
+/// A path in the project's `data/` for a layer called `name` to be kept at, as a GeoJSON file:
+/// one nothing open, banked, held, in the history, in the project's folder or in `also` has.
+pub fn App.data_name(s: App, name: str, also: [str]) -> str needs { std.sys.Fs } {
+    let taken: Vec<str> = also.to_vec()
+    for (p, _) in s.held { taken.push(p.clone()) }
+    for f in s.files { taken.push(f.data.clone()) }
+    for b in s.bank { taken.push(b.file.data.clone()) }
+    for e in s.history_entries() { taken.push(e.output.clone()) }
+    for st in s.steps.list {
+        if st.entry is .Some(e) { taken.push(e.output.clone()) }
+    }
+    if s.project is .Some(p) {
+        for l in p.missing { taken.push(l.source.clone()) }
+        for l in p.pending { taken.push(l.source.clone()) }
+    }
+    let stem = gtx.project.file_stem(name)
+    let n: u64 = 1
+    loop {
+        let path = if n == 1 { "${gtx.project.DATA_DIR}/$stem.geojson" } else { "${gtx.project.DATA_DIR}/$stem-$n.geojson" }
+        let there = if s.project is .Some(p) { (try { std.sys.Fs.exists("${p.dir}/$path")? }).ok() ?? false } else { false }
+        if !taken.contains(path) && !there { return path }
+        n += 1
+    }
+}
+
+/// The files reading `f` reads, each by what the op log calls it, with its bytes: what the
+/// project keeps, or the file on this computer and, beside a shapefile, its other files.
+priv fn App.files_of(s: App, f: File, i: u64) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    if f.data != "" {
+        let kept = s.data_files(f)
+        if kept.len() > 0 { return kept }
+        // What cannot be found again is written as the map has it.
+        let bytes = s.layer_bytes_of(i) ?? return []
+        return [(f.data.clone(), bytes)]
+    }
+    let out: Vec<(str, Vec<u8>)> = []
+    for p in gtx.cli.source_files(log_path(f)) {
+        if (try { std.sys.Fs.read(p)? }).ok() is .Some(b) { out.push((p.clone(), b)) }
+    }
+    out
+}
+
+/// Runs the tool `s.tool_job` asks for, as `gtx` runs it with `--log`: what it reads is read as
+/// `gtx` reads it, with what the project keeps put in memory where the op log says it is; the
+/// layer made goes on the map, as a file the project is to keep, and the step that made it holds
+/// its entry in the op log.
+pub fn App.run_job(mut s: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gtx.vfs.Net } {
+    let job = s.tool_job.take() ?? return
+    let ops = gtx.ops.registry()
+    if job.op >= ops.len() { return }
+    let o = ops[job.op]
+    let i = s.file_of_id(job.file) ?? return
+    let f = s.files[i].clone()
+    let name = f.name.clone()
+    let input = log_path(f)
+    let params: Vec<(str, str)> = []
+    let read: Vec<(File, u64)> = [(f.clone(), i)]
+    for (key, value) in job.params {
+        let named = for (k, id) in job.layers {
+            if k == key { break s.file_of_id(id) }
+        } else {
+            .None
+        }
+        if named is .Some(at) {
+            params.push((key.clone(), log_path(s.files[at])))
+            read.push((s.files[at].clone(), at))
+        } else {
+            params.push((key.clone(), value.clone()))
+        }
+    }
+    let output = s.data_name("$name-${o.command}", [])
+    let call = gtx.cli.OpCall { command: o.command.clone(), input, output: output.clone(), params, at: to_ms(std.time.format_rfc3339(std.sys.Clock.wall())) }
+    // What the project keeps is read from memory, with the files beside it, where the op log
+    // says they are.
+    let kept = for (r, _) in read {
+        if r.data != "" { break true }
+    } else {
+        false
+    }
+    let planted: Vec<(str, Vec<u8>)> = []
+    if kept {
+        for (r, at) in read {
+            for file in move s.files_of(r, at) { planted.push(move file) }
+        }
+    }
+    let run = try {
+        if kept {
+            provide { std.sys.MemFs } {
+                for (path, bytes) in planted {
+                    let dir = (try { std.path.parent(path)? }).ok() ?? ""
+                    if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+                    std.sys.Fs.write(path, bytes)?
+                }
+                gtx.cli.run_for_log(call)?
+            }
+        } else {
+            gtx.cli.run_for_log(call)?
+        }
+    } catch {
+        gtx.cli.OpenError { message, .. } => {
+            s.tool_error = message.clone()
+            return
+        },
+        std.sys.IoError { kind, .. } => {
+            s.tool_error = "cannot read what it reads: ${kind.message()}"
+            return
+        },
+    }
+    s.tool_error = ""
+    s.tool_text = if run.warnings.len() > 0 { "${run.text}\n${std.text.join(run.warnings, "\n")}" } else { run.text.clone() }
+    let made = run.layer
+    made.name = "$name-${o.command}"
+    let n = s.files.len()
+    s.rebuild([("", made)], false)
+    if s.files.len() > n {
+        s.files[s.active].data = output.clone()
+        s.held.push((output, run.bytes))
+        s.note = "added `${s.files[s.active].name}`"
+        s.sel_rows = []
+        s.record_as("${tool_title(o)}: $name", .Some(run.entry))
+    }
+}
+
+/// `t`, a time in RFC 3339, to the millisecond, as the op log has it: `2026-12-28T09:30:00.25Z`.
+priv fn to_ms(t: str) -> str {
+    if !t.ends_with("Z") { return t.clone() }
+    let dot = (try { std.text.find(t, ".")? }).ok() ?? (return t.clone())
+    let end = t.len() - 1
+    let frac: str = t[dot + 1..std.num.min(end, dot + 4)].clone()
+    while frac.ends_with("0") { frac = frac[..frac.len() - 1].clone() }
+    if frac == "" { "${t[..dot]}Z" } else { "${t[..dot]}.${frac}Z" }
 }
 
 /// `x` with no more decimals than it needs, up to `d`.
