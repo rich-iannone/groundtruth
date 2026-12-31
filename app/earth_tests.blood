@@ -370,6 +370,99 @@ test "with no file open, the map of the Earth is saved as a picture" {
     }
 }
 
+test "with no layer open, the tools for one are grayed out, saying why, and do nothing when clicked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let e = over_earth([])
+        // Layer and Tools are in the toolbar, and Table and Export, but grayed out.
+        let views = toolbar_views_group(e)
+        let keys: Vec<str> = []
+        let usable: Vec<bool> = []
+        for t in views.tools {
+            keys.push(t.key.clone())
+            usable.push(t.enabled)
+        }
+        assert keys == ["inspector", "measure", "layer", "tools", "history"] && usable == [true, true, false, false, true]
+        let why = "No layer is open yet: open a file, or add a Natural Earth layer from the layers panel"
+        assert views.tools[3].tip == "Run operations on the active layer (⌘4). $why" && !views.tools[3].on
+        let groups = toolbar_groups(e)
+        assert groups[3].tools[0].key == "table" && !groups[3].tools[0].enabled && groups[3].tools[0].tip == "Show the attribute table (T). $why"
+        assert groups[4].tools[0].key == "export" && !groups[4].tools[0].enabled && groups[4].tools[1].enabled
+        // Clicked, in each mode, they do nothing; the others still work.
+        let bar = toolbar_id()
+        for mode in toolbar_modes() {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let s = over_earth([])
+            s.toolbar = mode
+            let pics = Pictures.new()
+            settle(mut s, mut sh, mut w, mut pics)
+            assert clicked(mut w, mut s, bar.child("views").child("tools")) && clicked(mut w, mut s, bar.child("views").child("layer"))
+            assert clicked(mut w, mut s, bar.child("tools").child("table")) && clicked(mut w, mut s, bar.child("out").child("export"))
+            assert s.tab == .Inspect && !s.table && s.note == ""
+            assert clicked(mut w, mut s, bar.child("views").child("measure")) && s.tab == .Measure
+        }
+        // Once a layer is added, they can be used.
+        let _ = sent(mut e, Msg.AddEarth { layer: "countries", row: .None })
+        let added = toolbar_views_group(e)
+        assert e.files.len() == 1 && added.tools[2].enabled && added.tools[3].enabled && added.tools[3].tip == "Run operations on the active layer (⌘4)"
+        assert toolbar_groups(e)[3].tools[0].enabled && toolbar_groups(e)[4].tools[0].enabled
+        // Without the Earth, there is only a file to open.
+        let plain = framed(args_of([COUNTRIES]))
+        plain.files = []
+        assert no_layer(plain) == "No layer is open yet: open a file"
+    }
+}
+
+test "on the globe, the projection is grayed out, saying why, and can't be changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let s = over_earth([])
+        assert s.globe
+        let tools = toolbar_groups(s)[3].tools
+        let at = tools.len() - 1
+        assert tools[at].key == "projection" && !tools[at].enabled && tools[at].tip == "Choose the map's projection (P). ${GLOBE_NO_CRS}"
+        // Asked for, from the menus or the palette, the picker stays closed, and the globe stays.
+        let _ = sent(mut s, Msg.CrsPicker { on: true })
+        assert !s.crs_picker && !enabled_in(menu_bar(s), "Projection…")
+        let _ = sent(mut s, Msg.PickCrs { code: "ESRI:54009" })
+        assert s.globe && s.crs_now() == GLOBE_CODE
+        let _ = sent(mut s, Msg.Palette { on: true })
+        for q in ["mollweide", "projection"] {
+            let _ = sent(mut s, Msg.Query { text: q.clone() })
+            for it in s.items { assert it.kind != .Projection && it.title != "Change the map's projection…" }
+        }
+        let _ = sent(mut s, Msg.Palette { on: false })
+        // In the toolbar, the layers panel and the status bar, its tooltip says why, and a click
+        // or P does nothing.
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let pics = Pictures.new()
+        settle(mut s, mut sh, mut w, mut pics)
+        let main = ui.key("root").child("main")
+        let ids = [toolbar_id().child("tools").child("projection"), main.child("body").child("layers").child("projection"), main.child("status").child("crs")]
+        let tipped: u64 = 0
+        for (id, tip) in window_tips(s) {
+            for i in ids {
+                if id == i {
+                    assert w.rect_of(id) is .Some(_) && std.text.ends_with(tip, GLOBE_NO_CRS)
+                    tipped += 1
+                }
+            }
+        }
+        assert tipped == 3
+        for id in ids { assert clicked(mut w, mut s, id) && !s.crs_picker }
+        key(mut w, mut s, ui.KeyIn.Char { ch: 112u32 }, ui.Mods {})
+        assert !s.crs_picker && s.globe
+        // Flat, it can be changed again; turned to the globe, the picker closes.
+        let _ = sent(mut s, Msg.GlobeView { on: false })
+        let flat = toolbar_groups(s)[3].tools
+        assert flat[flat.len() - 1].enabled && enabled_in(menu_bar(s), "Projection…") && window_tips(s).len() == toolbar_tips(s).len()
+        let _ = sent(mut s, Msg.CrsPicker { on: true })
+        assert s.crs_picker
+        let _ = sent(mut s, Msg.GlobeView { on: true })
+        assert s.globe && !s.crs_picker
+    }
+}
+
 test "the Earth's layers, once added, are repaired, split into parts and given fields calculated" {
     provide { std.sys.Host, gtx.vfs.Net.Off } {
         let s = over_earth([])
