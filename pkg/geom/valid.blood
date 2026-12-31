@@ -1,14 +1,16 @@
 /// Validity checks, after OGC Simple Features with the GeoJSON (RFC 7946) conventions on top.
 ///
 /// Errors make a geometry invalid: non-finite coordinates, too few points, unclosed rings,
-/// self-intersecting rings, crossing rings, holes outside their shell or inside another hole, and
-/// overlapping parts of a multipolygon. Warnings flag things that are legal but likely unintended: repeated points,
+/// self-intersecting rings, crossing rings, holes outside their shell or inside another hole,
+/// rings that touch so as to cut a polygon's inside into pieces, and overlapping parts of a
+/// multipolygon. Warnings flag things that are legal but likely unintended: repeated points,
 /// clockwise shells (RFC 7946 wants shells counter-clockwise and holes clockwise), geographic
 /// coordinates out of range, geometries at (0, 0), segments that jump across the antimeridian,
 /// and empty geometries. The codes and their rules follow Pointblank's `col_vals_geo_valid()`.
 ///
-/// Not yet checked: rings that touch in a way that disconnects the interior, which needs the
-/// noded overlay graph that comes with the robust predicates.
+/// Rings that meet at a vertex are told apart, crossing or only touching, by the order of their
+/// edges round it, as JTS's `PolygonTopologyAnalyzer` does, and the inside is cut when the rings
+/// and the places where they touch make a cycle.
 namespace gtx.geom
 
 @derive(Copy, Eq, Show)
@@ -205,13 +207,22 @@ priv fn check_polygon(rings: [Vec<Coord>], mut out: Vec<Issue>) {
         }
     }
     if !ok { return }
-    check_crossings(rings, mut out)
+    // Where the holes are, and how the rings touch, mean something only for rings that do not
+    // cross.
+    let touches = if check_crossings(rings, mut out) is .Some(t) { t } else { return }
     for i in 1..rings.len() {
         if hole_outside(rings[0], rings[i]) is .Some(c) {
             out.push(issue("hole-outside-shell", .Error, "a hole lies outside its shell", .Some(c)))
+            ok = false
         }
     }
-    if nested_hole(rings) is .Some(c) { out.push(issue("nested-holes", .Error, "a hole lies inside another hole", .Some(c))) }
+    if nested_hole(rings) is .Some(c) {
+        out.push(issue("nested-holes", .Error, "a hole lies inside another hole", .Some(c)))
+        ok = false
+    }
+    if ok && cut_place(touches, rings.len()) is .Some(c) {
+        out.push(issue("disconnected-interior", .Error, "rings touch so that they cut the polygon's inside into pieces", .Some(c)))
+    }
 }
 
 priv fn box_within(a: Bbox, b: Bbox) -> bool { a.minx >= b.minx && a.maxx <= b.maxx && a.miny >= b.miny && a.maxy <= b.maxy }
@@ -242,6 +253,9 @@ priv fn hole_outside(shell: [Coord], hole: [Coord]) -> Option<Coord> {
         if at == .Outside { return .Some(c) }
         return .None
     }
+    // Every vertex is on the shell: the way the first edge leaves says which side the hole is on.
+    let d = dedup(hole)
+    if d.len() > 1 && into_ring(d[0], d[1], shell) == .Some(false) { return .Some(d[0]) }
     .None
 }
 
@@ -293,11 +307,15 @@ priv fn sweep_pairs(mut segs: Vec<Seg>, f: |Seg, Seg| -> bool) {
     }
 }
 
-priv fn check_crossings(rings: [Vec<Coord>], mut out: Vec<Issue>) {
+/// Reports rings that cross themselves or each other, and gives the places where different rings
+/// only touch, or `.None` when any ring crosses.
+priv fn check_crossings(rings: [Vec<Coord>], mut out: Vec<Issue>) -> Option<Vec<Touching>> {
+    let clean = dedup_all(rings)
     let segs: Vec<Seg> = []
     ring_segs(rings, 0, mut segs)
     let selfx: Option<Coord> = .None
     let crossx: Option<Coord> = .None
+    let touches: Vec<Touching> = []
     sweep_pairs(mut segs) { s, t =>
         let x = segment_crossing(s.a, s.b, t.a, t.b)
         if s.ring == t.ring {
@@ -315,35 +333,201 @@ priv fn check_crossings(rings: [Vec<Coord>], mut out: Vec<Issue>) {
             match x {
                 .Proper(c) => crossx = .Some(c),
                 .Overlap => crossx = .Some(s.a),
-                _ => {},
+                .Touch(c) => {
+                    touches.push(touching(clean[s.ring], s, c))
+                    touches.push(touching(clean[t.ring], t, c))
+                },
+                .Disjoint => {},
             }
         }
         selfx == .None || crossx == .None
     }
+    // Rings that meet at a vertex may still cross there, through each other.
+    if selfx == .None && crossx == .None {
+        sort_touches(mut touches)
+        crossx = touch_crossing(touches) { a, b => a != b }
+    }
     if selfx is .Some(c) { out.push(issue("self-intersection", .Error, "a ring crosses or touches itself", .Some(c))) }
     if crossx is .Some(c) { out.push(issue("ring-crossing", .Error, "two rings of a polygon cross", .Some(c))) }
+    if selfx == .None && crossx == .None { .Some(touches) } else { .None }
 }
 
-/// Parts of a multipolygon must not overlap: their shells may touch at points but not cross,
+/// A place where a ring meets another ring that it does not cross, and the ways it leaves it.
+priv struct Touching {
+    at: Coord
+    ring: u64
+    ways: Ways
+}
+
+/// The two ways a ring leaves a place on it: back to the position before it and on to the one
+/// after it, when the place is a vertex, or to the two ends of the edge it is on.
+@derive(Copy)
+priv struct Ways {
+    before: Coord
+    after: Coord
+}
+
+priv fn dedup_all(rings: [Vec<Coord>]) -> Vec<Vec<Coord>> {
+    let out: Vec<Vec<Coord>> = []
+    for r in rings {
+        out.push(dedup(r))
+    }
+    out
+}
+
+/// The ways ring `r`, without repeats, leaves `at`, a place on its edge `i`.
+priv fn ways_on(r: [Coord], i: u64, at: Coord) -> Ways {
+    let n = r.len() - 1
+    let v = if at.same_xy(r[i]) { i } else if at.same_xy(r[i + 1]) { (i + 1) % n } else { n }
+    if v == n { return Ways { before: r[i], after: r[i + 1] } }
+    Ways { before: r[(v + n - 1) % n], after: r[v + 1] }
+}
+
+/// The ways ring `r`, without repeats, leaves `at`, or `.None` when `at` is not on it.
+priv fn ways_at(r: [Coord], at: Coord) -> Option<Ways> {
+    for i in 1..r.len() {
+        if on_segment(at, r[i - 1], r[i]) { return .Some(ways_on(r, i - 1, at)) }
+    }
+    .None
+}
+
+priv fn touching(r: [Coord], s: Seg, c: Coord) -> Touching {
+    let at = xy(c.x + 0.0, c.y + 0.0)
+    Touching { at, ring: s.ring, ways: ways_on(r, s.idx, at) }
+}
+
+/// Sorts touches by place, then ring, so that each place's are together.
+priv fn sort_touches(mut touches: Vec<Touching>) {
+    touches.sort_by { p, q =>
+        if p.at.x != q.at.x { p.at.x.cmp(q.at.x) } else if p.at.y != q.at.y { p.at.y.cmp(q.at.y) } else { p.ring.cmp(q.ring) }
+    }
+}
+
+/// Whether the way from `o` to `p` lies strictly inside the turn counter-clockwise from the way
+/// to `a` round to the way to `b`, or `.None` when it runs along either.
+priv fn swept(o: Coord, p: Coord, a: Coord, b: Coord) -> Option<bool> {
+    let pa = turn_order(o, p, a)
+    let pb = turn_order(o, p, b)
+    if pa == .Equal || pb == .Equal { return .None }
+    if turn_order(o, a, b) == .Less { .Some(pa == .Greater && pb == .Less) } else { .Some(pa == .Greater || pb == .Less) }
+}
+
+/// Whether the way from `o` towards `p` runs into ring `r`, whichever way the ring runs, or
+/// `.None` when it runs along the ring.
+priv fn into_ring(o: Coord, p: Coord, r: [Coord]) -> Option<bool> {
+    let d = dedup(r)
+    match ways_at(d, o) {
+        // The inside is on the left of a counter-clockwise ring: from the way on round to the
+        // way back.
+        .Some(w) => if ring_signed_area(d) > 0.0 { swept(o, p, w.after, w.before) } else { swept(o, p, w.before, w.after) },
+        .None => .Some(locate_in_ring(o, d) == .Inside),
+    }
+}
+
+/// Whether the way from `o`, a place on the boundary of `poly`, towards `p` runs into its inside:
+/// into its shell and out of its holes.
+priv fn runs_into(o: Coord, p: Coord, poly: [Vec<Coord>]) -> bool {
+    for k in 0..poly.len() {
+        if (into_ring(o, p, poly[k]) == .Some(true)) != (k == 0) { return false }
+    }
+    true
+}
+
+/// The first place, in `touches` sorted by place, where two rings that `pair` says to compare
+/// cross: where one ring's ways leave on both sides of the other's.
+priv fn touch_crossing(touches: [Touching], pair: |u64, u64| -> bool) -> Option<Coord> {
+    let i = 0
+    while i < touches.len() {
+        let j = i + 1
+        while j < touches.len() && touches[j].at.same_xy(touches[i].at) { j += 1 }
+        let o = touches[i].at
+        for a in i..j {
+            for b in a + 1..j {
+                let s = touches[a]
+                let t = touches[b]
+                if s.ring == t.ring || !pair(s.ring, t.ring) { continue }
+                let x = swept(o, t.ways.before, s.ways.before, s.ways.after)
+                let y = swept(o, t.ways.after, s.ways.before, s.ways.after)
+                if x != .None && y != .None && x != y { return .Some(o) }
+            }
+        }
+        i = j
+    }
+    .None
+}
+
+/// The place where the rings of a polygon, which neither cross nor touch themselves, first close
+/// a cycle, each ring joined to the places where it touches another: there the inside is cut
+/// into pieces. A tree of touches leaves it whole.
+priv fn cut_place(touches: [Touching], rings: u64) -> Option<Coord> {
+    // Union-find over the rings and then the places.
+    let up: Vec<u64> = []
+    for k in 0..rings {
+        up.push(k)
+    }
+    let i = 0
+    while i < touches.len() {
+        let node = up.len()
+        up.push(node)
+        let j = i
+        while j < touches.len() && touches[j].at.same_xy(touches[i].at) {
+            if j == i || touches[j].ring != touches[j - 1].ring {
+                let a = root(up, touches[j].ring)
+                let b = root(up, node)
+                if a == b { return .Some(touches[i].at) }
+                up[a] = b
+            }
+            j += 1
+        }
+        i = j
+    }
+    .None
+}
+
+priv fn root(up: [u64], k: u64) -> u64 {
+    let r = k
+    while up[r] != r { r = up[r] }
+    r
+}
+
+/// Parts of a multipolygon must not overlap: their rings may touch at points but not cross,
 /// and no shell may sit inside another part.
 priv fn check_overlaps(polys: [Vec<Vec<Coord>>], mut out: Vec<Issue>) {
     let shells: Vec<Vec<Coord>> = []
-    for p in polys {
+    let rings: Vec<Vec<Coord>> = []
+    let part: Vec<u64> = []
+    for pi in 0..polys.len() {
+        let p = polys[pi]
         if p.len() == 0 || p[0].len() < 4 { return }
         shells.push(p[0].clone())
+        for r in p {
+            if r.len() < 4 { continue }
+            rings.push(r.clone())
+            part.push(pi)
+        }
     }
+    let clean = dedup_all(rings)
     let segs: Vec<Seg> = []
-    ring_segs(shells, 0, mut segs)
+    ring_segs(rings, 0, mut segs)
     let hit: Option<Coord> = .None
+    let touches: Vec<Touching> = []
     sweep_pairs(mut segs) { s, t =>
-        if s.ring != t.ring {
+        if part[s.ring] != part[t.ring] {
             match segment_crossing(s.a, s.b, t.a, t.b) {
                 .Proper(c) => hit = .Some(c),
                 .Overlap => hit = .Some(s.a),
-                _ => {},
+                .Touch(c) => {
+                    touches.push(touching(clean[s.ring], s, c))
+                    touches.push(touching(clean[t.ring], t, c))
+                },
+                .Disjoint => {},
             }
         }
         hit == .None
+    }
+    if hit == .None {
+        sort_touches(mut touches)
+        hit = touch_crossing(touches) { a, b => part[a] != part[b] }
     }
     if hit == .None {
         let boxes: Vec<Bbox> = []
@@ -364,13 +548,16 @@ priv fn check_overlaps(polys: [Vec<Vec<Coord>>], mut out: Vec<Issue>) {
     if hit is .Some(c) { out.push(issue("parts-overlap", .Error, "two polygons of a multipolygon overlap or share an edge", .Some(c))) }
 }
 
-/// A vertex of `ring` strictly inside `poly`, if any.
+/// A vertex of `ring` strictly inside `poly`, if any. When every vertex is on the boundary of
+/// `poly`, the ring's first vertex, if its first edge runs inside.
 priv fn inner_vertex(ring: [Coord], poly: [Vec<Coord>]) -> Option<Coord> {
     for c in ring {
         let at = locate_in_polygon(c, poly)
         if at == .Inside { return .Some(c) }
         if at == .Outside { return .None }
     }
+    let d = dedup(ring)
+    if d.len() > 1 && runs_into(d[0], d[1], poly) { return .Some(d[0]) }
     .None
 }
 
@@ -481,4 +668,50 @@ test "crossing rings and overlapping parts" {
     assert codes(corner, false).len() == 0
     let edge = Geometry.MultiPolygon([[sq(0.0, 0.0, 1.0)], [sq(1.0, 0.0, 1.0)]])
     assert codes(edge, false) == ["parts-overlap"]
+}
+
+test "rings that touch so as to cut the inside into pieces" {
+    // A diamond hole touching the square shell at its four corners leaves four triangles.
+    let diamond: Vec<Coord> = [xy(5.0, 0.0), xy(0.0, 5.0), xy(5.0, 10.0), xy(10.0, 5.0), xy(5.0, 0.0)]
+    let cut = Geometry.Polygon([sq(0.0, 0.0, 10.0), diamond])
+    let issues = cut.validate(ValidOptions { geographic: false })
+    assert issues.len() == 1 && issues[0].code == "disconnected-interior"
+    // A hole touching the shell at two places, a vertex of one on the other's edge.
+    let notch = Geometry.Polygon([sq(0.0, 0.0, 10.0), [xy(5.0, 0.0), xy(3.0, 5.0), xy(5.0, 10.0), xy(7.0, 5.0), xy(5.0, 0.0)]])
+    assert codes(notch, false) == ["disconnected-interior"]
+    // Two holes that touch each other twice close a piece off between them; sharing the edge
+    // between the two places instead, they meet along it.
+    let pair = Geometry.Polygon([sq(0.0, 0.0, 10.0), [xy(2.0, 2.0), xy(2.0, 6.0), xy(4.0, 6.0), xy(4.0, 2.0), xy(2.0, 2.0)], [xy(4.0, 2.0), xy(4.0, 6.0), xy(6.0, 4.0), xy(4.0, 2.0)]])
+    assert codes(pair, false) == ["ring-crossing"]
+    let twice = Geometry.Polygon([sq(0.0, 0.0, 10.0), [xy(2.0, 2.0), xy(2.0, 6.0), xy(4.0, 6.0), xy(3.0, 4.0), xy(4.0, 2.0), xy(2.0, 2.0)], [xy(4.0, 2.0), xy(4.0, 6.0), xy(7.0, 4.0), xy(4.0, 2.0)]])
+    assert codes(twice, false) == ["disconnected-interior"]
+    // A chain of touches, shell to hole to hole, leaves it whole; closing the chain cuts it.
+    let chain = Geometry.Polygon([sq(0.0, 0.0, 10.0), [xy(0.0, 5.0), xy(3.0, 6.0), xy(3.0, 4.0), xy(0.0, 5.0)], [xy(3.0, 4.0), xy(5.0, 6.0), xy(5.0, 4.0), xy(3.0, 4.0)]])
+    assert codes(chain, false).len() == 0
+    let closed = Geometry.Polygon([sq(0.0, 0.0, 10.0), [xy(0.0, 5.0), xy(3.0, 6.0), xy(3.0, 4.0), xy(0.0, 5.0)], [xy(3.0, 4.0), xy(10.0, 5.0), xy(5.0, 3.0), xy(3.0, 4.0)]])
+    assert codes(closed, false) == ["disconnected-interior"]
+    // Three holes meeting at one place make a star of touches, which cuts nothing.
+    let star = Geometry.Polygon([sq(0.0, 0.0, 10.0), reversed([xy(5.0, 5.0), xy(3.0, 7.0), xy(3.0, 5.0), xy(5.0, 5.0)]), reversed([xy(5.0, 5.0), xy(7.0, 5.0), xy(7.0, 7.0), xy(5.0, 5.0)]), [xy(5.0, 5.0), xy(6.0, 3.0), xy(4.0, 3.0), xy(5.0, 5.0)]])
+    assert codes(star, false).len() == 0
+}
+
+test "rings that cross at a vertex they share" {
+    // Two holes overlapping between the two vertices they share.
+    let holes = Geometry.Polygon([sq(0.0, 0.0, 6.0), reversed([xy(4.0, 1.0), xy(5.0, 1.0), xy(5.0, 3.0), xy(4.0, 2.0), xy(4.0, 1.0)]), reversed([xy(4.0, 1.0), xy(5.0, 3.0), xy(4.0, 3.0), xy(2.0, 3.0), xy(4.0, 1.0)])])
+    assert codes(holes, false) == ["ring-crossing"]
+    // A hole whose corners all lie on another hole, inside it.
+    let inner = Geometry.Polygon([sq(0.0, 0.0, 6.0), reversed([xy(4.0, 1.0), xy(4.0, 3.0), xy(2.0, 3.0), xy(4.0, 1.0)]), reversed([xy(3.0, 2.0), xy(4.0, 2.0), xy(3.0, 3.0), xy(3.0, 2.0)])])
+    assert codes(inner, false) == ["nested-holes"]
+    // A hole whose corners all lie on a concave shell, in its notch, and against its edges.
+    let notch = Geometry.Polygon([[xy(0.0, 0.0), xy(4.0, 0.0), xy(2.0, 2.0), xy(4.0, 4.0), xy(0.0, 4.0), xy(0.0, 0.0)], reversed([xy(4.0, 0.0), xy(4.0, 4.0), xy(3.0, 2.0), xy(4.0, 0.0)])])
+    assert codes(notch, false).contains("hole-outside-shell")
+    // Parts of a multipolygon that cross only where a vertex of each is on the other.
+    let parts = Geometry.MultiPolygon([[sq(0.0, 0.0, 2.0)], [[xy(2.0, 1.0), xy(3.0, 3.0), xy(1.0, 2.0), xy(2.0, 1.0)]]])
+    assert codes(parts, false) == ["parts-overlap"]
+    // A part inside another's hole that runs out of it, from one of the hole's corners.
+    let island = Geometry.MultiPolygon([[sq(0.0, 0.0, 10.0), reversed(sq(2.0, 2.0, 4.0))], [[xy(2.0, 2.0), xy(8.0, 4.0), xy(6.0, 6.0), xy(2.0, 2.0)]]])
+    assert codes(island, false) == ["parts-overlap"]
+    // An island touching its lake's shore at two places is still fine.
+    let lake = Geometry.MultiPolygon([[sq(0.0, 0.0, 10.0), reversed(sq(2.0, 2.0, 4.0))], [[xy(2.0, 4.0), xy(4.0, 2.0), xy(6.0, 4.0), xy(2.0, 4.0)]]])
+    assert codes(lake, false).len() == 0
 }

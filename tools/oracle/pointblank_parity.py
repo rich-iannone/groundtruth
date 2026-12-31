@@ -47,6 +47,7 @@ GEOMETRY_ERRORS = [
     "ring-crossing",
     "hole-outside-shell",
     "nested-holes",
+    "disconnected-interior",
     "parts-overlap",
 ]
 VALID_REASONS = {
