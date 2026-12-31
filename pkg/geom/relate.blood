@@ -1,0 +1,630 @@
+/// Relations: the DE-9IM matrix of two geometries, and the named relations the OGC reads from it.
+///
+/// The matrix is read off the arrangement both geometries make together, as overlay builds it.
+/// Every face, edge and node of it lies in the interior, on the boundary or in the exterior of
+/// each geometry: a face inside an area, an edge with an area on one side only or along a line,
+/// a node where an odd number of the ends of lines meet, as the OGC's rule for the boundary of
+/// lines has it. Each cell of the matrix is the highest dimension of what lies in that pair of
+/// places, 2 for faces, 1 for edges and 0 for nodes. Points stand apart from the arrangement and
+/// are placed with the exact point-in-polygon test. A geometry is taken as the union of its parts,
+/// so a point that lies on a line of the same collection adds nothing to it.
+///
+/// The named relations have fast paths: boxes that do not meet decide most of them at once, and
+/// `intersects` stops at the first segments that touch.
+namespace gtx.geom
+
+/// Where two geometries meet, as the DE-9IM matrix has it: for each of the interior, boundary and
+/// exterior of the first against each of the second's, the dimension of where they meet, 2 for an
+/// area, 1 for a line, 0 for points and -1 where they do not meet at all.
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    /// Row by row: the first geometry's interior, boundary and exterior, each against the
+    /// second's interior, boundary and exterior.
+    cells: [i8; 9]
+}
+
+/// The matrix as GEOS writes it: nine characters, `F` where the places do not meet and the
+/// dimension where they do.
+pub fn Matrix.text(m: Matrix) -> str {
+    let out: str = ""
+    for i in 0..9 {
+        let v = m.cells[i]
+        out.push(if v < 0 { "F" } else if v == 0 { "0" } else if v == 1 { "1" } else { "2" })
+    }
+    out
+}
+
+/// Whether the matrix fits `pattern`, nine characters of `T` (the places meet), `F` (they do
+/// not), `*` (either) and `0`, `1` or `2` (they meet in that dimension).
+pub fn Matrix.matches(m: Matrix, pattern: [u8]) -> bool {
+    if pattern.len() != 9 { return false }
+    for i in 0..9 {
+        let v = m.cells[i].to_i64()
+        let c = pattern[i]
+        let fits = if c == 42 { true } else if c == 84 || c == 116 { v >= 0 } else if c == 70 || c == 102 { v < 0 } else if c >= 48 && c <= 50 { v == (c - 48).to_i64() } else { false }
+        if !fits { return false }
+    }
+    true
+}
+
+/// The matrix with the places of the two geometries swapped.
+pub fn Matrix.transposed(m: Matrix) -> Matrix {
+    let out = Matrix { cells: [-1i8; 9] }
+    for r in 0..3 {
+        for c in 0..3 {
+            out.cells[3 * c + r] = m.cells[3 * r + c]
+        }
+    }
+    out
+}
+
+/// A relation between two geometries, as the OGC names them.
+@derive(Copy, Eq, Show)
+pub enum Relation {
+    /// They share a point.
+    Intersects
+    /// They share none.
+    Disjoint
+    /// No point of the second is outside the first, and their interiors meet.
+    Contains
+    /// No point of the first is outside the second, and their interiors meet.
+    Within
+    /// No point of the second is outside the first.
+    Covers
+    /// No point of the first is outside the second.
+    CoveredBy
+    /// They meet, but their interiors do not.
+    Touches
+    /// Their interiors meet in fewer dimensions than the larger has, and each has interior
+    /// outside the other.
+    Crosses
+    /// They have the same dimension, their interiors meet in it, and each has some outside the
+    /// other.
+    Overlaps
+    /// They are the same set of points.
+    Equals
+}
+
+priv const RELATIONS: [Relation; 10] = [.Intersects, .Disjoint, .Contains, .Within, .Covers, .CoveredBy, .Touches, .Crosses, .Overlaps, .Equals]
+
+/// Every relation, in the order the OGC lists them.
+pub fn Relation.all() -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for r in RELATIONS {
+        out.push(r)
+    }
+    out
+}
+
+/// The relation's name, as the command line and the app spell it.
+pub fn Relation.name(r: Relation) -> str {
+    match r {
+        .Intersects => "intersects",
+        .Disjoint => "disjoint",
+        .Contains => "contains",
+        .Within => "within",
+        .Covers => "covers",
+        .CoveredBy => "covered-by",
+        .Touches => "touches",
+        .Crosses => "crosses",
+        .Overlaps => "overlaps",
+        .Equals => "equals",
+    }
+}
+
+/// The relation `text` names, as `Relation.name` gives it, with `_` for `-` also taken.
+pub fn Relation.parse(text: str) -> Option<Relation> {
+    if text == "covered_by" || text == "coveredby" { return .Some(.CoveredBy) }
+    for r in RELATIONS {
+        if r.name() == text { return .Some(r) }
+    }
+    .None
+}
+
+/// The DE-9IM matrix of `a` and `b`.
+pub fn Geometry.relate(a: Geometry, b: Geometry) -> Matrix { relate_parts(parts_of(a), parts_of(b)) }
+
+/// Whether the matrix of `a` and `b` fits `pattern`, as `Matrix.matches` reads it.
+pub fn Geometry.relate_pattern(a: Geometry, b: Geometry, pattern: [u8]) -> bool { a.relate(b).matches(pattern) }
+
+/// Whether `a` and `b` share a point.
+pub fn Geometry.intersects(a: Geometry, b: Geometry) -> bool {
+    if !a.bbox().intersects(b.bbox()) { return false }
+    let pa = parts_of(a)
+    let sa = parts_pieces(pa)
+    parts_meet(pa, sa, box_tree(pieces_boxes(sa)), parts_of(b))
+}
+
+/// Whether `a` has relation `r` to `b`, `a` first: `a.relates(b, .Within)` is whether `a` lies
+/// within `b`.
+pub fn Geometry.relates(a: Geometry, b: Geometry, r: Relation) -> bool {
+    match r {
+        .Intersects => return a.intersects(b),
+        .Disjoint => return !a.intersects(b),
+        _ => {},
+    }
+    let ba = a.bbox()
+    let bb = b.bbox()
+    if !ba.intersects(bb) { return false }
+    let pa = parts_of(a)
+    let pb = parts_of(b)
+    if !boxes_allow(r, ba, bb) { return false }
+    relation_in(r, relate_parts(pa, pb), parts_dim(pa), parts_dim(pb))
+}
+
+/// Whether `a` and `b` are the same set of points, however their vertices run.
+pub fn Geometry.equals(a: Geometry, b: Geometry) -> bool { a.relates(b, .Equals) }
+
+/// Whether `a` contains `b`.
+pub fn Geometry.contains(a: Geometry, b: Geometry) -> bool { a.relates(b, .Contains) }
+
+/// Whether `a` lies within `b`.
+pub fn Geometry.within(a: Geometry, b: Geometry) -> bool { a.relates(b, .Within) }
+
+/// Whether no point of `b` lies outside `a`.
+pub fn Geometry.covers(a: Geometry, b: Geometry) -> bool { a.relates(b, .Covers) }
+
+/// Whether no point of `a` lies outside `b`.
+pub fn Geometry.covered_by(a: Geometry, b: Geometry) -> bool { a.relates(b, .CoveredBy) }
+
+/// Whether `a` and `b` meet but their interiors do not.
+pub fn Geometry.touches(a: Geometry, b: Geometry) -> bool { a.relates(b, .Touches) }
+
+/// Whether `a` and `b` cross.
+pub fn Geometry.crosses(a: Geometry, b: Geometry) -> bool { a.relates(b, .Crosses) }
+
+/// Whether `a` and `b` overlap.
+pub fn Geometry.overlaps(a: Geometry, b: Geometry) -> bool { a.relates(b, .Overlaps) }
+
+/// Whether `a` and `b` share no point.
+pub fn Geometry.disjoint(a: Geometry, b: Geometry) -> bool { !a.intersects(b) }
+
+/// Whether the boxes of the geometries leave room for relation `r`: one can only lie within
+/// another whose box holds its own, and equal geometries have equal boxes.
+priv fn boxes_allow(r: Relation, ba: Bbox, bb: Bbox) -> bool {
+    match r {
+        .Contains | .Covers => box_within(bb, ba),
+        .Within | .CoveredBy => box_within(ba, bb),
+        .Equals => ba.minx == bb.minx && ba.miny == bb.miny && ba.maxx == bb.maxx && ba.maxy == bb.maxy,
+        _ => true,
+    }
+}
+
+/// Whether matrix `m`, of geometries of dimensions `da` and `db`, shows relation `r`.
+priv fn relation_in(r: Relation, m: Matrix, da: i64, db: i64) -> bool {
+    match r {
+        .Intersects => !m.matches("FF*FF****"),
+        .Disjoint => m.matches("FF*FF****"),
+        .Contains => m.matches("T*****FF*"),
+        .Within => m.matches("T*F**F***"),
+        .Covers => m.matches("T*****FF*") || m.matches("*T****FF*") || m.matches("***T**FF*") || m.matches("****T*FF*"),
+        .CoveredBy => m.matches("T*F**F***") || m.matches("*TF**F***") || m.matches("**FT*F***") || m.matches("**F*TF***"),
+        .Touches => {
+            if da == 0 && db == 0 { return false }
+            m.matches("FT*******") || m.matches("F**T*****") || m.matches("F***T****")
+        },
+        .Crosses => {
+            if da < db { return m.matches("T*T******") }
+            if da > db { return m.matches("T*****T**") }
+            da == 1 && db == 1 && m.matches("0********")
+        },
+        .Overlaps => {
+            if da != db { return false }
+            if da == 1 { return m.matches("1*T***T**") }
+            m.matches("T*T***T**")
+        },
+        .Equals => m.matches("T*F**FFF*"),
+    }
+}
+
+/// A geometry made ready to be tested against many others: taken apart, with its segments put in
+/// a tree, once.
+pub struct Prepared {
+    shape: Geometry
+    parts: Parts
+    pieces: Vec<Piece>
+    tree: BoxTree
+    bounds: Bbox
+}
+
+/// `g`, ready to be tested against many others.
+pub fn Geometry.prepare(g: Geometry) -> Prepared {
+    let parts = parts_of(g)
+    let pieces = parts_pieces(parts)
+    let tree = box_tree(pieces_boxes(pieces))
+    Prepared { shape: g.clone(), parts, pieces, tree, bounds: g.bbox() }
+}
+
+/// The geometry `p` was prepared from.
+pub fn Prepared.geometry(p: Prepared) -> Geometry { p.shape.clone() }
+
+/// Whether `g` has relation `r` to the prepared geometry, `g` first: `p.related(g, .Within)` is
+/// whether `g` lies within it. Whether they meet, and whether `g` lies within an area, are found
+/// from the prepared segments; the other relations build the matrix.
+pub fn Prepared.related(p: Prepared, g: Geometry, r: Relation) -> bool {
+    let bg = g.bbox()
+    let meets = bg.intersects(p.bounds)
+    match r {
+        .Intersects => return meets && parts_meet(p.parts, p.pieces, p.tree, parts_of(g)),
+        .Disjoint => return !meets || !parts_meet(p.parts, p.pieces, p.tree, parts_of(g)),
+        _ => {},
+    }
+    if !meets || !boxes_allow(r, bg, p.bounds) { return false }
+    let pg = parts_of(g)
+    if (r == .Within || r == .CoveredBy) && p.parts.polys.len() > 0 && p.parts.lines.len() == 0 && p.parts.points.len() == 0 {
+        match inside_area(pg, p) {
+            .Some(yes) => return yes,
+            .None => {},
+        }
+    }
+    relation_in(r, relate_parts(pg, p.parts), parts_dim(pg), parts_dim(p.parts))
+}
+
+/// Whether `g`'s parts lie inside the prepared areas, when that can be told without the matrix:
+/// when none of `g`'s segments touches theirs, `g` lies wholly inside or wholly outside them, and
+/// one of its positions says which. `.None` when they touch.
+priv fn inside_area(g: Parts, p: Prepared) -> Option<bool> {
+    let any = false
+    for c in g.points {
+        any = true
+        if locate_shapes(c, p.parts) != .Inside { return .None }
+    }
+    let gs = parts_pieces(g)
+    for s in gs {
+        any = true
+        let touched = false
+        box_search(p.tree, piece_box(s)) { k =>
+            let u = p.pieces[k]
+            if pieces_touch(s.a, s.b, u.a, u.b) { touched = true }
+            !touched
+        }
+        if touched { return .None }
+    }
+    if !any { return .Some(false) }
+    for line in g.lines {
+        if line.len() > 0 && locate_shapes(line[0], p.parts) != .Inside { return .Some(false) }
+    }
+    for rings in g.polys {
+        for ring in rings {
+            if ring.len() > 0 && locate_shapes(ring[0], p.parts) != .Inside { return .Some(false) }
+        }
+    }
+    // An area of `g` could still hold a hole of the prepared areas, with a ring of theirs inside it.
+    if g.polys.len() > 0 {
+        let gp = Parts { points: [], lines: [], polys: g.polys.clone() }
+        for rings in p.parts.polys {
+            for ring in rings {
+                if ring.len() > 0 && locate_shapes(ring[0], gp) != .Outside { return .Some(false) }
+            }
+        }
+    }
+    .Some(true)
+}
+
+/// The segments of the rings and lines of `p`, each ring and line a path of its own.
+priv fn parts_pieces(p: Parts) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let path: u64 = 0
+    for rings in p.polys {
+        for ring in rings {
+            path_pieces(ring, path, mut out)
+            path += 1
+        }
+    }
+    for line in p.lines {
+        path_pieces(line, path, mut out)
+        path += 1
+    }
+    out
+}
+
+priv fn pieces_boxes(ps: [Piece]) -> Vec<Bbox> {
+    let out: Vec<Bbox> = Vec.with_capacity(ps.len())
+    for s in ps {
+        out.push(piece_box(s))
+    }
+    out
+}
+
+/// Whether segments `a b` and `c d` share a point, decided exactly.
+priv fn pieces_touch(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
+    let o1 = orient2d(c, d, a)
+    let o2 = orient2d(c, d, b)
+    if (o1 > 0.0 && o2 > 0.0) || (o1 < 0.0 && o2 < 0.0) { return false }
+    let o3 = orient2d(a, b, c)
+    let o4 = orient2d(a, b, d)
+    if (o3 > 0.0 && o4 > 0.0) || (o3 < 0.0 && o4 < 0.0) { return false }
+    if o1 != 0.0 && o2 != 0.0 && o3 != 0.0 && o4 != 0.0 { return true }
+    (o1 == 0.0 && on_segment(a, c, d)) || (o2 == 0.0 && on_segment(b, c, d)) || (o3 == 0.0 && on_segment(c, a, b))
+        || (o4 == 0.0 && on_segment(d, a, b))
+}
+
+/// Whether geometry `b`'s parts share a point with `a`'s, whose segments are `sa`, in tree `ta`.
+priv fn parts_meet(a: Parts, sa: [Piece], ta: BoxTree, b: Parts) -> bool {
+    for c in b.points {
+        if locate_parts(c, a) != .Outside { return true }
+    }
+    for c in a.points {
+        if locate_parts(c, b) != .Outside { return true }
+    }
+    let sb = parts_pieces(b)
+    for s in sb {
+        let hit = false
+        box_search(ta, piece_box(s)) { k =>
+            let u = sa[k]
+            if pieces_touch(s.a, s.b, u.a, u.b) { hit = true }
+            !hit
+        }
+        if hit { return true }
+    }
+    // No segments touch, so each part lies wholly inside or wholly outside the other's areas.
+    if b.polys.len() > 0 {
+        for rings in a.polys {
+            if rings.len() > 0 && rings[0].len() > 0 && locate_shapes(rings[0][0], b) != .Outside { return true }
+        }
+        for line in a.lines {
+            if line.len() > 0 && locate_shapes(line[0], b) != .Outside { return true }
+        }
+    }
+    if a.polys.len() > 0 {
+        for rings in b.polys {
+            if rings.len() > 0 && rings[0].len() > 0 && locate_shapes(rings[0][0], a) != .Outside { return true }
+        }
+        for line in b.lines {
+            if line.len() > 0 && locate_shapes(line[0], a) != .Outside { return true }
+        }
+    }
+    false
+}
+
+/// The dimension of the geometry `p` came from: 2 with areas, 1 with lines, 0 with points only
+/// and -1 when empty.
+priv fn parts_dim(p: Parts) -> i64 {
+    if p.polys.len() > 0 { return 2 }
+    if p.lines.len() > 0 { return 1 }
+    if p.points.len() > 0 { return 0 }
+    -1
+}
+
+/// The dimension of the boundary of the geometry `p` came from: 1 with areas, 0 with lines that
+/// have ends where an odd number of them meet, and -1 otherwise.
+priv fn boundary_dim(p: Parts) -> i64 {
+    if p.polys.len() > 0 { return 1 }
+    let ends: Map<(f64, f64), u64> = Map.new()
+    for line in p.lines {
+        let n = line.len()
+        if n < 2 || line[0].same_xy(line[n - 1]) { continue }
+        for c in [line[0], line[n - 1]] {
+            let key = (c.x + 0.0, c.y + 0.0)
+            let k = match ends.lookup(key) {
+                .Some(k) => k,
+                .None => 0,
+            }
+            ends.insert(key, k + 1)
+        }
+    }
+    for line in p.lines {
+        let n = line.len()
+        if n < 2 || line[0].same_xy(line[n - 1]) { continue }
+        for c in [line[0], line[n - 1]] {
+            if ends.lookup((c.x + 0.0, c.y + 0.0)) is .Some(k) {
+                if k % 2 == 1 { return 0 }
+            }
+        }
+    }
+    -1
+}
+
+/// Raises cell (`r`, `c`) of `m` to dimension `d` at least.
+priv fn mark_cell(mut m: Matrix, r: u64, c: u64, d: i64) {
+    if m.cells[3 * r + c].to_i64() < d { m.cells[3 * r + c] = d.to_i8() }
+}
+
+/// 0, 1 or 2 for the interior, boundary or exterior.
+priv fn place_index(at: Location) -> u64 {
+    match at {
+        .Inside => 0,
+        .Boundary => 1,
+        .Outside => 2,
+    }
+}
+
+/// The points of `p` that lie off its lines and polygons, each once.
+priv fn lone_points(p: Parts) -> Vec<Coord> {
+    let out: Vec<Coord> = []
+    for c in distinct_points(p.points) {
+        if locate_shapes(c, p) == .Outside { out.push(c) }
+    }
+    out
+}
+
+/// The DE-9IM matrix of the geometries `pa` and `pb` came from.
+priv fn relate_parts(pa: Parts, pb: Parts) -> Matrix {
+    let m = Matrix { cells: [-1i8; 9] }
+    m.cells[8] = 2
+    let ba = parts_box(pa)
+    let bb = parts_box(pb)
+    if !ba.intersects(bb) {
+        // Each lies wholly in the other's exterior.
+        mark_cell(mut m, 0, 2, parts_dim(pa))
+        mark_cell(mut m, 1, 2, boundary_dim(pa))
+        mark_cell(mut m, 2, 0, parts_dim(pb))
+        mark_cell(mut m, 2, 1, boundary_dim(pb))
+        return m
+    }
+    let segs: Vec<Piece> = []
+    let roles: Vec<Role> = []
+    add_paths(pa.polys, pa.lines, 0, mut segs, mut roles)
+    add_paths(pb.polys, pb.lines, 1, mut segs, mut roles)
+    let lone_a = lone_points(pa)
+    let lone_b = lone_points(pb)
+    if segs.len() > 0 {
+        let arr = arrange(noded(segs), roles)
+        let at_a: Map<(f64, f64), bool> = Map.new()
+        let at_b: Map<(f64, f64), bool> = Map.new()
+        for c in lone_a {
+            at_a.insert((c.x + 0.0, c.y + 0.0), true)
+        }
+        for c in lone_b {
+            at_b.insert((c.x + 0.0, c.y + 0.0), true)
+        }
+        for f in 0..arr.faces {
+            mark_cell(mut m, if arr.wa[f] > 0 { 0 } else { 2 }, if arr.wb[f] > 0 { 0 } else { 2 }, 2)
+        }
+        for e in 0..arr.edges.len() {
+            let l = arr.face[2 * e]
+            let r = arr.face[2 * e + 1]
+            let ed = arr.edges[e]
+            let pa_at = edge_place(arr.wa[l] > 0, arr.wa[r] > 0, ed.la > 0)
+            let pb_at = edge_place(arr.wb[l] > 0, arr.wb[r] > 0, ed.lb > 0)
+            mark_cell(mut m, pa_at, pb_at, 1)
+        }
+        for v in 0..arr.nodes.len() {
+            let c = arr.nodes[v]
+            let key = (c.x + 0.0, c.y + 0.0)
+            let na = node_place(arr, v, 0)
+            let nb = node_place(arr, v, 1)
+            if na == 2 && at_a.lookup(key) != .None { na = 0 }
+            if nb == 2 && at_b.lookup(key) != .None { nb = 0 }
+            mark_cell(mut m, na, nb, 0)
+        }
+    }
+    for c in lone_a {
+        mark_cell(mut m, 0, place_index(locate_parts(c, pb)), 0)
+    }
+    for c in lone_b {
+        mark_cell(mut m, place_index(locate_parts(c, pa)), 0, 0)
+    }
+    m
+}
+
+/// Where an edge lies in a geometry, given whether its area is on the edge's left and right and
+/// whether a line of it runs along the edge.
+priv fn edge_place(left: bool, right: bool, line: bool) -> u64 {
+    if left != right { return 1 }
+    if left || line { return 0 }
+    2
+}
+
+/// Where node `v` lies in geometry `input`.
+priv fn node_place(arr: Arrangement, v: u64, input: u64) -> u64 {
+    let in_area = false
+    for i in arr.first[v]..arr.first[v + 1] {
+        let h = arr.around[i]
+        let e = h / 2
+        let l = if input == 0 { arr.wa[arr.face[2 * e]] } else { arr.wb[arr.face[2 * e]] }
+        let r = if input == 0 { arr.wa[arr.face[2 * e + 1]] } else { arr.wb[arr.face[2 * e + 1]] }
+        if (l > 0) != (r > 0) { return 1 }
+        if l > 0 { in_area = true }
+    }
+    if in_area { return 0 }
+    let ends = if input == 0 { arr.ends_a[v] } else { arr.ends_b[v] }
+    if ends % 2 == 1 { return 1 }
+    for i in arr.first[v]..arr.first[v + 1] {
+        let ed = arr.edges[arr.around[i] / 2]
+        if (input == 0 && ed.la > 0) || (input == 1 && ed.lb > 0) { return 0 }
+    }
+    2
+}
+
+/// The box round everything in `p`.
+priv fn parts_box(p: Parts) -> Bbox {
+    let b = Bbox.empty()
+    for c in p.points {
+        b = b.add(c)
+    }
+    for line in p.lines {
+        b = b.union(bbox_of(line))
+    }
+    for rings in p.polys {
+        if rings.len() > 0 { b = b.union(bbox_of(rings[0])) }
+    }
+    b
+}
+
+priv fn relate_text(a: str, b: str) -> str {
+    let ga = Geometry.from_wkt(a) ?? Geometry.Empty
+    let gb = Geometry.from_wkt(b) ?? Geometry.Empty
+    ga.relate(gb).text()
+}
+
+test "the matrix of areas that overlap, touch and contain" {
+    let sq = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"
+    assert relate_text(sq, "POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))") == "212101212"
+    assert relate_text("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON ((1 0, 2 0, 2 1, 1 1, 1 0))") == "FF2F11212"
+    assert relate_text("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))") == "FF2F01212"
+    assert relate_text("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", "POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))") == "212FF1FF2"
+    assert relate_text(sq, "POLYGON ((2 2, 0 2, 0 0, 1 0, 2 0, 2 2))") == "2FFF1FFF2"
+    assert relate_text(sq, "POLYGON ((5 5, 6 5, 6 6, 5 5))") == "FF2FF1212"
+}
+
+test "the matrix of lines and points against areas and each other" {
+    let sq = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"
+    assert relate_text("LINESTRING (-1 1, 3 1)", sq) == "101FF0212"
+    assert relate_text("LINESTRING (0.5 0.5, 1.5 1.5)", sq) == "1FF0FF212"
+    assert relate_text("LINESTRING (0 0, 2 0)", sq) == "F1FF0F212"
+    assert relate_text("LINESTRING (0 0, 2 2)", "LINESTRING (0 2, 2 0)") == "0F1FF0102"
+    assert relate_text("POINT (1 1)", sq) == "0FFFFF212"
+    assert relate_text("POINT (0 1)", sq) == "F0FFFF212"
+    assert relate_text("MULTIPOINT ((0 0), (1 1))", "LINESTRING (0 0, 2 2)") == "00FFFF102"
+    // A closed line has no boundary.
+    assert relate_text("POINT (0 0)", "LINESTRING (0 0, 1 0, 1 1, 0 0)") == "0FFFFF1F2"
+    assert relate_text("POINT (0 0)", "POINT (0 0)") == "0FFFFFFF2"
+    assert relate_text("POINT (0 0)", "POINT (1 0)") == "FF0FFF0F2"
+    assert relate_text("POINT EMPTY", sq) == "FFFFFF212"
+}
+
+test "the named relations follow the matrix and the dimensions" {
+    let a = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0)])
+    let inner = Geometry.Polygon([box_ring(2.0, 2.0, 8.0, 8.0)])
+    let side = Geometry.Polygon([box_ring(10.0, 0.0, 12.0, 10.0)])
+    let over = Geometry.Polygon([box_ring(5.0, 5.0, 15.0, 15.0)])
+    assert a.contains(inner) && inner.within(a) && a.covers(inner) && inner.covered_by(a)
+    assert !inner.contains(a) && !a.within(inner)
+    assert a.touches(side) && !a.overlaps(side) && a.intersects(side)
+    assert a.overlaps(over) && !a.touches(over) && !a.contains(over)
+    let line = Geometry.LineString([xy(-1.0, 5.0), xy(5.0, 5.0)])
+    assert line.crosses(a) && a.crosses(line) && !line.within(a)
+    let edge = Geometry.LineString([xy(0.0, 0.0), xy(10.0, 0.0)])
+    assert a.covers(edge) && !a.contains(edge) && edge.touches(a)
+    let far = Geometry.Point(xy(50.0, 50.0))
+    assert far.disjoint(a) && !far.intersects(a)
+    // The same square, started elsewhere and with a vertex on a side.
+    let again = Geometry.Polygon([[xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0), xy(5.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0)]])
+    assert a.equals(again) && !a.equals(inner)
+    for r in Relation.all() {
+        assert Relation.parse(r.name()) == .Some(r)
+    }
+    assert a.relate(line).transposed() == line.relate(a)
+}
+
+test "intersects finds touching segments, containment and points" {
+    let a = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0)])
+    assert a.intersects(Geometry.Point(xy(10.0, 3.0)))
+    assert a.intersects(Geometry.Polygon([box_ring(3.0, 3.0, 4.0, 4.0)]))
+    assert Geometry.Polygon([box_ring(3.0, 3.0, 4.0, 4.0)]).intersects(a)
+    assert !a.intersects(Geometry.Polygon([box_ring(11.0, 0.0, 12.0, 1.0)]))
+    // A square inside the hole of another meets nothing of it.
+    let holed = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0), [xy(2.0, 2.0), xy(2.0, 8.0), xy(8.0, 8.0), xy(8.0, 2.0), xy(2.0, 2.0)]])
+    assert !holed.intersects(Geometry.Polygon([box_ring(3.0, 3.0, 4.0, 4.0)]))
+    assert holed.intersects(Geometry.LineString([xy(3.0, 3.0), xy(2.0, 5.0)]))
+}
+
+test "a prepared geometry answers as the plain relations do" {
+    let holed = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0), [xy(2.0, 2.0), xy(2.0, 8.0), xy(8.0, 8.0), xy(8.0, 2.0), xy(2.0, 2.0)]])
+    let p = holed.prepare()
+    let probes: Vec<Geometry> = [
+        .Point(xy(1.0, 1.0)), .Point(xy(5.0, 5.0)), .Point(xy(0.0, 5.0)),
+        .Polygon([box_ring(0.5, 0.5, 1.5, 1.5)]), .Polygon([box_ring(3.0, 3.0, 4.0, 4.0)]),
+        .Polygon([box_ring(1.0, 1.0, 9.0, 9.0)]), .Polygon([box_ring(-1.0, -1.0, 11.0, 11.0)]),
+        .LineString([xy(0.5, 0.5), xy(9.5, 0.5)]), .LineString([xy(-5.0, 5.0), xy(1.0, 5.0)]),
+        .Polygon([box_ring(20.0, 20.0, 21.0, 21.0)]),
+    ]
+    for g in probes {
+        for r in Relation.all() {
+            assert p.related(g, r) == g.relates(holed, r)
+        }
+    }
+    assert p.related(.Polygon([box_ring(0.5, 0.5, 1.5, 1.5)]), .Within)
+    assert !p.related(.Polygon([box_ring(1.0, 1.0, 9.0, 9.0)]), .Within)
+}
