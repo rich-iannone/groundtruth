@@ -41,6 +41,12 @@ pub struct File {
     pub names: Vec<str>
     /// What checking its geometry and CRS found, line by line; empty until it is checked.
     pub health: Vec<HealthLine> = []
+    /// Which file it is, from 1 in the order the files were opened: what undoing and redoing
+    /// knows it by.
+    pub id: u64 = 0
+    /// Where it is in a project's folder, as `data/europe.geojson`, when it is kept there: a
+    /// layer a tool made, which the op log says how; "" otherwise.
+    pub data: str = ""
 }
 
 /// The file read from `path` as `l`, as a source called `name`, drawn as such files start.
@@ -81,11 +87,21 @@ pub enum Drag {
     AddBox
     /// Draws the box of an area to download.
     AreaBox
+    /// Draws a loop around what to select: with ⌥⌘; or, with ⌥⌘⇧, to add that to the selection.
+    Lasso
+    AddLasso
+}
+
+/// Whether `how` draws a loop rather than a box.
+pub fn is_lasso(how: Drag) -> bool {
+    how == .Lasso || how == .AddLasso
 }
 
 /// What a drag with `mods` held does.
 pub fn drag_of(mods: ui.Mods) -> Drag {
-    if mods.cmd && mods.shift { .AddBox } else if mods.cmd { .SelectBox } else if mods.shift { .ZoomBox } else { .Pan }
+    if mods.cmd && mods.opt {
+        if mods.shift { .AddLasso } else { .Lasso }
+    } else if mods.cmd && mods.shift { .AddBox } else if mods.cmd { .SelectBox } else if mods.shift { .ZoomBox } else { .Pan }
 }
 
 /// Where the pointer was pressed on the map, whether it has dragged since, and what dragging
@@ -144,6 +160,8 @@ pub enum Tab {
     Layer
     /// The operations, to run on the file.
     Tools
+    /// What has been done to the map, to undo and redo, with the operations run as commands.
+    History
 }
 
 /// Which part of the Layer view shows.
@@ -450,6 +468,52 @@ pub enum Msg {
     /// toolbar, as a right click on it does.
     Toolbar { mode: ToolbarMode }
     ToolbarMenu { x: f64, y: f64 }
+
+    // Undo, and the history.
+    /// Undoes the last change to the map; redoes the last undone.
+    Undo
+    Redo
+    /// Undoes, or redoes, until the map is as step `at` of the history left it: 0 as it started.
+    HistoryJump { at: u64 }
+    /// Copies the operations the history ran, as a shell script that runs them again.
+    CopyHistory
+
+    // Projects.
+    /// Closes the map for a new one; asks which project to open; saves the project, or asks
+    /// where, as a new one with `as_new`; zips it, to share.
+    NewProject
+    OpenProject
+    SaveProject { as_new: bool = false }
+    ShareProject
+    /// What was answered when asked whether to save the changes before the map is closed.
+    Unsaved { answer: Answer }
+
+    // A layer at a URL.
+    /// Shows the sheet that opens a layer from a public https URL, or closes it; the URL
+    /// written; opens it.
+    UrlSheet { on: bool }
+    UrlText { text: str }
+    OpenUrl
+    /// Makes dragging the map draw a loop to select by, as ⌥⌘ does, or move it again.
+    Lasso { on: bool }
+}
+
+/// What closing a map with changes not saved is to go on to, once they are saved or not.
+@derive(Eq, Show)
+pub enum Then {
+    Quit
+    /// A new map, with nothing open.
+    New
+    /// The project or file at `path`, or, with "", the one asked for.
+    Open { path: str }
+}
+
+/// What is answered when asked whether to save the changes.
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Save
+    Discard
+    Cancel
 }
 
 /// The window's state.
@@ -651,6 +715,9 @@ pub struct App {
     /// The streets, as their tiles come; whether the layers panel lists their layers.
     pub streets: Streets
     pub streets_open: bool
+    /// Whether the streets stay off, as `GROUNDTRUTH_STREETS=off` asks, whatever a project
+    /// opened says.
+    pub streets_barred: bool
     /// The areas downloaded, and the one being.
     pub downloads: Downloads
     /// How the toolbar shows its tools, and where in it the menu that chooses that is asked for.
@@ -660,6 +727,41 @@ pub struct App {
     /// changed since.
     pub settings_path: str
     pub settings_dirty: bool
+
+    /// The id the next file opened is given.
+    pub next_id: u64
+    /// What has been done to the map, to undo and redo.
+    pub steps: Steps
+    /// The files taken off the map, with their layers, while a step of the history has them;
+    /// and the layers of the files the map is being opened with again, by their ids.
+    pub bank: Vec<Banked>
+    pub spare: Vec<(u64, gtx.table.Layer)>
+    /// What the tools made as the op log says, by its path in the project (`File.data`), until
+    /// it is saved there.
+    pub held: Vec<(str, Vec<u8>)>
+    /// The tool to run as the op log records it, once the window is drawn.
+    pub tool_job: Option<ToolJob>
+    /// The project open, if one is; what is to be done with projects, once the window is drawn;
+    /// and what closing the map goes on to, while it asks whether to save the changes, and
+    /// once they are saved.
+    pub project: Option<ProjectState>
+    pub project_ask: ProjectAsk
+    pub unsaved: Option<Then>
+    pub then: Option<Then>
+    /// Whether the window is to close, its changes saved or not.
+    pub quitting: bool
+    /// The loop the lasso draws, in points of the pane; and whether dragging draws one without
+    /// ⌥⌘ held.
+    pub lasso: Vec<gtx.geom.Coord>
+    pub lassoing: bool
+    /// Whether the sheet that opens a URL is shown, the URL written there, and what is wrong
+    /// with it.
+    pub url_sheet: bool
+    pub url_text: str
+    pub url_error: str
+    /// Where the measurements and bookmarks are kept when no project is open.
+    pub own_measures: str
+    pub own_bookmarks: str
 }
 
 /// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
@@ -799,11 +901,30 @@ pub fn App.new() -> App {
         inbox: []
         streets: Streets.new()
         streets_open: false
+        streets_barred: false
         downloads: Downloads.new()
         toolbar: .IconAndText
         bar_menu: .None
         settings_path: ""
         settings_dirty: false
+        next_id: 0
+        steps: Steps.new()
+        bank: []
+        spare: []
+        held: []
+        tool_job: .None
+        project: .None
+        project_ask: .Nothing
+        unsaved: .None
+        then: .None
+        quitting: false
+        lasso: []
+        lassoing: false
+        url_sheet: false
+        url_text: ""
+        url_error: ""
+        own_measures: ""
+        own_bookmarks: ""
     }
 }
 
@@ -919,13 +1040,27 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
     let earth: Vec<gtx.render.Source> = []
     let pictures: Vec<gtx.render.Picture> = []
     let tiles: Vec<Vec<(u64, gtx.table.Layer, gtx.geom.Bbox)>> = []
-    // The layers already open, back out of the map, and the Earth's and the streets' with them.
+    // The layers already open: those set aside as a step was undone or redone, by their files'
+    // ids, and the rest back out of the map by their names, with the Earth's and the streets'.
+    let spare = std.mem.take(mut s.spare)
+    let found: Vec<Option<gtx.table.Layer>> = []
+    for f in files {
+        let layer: Option<gtx.table.Layer> = .None
+        for k in 0..spare.len() {
+            if f.id != 0 && spare[k].0 == f.id {
+                layer = .Some(std.mem.replace(mut spare[k].1, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())))
+                break
+            }
+        }
+        found.push(layer)
+    }
     let old = s.map.take()
     if move old is .Some(m) {
-        for f in files {
+        for i in 0..files.len() {
+            if found[i] is .Some(_) { continue }
             for j in 0..m.sources.len() {
-                if m.sources[j].name == f.name {
-                    sources.push(gtx.render.Source { name: f.name.clone(), layer: std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())) })
+                if m.sources[j].name == files[i].name {
+                    found[i] = .Some(std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())))
                     break
                 }
             }
@@ -937,6 +1072,10 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         }
         for name in street_sources() { tiles.push(m.take_pieces(name)) }
         pictures = m.take_pictures()
+    }
+    for i in 0..files.len() {
+        let layer = found[i].take() ?? gtx.table.Layer.new(files[i].name.clone(), gtx.crs.Crs.wgs84())
+        sources.push(gtx.render.Source { name: files[i].name.clone(), layer })
     }
     if files.len() == 0 && added.len() > 0 && !s.globe_chosen {
         s.globe = false
@@ -957,7 +1096,10 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         }
         let name = unique_name(layer.name, files)
         fresh.push(files.len())
-        files.push(File.new(name, path, layer))
+        let file = File.new(name, path, layer)
+        s.next_id += 1
+        file.id = s.next_id
+        files.push(file)
         sources.push(gtx.render.Source { name, layer })
     }
     // What is added goes on top, the last of it topmost.
@@ -1481,6 +1623,15 @@ pub fn App.activate(mut s: App, i: u64) {
 /// Takes file `i` out of the window.
 priv fn App.remove(mut s: App, i: u64) {
     if i >= s.files.len() { return }
+    // It is kept, with its layer, while undoing can bring it back.
+    if s.src(i) is .Some(j) {
+        let taken = s.map.take()
+        if move taken is .Some(m) {
+            let layer = std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84()))
+            s.bank.push(Banked { file: s.files[i].clone(), layer })
+            s.map = .Some(m)
+        }
+    }
     let files: Vec<File> = []
     for k in 0..s.files.len() {
         if k != i { files.push(s.files[k].clone()) }
@@ -1745,8 +1896,15 @@ priv fn App.escape(mut s: App) {
     let boxing = if s.press is .Some(p) { p.dragged && p.how != .Pan } else { false }
     if boxing {
         s.press = .None
+        s.lasso = []
+    } else if s.unsaved is .Some(_) {
+        s.unsaved = .None
+    } else if s.url_sheet {
+        s.url_sheet = false
     } else if s.downloads.drawing {
         s.stop_drawing()
+    } else if s.lassoing {
+        s.lassoing = false
     } else if s.downloads.deleting is .Some(_) {
         s.downloads.deleting = .None
     } else if s.bookmarks.deleting is .Some(_) {
@@ -1806,8 +1964,11 @@ pub fn App.note_opened(mut s: App, p: str) needs { std.sys.Fs } {
 priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     // Whether the panel at the right is shown is kept in the settings.
     let side = s.side
+    // What changes the map is a step of the history, unless it only moves the view, or is one.
+    let quiet = is_quiet(msg)
     match move msg {
-        .Quit => cmds.quit(),
+        // Changes that would be lost are asked about first.
+        .Quit => if s.would_lose() && !s.quitting { s.unsaved = .Some(.Quit) } else { cmds.quit() },
         .Escape => s.escape(),
         .Open => s.asking = true,
         .Fit => {
@@ -1923,9 +2084,10 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Ask { text } => s.open_palette(text, true, mut cmds),
         .Press { x, y, how, double, out } => {
             // While an area is drawn, a drag draws its box.
-            let how = if s.downloads.drawing && how == .Pan { Drag.AreaBox } else { how }
-            // A box is drawn over a view that stays put.
+            let how = if s.downloads.drawing && how == .Pan { Drag.AreaBox } else if s.lassoing && how == .Pan { Drag.Lasso } else { how }
+            // A box, or a loop, is drawn over a view that stays put.
             if how != .Pan { s.land() }
+            s.lasso = []
             s.press = .Some(Press { x, y, dragged: false, how, double, out })
             s.pointer = .Some(gtx.geom.xy(x, y))
         },
@@ -1935,6 +2097,7 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                 if p.how != .Pan {
                     // A box is drawn from the press to the pointer, and the map stays.
                     if far && !p.dragged { s.press = .Some(Press { dragged: true, ..p }) }
+                    if is_lasso(p.how) && (far || p.dragged) { s.lasso_to(p.x, p.y, x, y) }
                     s.hover = .None
                 } else if p.dragged {
                     let last = s.pointer ?? gtx.geom.xy(x, y)
@@ -1967,17 +2130,22 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                     s.zoom_box(p.x, p.y, x, y)
                 } else if p.how == .AreaBox {
                     s.drew_area(p.x, p.y, x, y)
+                } else if is_lasso(p.how) {
+                    s.lasso_to(p.x, p.y, x, y)
+                    s.select_lasso(p.how == .AddLasso)
                 } else if p.how != .Pan {
                     s.select_box(p.x, p.y, x, y, p.how == .AddBox)
                 }
             }
             s.press = .None
+            s.lasso = []
             s.moving = false
             s.pointer = .Some(gtx.geom.xy(x, y))
             s.hover = if s.hovers() { s.hover_at(x, y) } else { .None }
         },
         .Cancel => {
             s.press = .None
+            s.lasso = []
             s.moving = false
         },
         .Context { x, y } => {
@@ -2368,6 +2536,29 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             if text != "" { s.pick_crs(text) }
         },
 
+        .Undo => s.undo(),
+        .Redo => s.redo(),
+        .HistoryJump { at } => s.jump(at),
+        .CopyHistory => {
+            let text = s.history_script()
+            if text != "" { s.copy = .Some(text) } else { s.note = "nothing to copy as a script: no tool has run on a file on disk" }
+        },
+        .NewProject => s.close_map(.New),
+        .OpenProject => s.close_map(.Open { path: "" }),
+        .SaveProject { as_new } => s.project_ask = if as_new || s.project is .None { .SaveAs } else { .Save },
+        .ShareProject => s.project_ask = .Share,
+        .Unsaved { answer } => s.answer_unsaved(answer),
+        .UrlSheet { on } => s.url_sheet_on(on, mut cmds),
+        .UrlText { text } => {
+            s.url_text = text
+            s.url_error = ""
+        },
+        .OpenUrl => s.ask_url(),
+        .Lasso { on } => {
+            s.lassoing = on
+            if on { s.note = "drag around the features to select; ⇧ adds them to the selection" }
+        },
+
         .Theme { light } => s.light = light,
         .Toolbar { mode } => {
             if s.toolbar != mode { s.settings_dirty = true }
@@ -2383,9 +2574,19 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         },
     }
     s.settle_view()
+    if !quiet { s.record() }
     if s.side != side { s.settings_dirty = true }
     s.retable()
     cmds
+}
+
+/// Whether `msg` is never a step of the history: it moves the view, or the pointer, or goes
+/// through the history itself.
+priv fn is_quiet(msg: Msg) -> bool {
+    match msg {
+        .Move { .. } | .Wheel { .. } | .Pinch { .. } | .Settle { .. } | .Leave | .TableWheel { .. } | .Undo | .Redo | .HistoryJump { .. } | .Inbox | .PaletteRun { .. } => true,
+        _ => false,
+    }
 }
 
 /// The message a pointer event over the map pane sends.
