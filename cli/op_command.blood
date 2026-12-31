@@ -60,6 +60,9 @@ priv enum Mode {
     /// before anything is written. What it makes is written when the bool is true, and is only
     /// held otherwise.
     Replay(gtx.ops.Entry, bool)
+    /// For another program, as GroundTruth's app runs a tool: nothing is printed or written, and
+    /// what would be written is held, with the layer made and what was said.
+    Hold
 }
 
 /// What an operation command did, for the op log and for replay.
@@ -77,6 +80,10 @@ priv struct Done {
     held: Vec<(str, Vec<u8>)>
     /// The report, as JSON.
     report: str
+    /// When held: what the operation said, the warnings, and the layer it made.
+    text: str = ""
+    warnings: Vec<str> = []
+    layer: Option<gtx.table.Layer> = .None
 }
 
 /// Runs the operation `o` as `p` gives it, in `mode`, at the time `at`. With `hash`, the files
@@ -143,8 +150,13 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
     }
     if mode is .Replay(e, _) { same_reads(e, all_read)? }
     let r = try { gtx.ops.run_with(o.key(), move read.layer, params, layers)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
-    for w in read.warnings { tell(p, "warning: $input: $w") }
-    for w in layer_warnings { tell(p, "warning: $w") }
+    let hold = mode is .Hold
+    let warned: Vec<str> = []
+    for w in read.warnings { warned.push("$input: $w") }
+    for w in layer_warnings { warned.push(w.clone()) }
+    if !hold {
+        for w in warned { tell(p, "warning: $w") }
+    }
     let shown_output: str = if is_report(o) { "" } else if to_stdout { "-" } else { output.clone() }
     let none: Vec<gtx.ops.FileDigest> = []
     let done = Done { status: 0, input: input.clone(), output: shown_output, params, read: all_read, wrote: none, held: [], report: r.report.clone() }
@@ -156,6 +168,17 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
         }
         say(if json { "${r.report}\n" } else { r.text.clone() })?
         for w in r.warnings { tell(p, "warning: $w") }
+        return done
+    }
+    if hold {
+        let out = layer_out(r.layer, output, p, at)?
+        if hash { done.wrote = digests_of(out.files) }
+        for w in r.warnings { warned.push(w.clone()) }
+        for w in out.warnings { warned.push(w.clone()) }
+        for (path, bytes) in out.files { done.held.push((if path == "" { "-" } else { path.clone() }, bytes.clone())) }
+        done.text = r.text.clone()
+        done.warnings = warned
+        done.layer = .Some(move r.layer)
         return done
     }
     if r.text != "" { tell(p, std.text.trim_end(r.text)) }
@@ -197,24 +220,87 @@ priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.S
         },
     }
     let ms = if fixed { 0 } else { timer.elapsed_ms() }
+    let e = entry_of(o, p, done, Stamp { cwd, actor, at }, ms)?
+    append_entry(log, e)?
+    done.status
+}
+
+/// Where an operation ran, who ran it, and when, as its entry in the op log says.
+priv struct Stamp {
+    cwd: str
+    actor: str
+    at: str
+}
+
+/// The entry in the op log for what `o`, run as `p` gives it, did, taking `ms` milliseconds.
+priv fn entry_of(o: gtx.ops.Op, p: Parsed, done: Done, when: Stamp, ms: u64) -> gtx.ops.Entry fails { Failure } {
     let params = try { gtx.ops.given_params(o.key(), done.params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
-    let e = gtx.ops.Entry {
+    gtx.ops.Entry {
         gtx: VERSION.clone()
         op: o.key()
         params
-        cwd: if gtx.ops.is_absolute(cwd) { cwd } else { "" }
+        cwd: if gtx.ops.is_absolute(when.cwd) { when.cwd.clone() } else { "" }
         input: done.input.clone()
         output: done.output.clone()
         options: logged_options(o, p)
         read: done.read.clone()
         wrote: done.wrote.clone()
         report: (try { std.json.Value.parse(done.report)? }).ok() ?? .Null
-        actor
-        at
+        actor: when.actor.clone()
+        at: when.at.clone()
         ms
     }
-    append_entry(log, e)?
-    done.status
+}
+
+/// An operation for another program to run, and add to an op log of its own, as GroundTruth's app
+/// runs a tool: the operation's command, id or key; INPUT and OUTPUT, paths as the log is to have
+/// them; the parameters, as they would be written on the command line; when it runs, in RFC 3339;
+/// and who runs it, as `GTX_ACTOR` says.
+pub struct OpCall {
+    pub command: str
+    pub input: str
+    pub output: str
+    pub params: Vec<(str, str)>
+    pub at: str
+    pub actor: str = "user"
+}
+
+/// What an operation run for another program did.
+pub struct LoggedRun {
+    /// Its entry in the op log, with no directory, and the time it took as 0 ms.
+    pub entry: gtx.ops.Entry
+    /// The layer it made, what it said of it, and what was lost reading and writing.
+    pub layer: gtx.table.Layer
+    pub text: str
+    pub warnings: Vec<str>
+    /// What it would have written to OUTPUT, which it does not write.
+    pub bytes: Vec<u8>
+}
+
+/// Runs the layer operation `call` asks for, as `gtx` would with `--log`, reading what it reads
+/// as `gtx` does, but writing nothing: what it would write is given back, with its entry for the
+/// op log.
+pub fn run_for_log(call: OpCall) -> LoggedRun needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { OpenError } {
+    try {
+        let o = find_op(call.command)?
+        if is_report(o) { fail usage("`${o.command}` makes a report, not a layer") }
+        let x = gtx.ops.Example { about: "", input: call.input.clone(), output: call.output.clone(), params: call.params.clone() }
+        let args = try { o.example_args(x)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+        let line: Vec<str> = [args[0].clone(), "--quiet"]
+        for a in args[1..] { line.push(a.clone()) }
+        let p = match read_line(line)? {
+            .Command(q) => q,
+            .Answer(_) => fail usage("`${o.command}` cannot be run so"),
+        }
+        let done = op_run(o, p, .Hold, true, call.at)?
+        let e = entry_of(o, p, done, Stamp { cwd: "", actor: call.actor.clone(), at: call.at.clone() }, 0)?
+        let bytes: Vec<u8> = []
+        for (_, b) in done.held { bytes = b.clone() }
+        let layer = done.layer.take() ?? gtx.table.Layer.new("", gtx.crs.Crs.wgs84())
+        LoggedRun { entry: e, layer, text: done.text.clone(), warnings: done.warnings.clone(), bytes }
+    } catch {
+        Failure { code, message, usage: _ } => fail OpenError { code, message },
+    }
 }
 
 /// `t`, a time in RFC 3339, to the millisecond: `2026-12-28T09:30:00.25Z` for
