@@ -15,6 +15,9 @@ pub struct Outcome {
     pub ok: bool
     /// The rows of the input that `spatial-filter` kept, in order; empty for other operations.
     pub kept: Vec<u64> = []
+    /// The layers an operation that makes several made, each with its name, in order; `layer` is
+    /// then the input, unchanged.
+    pub parts: Vec<(str, gtx.table.Layer)> = []
 }
 
 /// A parameter's value.
@@ -31,6 +34,8 @@ priv enum Arg {
     Layer(str)
     /// A distance and its unit, `m`, `km`, `ft` or `mi`, or "" for the layer's units.
     Distance(f64, str)
+    /// Distances, each with its unit, as `Distance` has it.
+    Distances(Vec<(f64, str)>)
 }
 
 /// An operation's parameters, by name.
@@ -146,6 +151,28 @@ priv fn read_arg(o: Op, p: Param, text: str) -> Arg fails { Error } {
         .Distance => {
             let (x, unit) = distance_of(text) ?? fail bad("$what is a distance, such as `25 m`, `10 km`, `500 ft` or `2 mi`, or a number in the layer's units, not `$text`")
             .Distance(x, unit)
+        },
+        .Distances => {
+            // A distance with no unit has the unit of the next one that has one.
+            let given: Vec<(f64, str)> = []
+            for part in std.text.split(text, ",") {
+                let item = std.text.trim(part)
+                if item == "" { continue }
+                let d = distance_of(item) ?? fail bad("$what are distances, such as `50, 100, 200 km` or `500 m, 2 km`, and `$item` is not one")
+                given.push(d)
+            }
+            if given.len() == 0 { fail bad("$what needs at least one distance, such as `50, 100, 200 km`") }
+            let unit: str = ""
+            let k = given.len()
+            while k > 0 {
+                k -= 1
+                if given[k].1 != "" { unit = given[k].1.clone() } else { given[k] = (given[k].0, unit.clone()) }
+            }
+            let last = given[given.len() - 1].1
+            for (_, u) in given {
+                if (u == "") != (last == "") { fail bad("$what are all with units or all in the layer's units, not `${std.text.trim(text)}`") }
+            }
+            .Distances(given)
         },
         .Stats => {
             let items: Vec<str> = []
@@ -306,6 +333,19 @@ pub fn run_with(name: str, move input: gtx.table.Layer, args: [(str, str)], laye
     if c == "erase" { return erase(o, input, a, layers)? }
     if c == "dissolve" { return dissolve(o, input, a)? }
     if c == "spatial-filter" { return spatial_filter(o, input, a, layers)? }
+    if c == "intersect" { return intersect(o, input, a, layers)? }
+    if c == "union" || c == "symmetric-difference" { return union(o, input, a, layers)? }
+    if c == "identity" { return identity(o, input, a, layers)? }
+    if c == "spatial-join" { return spatial_join(o, input, a, layers)? }
+    if c == "ring-buffer" { return ring_buffer(o, move input, a)? }
+    if c == "near" { return near(o, input, a, layers)? }
+    if c == "near-table" { return near_table(o, input, a, layers)? }
+    if c == "voronoi" { return voronoi(o, input, a, layers)? }
+    if c == "delaunay" { return delaunay(o, input, a) }
+    if c == "hull" { return hull(o, input, a)? }
+    if c == "split" { return split(o, move input, a, layers)? }
+    if c == "summarize-within" { return summarize_within(o, input, a, layers)? }
+    if c == "boundary" { return boundary(o, input, a)? }
     fail Error { code: "op-unknown", message: "`${o.key()}` is registered but cannot run yet" }
 }
 
@@ -500,8 +540,8 @@ pub struct Window {
 
 /// The window of the operation called `name`, with parameters written as on the command line
 /// and the other layers they name, read: the box `clip` keeps, the extent of its mask, or the
-/// extent of the layer `spatial-filter` looks for features meeting. `.None` for an operation that
-/// looks at every feature.
+/// extent of the layer `spatial-filter` looks for features meeting, or `intersect` cuts by.
+/// `.None` for an operation that looks at every feature.
 pub fn window(name: str, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -> Option<Window> fails { Error } {
     let o = find(name)?
     let a = bind(o, args)?
@@ -513,7 +553,8 @@ pub fn window(name: str, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -
         }
         return .Some(clip_window(a))
     }
-    if o.command == "spatial-filter" && text_arg(a, "relation") != "disjoint" && distance_arg(a) == .None {
+    let met_only = o.command == "intersect" || (o.command == "spatial-filter" && text_arg(a, "relation") != "disjoint" && distance_arg(a) == .None)
+    if met_only {
         let w = given_layer(o, layers, "with")?
         return .Some(Window { bbox: w.bbox(), crs: .Some(w.crs.clone()) })
     }
@@ -639,13 +680,18 @@ priv fn mask_of(o: Op, layers: [(str, gtx.table.Layer)], crs: gtx.crs.Crs, mut w
     }
     if shapes.len() == 0 { fail Error { code: "mask-empty", message: "`${m.name}`, the mask, has no polygons" } }
     if others > 0 { warnings.push("`${m.name}`, the mask, has ${plural(others, "point or line", "points and lines")} as well as polygons, which mask nothing") }
+    mask_from(m.name, move shapes)
+}
+
+/// A mask of the polygons `shapes`, named `name`.
+priv fn mask_from(name: str, move shapes: Vec<gtx.geom.Geometry>) -> Mask {
     let boxes: Vec<gtx.geom.Bbox> = []
     let prepared: Vec<gtx.geom.Prepared> = []
     for s in shapes {
         boxes.push(s.bbox())
         prepared.push(s.prepare())
     }
-    Mask { name: m.name.clone(), shapes, prepared, tree: gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE) }
+    Mask { name: name.clone(), shapes, prepared, tree: gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE) }
 }
 
 /// What a mask is to a geometry.
@@ -1532,8 +1578,12 @@ priv struct Stat {
     kind: gtx.table.FieldType
 }
 
-/// The summaries the `stats` parameter asks for, of the fields of `l`.
+/// The summaries the `stats` parameter asks for, of the fields of `l`: `dissolve`'s, whose errors
+/// are `dissolve-field` and `dissolve-stats`, or another operation's, whose are `stats-field` and
+/// `stats-invalid`.
 priv fn stats_of(o: Op, l: gtx.table.Layer, a: Args, by: [str]) -> Vec<Stat> fails { Error } {
+    let field_code = if o.command == "dissolve" { "dissolve-field" } else { "stats-field" }
+    let stats_code = if o.command == "dissolve" { "dissolve-stats" } else { "stats-invalid" }
     let out: Vec<Stat> = []
     let items = if arg(a, "stats") is .Fields(f) { f } else { [] }
     let names: Vec<str> = []
@@ -1545,15 +1595,15 @@ priv fn stats_of(o: Op, l: gtx.table.Layer, a: Args, by: [str]) -> Vec<Stat> fai
             let pair = std.text.rsplit_once(item, ":") ?? std.text.Pair { before: item.clone(), after: "" }
             let field = pair.before
             let stat = pair.after
-            let col = try { l.require_field(field)? } catch { gtx.table.Error { message, .. } => fail Error { code: "dissolve-field", message } }
+            let col = try { l.require_field(field)? } catch { gtx.table.Error { message, .. } => fail Error { code: field_code, message } }
             let fk = l.fields[col].kind
             if (stat == "sum" || stat == "mean") && !(fk.is_numeric() || fk == .Null) {
-                fail Error { code: "dissolve-stats", message: "`$field` is a ${fk.name()} field, so it has no $stat; `sum` and `mean` need numbers" }
+                fail Error { code: stats_code, message: "`$field` is a ${fk.name()} field, so it has no $stat; `sum` and `mean` need numbers" }
             }
             let kind: gtx.table.FieldType = if stat == "count" { .Int } else if stat == "mean" { .Float } else if stat == "sum" { if fk == .Int { .Int } else { .Float } } else { fk }
             Stat { stat, col: .Some(col), name: "${stat}_$field", kind }
         }
-        if names.contains(s.name) { fail Error { code: "dissolve-stats", message: "two of `${o.command}`'s fields would be named `${s.name}`" } }
+        if names.contains(s.name) { fail Error { code: stats_code, message: "two of `${o.command}`'s fields would be named `${s.name}`" } }
         names.push(s.name.clone())
         out.push(s)
     }
