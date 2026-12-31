@@ -188,7 +188,7 @@ def handmade() -> None:
         write_file(f"crs-{form}.arrow", wkb_table(names, geoms, field))
     write_file("spherical.arrow", wkb_table(names, geoms, wkb_field("geometry", projjson("OGC:CRS84"),
                                                                      edges="spherical")))
-    gdf = gpd.GeoDataFrame({"name": ["a", "b"], "centre": gpd.GeoSeries([Point(0.5, 0.5), None], crs="EPSG:3857")},
+    gdf = gpd.GeoDataFrame({"name": ["a", "b"], "center": gpd.GeoSeries([Point(0.5, 0.5), None], crs="EPSG:3857")},
                            geometry=[Polygon(ring(0, 0, 1, 1)), Point(5, 5)], crs="EPSG:3857")
     write_file("two-geometries.arrow", pa.table(gdf.to_arrow(geometry_encoding="WKB")))
     write_file("no-geometry.arrow", pa.table({"name": ["a", "b"], "n": [1, 2]}))
