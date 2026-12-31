@@ -1,0 +1,126 @@
+namespace gtx.app
+
+// The approachability test, walked through as a newcomer would: find a place, open a file, color
+// it by a field, measure a distance and export the map, with only what the window shows, from
+// the Earth it opens onto. Each task is held to the few clicks and keys it takes now.
+
+/// Clicks `id` in the window, as one action of `n`: whether it was there to click.
+priv fn tap(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id, mut n: u64) -> bool {
+    n += 1
+    click_on(mut w, mut s, id)
+}
+
+/// Types `text` into the field with the keyboard, as one action of `n`.
+priv fn typed(mut w: ui.Scene<Msg>, mut s: App, text: str, mut n: u64) {
+    n += 1
+    w.input_with(mut s, .Commit { text: text.clone() }, draw, on)
+}
+
+/// Clicks the map at (`x`, `y`) in the pane, as one action of `n`.
+priv fn tap_map(mut w: ui.Scene<Msg>, mut s: App, x: f64, y: f64, mut n: u64) {
+    n += 1
+    pointer(mut w, mut s, 0, x, y)
+    pointer(mut w, mut s, 2, x, y)
+}
+
+test "a newcomer finds a place, opens a file, colors it by a field, measures a distance and exports the map" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.write("/data/countries.geojson", countries)?
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let s = App.new()
+            s.earth = provide { std.sys.Host } { Earth.load(EARTH) }
+            s.rebuild([], true)
+            let pics = Pictures.new()
+            settle(mut s, mut sh, mut w, mut pics)
+            let bar = toolbar_id()
+            let side = ui.key("root").child("main").child("body").child("side")
+            let body = side.child("pane").child("body")
+
+            // 1. Find a place: the search in the toolbar, the place's name, and Return.
+            let n: u64 = 0
+            assert tap(mut w, mut s, bar.child("find").child("search"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.palette && w.focused() == palette_field_id()
+            typed(mut w, mut s, "Lisbon", mut n)
+            assert s.query == "Lisbon" && s.items.len() > 0 && s.items[0].kind == .Named && s.items[0].title == "Lisbon"
+            n += 1
+            key(mut w, mut s, .Enter, ui.Mods {})
+            s.land()
+            settle(mut s, mut sh, mut w, mut pics)
+            let there: Option<gtx.geom.Coord> = if s.globe { .Some(s.center) } else { middle_of(s) }
+            assert !s.palette && near(there, .Some(gtx.geom.xy(-9.15, 38.72)), 0.05) && n == 3
+
+            // 2. Open a file: Open in the toolbar, and the file picked in the dialog.
+            n = 0
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/data/countries.geojson"]))
+            assert tap(mut w, mut s, bar.child("file").child("open"), mut n)
+            n += 1
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.files.len() == 1 && s.files[0].name == "countries" && s.rows_in(0) == 177 && n == 2
+
+            // 3. Color it by a field: the Layer view, Color by, the field's name, and the field.
+            n = 0
+            assert tap(mut w, mut s, bar.child("views").child("layer"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.side && s.tab == .Layer && s.layer_part == .Style
+            assert tap(mut w, mut s, body.child("by").child("pick"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.picking == .ColorBy
+            // Countries have many fields: the picker has a field to find one by its name.
+            let picker = body.child("picker")
+            assert tap(mut w, mut s, picker.child("find"), mut n)
+            typed(mut w, mut s, "pop_est", mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.pick_text == "pop_est"
+            let field = if s.map is .Some(m) { m.sources[s.src(0) ?? 0].layer.field_index("POP_EST") ?? 0 } else { 0 }
+            assert tap(mut w, mut s, picker.index(field).child("name"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.files[0].look.by == "POP_EST" && s.picking == .Nothing && n == 5
+
+            // 4. Measure a distance: the Measure view, two clicks on the map, and Done.
+            n = 0
+            assert tap(mut w, mut s, bar.child("views").child("measure"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.tab == .Measure && s.measuring
+            let x = s.pane_w / 2.0
+            let y = s.pane_h / 2.0
+            tap_map(mut w, mut s, x, y, mut n)
+            tap_map(mut w, mut s, x + 120.0, y, mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.measure.len() == 2
+            assert tap(mut w, mut s, pane_id().child("chrome").child("top").child("measured").child("done"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.measures.kept.len() == 1 && s.measures.kept[0].points.len() == 2 && n == 4
+
+            // 5. Export the map: the picture in the toolbar, and where it goes in the dialog.
+            n = 0
+            std.sys.Fs.make_dir_all("/out")?
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/out/map.png"))
+            assert tap(mut w, mut s, bar.child("out").child("png"), mut n)
+            n += 1
+            settle(mut s, mut sh, mut w, mut pics)
+            let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert calls.len() == 1 && calls[0].default_name == .Some("countries.png") && s.note == "saved the map to `/out/map.png`" && n == 2
+            let bytes = std.sys.Fs.read("/out/map.png")?
+            assert bytes.len() > 1000 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+
+            // What was done is the map's history, to go back over in the History view.
+            assert tap(mut w, mut s, bar.child("views").child("history"), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.tab == .History && s.steps.list.len() == 3
+            assert s.steps.list[0].label == "Open countries" && s.steps.list[1].label == "Color countries by POP_EST" && s.steps.list[2].label == "Keep measurement “Measurement 1”"
+            assert tap(mut w, mut s, body.child("steps").index(1), mut n)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.steps.at == 1 && s.files[0].look.by == "" && s.measures.kept.len() == 0
+            key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true })
+            key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true })
+            assert s.steps.at == 3 && s.files[0].look.by == "POP_EST" && s.measures.kept.len() == 1
+            assert tap(mut w, mut s, side.child("head").child("undo"), mut n)
+            assert s.measures.kept.len() == 0 && s.note == "undid “Keep measurement “Measurement 1””"
+        }
+    }
+}
