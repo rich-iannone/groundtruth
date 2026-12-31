@@ -82,6 +82,18 @@ map riverside.svg \
   "gtx spatial-filter places.csv riverside.geojson --with rivers.geojson --distance \"100 km\"" \
   "gtx render --style riverside.json -o riverside.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --width 600"
 
+# Analysis
+map voronoi.svg \
+  "gtx filter countries.geojson europe.geojson --where \"CONTINENT = 'Europe'\"" \
+  "gtx spatial-filter places.csv european-places.geojson --with europe.geojson --relation within" \
+  "gtx reproject european-places.geojson european-places.fgb --to EPSG:3035" \
+  "gtx voronoi european-places.fgb european-cells.fgb --mask europe.geojson" \
+  "gtx delaunay european-places.fgb european-edges.fgb --edges" \
+  "gtx render --style voronoi.json -o voronoi.svg --bbox -12,35,42,64 --width 700"
+map borders.svg \
+  "gtx boundary countries.geojson borders.geojson --neighbors" \
+  "gtx render --style borders.json -o borders.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --width 600"
+
 # Reading and writing layers: this one is fetched from flatgeobuf.org, about 2 MB of it
 map counties.svg \
   "gtx render https://flatgeobuf.org/test/data/UScounties.fgb -o counties.svg --bbox -80,40,-72,45 --width 800"
