@@ -3,7 +3,7 @@
 
 Symbol layers draw an `icon-image` by Maki's name for it ("restaurant", "fast-food"). This
 script reads the icons from Maki's npm package, each a 15 by 15 SVG of filled paths, and writes
-their path data as Blood constants, sorted by name. Maki is under CC0 1.0; its licence is
+their path data as Blood constants, sorted by name. Maki is under CC0 1.0; its license is
 copied beside the data.
 
 Usage: python3 tools/maki/gen_maki.py [path/to/maki-8.0.1.tgz]
@@ -60,14 +60,14 @@ def path_data(svg, name):
 def main():
     tar = read_package(sys.argv[1] if len(sys.argv) > 1 else None)
     icons = {}
-    licence = None
+    license_text = None
     for m in tar.getmembers():
         if m.name == "package/LICENSE.txt":
-            licence = tar.extractfile(m).read().decode()
+            license_text = tar.extractfile(m).read().decode()
         match = re.fullmatch(r"package/icons/([a-z0-9-]+|[a-z0-9-]+-JP)\.svg", m.name)
         if match:
             icons[match.group(1)] = path_data(tar.extractfile(m).read().decode(), match.group(1))
-    if licence is None:
+    if license_text is None:
         sys.exit("error: the package has no LICENSE.txt")
     names = sorted(icons)
     out = io.StringIO()
@@ -87,7 +87,7 @@ def main():
     with open(OUT, "w") as f:
         f.write(out.getvalue())
     with open(LICENSE_OUT, "w") as f:
-        f.write(licence)
+        f.write(license_text)
     print(f"wrote {len(names)} icons to {os.path.relpath(OUT, ROOT)}")
 
 
