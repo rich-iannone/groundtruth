@@ -56,17 +56,123 @@ priv fn keeps(op: OverlayOp, a: bool, b: bool) -> bool {
     }
 }
 
+/// The window an overlay whose result lies in `b` is worked in: `b` grown by a tenth of its
+/// larger side, as GEOS grows its clipping envelope, and by at least a billionth of its
+/// coordinates, so that what clipping adds along the window's border stays clear of the result.
+priv fn window_of(b: Bbox) -> Bbox {
+    if b.is_empty() { return b }
+    let most = std.f64.max(std.f64.max(std.f64.max(b.minx.abs(), b.maxx.abs()), std.f64.max(b.miny.abs(), b.maxy.abs())), 1.0)
+    b.expand(std.f64.max(0.1 * std.f64.max(b.width(), b.height()), 1e-9 * most))
+}
+
+priv fn box_inside(a: Bbox, b: Bbox) -> bool { a.minx > b.minx && a.maxx < b.maxx && a.miny > b.miny && a.maxy < b.maxy }
+
+/// `g` taken apart, keeping only what can matter inside the window `w`. An intersection or a
+/// difference is worked inside a window a little larger than where its result can be, as GEOS's
+/// overlay is, so that a short road cut by a country with a long coast nodes only the coast near
+/// the road.
+priv fn parts_within(g: Geometry, w: Bbox) -> Parts {
+    let p = Parts { points: [], lines: [], polys: [] }
+    add_parts_within(g, w, mut p)
+    p
+}
+
+priv fn add_parts_within(g: Geometry, w: Bbox, mut p: Parts) {
+    match g {
+        .Empty => {},
+        .Point(c) => if c.is_finite() { p.points.push(c) },
+        .MultiPoint(pts) => for c in pts { if c.is_finite() { p.points.push(c) } },
+        .LineString(pts) => add_line_within(pts, w, mut p),
+        .MultiLineString(lines) => for l in lines { add_line_within(l, w, mut p) },
+        .Polygon(rings) => add_polygon_within(rings, w, mut p),
+        .MultiPolygon(polys) => for r in polys { add_polygon_within(r, w, mut p) },
+        .Collection(gs) => for x in gs { add_parts_within(x, w, mut p) },
+    }
+}
+
+/// The runs of a line's segments whose boxes reach `w`. Where a run is cut off, its new end lies
+/// outside `w`, so the ends it gains are not where any result is.
+priv fn add_line_within(pts: [Coord], w: Bbox, mut p: Parts) {
+    if pts.len() == 0 { return }
+    let b = bbox_of(pts)
+    if !b.intersects(w) { return }
+    if box_inside(b, w) {
+        p.lines.push(pts.to_vec())
+        return
+    }
+    let run: Vec<Coord> = []
+    for i in 1..pts.len() {
+        if Bbox.empty().add(pts[i - 1]).add(pts[i]).intersects(w) {
+            if run.len() == 0 { run.push(pts[i - 1]) }
+            run.push(pts[i])
+        } else if run.len() > 0 {
+            p.lines.push(std.mem.take(mut run))
+        }
+    }
+    if run.len() > 0 { p.lines.push(run) }
+}
+
+/// A polygon's rings clipped to `w`, as Sutherland and Hodgman clip one, so that each winds round
+/// the same places inside it, though it can run along the window's border and back. Each ring is
+/// turned the way `add_paths` turns it before it is clipped, and one that the window leaves
+/// winding round nothing is left out: the whole polygon, when it is the shell. The rings are
+/// clipped to `w` grown to hold every segment that reaches it, so that those are kept as they
+/// are: a segment cut at the border would gain an end rounded off its line, and a position on the
+/// line, inside `w`, could fall to one side of what is left.
+priv fn add_polygon_within(rings: [Vec<Coord>], w: Bbox, mut p: Parts) {
+    let wide = w
+    for ring in rings {
+        let b = bbox_of(ring)
+        if box_inside(b, w) || !b.intersects(w) { continue }
+        for i in 0..ring.len() {
+            let s = Bbox.empty().add(ring[i]).add(ring[(i + 1) % ring.len()])
+            if s.intersects(w) { wide = wide.union(s) }
+        }
+    }
+    let kept: Vec<Vec<Coord>> = []
+    for k in 0..rings.len() {
+        let b = bbox_of(rings[k])
+        if !b.intersects(w) {
+            if k == 0 { return }
+            continue
+        }
+        if box_inside(b, w) {
+            kept.push(rings[k].clone())
+            continue
+        }
+        let ring = closed_ring(rings[k])
+        if ring.len() < 4 {
+            if k == 0 { return }
+            continue
+        }
+        if (ring_signed_area(ring) > 0.0) != (k == 0) { ring.reverse() }
+        let cut = clip_ring(ring, wide)
+        let area = if cut.len() < 4 { 0.0 } else { ring_signed_area(cut) }
+        if (k == 0 && !(area > 0.0)) || (k > 0 && !(area < 0.0)) {
+            if k == 0 { return }
+            continue
+        }
+        kept.push(cut)
+    }
+    if kept.len() > 0 { p.polys.push(kept) }
+}
+
 /// Where both `a` and `b` are.
 pub fn Geometry.intersection(a: Geometry, b: Geometry) -> Geometry {
-    if !a.bbox().intersects(b.bbox()) { return .Empty }
-    overlay_parts(parts_of(a), parts_of(b), .Intersection)
+    let ba = a.bbox()
+    let bb = b.bbox()
+    if !ba.intersects(bb) { return .Empty }
+    let w = window_of(Bbox.of(std.f64.max(ba.minx, bb.minx), std.f64.max(ba.miny, bb.miny), std.f64.min(ba.maxx, bb.maxx), std.f64.min(ba.maxy, bb.maxy)))
+    overlay_parts(parts_within(a, w), parts_within(b, w), .Intersection)
 }
 
 /// Where either `a` or `b` is.
 pub fn Geometry.union(a: Geometry, b: Geometry) -> Geometry { overlay_parts(parts_of(a), parts_of(b), .Union) }
 
 /// Where `a` is and `b` is not.
-pub fn Geometry.difference(a: Geometry, b: Geometry) -> Geometry { overlay_parts(parts_of(a), parts_of(b), .Difference) }
+pub fn Geometry.difference(a: Geometry, b: Geometry) -> Geometry {
+    overlay_parts(parts_of(a), parts_within(b, window_of(a.bbox())), .Difference)
+}
 
 /// Where one of `a` and `b` is but not both.
 pub fn Geometry.sym_difference(a: Geometry, b: Geometry) -> Geometry {
@@ -275,6 +381,29 @@ priv fn box_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Coord> {
     [xy(x0, y0), xy(x1, y0), xy(x1, y1), xy(x0, y1), xy(x0, y0)]
 }
 
+/// A comb: a bar from 0 to 100 along x and 1 high, with a tooth half a unit wide standing 9 above
+/// it in the right half of each unit, so that its shell runs in and out of any window near it.
+/// With `holes`, each tooth has a hole from 5 to 6 up, 0.3 wide.
+priv fn comb(holes: bool) -> Geometry {
+    let shell: Vec<Coord> = [xy(0.0, 0.0), xy(100.0, 0.0)]
+    for i in 0..100 {
+        let k = (99 - i).to_f64()
+        shell.push(xy(k + 1.0, 10.0))
+        shell.push(xy(k + 0.5, 10.0))
+        shell.push(xy(k + 0.5, 1.0))
+        shell.push(xy(k, 1.0))
+    }
+    shell.push(xy(0.0, 0.0))
+    let rings: Vec<Vec<Coord>> = [shell]
+    if holes {
+        for k in 0..100 {
+            let x = k.to_f64()
+            rings.push([xy(x + 0.6, 5.0), xy(x + 0.6, 6.0), xy(x + 0.9, 6.0), xy(x + 0.9, 5.0), xy(x + 0.6, 5.0)])
+        }
+    }
+    .Polygon(rings)
+}
+
 test "squares that overlap: intersection, union, difference and symmetric difference" {
     let a = Geometry.Polygon([box_ring(0.0, 0.0, 2.0, 2.0)])
     let b = Geometry.Polygon([box_ring(1.0, 1.0, 3.0, 3.0)])
@@ -390,4 +519,33 @@ test "overlay keeps the area identity on irregular shapes" {
     assert (u.area() - (a.area() + b.area() - i.area())).abs() < tol
     assert (d.area() - (a.area() - i.area())).abs() < tol
     assert (s.area() - (u.area() - i.area())).abs() < tol
+}
+
+test "an overlay worked in a window round its result is the overlay of the whole" {
+    let plain = comb(false)
+    let holed = comb(true)
+    assert plain.area() == 550.0
+    // A road across twenty teeth, one that starts in a hole and crosses nineteen more, with a hole
+    // that the window's edge cuts, and a box that a tooth's side cuts in two.
+    let road = Geometry.LineString([xy(40.2, 5.0), xy(60.2, 5.0)])
+    let high = Geometry.LineString([xy(40.75, 5.5), xy(60.2, 5.5)])
+    let small = Geometry.Polygon([box_ring(50.2, 2.0, 50.8, 4.0)])
+    let cases: Vec<(Geometry, Geometry)> = [(road.clone(), plain.clone()), (high.clone(), holed.clone()), (small.clone(), plain.clone()), (small.clone(), holed.clone())]
+    for (a, b) in cases {
+        let i = a.intersection(b)
+        let d = a.difference(b)
+        let whole_i = overlay_parts(parts_of(a), parts_of(b), .Intersection)
+        let whole_d = overlay_parts(parts_of(a), parts_of(b), .Difference)
+        assert i.equals(whole_i) && d.equals(whole_d)
+        assert i.is_valid(PLANAR) && d.is_valid(PLANAR)
+        // Taken the other way round, the comb is clipped round the small one.
+        let back = b.intersection(a)
+        assert back.equals(whole_i)
+    }
+    assert (road.intersection(plain).length() - 10.0).abs() < 1e-9
+    assert (road.difference(plain).length() - 10.0).abs() < 1e-9
+    assert (high.intersection(holed).length() - 3.9).abs() < 1e-9
+    assert (small.intersection(plain).area() - 0.6).abs() < 1e-9
+    assert (small.difference(plain).area() - 0.6).abs() < 1e-9
+    assert (plain.difference(small).area() - 549.4).abs() < 1e-9
 }
