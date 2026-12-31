@@ -94,7 +94,8 @@
   streets, point at anything for its fields. Drop your own files on it and they are layers to
   style, query, select, measure, check and transform, with a table, a legend, a command palette
   and every operation a click away. Each tool shows the `gtx` command that does the same, so a
-  script or an agent can take up what was tried in the window. See
+  script or an agent can take up what was tried in the window. Undo anything, and keep the map as
+  a project, a folder of text to open again, diff or share. See
   [The desktop app](#the-desktop-app).
 - **Dependency-free.** `gtx` is one executable and the app is one application, each with all it
   needs built in, down to the font that labels the maps and, in the app, the Earth. There is
@@ -106,7 +107,8 @@
   against Pointblank's. See [Tested and validated](#tested-and-validated).
 - **Every step is recorded.** Set `GTX_LOG` and each operation adds a line to an op log: the
   command, who ran it, when, where, and the BLAKE3 hash of every file it read and wrote.
-  `gtx replay --check` runs the log again and shows that each step still makes what it made.
+  `gtx replay --check` runs the log again and shows that each step still makes what it made. A
+  project made in the app keeps the op log of its tools, and `gtx project --replay` checks it.
 - **Made for scripts and agents as well as people.** Every operation has a name, a version and
   a JSON Schema for its parameters, with hints (read-only, destructive, idempotent,
   deterministic). `gtx ops --json` lists them all, `--json` gives any report as data, and every
@@ -231,13 +233,15 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   goes there; or a latitude and longitude as people write them, `48.8566, 2.3522` or
   `48°51′24″N 2°21′08″E`, and centers the map there with a pin; or a scale, such as `1:50,000`.
 - **Open files your way.** Pick them, drop them on the window, paste them with ⌘V, open them
-  from the Finder, or pick one from **Open Recent** or the list the window starts with.
+  from the Finder, or pick one from **Open Recent** or the list the window starts with. ⌘⇧O
+  opens a layer at a public https URL, such as a FlatGeobuf file on the web.
 - **Style by any field.** Color a layer by a field, in three to seven classes by quantile,
   equal or natural breaks, from six ramps, with the legend drawn for it; size circles at the
   middles of its features by a field of numbers, their areas in proportion; set its opacity and
   its labels.
 - **Point, click, select.** Point at a feature to see its fields in the Inspector; click to lock
-  it there and select it, shift-click to add more, ⌘-drag a box over some, or select every feature that meets a condition such as
+  it there and select it, shift-click to add more, ⌘-drag a box over some, ⌥⌘-drag a lasso
+  around them, or select every feature that meets a condition such as
   `POP_EST > 10000000 and CONTINENT = 'Africa'`. Selected features are drawn in front, labels
   and all.
 - **The attribute table.** Every feature and field, page by page, with the selection shown in
@@ -259,6 +263,14 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 - **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
   its CRS, as `gtx validate` and `gtx doctor` do, and opens the tool that fixes what it finds,
   such as repairing the geometry or swapping x and y, ready to run.
+- **Undo anything.** ⌘Z and ⌘⇧Z undo and redo whatever changed the map: a layer opened, a
+  style, a tool run, a measurement or a bookmark. The History view lists the steps, to go back
+  to any with a click, with the `gtx` command under each tool run, and copies the operations as
+  a script.
+- **Keep the map as a project.** ⌘S saves it as a folder of text, such as `Atlas.gt`: its layers
+  by their paths, each with its style, those the tools made in its `data/` with the op log of
+  how, and its view, bookmarks and measurements. Share it as a `.gtz`, a zip with the files it
+  reads, and check it from a shell with `gtx project`, which can run its op log again.
 - **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
   the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
@@ -270,7 +282,8 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   smart zoom on the trackpad, and **Open With** from the Finder. The toolbar shows its tools as
   SF Symbols with their names under them, or as icons alone in rounded groups, or as text. A
   right-click on it picks which, and a tooltip names each tool and its key. At its far right,
-  **Inspector**, **Measure**, **Layer** and **Tools** pick what the panel at the right shows;
+  **Inspector**, **Measure**, **Layer**, **Tools** and **History** pick what the panel at the
+  right shows;
   picking the one shown, or ⌥⌘I, hides the panel.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
@@ -305,14 +318,32 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   </picture>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-project.dark.webp">
+    <img src="assets/readme/app-project.light.webp" width="100%" alt="GroundTruth's window with a project, Atlas, opened over Africa in Equal Earth: the countries colored by population estimate in Viridis, the rivers, lakes and their buffers, which are hidden, and the rivers' buffers of 50 km dissolved into one area, which is the active layer. A measurement kept, Cairo to Cape Town, 7,239 km, is drawn in violet, and the layers panel lists the bookmark kept, Africa. The History view on the right, picked at the toolbar's far right, has Undo and Redo at its top, and lists how the map began, Open “Atlas”, picked, with the note that nothing has been done to it since. Under OPERATIONS 2 are the two commands of the project's op log, gtx buffer ../rivers.geojson data/rivers-buffer.geojson --distance '50 km' and gtx dissolve data/rivers-buffer.geojson data/rivers-buffer-dissolve.geojson, with a Copy as Script button, and the hint that ⌘Z undoes the last step and ⌘⇧Z redoes it. The status bar says opened “Atlas”.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-url.dark.webp">
+    <img src="assets/readme/app-url.light.webp" width="100%" alt="GroundTruth's window with one layer, UScounties, read from FlatGeobuf's test data at https://flatgeobuf.org/test/data/UScounties.fgb, over the southern and central United States at zoom 4.4. The counties are outlined and named, and those of six states are colored by STATE_FIPS: Texas in blue, Kansas in orange, Missouri in light blue, Kentucky in pink, Virginia in green and Georgia in gold, with the rest in gray. The legend in the layers panel lists the six codes and 'and 1 more'. The Layer view's Info on the right gives the layer's URL under its name, its 3,221 areas, its CRS, EPSG:4269 (NAD83), its extent, a Check button for its health, and its six fields.">
+  </picture>
+</p>
+
 <details>
 <summary>Keyboard shortcuts</summary>
 
 | Key | Action |
 |---|---|
 | ⌘K or / | Search commands, layers, tools, projections, features and places |
-| ⌘O | Open files |
+| ⌘O | Open files, or a project |
+| ⌘⇧O | Open a layer at a URL |
 | ⌘V | Open the files on the clipboard |
+| ⌘Z and ⌘⇧Z | Undo, and redo |
+| ⌘S and ⌘⇧S | Save the map as a project, or as another |
+| ⌘N | Start a new map |
 | ⌘⇧D | Download an area |
 | ⌘0 or 0 | Fit the map to the layers |
 | ⌘= and ⌘−, or + and − | Zoom in and out |
@@ -326,6 +357,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 | Double-click | Zoom in there; with ⌥, out; measuring, keep the measurement |
 | ⇧-drag | Zoom to the box drawn |
 | ⌘-drag | Select what the box drawn touches; with ⇧ too, add it |
+| ⌥⌘-drag | Select what the loop drawn touches, a lasso; with ⇧ too, add it |
 | Right-click | What can be done there |
 | ⌘A | Select every feature of the active layer |
 | ⌘C | Copy the selection as TSV |
@@ -336,7 +368,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 | Delete | Take back the last measured point |
 | Return | Keep the measurement, in the Measure view and on the map |
 | ⌘1 and ⌘2 | Show the Inspector, or the Measure view |
-| ⌘3 and ⌘4 | Show the active layer's style and info, or the tools |
+| ⌘3, ⌘4 and ⌘5 | Show the active layer's style and info, the tools, or the history |
 | ⌥⌘I | Show or hide the panel at the right |
 | L | Show or hide the labels |
 | P | Pick a projection |
@@ -364,12 +396,15 @@ options, to start the window so:
   --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
   --where COND (select the top file's features), --pin LON,LAT,
   --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
-  --table, --health (check the top file), --panel inspector|measure|style|info|tools|hidden,
+  --table, --health (check the top file),
+  --panel inspector|measure|style|info|tools|history|hidden,
   --size-by FIELD, --palette TEXT, --tool COMMAND (choose a tool), --param NAME=VALUE,
   --run (run it on the top file), --measure LON,LAT/..., --measure-area,
   --measurement N (pick the Nth measurement kept), --bookmark N, --shortcuts,
   --toolbar icon-and-text|icon-only|text-only, --large-areas skipped|found,
   --theme light|dark
+A FILE is a layer's file; a project, a .gt folder or the .gtz it is shared as, which is opened
+alone; or the public https URL of a layer, read with no credentials, as Open URL reads it.
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
@@ -385,15 +420,20 @@ GroundTruth --screenshot app-measure.png --size 1280x800 --basemap map \
 GroundTruth --screenshot app-tools.png --size 1280x1120 --at 45,-1,2.0 \
   --tool spatial-filter --param with=rivers --param "distance=100 km" --run \
   countries.geojson rivers.geojson places.geojson
+GroundTruth --screenshot app-project.png --size 1280x800 --panel history Atlas.gt
+GroundTruth --screenshot app-url.png --size 1280x800 --at -90,35,4.4 \
+  --color-by STATE_FIPS --panel info https://flatgeobuf.org/test/data/UScounties.fgb
 ```
 
-For the last, `readme.py` first keeps three measurements in the home it gives the app. A
-screenshot reads the measurements kept but never writes them.
+For the measurements, `readme.py` first keeps three in the home it gives the app. A screenshot
+reads the measurements kept but never writes them. For the project, it runs `gtx buffer` and
+`gtx dissolve` into `Atlas.gt/data` with the project's op log, and writes its `project.json`.
 
 </details>
 
-The app opens local files only. It goes online for public data alone, and sends no credentials:
-the street map's tiles from OpenFreeMap, and an area's data from Overture's public release. The
+The app goes online for public data alone, and sends no credentials: the street map's tiles from
+OpenFreeMap, an area's data from Overture's public release, and the layers opened at public https
+URLs, which may not carry a password, a key or a token. The
 map's corner names where the streets come from, beside a **Work offline** switch. Offline, or
 started with `--offline`, it draws the streets only from the tiles it has kept (up to 500 MB) and
 the areas downloaded, and the Earth is always on the disk, in the app. It runs on macOS today;
@@ -761,6 +801,8 @@ stops the operation before it makes anything.
 - `gtx replay ops.jsonl --check` runs them without writing anything. It checks that each file an
   operation reads holds what it held, and that each file it makes, and its report, are what they
   were. The first that differs stops the replay with status 1, and says how it differs.
+- `gtx project Atlas.gt --replay` does the same for a project the app saved, from its folder, and
+  checks its layers too; `--zip Atlas.gtz` writes it to a zip to share, with the files it reads.
 
 Nothing `gtx` writes varies from run to run but the times in the log (and the time a GeoPackage
 records). Set `GTX_DETERMINISTIC=1` and those are fixed too, or taken from `SOURCE_DATE_EPOCH`,
