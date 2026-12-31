@@ -349,9 +349,9 @@ priv fn wkt_datum(name: str) -> str {
     raw.strip_prefix("D_") ?? raw.clone()
 }
 
-/// A length unit in metres, snapped to a common unit when it is that unit as WKT rounds it:
+/// A length unit in meters, snapped to a common unit when it is that unit as WKT rounds it:
 /// `0.304800609601219` is the US survey foot, 1200/3937 m.
-priv fn wkt_snap_metres(m: f64) -> f64 {
+priv fn wkt_snap_meters(m: f64) -> f64 {
     for u in [1.0f64, 1000.0, 0.3048, 1200.0 / 3937.0] {
         if (m - u).abs() <= 1e-12 * u { return u }
     }
@@ -364,14 +364,14 @@ priv fn wkt_degrees(radians: f64) -> f64 {
     if (radians - degree).abs() <= 1e-12 * degree { 1.0 } else { radians / degree }
 }
 
-/// `v` units of `unit` metres, in metres; exact for the US survey foot, so that 984250 ftUS is
+/// `v` units of `unit` meters, in meters; exact for the US survey foot, so that 984250 ftUS is
 /// 300000 m.
-priv fn wkt_metres(v: f64, unit: f64) -> f64 { if unit == 1200.0 / 3937.0 { v * 1200.0 / 3937.0 } else { v * unit } }
+priv fn wkt_meters(v: f64, unit: f64) -> f64 { if unit == 1200.0 / 3937.0 { v * 1200.0 / 3937.0 } else { v * unit } }
 
-/// `m` metres in units of `unit` metres: the inverse of `wkt_metres`.
+/// `m` meters in units of `unit` meters: the inverse of `wkt_meters`.
 priv fn esri_length(m: f64, unit: f64) -> f64 { if unit == 1200.0 / 3937.0 { m * 3937.0 / 1200.0 } else { m / unit } }
 
-/// The parameters of a projection as the WKT gives them, in degrees and metres.
+/// The parameters of a projection as the WKT gives them, in degrees and meters.
 priv struct WktParams {
     x_0: f64
     y_0: f64
@@ -381,18 +381,18 @@ priv struct WktParams {
     sp2: Option<f64>
     k: Option<f64>
     aux: Option<f64>
-    /// The longitude was given as a centre, as in ESRI's spherical orthographic.
-    centre: bool
+    /// The longitude was given as a center, as in ESRI's spherical orthographic.
+    center: bool
     /// The first parameter GroundTruth does not know, if any.
     unknown: str
 }
 
 priv fn wkt_params() -> WktParams {
-    WktParams { x_0: 0.0, y_0: 0.0, lon_0: 0.0, lat_0: .None, sp1: .None, sp2: .None, k: .None, aux: .None, centre: false, unknown: "" }
+    WktParams { x_0: 0.0, y_0: 0.0, lon_0: 0.0, lat_0: .None, sp1: .None, sp2: .None, k: .None, aux: .None, center: false, unknown: "" }
 }
 
 /// Records one `PARAMETER`, with `v` converted by the unit that applies to it: `angle` degrees,
-/// `length` metres, or `scale`, per unit.
+/// `length` meters, or `scale`, per unit.
 priv fn wkt_param(mut ps: WktParams, name: str, v: f64, angle: f64, length: f64, scale: f64) {
     let n = wkt_norm(name)
     let x_0: Vec<str> = ["false_easting", "easting_at_false_origin", "easting_at_projection_centre"]
@@ -411,12 +411,12 @@ priv fn wkt_param(mut ps: WktParams, name: str, v: f64, angle: f64, length: f64,
         "scale_factor", "scale_factor_at_natural_origin", "scale_factor_at_projection_centre", "ellipsoid_scaling_factor",
     ]
     if x_0.contains(n) {
-        ps.x_0 = wkt_metres(v, length)
+        ps.x_0 = wkt_meters(v, length)
     } else if y_0.contains(n) {
-        ps.y_0 = wkt_metres(v, length)
+        ps.y_0 = wkt_meters(v, length)
     } else if lon_0.contains(n) {
         ps.lon_0 = v * angle
-        if n.ends_with("_center") || n.ends_with("_centre") { ps.centre = true }
+        if n.ends_with("_center") || n.ends_with("_centre") { ps.center = true }
     } else if lat_0.contains(n) {
         ps.lat_0 = .Some(v * angle)
     } else if sp1.contains(n) {
@@ -438,7 +438,7 @@ priv fn wkt1_projected(n: Wkt) -> Crs fails { Error } {
     let base = wkt_child(n, ["GEOGCS"]) ?? (fail syntax("PROJCS has no GEOGCS"))
     let g = wkt_geog(base)?
     let to_meter = 1.0
-    if wkt_child(n, ["UNIT"]) is .Some(u) { to_meter = wkt_snap_metres(wkt_num(u, 1)?) }
+    if wkt_child(n, ["UNIT"]) is .Some(u) { to_meter = wkt_snap_meters(wkt_num(u, 1)?) }
     if wkt_child(n, ["EXTENSION"]) is .Some(x) {
         if wkt_norm(wkt_value(x, 0)) == "proj4" {
             let c = parse_proj(wkt_value(x, 1))?
@@ -461,7 +461,7 @@ priv fn wkt2_projected(n: Wkt) -> Crs fails { Error } {
     let conversion = wkt_child(n, ["CONVERSION", "DERIVINGCONVERSION"]) ?? (fail syntax("PROJCRS has no CONVERSION"))
     let method = wkt_child(conversion, ["METHOD", "PROJECTION"]) ?? (fail syntax("CONVERSION has no METHOD"))
     let to_meter = 1.0
-    if wkt_unit(n, ["LENGTHUNIT", "UNIT"]) is .Some(u) { to_meter = wkt_snap_metres(wkt_num(u, 1)?) }
+    if wkt_unit(n, ["LENGTHUNIT", "UNIT"]) is .Some(u) { to_meter = wkt_snap_meters(wkt_num(u, 1)?) }
     let ps = wkt_params()
     for k in conversion.kids {
         if k.key != "PARAMETER" { continue }
@@ -469,13 +469,13 @@ priv fn wkt2_projected(n: Wkt) -> Crs fails { Error } {
         let length = to_meter
         let scale = 1.0
         if wkt_child(k, ["ANGLEUNIT"]) is .Some(u) { angle = wkt_degrees(wkt_num(u, 1)?) }
-        if wkt_child(k, ["LENGTHUNIT"]) is .Some(u) { length = wkt_snap_metres(wkt_num(u, 1)?) }
+        if wkt_child(k, ["LENGTHUNIT"]) is .Some(u) { length = wkt_snap_meters(wkt_num(u, 1)?) }
         if wkt_child(k, ["SCALEUNIT"]) is .Some(u) { scale = wkt_num(u, 1)? }
         if wkt_child(k, ["UNIT"]) is .Some(u) {
             // A unit of no stated kind is the kind the parameter needs.
             let f = wkt_num(u, 1)?
             angle = wkt_degrees(f)
-            length = wkt_snap_metres(f)
+            length = wkt_snap_meters(f)
             scale = f
         }
         wkt_param(mut ps, wkt_name(k), wkt_num(k, 1)?, angle, length, scale)
@@ -573,8 +573,8 @@ priv fn wkt_method(name: str, ps: WktParams, g: WktGeog, to_meter: f64) -> Crs f
         p.lat_ts = .Some(ps.sp1 ?? (if m == "behrmann" { 30.0 } else { 0.0 }))
     } else if m == "orthographic" || m == "orthographic_spherical" {
         method = .Ortho
-        // ESRI's orthographic, centred rather than with an origin, is spherical.
-        if m == "orthographic_spherical" || ps.centre { ell = Ellipsoid.sphere(ell.a) }
+        // ESRI's orthographic, centered rather than with an origin, is spherical.
+        if m == "orthographic_spherical" || ps.center { ell = Ellipsoid.sphere(ell.a) }
     } else {
         fail wkt_unsupported("the WKT projection `$name` is not one GroundTruth implements yet")
     }
@@ -1128,7 +1128,7 @@ test "datum names are folded to the short names" {
     assert wkt_datum("D_Unknown_based_on_GRS_1980_ellipsoid") == ""
     assert wkt_datum("unknown") == ""
     assert wkt_datum("D_Tokyo") == "Tokyo"
-    // Another realisation of a datum is not taken for it.
+    // Another realization of a datum is not taken for it.
     assert wkt_datum("North American Datum 1983 (CSRS)") == "North American Datum 1983 (CSRS)"
 }
 
