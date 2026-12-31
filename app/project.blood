@@ -1,0 +1,781 @@
+/// Projects: the map kept in a folder of its own, `Name.gt`, to open again as it was. It keeps
+/// the layers, drawn as they were, by where they are read from, with those made here kept in its
+/// `data/` and the op log of how the tools made them; the view, the bookmarks and the
+/// measurements. A `.gtz` is one zipped, to share. Closing a map that would lose what was done
+/// asks first whether to save it.
+namespace gtx.app
+
+/// The project open: its folder and its name; the map as it was last saved or opened, and the op
+/// log then; its layers that could not be opened, kept to be saved again; where the map is to
+/// look once it is framed; those at URLs still being read; and its layers' names, the top one
+/// first, to put those read later in their places.
+pub struct ProjectState {
+    pub dir: str
+    pub name: str
+    pub saved: Doc
+    pub log: Vec<gtx.ops.Entry>
+    pub missing: Vec<gtx.project.Layer>
+    pub going: Option<gtx.project.View>
+    pub pending: Vec<gtx.project.Layer>
+    pub names: Vec<str>
+}
+
+/// What is to be done with projects once the window is drawn, where the system's dialogs can be
+/// shown.
+@derive(Copy, Eq, Show)
+pub enum ProjectAsk {
+    Nothing
+    /// Ask which project to open, and open it.
+    Open
+    /// Save the project open; without one, as `SaveAs`.
+    Save
+    /// Ask where to save the map as a project, and save it there.
+    SaveAs
+    /// Save the project, and ask where to put it zipped, to share.
+    Share
+}
+
+/// The most bytes a `.gtz` is unzipped to.
+priv const MOST_UNZIPPED: u64 = 4000000000
+
+/// Whether closing the map would lose something: with a project open, what changed since it was
+/// saved, or an operation run since; without one, a layer that is kept nowhere, made by a tool or
+/// taken from the Earth. How an untitled map looks is not asked about.
+pub fn App.would_lose(s: App) -> bool {
+    if s.project is .Some(p) {
+        if s.doc() != p.saved { return true }
+        for e in s.done_entries() {
+            if !p.log.contains(e) { return true }
+        }
+        return false
+    }
+    for f in s.files {
+        if f.path == "" || f.data != "" { return true }
+    }
+    false
+}
+
+/// Closes the map to go on to `then`: at once, or once asked whether to save what would be lost.
+pub fn App.close_map(mut s: App, move then: Then) {
+    s.palette = false
+    if s.would_lose() { s.unsaved = .Some(then) } else { s.then = .Some(then) }
+}
+
+/// Takes the answer to whether to save what would be lost.
+pub fn App.answer_unsaved(mut s: App, answer: Answer) {
+    let then = s.unsaved.take() ?? return
+    match answer {
+        .Save => {
+            s.project_ask = if s.project is .Some(_) { .Save } else { .SaveAs }
+            s.then = .Some(then)
+        },
+        .Discard => s.then = .Some(then),
+        .Cancel => {},
+    }
+}
+
+/// Whether the window, asked to close, is to stay open to ask whether to save what would be lost.
+pub fn App.hold_quit(mut s: App) -> bool {
+    if s.quitting || !s.would_lose() { return false }
+    s.unsaved = .Some(.Quit)
+    true
+}
+
+/// Goes on to `then`, the map closed.
+pub fn App.go_on_to(mut s: App, then: Then) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    match then {
+        .Quit => s.quitting = true,
+        .New => {
+            s.clear_map("New map")
+            s.note = "started a new map"
+        },
+        .Open { path } => if path == "" { s.project_ask = .Open } else { s.open_project(path) },
+    }
+}
+
+/// Closes the map: no layer open, drawn as it starts, without a project, and with the history
+/// begun again as `begun` says. The window's own measurements and bookmarks come back, if a
+/// project's were shown.
+pub fn App.clear_map(mut s: App, begun: str) needs { std.sys.Fs } {
+    s.land()
+    s.files = []
+    s.order = []
+    s.active = 0
+    s.bank = []
+    s.spare = []
+    s.held = []
+    s.tool_job = .None
+    s.tool_text = ""
+    s.tool_error = ""
+    s.sel_rows = []
+    s.sel_version += 1
+    s.pinned = .None
+    s.hover = .None
+    s.picking = .Nothing
+    s.draft = ""
+    s.draft_error = ""
+    s.crs = .None
+    s.back = []
+    s.ahead = []
+    s.flight = .None
+    s.goto_pin = .None
+    s.globe = true
+    s.globe_chosen = false
+    s.basemap = .Imagery
+    s.basemap_chosen = false
+    s.labels = true
+    s.graticule = true
+    s.halo = true
+    s.measuring = false
+    s.measure = []
+    s.measures.at = .None
+    s.measures.editing = .None
+    s.measures.deleting = .None
+    s.bookmarks.renaming = .None
+    s.bookmarks.deleting = .None
+    if s.project is .Some(_) {
+        s.measures.kept = read_measures(s.own_measures)
+        s.measures.path = s.own_measures.clone()
+        s.bookmarks.kept = read_bookmarks(s.own_bookmarks)
+        s.bookmarks.path = s.own_bookmarks.clone()
+        s.measures.dirty = false
+        s.bookmarks.dirty = false
+    }
+    s.project = .None
+    s.rebuild([], true)
+    s.reset_steps(begun)
+}
+
+/// How `look` draws a layer, as a project keeps it.
+pub fn style_of(look: Look) -> gtx.project.Style {
+    let colors = gtx.project.colors()
+    let sizes = gtx.project.sizes()
+    let ramps = gtx.project.ramps()
+    let largest = gtx.project.largest_sizes()
+    gtx.project.Style {
+        color: if look.swatch < colors.len() { colors[look.swatch].clone() } else { "" }
+        opacity: look.opacity
+        size: sizes[std.num.min(look.size, sizes.len() - 1)].clone()
+        color_by: look.by.clone()
+        classes: look.classes
+        method: match look.method {
+            .Quantile => "quantile",
+            .Equal => "equal",
+            .Natural => "natural",
+        }
+        ramp: ramps[std.num.min(look.ramp, ramps.len() - 1)].clone()
+        labels: look.label != NO_LABELS
+        label_by: if look.label == NO_LABELS { "" } else { look.label.clone() }
+        filter: look.filter.clone()
+        size_by: look.size_by.clone()
+        largest: largest[std.num.min(look.largest, largest.len() - 1)].clone()
+    }
+}
+
+/// The look `style` gives a layer that would start as `base` does: its color, where the style
+/// gives none, and what of it the style's words do not name.
+pub fn look_of(style: gtx.project.Style, base: Look) -> Look {
+    let look = base.clone()
+    if gtx.project.index_of(gtx.project.colors(), style.color) is .Some(c) { look.swatch = c }
+    look.opacity = if style.opacity.is_finite() { std.f64.clamp(style.opacity, 0.0, 1.0) } else { 1.0 }
+    if gtx.project.index_of(gtx.project.sizes(), style.size) is .Some(z) { look.size = z }
+    look.by = style.color_by.clone()
+    look.classes = std.num.min(std.num.max(style.classes, gtx.project.FEWEST_CLASSES), MOST_CLASSES)
+    look.method = if style.method == "equal" { Classify.Equal } else if style.method == "natural" { Classify.Natural } else { Classify.Quantile }
+    if gtx.project.index_of(gtx.project.ramps(), style.ramp) is .Some(r) { look.ramp = r }
+    look.label = if style.labels { style.label_by.clone() } else { NO_LABELS }
+    look.filter = style.filter.clone()
+    look.size_by = style.size_by.clone()
+    if gtx.project.index_of(gtx.project.largest_sizes(), style.largest) is .Some(z) { look.largest = z }
+    look
+}
+
+/// Where the map looks, as a project keeps it: the longitude and latitude at the middle of the
+/// pane, or that the globe faces, and the zoom.
+pub fn App.view_kept(s: App) -> Option<gtx.project.View> {
+    if s.map is .None || s.view.width == 0 { return .None }
+    let middle = s.lonlat_at(s.pane_w / 2.0, s.pane_h / 2.0)
+    if middle == .None && s.globe { middle = .Some(s.center) }
+    let c = middle ?? return .None
+    let zoom = s.zoom()
+    if !(c.x.is_finite() && c.y.is_finite() && zoom.is_finite()) { return .None }
+    .Some(gtx.project.View { lon: wrapped(c.x), lat: std.f64.clamp(c.y, -90.0, 90.0), zoom: std.f64.clamp(zoom, 0.0, gtx.project.MAX_ZOOM) })
+}
+
+/// Puts `bytes` in `out` at `rel`, in place of what was there.
+priv fn put_file(mut out: Vec<(str, Vec<u8>)>, rel: str, move bytes: Vec<u8>) {
+    for i in 0..out.len() {
+        if out[i].0 == rel {
+            out[i].1 = move bytes
+            return
+        }
+    }
+    out.push((rel.clone(), move bytes))
+}
+
+/// The files of the folder `dir` in its `data/`, by their paths in it, with their bytes.
+priv fn data_in(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let all = (try { gtx.project.files_in(dir)? }).ok() ?? return out
+    for rel in all {
+        if !gtx.project.is_data(rel) { continue }
+        if (try { std.sys.Fs.read("$dir/$rel")? }).ok() is .Some(b) { out.push((rel.clone(), b)) }
+    }
+    out
+}
+
+/// The folder `dir`, with the links on the way to it followed, as the paths of the files opened
+/// are, for their paths to be written from it: `/tmp` is `/private/tmp` on a Mac. The folder
+/// itself may not be there yet.
+priv fn resolved_dir(dir: str) -> str needs { std.sys.Fs } {
+    if (try { std.sys.Fs.resolve(dir)? }).ok() is .Some(d) { return d }
+    let f = std.path.host_flavor()
+    let up = (try { std.path.parent_in(f, dir)? }).ok() ?? return dir.clone()
+    let base = (try { std.path.file_name_in(f, dir)? }).ok() ?? return dir.clone()
+    let there = (try { std.sys.Fs.resolve(up)? }).ok() ?? return dir.clone()
+    std.path.join_in(f, there, base)
+}
+
+/// Saves the map as the project in the folder `given`, made if it is not there: its
+/// `project.json`, the op log, the bookmarks and the measurements, and in `data/` the layers made
+/// here, those the tools made as the op log says and the rest as GeoJSON. Saved as another
+/// project, what the first keeps in `data/` goes too. Nothing in the folder is deleted. Whether
+/// it could, with `note` saying how it went.
+pub fn App.save_project(mut s: App, given: str) -> bool needs { std.sys.Fs } {
+    let dir = resolved_dir(given)
+    let name = gtx.project.name_of(dir)
+    let (old_dir, missing, pending): (str, Vec<gtx.project.Layer>, Vec<gtx.project.Layer>) = if s.project is .Some(p) { (p.dir.clone(), p.missing.clone(), p.pending.clone()) } else { ("", [], []) }
+    let elsewhere = old_dir != "" && old_dir != dir
+    let written: Vec<(str, Vec<u8>)> = if elsewhere { data_in(old_dir) } else { [] }
+    let p = gtx.project.Project.new("GroundTruth $VERSION")
+    // The files made here, by where they are, each with the path in `data/` it is to be kept at.
+    let named: Vec<(u64, str)> = []
+    let taken: Vec<str> = []
+    for i in s.order {
+        if i >= s.files.len() { continue }
+        let f = s.files[i]
+        let source = if f.data != "" {
+            let files = s.data_files(f)
+            if files.len() == 0 {
+                if s.layer_bytes_of(i) is .Some(b) { put_file(mut written, f.data, b) }
+            }
+            for (rel, bytes) in move files { put_file(mut written, rel, move bytes) }
+            f.data.clone()
+        } else if gtx.vfs.is_url(f.path) {
+            f.path.clone()
+        } else if f.path != "" {
+            gtx.project.source_of(dir, (try { std.sys.Fs.resolve(f.path)? }).ok() ?? f.path.clone())
+        } else {
+            let rel = s.data_name(f.name, taken)
+            taken.push(rel.clone())
+            if s.layer_bytes_of(i) is .Some(b) { put_file(mut written, rel, b) }
+            named.push((i, rel.clone()))
+            rel
+        }
+        p.layers.push(gtx.project.Layer { name: f.name.clone(), source, shown: f.shown, style: style_of(f.look) })
+    }
+    // Those that could not be opened, or are still being read, are kept, at the bottom.
+    let kept_missing: Vec<gtx.project.Layer> = []
+    for l in missing {
+        if p.layer(l.name) is .Some(_) { continue }
+        let moved = l.clone()
+        if elsewhere && !gtx.project.is_data(l.source) { moved.source = gtx.project.source_of(dir, gtx.project.source_path(old_dir, l.source)) }
+        p.layers.push(moved.clone())
+        kept_missing.push(moved)
+    }
+    for l in pending {
+        if p.layer(l.name) is .None { p.layers.push(l.clone()) }
+    }
+    p.active = if s.active < s.files.len() { s.files[s.active].name.clone() } else { "" }
+    p.map = gtx.project.Settings {
+        crs: if s.crs is .Some(c) { if c.code != "" { c.code.clone() } else { c.proj_string() } } else { "" }
+        globe: s.globe
+        basemap: match s.basemap {
+            .Imagery => "imagery",
+            .Map => "map",
+            .Off => "none",
+        }
+        labels: s.labels
+        graticule: s.graticule
+        halo: s.halo
+        streets: s.streets.on
+    }
+    p.view = s.view_kept()
+    // The op log: the project's, then what ran since; and what the tools made that it says they
+    // wrote, or that the map has.
+    let log = s.history_entries()
+    let wanted: Vec<str> = []
+    for e in log { wanted.push(e.output.clone()) }
+    for f in s.files { wanted.push(f.data.clone()) }
+    for (rel, bytes) in s.held {
+        if wanted.contains(rel) { put_file(mut written, rel, bytes.clone()) }
+    }
+    let lines = ""
+    for e in log { lines = "$lines${e.to_json()}\n" }
+    let failed = try {
+        std.sys.Fs.make_dir_all("$dir/${gtx.project.DATA_DIR}")?
+        for (rel, bytes) in written {
+            let at = "$dir/$rel"
+            let same = (try { std.sys.Fs.read(at)? }).ok() ?? []
+            if same.len() == bytes.len() && same == bytes { continue }
+            if (try { std.path.parent(at)? }).ok() is .Some(up) { std.sys.Fs.make_dir_all(up)? }
+            std.sys.Fs.write(at, bytes)?
+        }
+        let log_bytes: [u8] = lines
+        let bookmarks: [u8] = bookmarks_text(s.bookmarks.kept)
+        let measures: [u8] = measures_text(s.measures.kept)
+        let json: [u8] = p.to_json()
+        std.sys.Fs.write("$dir/${gtx.project.LOG_FILE}", log_bytes.to_vec())?
+        std.sys.Fs.write("$dir/${gtx.project.BOOKMARKS_FILE}", bookmarks.to_vec())?
+        std.sys.Fs.write("$dir/${gtx.project.MEASUREMENTS_FILE}", measures.to_vec())?
+        // The project's own file last, so that one saved halfway still opens as it was.
+        std.sys.Fs.write("$dir/${gtx.project.PROJECT_FILE}", json.to_vec())?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if failed != "" {
+        s.note = "cannot save “$name” in `${home_short(dir, s.home)}`: $failed"
+        return false
+    }
+    // What the tools made is held until it is saved, and after, while the history may bring it
+    // back.
+    let still: Vec<(str, Vec<u8>)> = []
+    for (rel, bytes) in move std.mem.take(mut s.held) {
+        if !wanted.contains(rel) { still.push((rel, move bytes)) }
+    }
+    s.held = still
+    for (i, rel) in named { s.files[i].data = rel.clone() }
+    for i in 0..s.files.len() {
+        if s.files[i].data != "" { s.files[i].path = "$dir/${s.files[i].data}" }
+    }
+    for i in 0..s.bank.len() {
+        if s.bank[i].file.data != "" { s.bank[i].file.path = "$dir/${s.bank[i].file.data}" }
+    }
+    let names: Vec<str> = []
+    for l in p.layers { names.push(l.name.clone()) }
+    s.keep_own_lists()
+    s.measures.path = ""
+    s.bookmarks.path = ""
+    s.measures.dirty = false
+    s.bookmarks.dirty = false
+    let saved = s.doc()
+    s.project = .Some(ProjectState { dir: dir.clone(), name: name.clone(), saved, log, missing: kept_missing, going: .None, pending, names })
+    s.note = "saved “$name”"
+    s.note_opened(dir)
+    true
+}
+
+/// Keeps the window's own measurements and bookmarks, where they changed, before a project's are
+/// shown in their place.
+priv fn App.keep_own_lists(mut s: App) needs { std.sys.Fs } {
+    if s.measures.dirty && s.measures.path != "" && write_measures(s.measures.path, s.measures.kept) { s.measures.dirty = false }
+    if s.bookmarks.dirty && s.bookmarks.path != "" && write_bookmarks(s.bookmarks.path, s.bookmarks.kept) { s.bookmarks.dirty = false }
+}
+
+/// File `i`'s layer, as the map has it, written as GeoJSON.
+pub fn App.layer_bytes_of(s: App, i: u64) -> Option<Vec<u8>> {
+    let j = s.src(i) ?? return .None
+    if s.map is .Some(m) {
+        if j < m.sources.len() { return .Some(gtx.cli.layer_bytes(m.sources[j].layer)) }
+    }
+    .None
+}
+
+/// Opens the project `path` names: its folder, its `project.json`, or a `.gtz`, unzipped first
+/// beside itself into a folder of its name. The map is closed first. Its layers are opened as
+/// they were saved, those at URLs as they come, and those that cannot be opened are kept to be
+/// saved again; with its bookmarks and measurements, and the map looking where it looked.
+pub fn App.open_project(mut s: App, path: str) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let folder = if path.ends_with(gtx.project.ZIP_EXTENSION) { s.unzip_project(path) } else { gtx.project.folder_of(path) }
+    if folder == "" { return }
+    let dir = (try { std.sys.Fs.resolve(folder)? }).ok() ?? folder.clone()
+    let name = gtx.project.name_of(dir)
+    let text = (try { std.text.from_utf8_lossy(std.sys.Fs.read("$dir/${gtx.project.PROJECT_FILE}")?) }).ok() ?? {
+        s.note = "cannot open “$name”: `${home_short(dir, s.home)}` holds no `${gtx.project.PROJECT_FILE}`"
+        return
+    }
+    let p = try { gtx.project.Project.parse(text)? } catch {
+        gtx.project.Error { message, .. } => {
+            s.note = "cannot open “$name”: $message"
+            return
+        },
+    }
+    let log_text = (try { std.text.from_utf8_lossy(std.sys.Fs.read("$dir/${gtx.project.LOG_FILE}")?) }).ok() ?? ""
+    let log = try { gtx.ops.read_log(log_text)? } catch {
+        gtx.ops.Error { message, .. } => {
+            s.note = "cannot open “$name”: its ${gtx.project.LOG_FILE}, $message"
+            return
+        },
+    }
+    s.clear_map("Open “$name”")
+    let notes: Vec<str> = []
+    let m = p.map
+    s.globe_chosen = true
+    s.basemap_chosen = true
+    if m.crs != "" {
+        s.crs = (try { Option.Some(gtx.crs.Crs.parse(m.crs)?) }).ok() ?? .None
+        if s.crs is .None { notes.push("cannot draw the map in `${m.crs}`") }
+    }
+    s.globe = m.globe
+    s.basemap = basemap_named(m.basemap) ?? .Imagery
+    s.labels = m.labels
+    s.graticule = m.graticule
+    s.halo = m.halo
+    s.streets.on = m.streets && !s.streets_barred
+    // The layers on this computer, the bottom one first, so that the top one is on top.
+    let read: Vec<(str, gtx.table.Layer)> = []
+    let missing: Vec<gtx.project.Layer> = []
+    let pending: Vec<gtx.project.Layer> = []
+    let k = p.layers.len()
+    while k > 0 {
+        k -= 1
+        let l = p.layers[k]
+        if gtx.project.is_url(l.source) {
+            if s.streets.offline {
+                missing.push(l.clone())
+                notes.push("“${l.name}” is not read offline")
+            } else {
+                pending.push(l.clone())
+                s.fetch(l.source)
+            }
+            continue
+        }
+        let at = gtx.project.source_path(dir, l.source)
+        try {
+            let r = gtx.cli.open_layer(at)?
+            let layer = r.layer
+            layer.name = l.name.clone()
+            read.push((at, layer))
+        } catch {
+            gtx.cli.OpenError { message, .. } => {
+                missing.push(l.clone())
+                notes.push("cannot open “${l.name}”: $message")
+            },
+        }
+    }
+    s.rebuild(move read, true)
+    for i in 0..s.files.len() {
+        let at = p.layer(s.files[i].name) ?? continue
+        let l = p.layers[at]
+        s.files[i].shown = l.shown
+        s.files[i].look = look_of(l.style, s.files[i].look)
+        if gtx.project.is_data(l.source) { s.files[i].data = l.source.clone() }
+    }
+    // Those the map could not draw are kept too.
+    for l in p.layers {
+        if gtx.project.is_url(l.source) || missing.contains(l) { continue }
+        let open = for f in s.files {
+            if f.name == l.name { break true }
+        } else {
+            false
+        }
+        if !open { missing.push(l.clone()) }
+    }
+    for i in 0..s.files.len() {
+        if s.files[i].name == p.active { s.active = i }
+    }
+    s.rebuild([], false)
+    s.keep_own_lists()
+    s.measures.kept = read_measures("$dir/${gtx.project.MEASUREMENTS_FILE}")
+    s.measures.path = ""
+    s.bookmarks.kept = read_bookmarks("$dir/${gtx.project.BOOKMARKS_FILE}")
+    s.bookmarks.path = ""
+    s.measures.dirty = false
+    s.bookmarks.dirty = false
+    let names: Vec<str> = []
+    for l in p.layers { names.push(l.name.clone()) }
+    let saved = s.doc()
+    s.project = .Some(ProjectState { dir: dir.clone(), name: name.clone(), saved, log, missing, going: p.view, pending, names })
+    s.reset_steps("Open “$name”")
+    s.note = if notes.len() > 0 { "opened “$name”; ${std.text.join(notes, "; ")}" } else { "opened “$name”" }
+    s.note_opened(dir)
+}
+
+/// Unzips the `.gtz` at `path` beside it, into a folder of the project's name: `Atlas.gt`, or, if
+/// one is there that holds other files, `Atlas 2.gt`. The folder, or "" with `note` saying why
+/// it could not.
+priv fn App.unzip_project(mut s: App, path: str) -> str needs { std.sys.Fs } {
+    let given = home_short(path, s.home)
+    let bytes = (try { std.sys.Fs.read(path)? }).ok() ?? {
+        s.note = "cannot read `$given`"
+        return ""
+    }
+    let (top, members) = try {
+        let all = gtx.project.unzip(bytes, MOST_UNZIPPED)?
+        gtx.project.project_in(all)?
+    } catch {
+        gtx.project.Error { message, .. } => {
+            s.note = "cannot open `$given`: $message"
+            return ""
+        },
+    }
+    let above = (try { std.path.parent(path)? }).ok() ?? "."
+    let stem = top[..top.len() - gtx.project.EXTENSION.len()].clone()
+    let n: u64 = 1
+    let dir = ""
+    while dir == "" {
+        let d = if n == 1 { "$above/$top" } else { "$above/$stem $n${gtx.project.EXTENSION}" }
+        let there = (try { std.sys.Fs.exists(d)? }).ok() ?? true
+        // One unzipped before, with the same files, is opened again.
+        if !there || holds_all(d, members) { dir = d }
+        n += 1
+    }
+    let failed = try {
+        for m in members {
+            let at = "$dir/${m.path}"
+            if (try { std.path.parent(at)? }).ok() is .Some(up) { std.sys.Fs.make_dir_all(up)? }
+            std.sys.Fs.write(at, m.bytes)?
+        }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if failed != "" {
+        s.note = "cannot unzip `$given` into `${home_short(dir, s.home)}`: $failed"
+        return ""
+    }
+    dir
+}
+
+/// Whether the folder `dir` holds `members`, each as it is.
+priv fn holds_all(dir: str, members: [gtx.project.Member]) -> bool needs { std.sys.Fs } {
+    for m in members {
+        let b = (try { std.sys.Fs.read("$dir/${m.path}")? }).ok() ?? return false
+        if b != m.bytes { return false }
+    }
+    true
+}
+
+/// Does what `ask` asks of projects, with the system's dialogs asking where: whether it was done,
+/// rather than canceled, or not done for the reason `note` gives.
+pub fn App.ask_project(mut s: App, ask: ProjectAsk) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gtx.vfs.Net, ui.desktop.Host } {
+    let (dir, name) = if s.project is .Some(p) { (p.dir.clone(), p.name.clone()) } else { ("", "Untitled") }
+    match ask {
+        .Nothing => true,
+        .Save => if dir != "" { s.save_project(dir) } else { s.ask_project(.SaveAs) },
+        .SaveAs => {
+            let picked = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save the map as a project"), prompt: .Some("Save"), default_name: .Some("$name${gtx.project.EXTENSION}"), allowed_extensions: ["gt"] })? } catch {
+                e => {
+                    s.note = "cannot ask where to save: ${dialog_failure(e)}"
+                    .None
+                },
+            }
+            let at = picked ?? return false
+            s.save_project(if at.ends_with(gtx.project.EXTENSION) { at } else { "$at${gtx.project.EXTENSION}" })
+        },
+        .Open => {
+            let picked = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a project"), prompt: .Some("Open"), can_choose_directories: true })? } catch {
+                e => {
+                    s.note = "cannot ask which project to open: ${dialog_failure(e)}"
+                    .None
+                },
+            }
+            let paths = picked ?? return false
+            if paths.len() == 0 { return false }
+            let at = paths[0]
+            if !gtx.project.is_project(at) && !at.ends_with(gtx.project.ZIP_EXTENSION) {
+                s.note = "`${home_short(at, s.home)}` is not a project: a project is a folder whose name ends in `${gtx.project.EXTENSION}`, or one zipped, a `${gtx.project.ZIP_EXTENSION}`"
+                return false
+            }
+            s.open_project(at)
+            s.project is .Some(_)
+        },
+        .Share => {
+            if dir == "" || s.would_lose() {
+                if !s.ask_project(.Save) { return false }
+            }
+            let (kept, shared) = if s.project is .Some(p) { (p.dir.clone(), p.name.clone()) } else { return false }
+            let picked = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Share the project"), prompt: .Some("Share"), default_name: .Some("$shared${gtx.project.ZIP_EXTENSION}"), allowed_extensions: ["gtz"] })? } catch {
+                e => {
+                    s.note = "cannot ask where to save: ${dialog_failure(e)}"
+                    .None
+                },
+            }
+            let at = picked ?? return false
+            let to = if at.ends_with(gtx.project.ZIP_EXTENSION) { at } else { "$at${gtx.project.ZIP_EXTENSION}" }
+            s.share_project(kept, to, std.time.format_rfc3339(std.sys.Clock.wall()))
+        },
+    }
+}
+
+/// Zips the project in the folder `dir` into `to`, as `gtx project --zip` does, at time `at`:
+/// with each file outside the folder that it reads put in its `data/`. Whether it could, with
+/// `note` saying how it went.
+pub fn App.share_project(mut s: App, dir: str, to: str, at: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let name = gtx.project.name_of(dir)
+    try {
+        let bytes = gtx.cli.share_zip(dir, at)?
+        gtx.cli.save_bytes(to, move bytes)?
+        s.note = "shared “$name” as `${home_short(to, s.home)}`"
+        true
+    } catch {
+        gtx.cli.OpenError { message, .. } => {
+            s.note = "cannot share “$name”: $message"
+            false
+        },
+    }
+}
+
+/// Shows the view the project opened was saved at, once the map is framed in the pane. Whether
+/// it did.
+pub fn App.go_to_kept_view(mut s: App) -> bool {
+    if s.refit || s.view.width == 0 { return false }
+    let taken = s.project.take()
+    let going: Option<gtx.project.View> = .None
+    if move taken is .Some(p) {
+        going = p.going
+        p.going = .None
+        s.project = .Some(p)
+    }
+    let v = going ?? return false
+    let saved_globe = s.globe
+    s.show_spot(Bookmark { name: "the view saved", at: gtx.geom.xy(v.lon, v.lat), zoom: v.zoom, globe: saved_globe })
+    true
+}
+
+/// Shows the sheet that opens a layer at a URL, or hides it.
+pub fn App.url_sheet_on(mut s: App, on: bool, mut cmds: ui.Cmds<Msg>) {
+    s.url_sheet = on
+    s.url_error = ""
+    if on {
+        s.palette = false
+        s.help = false
+        s.crs_picker = false
+        cmds.focus(url_field_id())
+    }
+}
+
+/// The text field the URL is written in.
+pub fn url_field_id() -> ui.Id { ui.key("root").child("url").child("center").child("middle").child("panel").child("url") }
+
+/// Asks for the layer at the URL written to be read: a public https URL, without credentials, as
+/// `gtx` reads one. Or says why it cannot be.
+pub fn App.ask_url(mut s: App) {
+    let url = std.text.trim(s.url_text)
+    s.url_error = ""
+    if url == "" {
+        s.url_error = "write the URL of a layer, as https://example.com/rivers.geojson"
+        return
+    }
+    if s.downloads.fetching != "" {
+        s.url_error = "another URL is being read"
+        return
+    }
+    s.url_error = s.why_not_fetched(url)
+    if s.url_error != "" { return }
+    s.downloads.fetching = url.clone()
+    s.fetch(url)
+}
+
+/// Why the layer at `url` cannot be read: unless it is a public https URL, without credentials,
+/// as `gtx` reads one, read while GroundTruth is online. "" when it can be.
+pub fn App.why_not_fetched(s: App, url: str) -> str {
+    let place = try { gtx.vfs.place(url)? } catch { gtx.vfs.Error { message, .. } => return message.clone() }
+    if place is .Local(_) { return "`$url` is not an https URL: open a file on this computer with Open (⌘O)" }
+    if s.streets.offline { return "GroundTruth is working offline, and reads nothing over the network" }
+    ""
+}
+
+/// Asks the downloads' worker to read the layer at `url`, which `fetched` is then told of.
+pub fn App.fetch(mut s: App, url: str) {
+    s.downloads.reading += 1
+    s.downloads.outbox.push(AreaAsk.Fetch { url: url.clone() })
+}
+
+/// Takes the layer read from `url`, or why it could not be: onto the map, named for its file; or,
+/// for the project's layer at it, in its place, named and drawn as the project has it.
+pub fn App.fetched(mut s: App, url: str, move layer: Option<gtx.table.Layer>, error: str, warnings: Vec<str>) {
+    if s.downloads.fetching == url { s.downloads.fetching = "" }
+    if s.downloads.reading > 0 { s.downloads.reading -= 1 }
+    // The project's own layer at the URL.
+    let taken = s.project.take()
+    let wanted: Option<(gtx.project.Layer, Vec<str>, bool)> = .None
+    if move taken is .Some(p) {
+        for k in 0..p.pending.len() {
+            if p.pending[k].source == url {
+                let l = (try { p.pending.remove(k)? }).ok() ?? break
+                let was_saved = s.doc() == p.saved
+                if error != "" || layer is .None { p.missing.push(l.clone()) }
+                wanted = .Some((l, p.names.clone(), was_saved))
+                break
+            }
+        }
+        s.project = .Some(p)
+    }
+    if move wanted is .Some((l, names, was_saved)) {
+        if error != "" {
+            s.note = "cannot open “${l.name}”: $error"
+            return
+        }
+        let read = layer ?? return
+        read.name = l.name.clone()
+        let n = s.files.len()
+        s.rebuild([(url.clone(), move read)], false)
+        if s.files.len() == n { return }
+        let i = s.files.len() - 1
+        s.files[i].shown = l.shown
+        s.files[i].look = look_of(l.style, s.files[i].look)
+        s.put_in_place(i, l.name, names)
+        s.rebuild([], false)
+        // Read as the project opened, it is as the project was saved, and not a step.
+        if was_saved {
+            let now = s.doc()
+            let taken_again = s.project.take()
+            if move taken_again is .Some(p) {
+                p.saved = now
+                s.project = .Some(p)
+            }
+            let begun = s.steps.begun.clone()
+            if s.steps.list.len() == 0 { s.reset_steps(begun) } else { s.record_as("Open “${l.name}”", .None) }
+        } else {
+            s.record_as("Open “${l.name}”", .None)
+        }
+        if warnings.len() > 0 { s.note = "${l.name}: ${std.text.join(warnings, "; ")}" }
+        return
+    }
+    if error != "" {
+        s.url_error = error.clone()
+        s.note = "cannot open `$url`: $error"
+        return
+    }
+    let read = layer ?? return
+    let n = s.files.len()
+    s.add([(url.clone(), move read)])
+    if s.files.len() > n {
+        let made = s.files[s.active].name.clone()
+        s.record_as("Open $made", .None)
+        s.url_sheet = false
+        s.url_text = ""
+        s.note = if warnings.len() > 0 { "opened `$made`: ${std.text.join(warnings, "; ")}" } else { "opened `$made`" }
+    }
+}
+
+/// Puts file `i`, the project's layer `name`, among the others as the project's layers, `names`,
+/// the top one first, have it: under those above it in the project, and those not in it.
+priv fn App.put_in_place(mut s: App, i: u64, name: str, names: [str]) {
+    let want = for k in 0..names.len() {
+        if names[k] == name { break k }
+    } else {
+        return
+    }
+    let order: Vec<u64> = []
+    for j in s.order {
+        if j != i { order.push(j) }
+    }
+    let at = order.len()
+    for k in 0..order.len() {
+        let other = s.files[order[k]].name
+        let place = for q in 0..names.len() {
+            if names[q] == other { break q }
+        } else {
+            0
+        }
+        if place > want {
+            at = k
+            break
+        }
+    }
+    if (try { order.insert(at, i)? }).ok() is .None { order.push(i) }
+    s.order = order
+}
