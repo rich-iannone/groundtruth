@@ -12,6 +12,10 @@
 - `app-bookmarks`: the globe at the last of three bookmarks kept.
 - `app-tools`: the places within 100 km of a river, selected by location in the Tools view, in a
   taller window, to show the tool's form.
+- `app-project`: a project opened, Atlas.gt, with the History view showing the operations its op
+  log keeps: the rivers buffered by 50 km and dissolved, by the gtx in build/.
+- `app-url`: the United States' counties read from FlatGeobuf's https URL, colored by state, with
+  the Layer view's Info naming the URL (so this needs the network).
 - `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
   OpenStreetMap's streets fetched from OpenFreeMap (so these need the network): a feature
   picked, measurements kept, and the sheet that downloads an area.
@@ -563,6 +567,8 @@ SHOTS = {
     "app-bookmarks": ["--bookmark", "3"],
     # The last `--size` given is the one the window takes.
     "app-tools": ["--size", "1280x1120", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
+    "app-project": ["--panel", "history", "Atlas.gt"],
+    "app-url": ["--at", "-90,35,4.4", "--color-by", "STATE_FIPS", "--panel", "info", "https://flatgeobuf.org/test/data/UScounties.fgb"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
     "app-download": ["--at", "-79.38,43.66,12", "--panel", "hidden", "--download"],
@@ -611,12 +617,53 @@ def bookmarks(home: Path) -> Path:
     return kept
 
 
+# The layers of the project app-project opens, from the top: a name, the file it reads from
+# the project's folder, whether it is shown, and its style.
+PROJECT_LAYERS = [
+    ("rivers-buffer-dissolve", "data/rivers-buffer-dissolve.geojson", True, {"color": "water"}),
+    ("rivers-buffer", "data/rivers-buffer.geojson", False, {"color": "water"}),
+    ("countries", "../countries.geojson", True, {"color": "sand", "color_by": "POP_EST"}),
+    ("rivers", "../rivers.geojson", True, {"color": "water"}),
+    ("lakes", "../lakes.geojson", True, {"color": "water"}),
+]
+
+
+def project(work: Path) -> Path:
+    """Writes the project app-project opens, Atlas.gt in `work`, as the app saves one: its layers,
+    two made by gtx in its folder with an op log that keeps how, a bookmark and a measurement."""
+    folder = work / "Atlas.gt"
+    (folder / "data").mkdir(parents=True, exist_ok=True)
+    gtx(folder, "buffer", "../rivers.geojson", "data/rivers-buffer.geojson", "--distance", "50 km", "--log", "oplog.jsonl")
+    gtx(folder, "dissolve", "data/rivers-buffer.geojson", "data/rivers-buffer-dissolve.geojson", "--log", "oplog.jsonl")
+    layers = []
+    for name, source, shown, style in PROJECT_LAYERS:
+        layers.append({"name": name, "source": source, **({} if shown else {"shown": False}), "style": style})
+    doc = {
+        "format": "groundtruth-project",
+        "version": 1,
+        "writer": "GroundTruth 0.1.0",
+        "layers": layers,
+        "active": layers[0]["name"],
+        "map": {"crs": "EPSG:8857", "globe": False, "basemap": "map", "labels": True, "graticule": True, "halo": True, "streets": True},
+        "view": {"center": [20, 2], "zoom": 2.4},
+    }
+    (folder / "project.json").write_text(json.dumps(doc, indent=2) + "\n")
+    bookmark = {"type": "Feature", "properties": {"name": "Africa", "zoom": 2.4, "view": "map"}, "geometry": {"type": "Point", "coordinates": [20, 2]}}
+    (folder / "bookmarks.geojson").write_text(json.dumps({"type": "FeatureCollection", "name": "bookmarks", "features": [bookmark]}))
+    line = {"type": "LineString", "coordinates": [[31.2357, 30.0444], [18.4241, -33.9249]]}
+    measurement = {"type": "Feature", "properties": {"name": "Cairo to Cape Town", "kind": "line", "shown": True}, "geometry": line}
+    (folder / "measurements.geojson").write_text(json.dumps({"type": "FeatureCollection", "name": "measurements", "features": [measurement]}))
+    return folder
+
+
 def screenshots(work: Path) -> list[Path]:
     out = []
     # A home of its own, so that the window lists no file opened lately on this computer.
     env = {**os.environ, "HOME": str(work)}
     # The file app-health checks.
     gtx(work, "swap-xy", "places.geojson", "swapped.geojson")
+    # The project app-project opens.
+    project(work)
     for name, args in SHOTS.items():
         # Only app-measure keeps measurements, and only app-bookmarks bookmarks; the others are
         # of a window that has none.
