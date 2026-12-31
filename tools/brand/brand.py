@@ -152,9 +152,9 @@ def isolines(level: float, n: int = 240, lo: float = -0.08, hi: float = 1.08) ->
             if len(hits) == 2:
                 segments.append((hits[0], hits[1]))
             elif len(hits) == 4:
-                # A saddle in one cell: join the crossings as the cell's centre says.
-                centre = sum(values) / 4
-                if (centre >= level) == (values[0] >= level):
+                # A saddle in one cell: join the crossings as the cell's center says.
+                center = sum(values) / 4
+                if (center >= level) == (values[0] >= level):
                     segments += [(hits[0], hits[1]), (hits[2], hits[3])]
                 else:
                     segments += [(hits[0], hits[3]), (hits[1], hits[2])]
@@ -250,7 +250,7 @@ def contour_paths(level: float, unit: float, x0: float, y0: float, lo: float = -
 
 def trig(level: float, unit: float, x0: float = 0.0, y0: float = 0.0, side: float = 0.22) -> tuple[str, Point, float]:
     """The trig point's triangle, pointing up, in the middle of the highest contour (at `level`),
-    and its centre and side."""
+    and its center and side."""
     ring = max(contours(level, -0.08, 1.08), key=lambda c: len(c[0]))[0]
     mx = sum(p[0] for p in ring) / len(ring)
     my = sum(p[1] for p in ring) / len(ring)
@@ -369,30 +369,30 @@ class Outlines:
         return out, x - tracking * self.upem
 
     def paths(self, parts: list[tuple[str, str]], x: float, baseline: float, cap: float) -> tuple[str, float]:
-        """`parts`, runs of text with their colours, set from `x` on `baseline` with capitals
+        """`parts`, runs of text with their colors, set from `x` on `baseline` with capitals
         `cap` tall; gives the SVG and the width set."""
         scale = cap / self.cap
         text = "".join(t for t, _ in parts)
         glyphs, advance = self.runs(text)
         out = []
         at = 0
-        for t, colour in parts:
+        for t, color in parts:
             pen = SVGPathPen(self.glyphs, ntos=lambda v: f"{v:.1f}".rstrip("0").rstrip("."))
             for name, gx, gy in glyphs[at : at + len(t)]:
                 tp = TransformPen(pen, (scale, 0, 0, -scale, x + gx * scale, baseline - gy * scale))
                 self.glyphs[name].draw(tp)
-            out.append(f'<path fill="{colour}" d="{pen.getCommands()}"/>')
+            out.append(f'<path fill="{color}" d="{pen.getCommands()}"/>')
             at += len(t)
         return "".join(out), advance * scale
 
 
-def colours(dark: bool) -> list[tuple[str, str]]:
+def colors(dark: bool) -> list[tuple[str, str]]:
     return [("Ground", INK_DARK if dark else INK_LIGHT), ("Truth", TEAL_DARK if dark else TEAL_LIGHT)]
 
 
 def wordmark(w: Outlines, dark: bool, cap: float = 100) -> str:
     pad = cap * 0.08
-    body, width = w.paths(colours(dark), pad, pad + cap, cap)
+    body, width = w.paths(colors(dark), pad, pad + cap, cap)
     # Room below the baseline for nothing: GroundTruth has no descenders.
     return svg(round(width + 2 * pad), round(cap + 2 * pad), body, "GroundTruth")
 
@@ -401,19 +401,19 @@ def horizontal(w: Outlines, dark: bool, height: float = 120) -> str:
     """The mark and the wordmark side by side, the capitals 0.4 of the mark's height."""
     cap = height * 0.40
     gap = height * 0.26
-    words, width = w.paths(colours(dark), height + gap, height / 2 + cap / 2, cap)
+    words, width = w.paths(colors(dark), height + gap, height / 2 + cap / 2, cap)
     total = height + gap + width + height * 0.04
     return svg(round(total), height, mark_body(0, 0, height, "h") + words, "GroundTruth")
 
 
 def stacked(w: Outlines, dark: bool, size: float = 240) -> str:
-    """The mark above the wordmark, centred."""
+    """The mark above the wordmark, centered."""
     cap = size * 0.22
-    _, width = w.paths(colours(dark), 0, 0, cap)
+    _, width = w.paths(colors(dark), 0, 0, cap)
     total = max(width + cap * 0.4, size)
     top = cap * 0.2
     m = mark_body((total - size) / 2, top, size, "s")
-    words, _ = w.paths(colours(dark), (total - width) / 2, top + size + cap * 0.55 + cap, cap)
+    words, _ = w.paths(colors(dark), (total - width) / 2, top + size + cap * 0.55 + cap, cap)
     height = top + size + cap * 0.55 + cap + cap * 0.3
     return svg(round(total), round(height), m + words, "GroundTruth")
 
@@ -445,8 +445,8 @@ def social_card(w: Outlines) -> str:
         ("for the desktop and the command line, for people and for agents.", 28, INK_DARK, 0.72),
     ]
     y = 400
-    for text, cap_px, colour, opacity in lines:
-        body, _ = w.paths([(text, colour)], 100, y, cap_px * 0.7)
+    for text, cap_px, color, opacity in lines:
+        body, _ = w.paths([(text, color)], 100, y, cap_px * 0.7)
         parts.append(f'<g opacity="{opacity}">{body}</g>')
         y += cap_px * 1.55
     chips = ["GroundTruth, the app", "gtx, the command line", "a replayable op log", "10 formats, both ways"]
