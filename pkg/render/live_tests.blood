@@ -173,6 +173,40 @@ test "a box finds the features drawn that it touches" {
     assert m.within(v, 0, 0.0, 0.0, 200.0, 100.0) == none
 }
 
+test "a lasso finds the features drawn that it goes around" {
+    let m = town_map("5")?
+    let v = town_view()
+    let three: Vec<u64> = [0, 1, 2]
+    let none: Vec<u64> = []
+    // A triangle around Ava, Bo and Cy, either way around, and one around Di.
+    assert m.within_ring(v, 0, [gtx.geom.xy(10.0, 60.0), gtx.geom.xy(30.0, 60.0), gtx.geom.xy(20.0, 40.0)]) == three
+    assert m.within_ring(v, 0, [gtx.geom.xy(20.0, 40.0), gtx.geom.xy(30.0, 60.0), gtx.geom.xy(10.0, 60.0)]) == three
+    let di: Vec<u64> = [3]
+    assert m.within_ring(v, 0, [gtx.geom.xy(170.0, 40.0), gtx.geom.xy(190.0, 40.0), gtx.geom.xy(190.0, 60.0), gtx.geom.xy(170.0, 60.0)]) == di
+    // A ring whose box holds them, but which goes around neither, finds neither.
+    assert m.within_ring(v, 0, [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(200.0, 0.0), gtx.geom.xy(200.0, 10.0), gtx.geom.xy(10.0, 10.0), gtx.geom.xy(10.0, 100.0), gtx.geom.xy(0.0, 100.0)]) == none
+    // Fewer than three pixels make no ring.
+    assert m.within_ring(v, 0, [gtx.geom.xy(0.0, 0.0), gtx.geom.xy(200.0, 100.0)]) == none
+    assert m.within_ring(v, 7, [gtx.geom.xy(10.0, 60.0), gtx.geom.xy(30.0, 60.0), gtx.geom.xy(20.0, 40.0)]) == none
+}
+
+test "a lasso finds the areas it is inside, crosses or holds" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 337, 16.0, 1.0)?
+        let br = v.to_pixel(gtx.geom.xy(-52.0, -8.0))
+        let b = m.identify(v, br.x, br.y) ?? (fail Error { code: "test", message: "nothing found in Brazil" })
+            // A small ring inside Brazil finds it alone; a wide one finds its neighbors too.
+        let small = m.within_ring(v, b.source, [gtx.geom.xy(br.x - 1.0, br.y - 1.0), gtx.geom.xy(br.x + 1.0, br.y - 1.0), gtx.geom.xy(br.x, br.y + 1.0)])
+        assert small.len() == 1 && small[0] == b.row
+        let wide = m.within_ring(v, b.source, [gtx.geom.xy(br.x - 30.0, br.y - 30.0), gtx.geom.xy(br.x + 30.0, br.y - 30.0), gtx.geom.xy(br.x + 30.0, br.y + 30.0), gtx.geom.xy(br.x - 30.0, br.y + 30.0)])
+        assert wide.len() > 3 && wide.contains(b.row)
+        let sea = v.to_pixel(gtx.geom.xy(-140.0, -40.0))
+        assert m.within_ring(v, b.source, [gtx.geom.xy(sea.x - 4.0, sea.y - 4.0), gtx.geom.xy(sea.x + 4.0, sea.y - 4.0), gtx.geom.xy(sea.x, sea.y + 4.0)]).len() == 0
+    }
+}
+
 test "a layer with gtx:pick false is drawn but neither the pointer nor a box finds it" {
     let st = style_of(r##"{"version":8,"sources":{"towns":{"type":"geojson","data":"towns"}},"layers":[
         {"id":"under","type":"circle","source":"towns","paint":{"circle-radius":5,"circle-color":"#0000ff"}},
