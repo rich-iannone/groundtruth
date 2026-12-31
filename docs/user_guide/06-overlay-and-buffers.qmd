@@ -1,0 +1,389 @@
+---
+title: "Overlay and Buffers"
+guide-section: "Working with Layers"
+lightbox: auto
+---
+
+# Overlay and Buffers
+
+Overlay works with two layers. `gtx clip --mask` keeps the parts of features inside the polygons
+of another layer, and `gtx erase` takes those parts away. `gtx spatial-filter` keeps the features
+that have a spatial relation to another layer's features, such as meeting one or lying within one,
+and leaves them as they are. Two more commands work on one layer. `gtx buffer` replaces each
+feature with the area within a distance of it, and `gtx dissolve` merges features into one per
+group, summing up their fields.
+
+The other layer is named by a parameter: `--mask` for `clip` and `erase`, and `--with` for
+`spatial-filter`. It can be in any format `gtx` reads, and in any CRS, since it is read whole and
+put into the CRS of the layer being changed.
+
+## Clipping to Shapes
+
+`--mask` takes the place of `--bbox` in [`gtx clip`](clipping-and-simplifying.qmd#clipping-to-a-box),
+giving a layer whose polygons are the area to keep. Here the mask is the countries Natural Earth
+puts in Europe, Russia among them:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson europe.geojson --where "CONTINENT = 'Europe'"
+gtx clip rivers.geojson european-rivers.geojson --mask europe.geojson
+gtx length european-rivers.geojson european-km.geojson --unit km
+```
+
+```text
+kept 39 of 177 features
+wrote europe.geojson (39 features)
+kept 3 of 13 features; cut 1 feature at the edge of `europe`
+wrote european-rivers.geojson (3 features)
+added `length` (km, geodesic); the total is 8068.54 km
+wrote european-km.geojson (3 features)
+```
+
+The Danube and the Lena lie wholly in Europe's countries and are kept as they are. Natural Earth
+draws the Ob from the source of the Irtysh in the Altai, through China and Kazakhstan, so it is
+cut where it enters Russia, leaving 2,157 km of it. Rivers with nothing inside the mask are
+dropped. Clipping by a mask follows the same rules as clipping by a box:
+
+- Points are kept when they are inside a polygon or on its edge.
+- A feature cut by the mask keeps only the parts of its own kind. A polygon that only touches
+  the mask's edge is dropped, not kept as a line, and a line that only touches it is dropped,
+  not kept as a point.
+- The mask's polygons are taken together. Where they overlap, the ground they share counts once,
+  so a feature inside two of them is kept once, not twice.
+- The mask's points and lines are passed over. A mask with no polygons at all is an error:
+
+```{.bash filename="Terminal"}
+gtx clip countries.geojson --mask places.csv
+```
+
+```text
+error[mask-empty]: `places`, the mask, has no polygons
+```
+
+From a FlatGeobuf or GeoParquet file, `clip` reads only the features whose boxes meet the box
+around the mask, as it does for `--bbox`:
+
+```{.bash filename="Terminal"}
+gtx convert countries.geojson countries.fgb
+gtx clip countries.fgb lake-countries.geojson --mask lakes.geojson
+```
+
+```text
+wrote countries.fgb (177 features)
+read countries.fgb: the 152 of 177 features that meet the box, 198.4 kB of its 238.2 kB
+kept 17 of 152 features; cut 17 features at the edge of `lakes`
+wrote lake-countries.geojson (17 features)
+```
+
+The lakes reach from the Great Lakes to Lake Baikal, so their box takes in most of the world,
+but a mask of one country or one region reads only the few features near it.
+
+## Erasing
+
+`gtx erase` takes away the parts of features inside the mask's polygons and keeps the rest.
+Erasing the lakes from the countries leaves the dry land:
+
+```{.bash filename="Terminal"}
+gtx erase countries.geojson dry-land.geojson --mask lakes.geojson
+gtx area dry-land.geojson dry-areas.geojson --unit km2
+```
+
+```text
+kept 177 of 177 features; cut 17 features at the edge of `lakes`
+wrote dry-land.geojson (177 features)
+added `area` (km2, geodesic); the total is 146660027.06 km2
+wrote dry-areas.geojson (177 features)
+```
+
+The countries' total, measured in [Measuring](measuring.qmd#areas), was 147,255,485.08 km², so
+erasing takes about 595,000 km² off it, the area of the lakes. In Natural Earth, the lakes lie
+over the countries rather than being cut out of them, which is why the countries' areas include
+them until they are erased. Canada loses the most, 215,359 km², to the Great Lakes and its own
+large lakes, and Uganda loses 26,118 km², a tenth of its area, to Lake Victoria.
+
+A feature that the mask covers entirely is erased whole and dropped, and the summary says how many
+were. Erasing the countries from the places leaves those that are in no country:
+
+```{.bash filename="Terminal"}
+gtx erase places.csv at-sea.csv --mask countries.geojson
+```
+
+```text
+kept 33 of 243 features; erased 210 features whole and cut 0 features at the edge of `countries`
+wrote at-sea.csv (33 features)
+```
+
+They are the capitals of island states too small for the 1:110m countries, such as Malé and
+Funafuti, and coastal cities such as Mumbai and Istanbul, which fall just outside the coarse
+coastlines.
+
+A feature the mask does not reach is kept as it was, even when it is invalid, so Sudan
+still crosses itself in `dry-land.geojson`. [Repairing](checking-geometry.qmd#repairing) first
+makes a layer that is valid throughout.
+
+## Buffering
+
+`gtx buffer` replaces each geometry with the area within a distance of it. A point becomes a
+circle, a line a band along it with rounded ends, and a polygon a larger polygon with rounded
+corners:
+
+```{.bash filename="Terminal"}
+gtx buffer rivers.geojson near-rivers.geojson --distance "100 km"
+```
+
+```text
+buffered 13 features by 100 km
+wrote near-rivers.geojson (13 features)
+```
+
+`--distance` is a number and a unit: `m`, `km`, `ft` or `mi`, with or without a space between.
+How it is measured depends on the layer's CRS:
+
+- **Longitude and latitude:** on the ground. Each part of a geometry is projected about its own
+  centre with the azimuthal equidistant projection, in which distances from the centre are true,
+  buffered there and projected back. Distances across that projection grow with the distance from
+  its centre, by 0.1% at 500 km, so lines and rings longer than 1,000 km are buffered in pieces,
+  each about its own centre, and the pieces merged. A buffer that crosses the antimeridian is cut
+  there, and one that holds a pole reaches it. Distances are on the same sphere as
+  [Measuring](measuring.qmd#geodesic-and-planar) uses.
+- **A projected CRS:** in the plane, in the CRS's units converted from the unit given. That is
+  the distance on the ground only where the projection keeps its scale: Web Mercator, for one,
+  keeps it only along the equator.
+
+A number with no unit is in the layer's own units. For longitude and latitude, those are degrees,
+which shrink in longitude away from the equator, and a warning says so:
+
+```{.bash filename="Terminal"}
+gtx buffer rivers.geojson degrees.geojson --distance 1
+```
+
+```text
+buffered 13 features by 1 degree
+warning: the `buffer` distance has no unit, so it is in degrees, which shrink in longitude away from the equator; give one, such as `10 km`, to measure it on the ground
+wrote degrees.geojson (13 features)
+```
+
+A distance below 0 shrinks polygons, taking that much off every edge. A polygon less than twice
+that wide disappears, and so do points and lines, which cannot shrink. The features left with
+nothing are kept, empty, with their fields:
+
+```{.bash filename="Terminal"}
+gtx buffer lakes.geojson shrunk.geojson --distance "-50 km"
+```
+
+```text
+buffered 24 features by -50 km
+warning: 16 features were left empty: a polygon shrunk by more than half its width is gone, and points and lines cannot shrink
+wrote shrunk.geojson (24 features)
+```
+
+### Corners and Ends
+
+Four options set the shape of a buffer where it turns:
+
+`--segments N`
+:   The number of straight segments in each quarter circle of a rounded end or corner, 8 unless
+    given. More segments are smoother and take longer. With 1, a point's buffer is a square on
+    its corner.
+
+`--cap round|flat|square`
+:   How a line's buffer ends: in a half circle, `round`, the default; cut straight across the
+    line's end, `flat`; or squared off the distance past it, `square`.
+
+`--join round|mitre|bevel`
+:   How the buffer turns at an outside corner of a line or a polygon: in an arc, `round`, the
+    default; in a sharp point, `mitre`; or cut straight across, `bevel`.
+
+`--mitre-limit N`
+:   How far a `mitre` corner may reach past its vertex, in distances, before it is cut off. The
+    default is 5, so a corner as sharp as a spike reaches no more than five distances past its
+    vertex.
+
+The buffer is built the way GEOS builds one, and [How Overlay Works](#how-overlay-works) says how
+closely the two agree.
+
+## Dissolving
+
+`gtx dissolve` merges the features that have the same values in the fields `--by` names into one
+feature for each set of values. Polygons that overlap or share an edge become one, so the borders
+between them disappear, and lines that meet end to end are joined into one line. `--stats` says
+what to keep of the other fields:
+
+```{.bash filename="Terminal"}
+gtx dissolve countries.geojson continents.geojson --by CONTINENT --stats POP_EST:sum,count
+```
+
+```text
+merged 177 features into 8 groups by `CONTINENT`
+wrote continents.geojson (8 features)
+```
+
+The continents have three fields, `CONTINENT`, `sum_POP_EST` and `count`:
+
+| `CONTINENT` | `sum_POP_EST` | `count` |
+|-------------|--------------:|--------:|
+| Oceania | 41,204,874 | 7 |
+| Africa | 1,306,370,215.3 | 51 |
+| North America | 583,756,036 | 18 |
+| Asia | 4,550,277,153 | 47 |
+| South America | 427,066,661 | 13 |
+| Europe | 745,412,452 | 39 |
+| Seven seas (open ocean) | 140 | 1 |
+| Antarctica | 4,490 | 1 |
+
+They come in the order their first country comes in `countries.geojson`, which starts with Fiji.
+The seven seas are the French Southern and Antarctic Lands, which Natural Earth puts in no
+continent. With the style `continents.json`, which colours each continent by its name:
+
+```{.bash filename="Terminal"}
+gtx render --style continents.json -o continents.svg --width 800
+```
+
+![The continents dissolved from Natural Earth's countries](images/continents.svg){fig-alt="A world map in the Equal Earth projection showing the seven continents, each in its own colour and labelled, with no borders between countries."}
+
+A statistic is `FIELD:STAT`, and several are separated by commas, as are several `--by` fields:
+
+| STAT | Keeps | The field it makes |
+|------|-------|--------------------|
+| `sum` | the total of a number field | `sum_FIELD` |
+| `mean` | its mean | `mean_FIELD` |
+| `min`, `max` | the smallest or largest value of any field, strings by their characters' codes | `min_FIELD`, `max_FIELD` |
+| `count` | how many values are not null | `count_FIELD` |
+| `first`, `last` | the first or last value that is not null, in the layer's order | `first_FIELD`, `last_FIELD` |
+
+`count` alone, with no field, counts the features of each group and makes the field `count`. Nulls
+are left out of every statistic, and a group whose values are all null gets null. Features whose
+`--by` fields are null form a group of their own, like any other value. Fields that are neither in
+`--by` nor in `--stats` are dropped.
+
+Without `--by`, every feature is merged into one:
+
+```{.bash filename="Terminal"}
+gtx dissolve lakes.geojson all-lakes.geojson
+```
+
+```text
+merged 24 features into one
+wrote all-lakes.geojson (1 feature)
+```
+
+A merged feature has no `id`, since an `id` names a single feature.
+
+## Selecting by Location
+
+`gtx spatial-filter` keeps the features that have a relation to at least one feature of the layer
+`--with` names. They are kept whole and as they were, with their fields, Z and M. Without
+`--relation`, the relation is `intersects`, meeting anywhere:
+
+```{.bash filename="Terminal"}
+gtx spatial-filter countries.geojson river-countries.geojson --with rivers.geojson
+```
+
+```text
+kept 35 of 177 features, those that meet a feature of `rivers`
+wrote river-countries.geojson (35 features)
+```
+
+`--relation` names any of the relations of the OGC Simple Features standard. Here is what each
+keeps, with what it finds in the guide's layers:
+
+| `--relation` | Keeps a feature that, with a feature of the other layer | For example |
+|--------------|-----------------------------------------------------------|-------------|
+| `intersects` | meets it anywhere, at its edge or inside | 35 countries meet a river |
+| `disjoint` | does not meet it, nor any other | 33 places are in no country |
+| `within` | lies inside it, with at least some of it inside the edge | 5 rivers lie within one country |
+| `contains` | has it inside, as `within` has it the other way round | 7 countries contain a lake |
+| `covered-by` | has no part outside it | 210 places are covered by a country |
+| `covers` | leaves no part of it outside | 4 countries cover a river |
+| `touches` | meets it only where their edges meet | no country touches a lake |
+| `crosses` | runs through it and out, as a line through a polygon, or crosses it at points, as a line crossing another | 28 countries cross a river |
+| `overlaps` | shares some of its ground, each with some ground of its own, both of the same dimension | 12 countries overlap a lake |
+| `equals` | is the same shape, each covering the other | |
+
+`within` and `covered-by` differ only for features on the other's edge: a point on a country's
+border is covered by the country, but not within it. `contains` and `covers` differ in the same
+way. No country touches a lake, because Natural Earth's lakes lie over the countries rather than
+being cut out of them, so a country overlaps or contains each lake it meets.
+
+`--distance` makes the relation one to the area within that distance of the other layer's
+features. With `intersects`, it keeps the features within the distance of one:
+
+```{.bash filename="Terminal"}
+gtx spatial-filter places.csv riverside.geojson --with rivers.geojson --distance "100 km"
+```
+
+```text
+kept 17 of 243 features, those that lie within 100 km of a feature of `rivers`
+wrote riverside.geojson (17 features)
+```
+
+With `disjoint`, it keeps those further away. The distance is measured as `gtx buffer` measures
+it, with 16 segments to each quarter circle, so it can be given in a unit for any layer. The map
+shows the riverside places in Africa, with the 100 km buffers made in [Buffering](#buffering), in
+the style `riverside.json`:
+
+```{.bash filename="Terminal"}
+gtx render --style riverside.json -o riverside.svg --crs "+proj=laea +lat_0=0 +lon_0=17" \
+  --bbox -20,-36,55,38 --width 600
+```
+
+![The places within 100 km of a river, in Africa](images/riverside.svg){fig-alt="A map of Africa with the Nile and the Congo drawn in blue, each inside a pale blue band 100 km wide on either side. Cairo, Khartoum, Juba, Kampala and Brazzaville are marked in red and labelled, and the other places are small grey dots."}
+
+Kinshasa is one of the 17 too. It lies across the river from Brazzaville, so its circle is under
+Brazzaville's, and its label is left out, since it would cover Brazzaville's. The others are by
+the Danube, the Mekong, the Paraná, the Brahmaputra and the Chang, from Vienna to Shanghai.
+
+## How Overlay Works
+
+`clip` and `erase` with a mask, `buffer`, `dissolve`, `spatial-filter` and
+[`repair`](checking-geometry.qmd#repairing) are built on the same geometry engine, in
+[`gtx.geom`](../reference/gtx.geom.qmd):
+
+- **Exact noding.** The edges of both geometries are cut wherever they meet, so that the pieces
+  meet only at their ends. Each crossing is found with an exact orientation test, which never
+  misjudges which side of a line a point is on. When rounding a crossing to the nearest number
+  would make two pieces cross again, the edges are snap-rounded instead, onto a grid that keeps
+  14 significant digits, as JTS and GEOS do.
+- **Faces, edges and nodes.** The pieces form one arrangement, in which every face, edge and node
+  lies inside, on the edge of or outside each geometry. An overlay keeps the faces, edges and
+  nodes the operation asks for and builds them back into polygons, lines and points. A relation
+  reads the DE-9IM matrix of the two geometries off the same arrangement.
+- **Valid results.** Every polygon an overlay makes is valid, whatever its inputs. An area is
+  where its rings wind round a place a positive number of times, so a part where a ring crosses
+  itself, or where two polygons overlap, counts once.
+- **In the plane.** Overlay works on coordinates as they are, so in longitude and latitude an edge
+  between two positions is a straight line in degrees, not a great circle. A buffer with a unit
+  is the exception, as above. A result has no Z or M values, since the new positions that
+  overlay makes have none to give; `spatial-filter`, which changes no geometry, keeps them.
+
+The engine is checked against GEOS 3.14.1, through shapely 2.2.0, by `tools/oracle/geos.py`. It
+runs 63,259 cases on the layers of Natural Earth and of the built-in Earth, and on shapes made to
+be awkward: shapes on a grid that touch, share edges and corners, and lie along each other; stars
+turned a little against each other; shapes moved by as little as 10⁻¹⁵; forty lines through
+nearly one point; thousands of polygons whose rings touch and cross at their corners; and
+polygons that are invalid in each of the ways a polygon can be:
+
+| What is compared | Cases | Agree |
+|------------------|------:|------:|
+| DE-9IM matrices, character for character | 6,183 | 6,180 |
+| The ten named relations | 5,567 | 5,567 |
+| Intersection, union, difference and symmetric difference | 15,932 | 15,932 |
+| The union of many | 13 | 13 |
+| Buffers | 26,345 | 26,345 |
+| Validity | 5,957 | 5,957 |
+| Making geometry valid | 3,262 | 3,262 |
+
+An overlay agrees when the two results cover the same ground, to within a billionth of the
+inputs' area, and a buffer when they agree to within a millionth of its area and of its distance,
+since GroundTruth and GEOS build buffers the same way but round them differently. Every polygon
+GroundTruth makes is also valid by GEOS's own test. The three matrices that differ are explained.
+Two are where GEOS 3.14 is wrong: it misses a point of the boundary of two lines that meet end
+to end. The third is where GroundTruth is: a star against itself moved by 10⁻¹⁵, whose
+boundaries cross without running along each other, but which GroundTruth finds run along each
+other for a moment. Moved by 10⁻¹², far less than the precision of any data, the two agree.
+
+## In the App
+
+The Tools view of [the app](the-app.qmd#running-the-tools) runs all of these. The other layer is
+picked from the files open and the Earth's own layers, so the Earth's lakes can erase the
+countries of a file without a second file. **Select by location** selects the features it keeps,
+rather than adding a layer of them.

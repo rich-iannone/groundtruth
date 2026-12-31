@@ -73,6 +73,15 @@ map smooth.svg \
   "gtx simplify countries.geojson smooth.geojson --tolerance 1.5 --method visvalingam" \
   "gtx render smooth.geojson -o smooth.svg --crs EPSG:8857"
 
+# Overlay and buffers
+map continents.svg \
+  "gtx dissolve countries.geojson continents.geojson --by CONTINENT --stats POP_EST:sum,count" \
+  "gtx render --style continents.json -o continents.svg --width 800"
+map riverside.svg \
+  "gtx buffer rivers.geojson near-rivers.geojson --distance \"100 km\"" \
+  "gtx spatial-filter places.csv riverside.geojson --with rivers.geojson --distance \"100 km\"" \
+  "gtx render --style riverside.json -o riverside.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --width 600"
+
 # Reading and writing layers: this one is fetched from flatgeobuf.org, about 2 MB of it
 map counties.svg \
   "gtx render https://flatgeobuf.org/test/data/UScounties.fgb -o counties.svg --bbox -80,40,-72,45 --width 800"
