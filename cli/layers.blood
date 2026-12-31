@@ -691,3 +691,70 @@ priv fn write_out(l: gtx.table.Layer, path: str, out: LayerOut) -> Vec<str> need
     for n in crs_notes(l, path, out.format) { warnings.push(n.clone()) }
     warnings
 }
+
+/// The extension of a file in `format`.
+priv fn format_extension(format: Format) -> str {
+    match format {
+        .GeoJson => "geojson",
+        .GeoJsonSeq => "geojsonl",
+        .Csv(d) => if d == '\t' { "tsv" } else { "csv" },
+        .Shapefile => "shp",
+        .FlatGeobuf => "fgb",
+        .GeoParquet => "parquet",
+        .Arrow(stream) => if stream { "arrows" } else { "arrow" },
+        .GeoPackage => "gpkg",
+    }
+}
+
+/// The format the layers that `gtx cmd` makes are written in to the directory `dir`: `--format`,
+/// or GeoJSON. It can be checked before anything is read.
+priv fn layers_format(cmd: str, dir: str, p: Parsed) -> Format needs { std.sys.Fs } fails { Failure } {
+    if dir == "" || dir == "-" { fail usage("`gtx $cmd` writes a folder of layers, so it needs an OUTPUT directory; standard output can take only one layer") }
+    if format_named(extension_of(dir)) != .None {
+        fail usage("`gtx $cmd` writes a folder of layers, a file for each, so OUTPUT is a directory, not `$dir`; `--format` gives the format of the files")
+    }
+    let there = (try { std.sys.Fs.stat(dir)? }).ok()
+    if there is .Some(st) && st.kind == .File { fail usage("`$dir` is a file, and `gtx $cmd` writes a folder of layers; give OUTPUT as a directory") }
+    if option(p, "format") is .Some(f) {
+        return format_named(f) ?? fail usage("`--format` is ${format_names()}, not `$f`")
+    }
+    .GeoJson
+}
+
+/// The file in the directory `dir` that the layer named `name` is written to in `format`.
+priv fn layer_file(dir: str, name: str, format: Format) -> str { std.path.join(dir, "$name.${format_extension(format)}") }
+
+/// The files the layers `parts` are written as in the directory `dir`, each named for its layer,
+/// with their bytes, and what was lost writing them, at the time `when`.
+priv fn layers_files(parts: [(str, gtx.table.Layer)], dir: str, format: Format, p: Parsed, when: str) -> (Vec<(str, Vec<u8>)>, Vec<str>) fails { Failure } {
+    let files: Vec<(str, Vec<u8>)> = []
+    let lost: Vec<str> = []
+    for (name, l) in parts {
+        let (made, notes) = layer_files(l, layer_file(dir, name, format), format, p, when)?
+        for f in made { files.push(f.clone()) }
+        for n in notes { lost.push(n.clone()) }
+    }
+    (files, lost)
+}
+
+/// Writes `files`, the layers `parts` made into files in the directory `dir`, making it if it is
+/// not there, and gives what a reader might not know about them.
+priv fn write_layers(parts: [(str, gtx.table.Layer)], dir: str, format: Format, files: [(str, Vec<u8>)]) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+    } catch {
+        std.sys.IoError { kind, path } => fail failure("io", "cannot make the directory `$path`: ${kind.message()}"),
+    }
+    for (file, bytes) in files { write_bytes(file, bytes.clone())? }
+    let warnings: Vec<str> = []
+    for (name, _) in parts {
+        let path = layer_file(dir, name, format)
+        if format == .Shapefile { remove_indexes(path, mut warnings)? }
+        if format == .GeoPackage { remove_journals(path, mut warnings)? }
+    }
+    // The layers share a CRS, so what is said of it is said once, of the directory.
+    if parts.len() > 0 {
+        for n in crs_notes(parts[0].1, dir, format) { warnings.push(n.clone()) }
+    }
+    warnings
+}
