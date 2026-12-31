@@ -566,7 +566,7 @@ SHOTS = {
     "app-sized": ["--crs", "EPSG:8857", "--color-by", "CONTINENT", "--size-by", "POP_EST", "--panel", "style", "countries.geojson"],
     "app-bookmarks": ["--bookmark", "3"],
     # The last `--size` given is the one the window takes.
-    "app-tools": ["--size", "1280x1120", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
+    "app-tools": ["--size", "1280x1000", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
     "app-project": ["--panel", "history", "Atlas.gt"],
     "app-url": ["--at", "-90,35,4.4", "--color-by", "STATE_FIPS", "--panel", "info", "https://flatgeobuf.org/test/data/UScounties.fgb"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
