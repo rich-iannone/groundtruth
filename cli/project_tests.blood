@@ -1,0 +1,191 @@
+namespace gtx.cli
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+/// Why `run_for_log` could not run `call`.
+priv fn logged_error(call: OpCall) -> OpenError needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    try {
+        let _ = run_for_log(call)?
+        OpenError { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+/// Why `open_url` could not read `url`.
+priv fn url_error(url: str) -> OpenError needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    try {
+        let _ = open_url(url)?
+        OpenError { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+/// The filter of `/w/countries.geojson` to Europe that GroundTruth's app runs, making
+/// `data/europe.geojson`.
+priv fn europe_call() -> OpCall {
+    OpCall { command: "filter", input: "/w/countries.geojson", output: "data/europe.geojson", params: [("where", "CONTINENT = 'Europe'")], at: "2026-12-31T10:00:00Z" }
+}
+
+test "run_for_log runs an operation as the app does, holding what it would write" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/countries.geojson", countries)?
+        let r = run_for_log(europe_call())?
+        assert r.layer.len() == 39 && r.layer.name == "countries"
+        assert r.text == "kept 39 of 177 features\n" && r.warnings.len() == 0
+        // Its entry is what `gtx filter` logs, with no directory: its paths are as given.
+        let e = r.entry
+        assert e.op == "table.filter@1" && e.cwd == "" && e.actor == "user" && e.at == "2026-12-31T10:00:00Z" && e.ms == 0
+        assert e.input == "/w/countries.geojson" && e.output == "data/europe.geojson"
+        assert e.read.len() == 1 && e.read[0].path == "/w/countries.geojson" && e.read[0].blake3 == gtx.ops.FileDigest.of("", countries).blake3
+        assert e.wrote.len() == 1 && e.wrote[0].path == "data/europe.geojson"
+        // What it would have written is held, as the entry says, and nothing is written or printed.
+        assert gtx.ops.FileDigest.of("data/europe.geojson", r.bytes) == e.wrote[0]
+        assert !std.sys.Fs.exists("data/europe.geojson")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.text.contains(e.to_json(), "\"report\":{\"op\":\"table.filter@1\",\"features_in\":177,\"features_out\":39}")
+        // An operation that only reports, or a parameter it does not have, is refused.
+        let info = OpCall { command: "info", input: "/w/countries.geojson", output: "", params: [], at: "" }
+        assert logged_error(info).message == "`info` makes a report, not a layer"
+        let wrong = europe_call()
+        wrong.params = [("were", "POP_EST > 0")]
+        assert logged_error(wrong).code != "none"
+        wrong.input = "/w/missing.geojson"
+        wrong.params = []
+        assert logged_error(wrong).code != "none"
+    }
+}
+
+test "open_url reads only public https URLs, and says how" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        assert url_error("http://example.com/a.geojson").code == "vfs-url"
+        assert url_error("https://ana:secret@example.com/a.fgb").code == "vfs-url"
+        assert url_error("https://example.com/a.fgb?token=abc").code == "vfs-url"
+        assert url_error("s3://bucket/a.parquet").code == "vfs-url"
+        assert url_error("countries.geojson").message == "`countries.geojson` is not an https URL"
+        // Without the network, a public URL is not read.
+        assert url_error("https://example.com/a.fgb").code != "none"
+        assert std.text.contains(net_note(), "sends no credentials")
+    }
+}
+
+/// Makes, at `/w/Atlas.gt`, the project GroundTruth's app saves for a map of the countries of
+/// Europe, filtered from `/w/countries.geojson`, over the countries, kept as a shapefile in
+/// `/w/shp`: its project.json, its op log, and the layer it made.
+priv fn make_atlas() needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, gtx.vfs.Net } fails { std.Malformed, std.sys.IoError, OpenError } {
+    assert ran(["convert", "/w/countries.geojson", "/w/shp/countries.shp", "--quiet"])?.code == 0
+    let r = run_for_log(europe_call())?
+    std.sys.Fs.make_dir_all("/w/Atlas.gt/data")?
+    std.sys.Fs.write("/w/Atlas.gt/data/europe.geojson", r.bytes)?
+    std.sys.Fs.write("/w/Atlas.gt/oplog.jsonl", bytes_of("${r.entry.to_json()}\n"))?
+    let p = gtx.project.Project.new("GroundTruth 0.1.0")
+    let style = gtx.project.Style.default()
+    style.color_by = "POP_EST"
+    p.layers.push(gtx.project.Layer { name: "europe", source: "data/europe.geojson", shown: true, style })
+    p.layers.push(gtx.project.Layer { name: "countries", source: "../shp/countries.shp", shown: false, style: gtx.project.Style.default() })
+    p.active = "europe"
+    std.sys.Fs.write("/w/Atlas.gt/project.json", bytes_of(p.to_json()))?
+    // The log's paths are the app's: the input where it is, and the output in the project.
+    assert std.text.contains(r.entry.to_json(), "\"input\":\"/w/countries.geojson\",\"output\":\"data/europe.geojson\"")
+}
+
+test "gtx project checks a project's layers and op log, and runs the log again" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/countries.geojson", countries)?
+        make_atlas()?
+        let said: str = "/w/Atlas.gt: a GroundTruth project of 2 layers, written by GroundTruth 0.1.0\n\nLayers, from the top:\n"
+        said.push("  europe     data/europe.geojson: 39 areas\n")
+        said.push("  countries  ../shp/countries.shp: 177 areas, hidden\n")
+        said.push("\nOp log: 1 operation\n\nchecked /w/Atlas.gt: no errors\n")
+        let plain = ran(["project", "/w/Atlas.gt"])?
+        assert plain.err == ""
+        assert plain.out == said
+        assert plain.code == 0
+        assert ran(["project", "/w/Atlas.gt/project.json"])?.out == said
+        let replayed = ran(["project", "/w/Atlas.gt", "--replay"])?
+        assert replayed.code == 0 && replayed.err == "checked 1: gtx filter /w/countries.geojson /w/Atlas.gt/data/europe.geojson --where 'CONTINENT = '\\''Europe'\\'''\n"
+        assert std.text.contains(replayed.out, "\nOp log: 1 operation; run again, each still reads what it read, and makes what it made\n")
+        let json = ran(["project", "/w/Atlas.gt", "--json", "--replay", "--quiet"])?.out
+        assert json.starts_with("{\"project\":\"/w/Atlas.gt\",\"writer\":\"GroundTruth 0.1.0\",\"layers\":[{\"name\":\"europe\",\"source\":\"data/europe.geojson\",\"shown\":true,\"features\":39,\"summary\":\"39 areas\"},")
+        assert json.ends_with("\"bookmarks\":null,\"measurements\":null,\"operations\":1,\"replayed\":true,\"warnings\":[],\"errors\":[]}\n")
+        // A style that names a field the layer does not have, and a file nothing reads, are warned of.
+        let pj = text_of(std.sys.Fs.read("/w/Atlas.gt/project.json")?)
+        std.sys.Fs.write("/w/Atlas.gt/project.json", bytes_of(std.text.replace(pj, "\"POP_EST\"", "\"pop_est\"")))?
+        std.sys.Fs.write("/w/Atlas.gt/data/notes.txt", bytes_of("x"))?
+        let warned = ran(["project", "/w/Atlas.gt"])?
+        assert warned.code == 0 && std.text.contains(warned.out, "\nwarning: layer `europe`: its style's `color_by` is the field `pop_est`, which it does not have\nwarning: `data/notes.txt` is in the data folder, and no layer or operation reads it\n\nchecked /w/Atlas.gt: no errors, 2 warnings\n")
+        std.sys.Fs.write("/w/Atlas.gt/project.json", bytes_of(pj))?
+        std.sys.Fs.remove("/w/Atlas.gt/data/notes.txt")?
+        // A layer changed since the log made it is an error, as one that is not there is.
+        let europe = std.sys.Fs.read("/w/Atlas.gt/data/europe.geojson")?
+        std.sys.Fs.write("/w/Atlas.gt/data/europe.geojson", bytes_of("{\"type\":\"FeatureCollection\",\"features\":[]}"))?
+        let changed = ran(["project", "/w/Atlas.gt", "--replay", "--quiet"])?
+        assert changed.code == 1
+        assert std.text.contains(changed.out, "  europe     data/europe.geojson: no features\n")
+        assert std.text.contains(changed.out, "\nerror: `data/europe.geojson` has changed since the op log made it: its BLAKE3 hash was ${hash8(europe)}, and is ")
+        assert std.text.contains(changed.out, "\nerror: `data/europe.geojson` is not what the op log makes it\n\nchecked /w/Atlas.gt: 2 errors, 1 warning\n")
+        assert std.text.contains(changed.out, "\nwarning: layer `europe`: its style's `color_by` is the field `POP_EST`, which it does not have\n")
+        std.sys.Fs.remove("/w/Atlas.gt/data/europe.geojson")?
+        let gone = ran(["project", "/w/Atlas.gt", "--zip", "/w/Atlas.gtz"])?
+        assert gone.code == 1 && std.text.contains(gone.out, "\nerror: layer `europe`: `data/europe.geojson` is not there\n\nchecked /w/Atlas.gt: 1 error\n")
+        assert gone.err == "not zipped: the project has errors\n" && !std.sys.Fs.exists("/w/Atlas.gtz")?
+        // What is not a project.
+        assert ran(["project", "/w"])?.err.starts_with("error[project-read]: /w has no `project.json`, so it is not a GroundTruth project")
+        assert ran(["project", "/nowhere.gt"])?.err.starts_with("error[project-read]: `/nowhere.gt` is not there")
+        std.sys.Fs.write("/w/bad.gtz", bytes_of("not a zip, but long enough to look"))?
+        assert ran(["project", "/w/bad.gtz"])?.err.starts_with("error[zip-invalid]: /w/bad.gtz: it is not a zip")
+        assert ran(["project"])?.err.starts_with("error[usage]: `gtx project` needs a PROJECT")
+        assert ran(["project", "/w/bad.gtz", "--zip", "x.gtz"])?.err.starts_with("error[usage]: `--zip` zips a project's folder")
+    }
+}
+
+test "a project is zipped to share with the files it reads, and checked as a zip" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/countries.geojson", countries)?
+        make_atlas()?
+        let zipped = ran(["project", "/w/Atlas.gt", "--zip", "/w/Atlas.gtz"])?
+        assert zipped.code == 0 && zipped.err.starts_with("wrote /w/Atlas.gtz (")
+        let members = gtx.project.unzip(std.sys.Fs.read("/w/Atlas.gtz")?, 100000000)?
+        let paths: Vec<str> = []
+        for m in members { paths.push(m.path.clone()) }
+        assert paths == ["Atlas.gt/project.json", "Atlas.gt/oplog.jsonl", "Atlas.gt/data/europe.geojson", "Atlas.gt/data/countries.shp", "Atlas.gt/data/countries.shx", "Atlas.gt/data/countries.dbf", "Atlas.gt/data/countries.prj", "Atlas.gt/data/countries.cpg", "Atlas.gt/data/2/countries.geojson"]
+        // Each file is the same, so the log's hashes still hold; only where they are has changed.
+        assert members[5].bytes == std.sys.Fs.read("/w/shp/countries.dbf")? && members[8].bytes == countries
+        let pj = text_of(members[0].bytes)
+        assert std.text.contains(pj, "\"source\": \"data/countries.shp\"") && std.text.contains(pj, "\"source\": \"data/europe.geojson\"")
+        let log = text_of(members[1].bytes)
+        assert std.text.contains(log, "\"input\":\"data/2/countries.geojson\",\"output\":\"data/europe.geojson\",\"read\":[{\"path\":\"data/2/countries.geojson\",")
+        assert !std.text.contains(log, "/w/")
+        // The zip is checked as it is, and its log runs again from inside it.
+        let checked = ran(["project", "/w/Atlas.gtz", "--replay", "--quiet"])?
+        assert checked.code == 0 && checked.out.starts_with("/w/Atlas.gtz: a GroundTruth project of 2 layers")
+        assert std.text.contains(checked.out, "  countries  data/countries.shp: 177 areas, hidden\n")
+        assert std.text.contains(checked.out, "\nOp log: 1 operation; run again, each still reads what it read, and makes what it made\n\nchecked /w/Atlas.gtz: no errors\n")
+        // Opened elsewhere, it is the same project.
+        let (top, files) = gtx.project.project_in(members)?
+        assert top == "Atlas.gt"
+        for m in files {
+            let path = "/far/Atlas.gt/${m.path}"
+            std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path))?
+            std.sys.Fs.write(path, m.bytes)?
+        }
+        assert ran(["project", "/far/Atlas.gt", "--replay", "--quiet"])?.code == 0
+        // Zipped again, a project with nothing outside it is the same.
+        assert ran(["project", "/far/Atlas.gt", "--zip", "/far/Again.gtz", "--quiet"])?.code == 0
+        let again = gtx.project.unzip(std.sys.Fs.read("/far/Again.gtz")?, 100000000)?
+        assert again.len() == members.len()
+        for m in members {
+            assert again.contains(m)
+        }
+    }
+}
