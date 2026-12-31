@@ -78,7 +78,7 @@ NOTES = {
     "geometries it gives have no Z or M values. [Clipping to "
     "Shapes](../user-guide/overlay-and-buffers.qmd#clipping-to-shapes) has more.",
     "simplify": "The tolerance is in the layer's units: degrees for longitude and latitude, and usually "
-    "metres in a projected CRS. A tolerance of a degree or more gets a warning. Reprojecting first "
+    "meters in a projected CRS. A tolerance of a degree or more gets a warning. Reprojecting first "
     "simplifies by a distance on the ground. The positions that are kept keep their Z and M values.",
     "validate": "The rules are checked in the layer's coordinates, whatever its CRS. In longitude and "
     "latitude, a longitude outside -180 to 180 or a latitude outside -90 to 90 is reported as "
@@ -91,7 +91,7 @@ NOTES = {
     "values.",
     "area": "`geodesic` measures on a sphere with the Earth's mean radius, 6,371,008.8 m, with a projected "
     "layer taken back to longitude and latitude first, so the result does not depend on the projection. "
-    "`planar` measures in the plane of a projected CRS, in its units converted to metres, and is an error "
+    "`planar` measures in the plane of a projected CRS, in its units converted to meters, and is an error "
     "for longitude and latitude. Only x and y are measured. [Geodesic and "
     "Planar](../user-guide/measuring.qmd#geodesic-and-planar) compares the two.",
     "doctor": "The doctor judges the layer's coordinates from the numbers alone, looking at up to 4,096 "
@@ -104,17 +104,17 @@ NOTES = {
     "not do. When the coordinates do not fit the CRS given, it is set all the same, with a warning saying "
     "what the CRS doctor would find.",
     "swap-xy": "z and m values are kept as they are, and so is the CRS. Swapping mirrors every shape, so "
-    "polygon rings run the other way afterwards: `--rewind` puts them right. Swapping twice gives the "
-    "layer back. In longitude and latitude, a y beyond -90 to 90 afterwards gets a warning, as the layer "
+    "polygon rings run the other way afterward: `--rewind` puts them right. Swapping twice gives the "
+    "layer back. In longitude and latitude, a y beyond -90 to 90 afterward gets a warning, as the layer "
     "may have been the right way round before.",
     "length": "`geodesic` measures along great circles on a sphere with the Earth's mean radius, "
     "6,371,008.8 m, with a projected layer taken back to longitude and latitude first, so the result "
     "does not depend on the projection. `planar` measures in the plane of a projected CRS, in its units "
-    "converted to metres, and is an error for longitude and latitude. Only x and y are measured. "
+    "converted to meters, and is an error for longitude and latitude. Only x and y are measured. "
     "[Geodesic and Planar](../user-guide/measuring.qmd#geodesic-and-planar) compares the two.",
     "repair": "Repairs are made on the layer's coordinates, whatever its CRS, and the CRS is kept. "
     "`tolerance` is in the layer's units: by default 1e-6 in longitude and latitude, about 10 cm at the "
-    "equator, and 10 cm in a projected CRS, which is 0.1 in metres and about 0.33 in US survey feet. "
+    "equator, and 10 cm in a projected CRS, which is 0.1 in meters and about 0.33 in US survey feet. "
     "Which way a ring runs is judged in the plane of the coordinates, as `validate` judges it. The "
     "positions that are kept keep their Z and M values. What is still invalid after the gentle repairs "
     "is rebuilt in the plane of the coordinates too, so in longitude and latitude an edge is a straight "
@@ -122,11 +122,11 @@ NOTES = {
     "explode": "Each part keeps its coordinates as they were, Z and M values included, and the layer keeps "
     "its CRS: nothing is moved or measured.",
     "calc": "The expression reads the fields, so the CRS matters only to the functions that read the "
-    "geometry. In longitude and latitude, `area()` is in square metres and `length()` in metres, "
+    "geometry. In longitude and latitude, `area()` is in square meters and `length()` in meters, "
     "measured on the sphere; in a projected CRS, they are in its units, in the plane. `x()` and `y()` "
     "are a point's coordinates in the layer's CRS. The geometry is kept as it was.",
     "buffer": "In longitude and latitude, a distance with a unit is measured on the ground: each part of a "
-    "geometry is projected about its own centre with the azimuthal equidistant projection, buffered there "
+    "geometry is projected about its own center with the azimuthal equidistant projection, buffered there "
     "and projected back, in pieces where it is longer than 1,000 km, on the sphere that `area` and "
     "`length` use. In a projected CRS, it is in the plane, in the CRS's units converted from the unit "
     "given. A distance with no unit is in the layer's own units, which in longitude and latitude are "
