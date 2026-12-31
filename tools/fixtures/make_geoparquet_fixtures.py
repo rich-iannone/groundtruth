@@ -71,7 +71,7 @@ def native() -> None:
 
 
 def two_geometries() -> None:
-    gdf = gpd.GeoDataFrame({"name": ["a", "b"], "centre": gpd.GeoSeries([Point(0.5, 0.5), None], crs="EPSG:3857")},
+    gdf = gpd.GeoDataFrame({"name": ["a", "b"], "center": gpd.GeoSeries([Point(0.5, 0.5), None], crs="EPSG:3857")},
                            geometry=[Polygon(ring(0, 0, 1, 1)), Point(5, 5)], crs="EPSG:3857")
     gdf.to_parquet(OUT / "two-geometries.parquet", schema_version="1.1.0")
 
