@@ -45,8 +45,8 @@ test "help, the version, and unknown commands" {
         let none: Vec<str> = []
         let top = ran(none)?
         assert top.code == 0 && top.out.starts_with("gtx is the GroundTruth command line: it reads and writes vector layers,") && top.err == ""
-        assert std.text.contains(top.out, "\n  clip       Keeps the parts of features inside a bounding box;")
-        assert std.text.contains(top.out, "\n  render     Draws layers as a map, in SVG or PNG.\n")
+        assert std.text.contains(top.out, "\n  clip            Keeps the parts of features inside a bounding box, or inside the polygons\n                  of another layer;")
+        assert std.text.contains(top.out, "\n  render          Draws layers as a map, in SVG or PNG.\n")
         assert ran(["help"])?.out == top.out && ran(["--help"])?.out == top.out
         assert ran(["--version"])? == Ran { code: 0, out: "gtx 0.1.0\n", err: "" }
         let unknown = ran(["clp", "x.geojson"])?
@@ -56,7 +56,7 @@ test "help, the version, and unknown commands" {
         assert ran(["--frob"])?.code == 2
         let clip = ran(["help", "clip"])?
         assert clip.code == 0
-        assert std.text.contains(clip.out, "\nUsage: gtx clip INPUT [OUTPUT] --bbox MINX,MINY,MAXX,MAXY [--crs CRS] [OPTIONS]\n")
+        assert std.text.contains(clip.out, "\nUsage: gtx clip INPUT [OUTPUT] (--bbox MINX,MINY,MAXX,MAXY | --mask FILE) [--crs CRS] [OPTIONS]\n")
         assert std.text.contains(clip.out, "\n  --bbox MINX,MINY,MAXX,MAXY  The box to keep.\n")
         assert clip.out.ends_with("This is operation vector.clip@1; `gtx ops clip` gives its parameters as JSON Schema.\n")
         assert ran(["clip", "--help"])?.out == clip.out && ran(["clip", "-h"])?.out == clip.out
@@ -177,7 +177,7 @@ test "the command line is read with std's cli" {
         assert ran(["version"])?.out == "gtx 0.1.0\n"
         // Shells complete what the spec holds.
         let zsh = ran(["--completions", "zsh"])?
-        assert zsh.code == 0 && zsh.out.starts_with("#compdef gtx\n") && std.text.contains(zsh.out, "'clip:Keeps the parts of features inside a bounding box;")
+        assert zsh.code == 0 && zsh.out.starts_with("#compdef gtx\n") && std.text.contains(zsh.out, "'clip:Keeps the parts of features inside a bounding box, or inside the polygons of another layer;")
         assert ran(["--completions", "bash"])?.code == 0 && ran(["--completions", "fish"])?.code == 0
         assert ran(["--completions", "tcsh"])?.code == 2
         // gtx writes its own help, so every option std's cli takes must be in it.
@@ -259,6 +259,73 @@ test "layer commands write files, or GeoJSON to standard output" {
         assert areas.len() == 177 && areas.field_index("area") is .Some(_)
         let bad = ran(["area", "countries.geojson", "a.csv", "--unit", "km3"])?
         assert bad.code == 2 && bad.err.starts_with("error[param-invalid]: `area` `unit` is one of m2, km2, ha, not `km3`; did you mean `km2`?\n")
+    }
+}
+
+test "the overlay operations read the other layers their parameters name" {
+    let files: Vec<(str, Vec<u8>)> = []
+    for name in ["countries.geojson", "lakes.geojson", "rivers.geojson", "places.csv"] {
+        files.push((name.clone(), provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/$name")? }))
+    }
+    let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
+    let broken = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/invalid/broken.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        for (name, bytes) in files { std.sys.Fs.write(name, bytes)? }
+        std.sys.Fs.write("countries.fgb", fgb)?
+        std.sys.Fs.write("broken.geojson", broken)?
+        // A mask is a file, read whole and as it is, and named by its name in what is said.
+        let wet = ran(["clip", "countries.geojson", "wet.geojson", "--mask", "lakes.geojson"])?
+        assert wet == Ran { code: 0, out: "", err: "kept 17 of 177 features; cut 17 features at the edge of `lakes`\nwrote wet.geojson (17 features)\n" }
+        let dry = ran(["erase", "countries.geojson", "dry.geojson", "--mask", "lakes.geojson"])?
+        assert dry == Ran { code: 0, out: "", err: "kept 177 of 177 features; cut 17 features at the edge of `lakes`\nwrote dry.geojson (177 features)\n" }
+        // A mask in another CRS is put into the layer's.
+        assert ran(["reproject", "lakes.geojson", "lakes.fgb", "--to", "EPSG:3857", "--quiet"])?.code == 0
+        assert ran(["clip", "countries.geojson", "-o", "wet2.geojson", "--mask", "lakes.fgb"])?.err == "kept 17 of 177 features; cut 17 features at the edge of `lakes`\nwrote wet2.geojson (17 features)\n"
+        // From FlatGeobuf, only the features that meet the mask's box are read.
+        let part = ran(["clip", "countries.fgb", "wet3.geojson", "--mask", "lakes.geojson", "--json"])?
+        assert part.code == 0 && part.out == "{\"op\":\"vector.clip@1\",\"features_in\":152,\"features_out\":17,\"cut\":17}\n"
+        assert part.err.starts_with("read countries.fgb: the 152 of 177 features that meet the box, ")
+        // Standard input can only be INPUT, and a mask must have polygons.
+        assert ran(["clip", "countries.geojson", "--mask", "-"])?.err == "error[usage]: `--mask` names a file; standard input can only be INPUT\nrun `gtx help clip` for usage\n"
+        let points = ran(["clip", "countries.geojson", "x.geojson", "--mask", "places.csv"])?
+        assert points == Ran { code: 1, out: "", err: "error[mask-empty]: `places`, the mask, has no polygons\n" }
+        assert !std.sys.Fs.exists("x.geojson")?
+        let both = ran(["clip", "countries.geojson", "--bbox", "0,0,1,1", "--mask", "lakes.geojson"])?
+        assert both.code == 2 && both.err.starts_with("error[param-conflict]: `clip` takes `bbox` or `mask`, not both\n")
+        assert ran(["erase", "countries.geojson"])?.err.starts_with("error[param-missing]: `erase` needs `mask`: A layer whose polygons are the area to take away.\n")
+        let missing = ran(["erase", "countries.geojson", "--mask", "nope.geojson"])?
+        assert missing.code == 1 && missing.err.starts_with("error[io]: cannot read `nope.geojson`: ")
+        // Buffers are measured on the ground, and are valid.
+        let near = ran(["buffer", "rivers.geojson", "near.geojson", "--distance", "10 km"])?
+        assert near == Ran { code: 0, out: "", err: "buffered 13 features by 10 km\nwrote near.geojson (13 features)\n" }
+        assert ran(["validate", "near.geojson"])?.out == "near: 13 features, all valid\n"
+        let unit = ran(["buffer", "rivers.geojson", "--distance", "10 kms"])?
+        assert unit.code == 2 && unit.err.starts_with("error[param-invalid]: `buffer` `distance` is a distance, such as `25 m`, `10 km`, `500 ft` or `2 mi`, or a number in the layer's units, not `10 kms`\n")
+        // A dissolve makes a feature for each group, with its summaries.
+        let merged = ran(["dissolve", "countries.geojson", "continents.geojson", "--by", "CONTINENT", "--stats", "POP_EST:sum,count"])?
+        assert merged == Ran { code: 0, out: "", err: "merged 177 features into 8 groups by `CONTINENT`\nwrote continents.geojson (8 features)\n" }
+        let continents = gtx.io.geojson.read(std.sys.Fs.read("continents.geojson")?, "continents")?.layer
+        assert continents.len() == 8 && continents.field_index("sum_POP_EST") is .Some(_) && continents.field_index("count") is .Some(_)
+        assert ran(["validate", "continents.geojson"])?.code == 0
+        assert ran(["dissolve", "countries.geojson", "--stats", "POP_EST:mena"])?.err.starts_with("error[param-invalid]: `dissolve` `stats`: `mena` is not a summary; they are sum, mean, min, max, count, first, last; did you mean `mean`?\n")
+        // A spatial filter keeps features whole, by their relation to the other layer's.
+        let crossed = ran(["spatial-filter", "countries.geojson", "crossed.geojson", "--with", "rivers.geojson"])?
+        assert crossed == Ran { code: 0, out: "", err: "kept 35 of 177 features, those that meet a feature of `rivers`\nwrote crossed.geojson (35 features)\n" }
+        let dry_land = ran(["spatial-filter", "countries.geojson", "-o", "apart.geojson", "--with", "rivers.geojson", "--relation", "disjoint"])?
+        assert dry_land.err == "kept 142 of 177 features, those that meet no feature of `rivers`\nwrote apart.geojson (142 features)\n"
+        let near_rivers = ran(["spatial-filter", "places.csv", "-o", "riverside.geojson", "--with", "rivers.geojson", "--distance", "50 km"])?
+        assert near_rivers.err == "kept 14 of 243 features, those that lie within 50 km of a feature of `rivers`\nwrote riverside.geojson (14 features)\n"
+        assert ran(["spatial-filter", "countries.geojson", "--with", "rivers.geojson", "--relation", "touch"])?.err.starts_with("error[param-invalid]: `spatial-filter` `relation` is one of intersects, disjoint, contains, within, covers, covered-by, touches, crosses, overlaps, equals, not `touch`; did you mean `touches`?\n")
+        // Repair rebuilds what it cannot otherwise mend; version 1 is there for replay, as it was.
+        let fixed = ran(["repair", "broken.geojson", "fixed.geojson"])?
+        assert fixed.code == 0 && std.text.contains(fixed.err, "\n  rebuilt: remade 4 geometries still invalid after those as valid shapes over the same ground\n")
+        assert ran(["validate", "fixed.geojson"])?.out.starts_with("fixed: 10 features, none with errors, ")
+        let v1 = ran(["vector.repair@1", "broken.geojson", "v1.geojson"])?
+        assert v1.code == 0 && std.text.contains(v1.err, "\nwarning: 4 features are still invalid, which repair cannot mend yet ")
+        assert ran(["repair", "broken.geojson", "gentle.geojson", "--gentle", "--quiet"])?.code == 0
+        assert std.sys.Fs.read("gentle.geojson")? == std.sys.Fs.read("v1.geojson")?
+        let old = ran(["vector.repair@1", "broken.geojson", "--gentle"])?
+        assert old == Ran { code: 2, out: "", err: "error[usage]: `vector.repair@1` has no parameter `--gentle`; `gtx repair` does\nrun `gtx help repair` for usage\n" }
     }
 }
 
@@ -460,21 +527,22 @@ test "every operation's examples run on Natural Earth" {
         }
         assert std.text.contains(ran(["help", "clip"])?.out, "\nExamples:\n  gtx clip countries.geojson europe.geojson --bbox -25,34,45,72\n")
         let clip = std.json.Value.parse(ran(["ops", "clip"])?.out)?
-        assert clip.get("examples")?.len() == 2
+        assert clip.get("examples")?.len() == 3
     }
 }
 
 test "ops and crs describe what GroundTruth can do" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let list = ran(["ops"])?
-        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info       Describes a layer")
-        assert std.text.contains(list.out, "\n             vector.clip@1, writes a layer\n")
+        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info            Describes a layer")
+        assert std.text.contains(list.out, "\n                  vector.clip@1, writes a layer\n")
         assert lines_fit(list.out)
         let all = std.json.Value.parse(ran(["ops", "--json"])?.out)?
         assert all.len() == gtx.ops.registry().len()
         let clip = std.json.Value.parse(ran(["ops", "vector.clip"])?.out)?
         assert clip.get("key")?.as_str() == .Some("vector.clip@1")
-        assert clip.get("params")?.get("required")?.at(0)?.as_str() == .Some("bbox")
+        assert clip.get("params")?.get("required")?.len() == 0
+        assert clip.get("params")?.get("oneOf")?.at(1)?.get("required")?.at(0)?.as_str() == .Some("mask")
         let crs = ran(["crs"])?
         assert crs.code == 0 && std.text.contains(crs.out, "\nMercator\n  EPSG:3857    WGS 84 / Pseudo-Mercator\n") && lines_fit(crs.out)
         assert ran(["crs", "--list"])?.out == crs.out

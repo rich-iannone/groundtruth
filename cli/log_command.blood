@@ -66,7 +66,7 @@ priv fn log_entries(p: Parsed) -> (str, Vec<gtx.ops.Entry>) needs { std.sys.Fs, 
 /// The name an entry is run by: its operation's command, when the operation is still at the
 /// version that ran, or else its key.
 priv fn entry_name(e: gtx.ops.Entry) -> str {
-    if (try { gtx.ops.find(e.op)? }).ok() is .Some(o) {
+    for o in gtx.ops.registry() {
         if o.key() == e.op { return o.command.clone() }
     }
     e.op.clone()
@@ -311,6 +311,18 @@ priv fn located(e: gtx.ops.Entry, here: str) -> gtx.ops.Entry {
     out.output = if e.output == "" { "" } else { located_path(e.output, e.cwd, here) }
     out.read = located_files(e.read, e.cwd, here)
     out.wrote = located_files(e.wrote, e.cwd, here)
+    // The other layers its parameters name, as `--mask` does.
+    if (try { gtx.ops.find(e.op)? }).ok() is .Some(o) {
+        for i in 0..out.params.len() {
+            let (name, value) = out.params[i]
+            let layer = for param in o.params {
+                if param.name == name { break param.kind == .Layer }
+            } else {
+                false
+            }
+            if layer && value is .Str { value: path } { out.params[i] = (name.clone(), .Str { value: located_path(path, e.cwd, here) }) }
+        }
+    }
     out
 }
 

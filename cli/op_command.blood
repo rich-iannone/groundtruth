@@ -32,6 +32,7 @@ priv fn param_offer(kind: gtx.ops.Kind) -> Offer {
     match kind {
         .Crs => crs_codes(),
         .Choice(words) => .Words(words.clone()),
+        .Layer => .Files,
         _ => .Nothing,
     }
 }
@@ -41,6 +42,15 @@ priv fn param_offer(kind: gtx.ops.Kind) -> Offer {
 priv fn op_failure(move code: str, move message: str) -> Failure {
     let in_usage = code.starts_with("param-") || code == "filter-where" || code == "calc-expr" || code == "calc-where"
     Failure { code, message, usage: in_usage }
+}
+
+/// A command line that reads `path` as it is, as `gtx info` would: how a layer that a parameter
+/// names is read.
+priv fn plain_line(path: str) -> Parsed fails { Failure } {
+    match read_line(["info", "--", path.clone()])? {
+        .Command(q) => q,
+        .Answer(_) => fail usage("`$path` cannot be read as a layer"),
+    }
 }
 
 /// How an operation command is run: as it was given, or again, as an entry of an op log ran.
@@ -92,24 +102,52 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
     }
     // A bad OUTPUT is found before INPUT is read.
     if !is_report(o) { let _ = output_format(output, p)? }
+    // A version kept for replay takes only the parameters it had.
+    for param in find_op(cmd)?.params {
+        let own = for q in o.params {
+            if q.name == param.name { break true }
+        } else {
+            false
+        }
+        if !own && has_flag(p, param.name) { fail usage("`${o.key()}` has no parameter `--${param.name}`; `gtx $cmd` does") }
+    }
     // Every value given, so that a parameter given twice is an error.
     let params: Vec<(str, str)> = []
     for param in o.params {
         for v in options(p, param.name) { params.push((param.name.clone(), v.clone())) }
     }
-    // An operation with a window, as `clip` has its box, needs only what meets it.
-    let window = try { gtx.ops.window(o.command, params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
-    let want = if window is .Some(w) { Want.Window(w) } else { Want.All }
     if mode is .Replay(e, _) { still_there(e)? }
     let noticed = false
+    // The other layers the parameters name, as `--mask` does, each read whole and as it is, with
+    // none of the options for reading INPUT.
+    let named = try { gtx.ops.layer_params(o.key(), params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let layers: Vec<(str, gtx.table.Layer)> = []
+    let files: Vec<gtx.ops.FileDigest> = []
+    let layer_warnings: Vec<str> = []
+    for (name, path) in named {
+        if path == "-" { fail usage("`--$name` names a file; standard input can only be INPUT") }
+        let other = read_layer(path, stem_of(path), plain_line(path)?, .All, hash)?
+        tell_read(p, path, other, mut noticed)
+        for w in other.warnings { layer_warnings.push("$path: $w") }
+        for f in other.files { files.push(f.clone()) }
+        layers.push((name.clone(), other.layer))
+    }
+    // An operation with a window, as `clip` has its box or mask, needs only what meets it.
+    let window = try { gtx.ops.window(o.key(), params, layers)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let want = if window is .Some(w) { Want.Window(w) } else { Want.All }
     let read = read_layer(input, stem_of(input), p, want, hash)?
     tell_read(p, input, read, mut noticed)
-    if mode is .Replay(e, _) { same_reads(e, read.files)? }
-    let r = try { gtx.ops.run(o.command, move read.layer, params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let all_read: Vec<gtx.ops.FileDigest> = read.files.clone()
+    for f in files {
+        if digest_at(all_read, f.path) == .None { all_read.push(f.clone()) }
+    }
+    if mode is .Replay(e, _) { same_reads(e, all_read)? }
+    let r = try { gtx.ops.run_with(o.key(), move read.layer, params, layers)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
     for w in read.warnings { tell(p, "warning: $input: $w") }
+    for w in layer_warnings { tell(p, "warning: $w") }
     let shown_output: str = if is_report(o) { "" } else if to_stdout { "-" } else { output.clone() }
     let none: Vec<gtx.ops.FileDigest> = []
-    let done = Done { status: 0, input: input.clone(), output: shown_output, params, read: read.files.clone(), wrote: none, held: [], report: r.report.clone() }
+    let done = Done { status: 0, input: input.clone(), output: shown_output, params, read: all_read, wrote: none, held: [], report: r.report.clone() }
     if is_report(o) {
         done.status = if r.ok { 0 } else { 1 }
         if mode is .Replay(e, _) {
@@ -159,7 +197,7 @@ priv fn op_command(o: gtx.ops.Op, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.S
         },
     }
     let ms = if fixed { 0 } else { timer.elapsed_ms() }
-    let params = try { gtx.ops.given_params(o.command, done.params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let params = try { gtx.ops.given_params(o.key(), done.params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
     let e = gtx.ops.Entry {
         gtx: VERSION.clone()
         op: o.key()
@@ -309,10 +347,26 @@ priv fn append_entry(path: str, e: gtx.ops.Entry) needs { std.sys.Fs } fails { F
     }
 }
 
-/// A parameter as usage shows it: `--bbox MINX,MINY,MAXX,MAXY`.
+/// A parameter as usage shows it: `--bbox MINX,MINY,MAXX,MAXY`, or, for a choice of more words
+/// than fit, `--relation RELATION`.
 priv fn param_usage(param: gtx.ops.Param) -> str {
-    let meta = param.kind.metavar()
+    let meta = if long_choice(param) { std.text.upper(param.name) } else { param.kind.metavar() }
     if meta == "" { "--${param.name}" } else { "--${param.name} $meta" }
+}
+
+/// Whether `param` is a choice of more words than fit in a row of help.
+priv fn long_choice(param: gtx.ops.Param) -> bool {
+    param.kind is .Choice(_) && std.text.char_count(param.kind.metavar()) > 32
+}
+
+/// The words `param` chooses from, as help lists them: `intersects`, `disjoint` or `contains`.
+priv fn choice_list(param: gtx.ops.Param) -> str {
+    let quoted: Vec<str> = []
+    if param.kind is .Choice(words) {
+        for w in words { quoted.push("`$w`") }
+    }
+    let last = quoted.pop() ?? return ""
+    if quoted.len() == 0 { last } else { "${std.text.join(quoted, ", ")} or $last" }
 }
 
 /// What an INPUT can be.
@@ -358,13 +412,23 @@ priv fn op_help(o: gtx.ops.Op) -> str {
     let cmd = o.command
     let out: str = "${wrapped(o.summary, 0, COLUMNS)}\n\nUsage: gtx $cmd INPUT"
     if !is_report(o) { out.push(" [OUTPUT]") }
+    let either: Vec<str> = []
     for param in o.params {
+        if o.one_of.contains(param.name) { either.push(param_usage(param)) }
+    }
+    for param in o.params {
+        if o.one_of.contains(param.name) {
+            // The parameters of which one is needed, together where the first is.
+            if param.name == o.one_of[0] { out.push(" (${std.text.join(either, " | ")})") }
+            continue
+        }
         out.push(if param.required { " ${param_usage(param)}" } else { " [${param_usage(param)}]" })
     }
     out.push(" [OPTIONS]\n")
     let items: Vec<(str, str)> = []
     for param in o.params {
         let text = param.doc.clone()
+        if long_choice(param) { text.push(" ${std.text.upper(param.name)} is ${choice_list(param)}.") }
         if param.default != "" && param.kind != .Flag { text.push(" The default is `${param.default}`.") }
         items.push((param_usage(param), text))
     }
@@ -410,13 +474,25 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         out.push("\n${wrapped("The exit status is 1 when the doctor finds an error, such as coordinates that are not degrees in a layer that says they are; warnings alone leave it 0. The CRSs it suggests are judged by the numbers alone, so check them against what you know of the data.", 0, COLUMNS)}\n")
     }
     if cmd == "clip" {
-        out.push("\n${wrapped("From FlatGeobuf and GeoParquet, only the features whose boxes meet the box are read: through the file's spatial index, or from the row groups whose statistics meet it. Over https, only those parts of the file are fetched.", 0, COLUMNS)}\n")
+        out.push("\n${wrapped("From FlatGeobuf and GeoParquet, only the features whose boxes meet the box, or the mask's box, are read: through the file's spatial index, or from the row groups whose statistics meet it. Over https, only those parts of the file are fetched. A mask is read whole and put into INPUT's CRS; where its polygons overlap, the ground they share counts once. A feature cut by a mask keeps the parts of its own kind, so a polygon that only touches a mask's edge is dropped, not kept as a line. Clipping by a mask works in the plane, so Z and M are dropped.", 0, COLUMNS)}\n")
     }
     if cmd == "simplify" {
         out.push("\n${wrapped("Each ring keeps at least four positions, so no polygon vanishes, but each line and ring is simplified on its own: one can come to cross itself or its neighbours. `gtx validate` finds where.", 0, COLUMNS)}\n")
     }
     if cmd == "repair" {
-        out.push("\n${wrapped("What repair cannot mend it leaves as it was, and warns of: a ring that crosses itself other than at a spike, rings that cross each other, holes outside their shells, and polygons that overlap. Nothing is reshaped beyond the positions dropped, so an area changes only by its spikes'.", 0, COLUMNS)}\n")
+        out.push("\n${wrapped("Repair first makes the gentle repairs, which reshape nothing: positions that are not numbers or repeat the one before, rings that are not closed, spikes, and winding. What is still invalid after them, such as a ring that crosses itself, rings that cross each other, holes outside their shells or polygons that overlap, is rebuilt: the ground a geometry covers is found by where its rings wind, and remade as valid polygons. A ring shaped like a figure eight becomes two polygons, and a hole that crosses its shell is cut out where they overlap. With `--gentle`, only the gentle repairs are made and what they cannot mend is left as it was, with a warning, as version 1 of repair did; `gtx vector.repair@1` runs that version.", 0, COLUMNS)}\n")
+    }
+    if cmd == "buffer" {
+        out.push("\n${wrapped("A distance in metres, kilometres, feet or miles is measured on the ground in a geographic layer, through an azimuthal projection about each feature, and in a projected layer's own units, converted from metres. A bare number is in the layer's units, so in degrees for a geographic layer, which varies in length with latitude. A negative distance shrinks polygons and empties points and lines, and features buffered to nothing are kept, empty, with a warning. A buffer is a shape in the plane, so Z and M are dropped.", 0, COLUMNS)}\n")
+    }
+    if cmd == "erase" {
+        out.push("\n${wrapped("The mask is read whole and put into INPUT's CRS. A feature the mask covers is erased whole; one it cuts keeps the parts of its own kind that are left. Erasing works in the plane, so Z and M are dropped.", 0, COLUMNS)}\n")
+    }
+    if cmd == "dissolve" {
+        out.push("\n${wrapped("Features with the same values in the `--by` fields, nulls included, become one feature, in the order the groups first appear; with no `--by`, every feature becomes one. Polygons that overlap or share an edge merge into one, and lines are joined end to end. A statistic is `FIELD:STAT`, where STAT is `sum`, `mean`, `min`, `max`, `count`, `first` or `last`, or `count` alone for the number of features; it makes a field named like `sum_POP_EST`. Nulls are left out of each, and `first` and `last` are the first and last values that are not null. A merged feature has no id, and dissolving works in the plane, so Z and M are dropped.", 0, COLUMNS)}\n")
+    }
+    if cmd == "spatial-filter" {
+        out.push("\n${wrapped("The other layer is read whole and put into INPUT's CRS. A feature is kept when it has the relation to at least one feature of it, or, for `disjoint`, to none. With `--distance`, each feature of the other layer is buffered by it first, as `gtx buffer` does with 16 segments a quarter circle, so `intersects` keeps what lies within the distance, and `disjoint` what lies further. Features are kept whole and as they were, Z and M included.", 0, COLUMNS)}\n")
     }
     if cmd == "explode" {
         out.push("\n${wrapped("A feature left whole keeps its id; the parts of one that is split have none, since an id names one feature. A collection's members are split in turn, so a collection of a point and a multipolygon becomes a point and polygons.", 0, COLUMNS)}\n")
@@ -428,7 +504,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         out.push("\nExamples:\n")
         for x in o.examples { out.push("  ${o.example_line(x)}\n") }
     }
-    out.push("\nThis is operation ${o.key()}; `gtx ops $cmd` gives its parameters as JSON Schema.\n")
+    out.push("\n${wrapped("This is operation ${o.key()}; `gtx ops $cmd` gives its parameters as JSON Schema.", 0, COLUMNS)}\n")
     out
 }
 

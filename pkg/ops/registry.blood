@@ -11,7 +11,8 @@ pub struct Error {
 }
 
 /// What a parameter takes. On the command line every kind is written as text; in JSON, `Bbox`,
-/// `Fields` and `Types` are arrays, `Number` a number and `Flag` a boolean.
+/// `Fields`, `Types` and `Stats` are arrays, `Number` a number, `Flag` a boolean, and `Distance`
+/// a number or a string.
 @derive(Eq, Show)
 pub enum Kind {
     Text
@@ -30,6 +31,14 @@ pub enum Kind {
     Expr
     /// One of a few words.
     Choice(Vec<str>)
+    /// Another layer, read as INPUT is: a path, or an https URL of public data.
+    Layer
+    /// A distance: a number and a unit, `m`, `km`, `ft` or `mi` (`25 m`, `10 km`), or a number
+    /// alone, in the layer's units.
+    Distance
+    /// Summaries of fields, comma-separated: `FIELD:STAT`, where STAT is `sum`, `mean`, `min`,
+    /// `max`, `count`, `first` or `last`, or `count` alone for the number of features.
+    Stats
 }
 
 /// How a parameter is shown in usage lines.
@@ -44,6 +53,9 @@ pub fn Kind.metavar(k: Kind) -> str {
         .Types => "TYPE,...",
         .Expr => "EXPR",
         .Choice(words) => std.text.join(words, "|"),
+        .Layer => "FILE",
+        .Distance => "DISTANCE",
+        .Stats => "FIELD:STAT,...",
     }
 }
 
@@ -93,6 +105,9 @@ pub struct Op {
     /// Running twice on the same input gives the same output.
     pub idempotent: bool
     pub examples: Vec<Example>
+    /// Parameters of which exactly one must be given, as `clip` takes a box or a mask; none of
+    /// them is `required`.
+    pub one_of: Vec<str>
 }
 
 /// `vector.clip@1`.
@@ -103,7 +118,7 @@ priv fn param(name: str, kind: Kind, required: bool, default: str, doc: str) -> 
 }
 
 priv fn op(id: str, command: str, output: Output, summary: str, params: Vec<Param>, examples: Vec<Example>) -> Op {
-    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), output, read_only: output == .Report, idempotent: true, examples: examples.clone() }
+    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), output, read_only: output == .Report, idempotent: true, examples: examples.clone(), one_of: [] }
 }
 
 priv fn example(about: str, input: str, output: str, params: Vec<(str, str)>) -> Example {
@@ -139,13 +154,15 @@ pub fn registry() -> Vec<Op> {
         ], [
             example("Keep each country's name and population.", "countries.geojson", "names.geojson", [("fields", "NAME,POP_EST")]),
         ]),
-        op("vector.clip", "clip", .Layer, "Keeps the parts of features inside a bounding box; features with nothing inside are dropped.", [
-            param("bbox", .Bbox, true, "", "The box to keep."),
+        one_of(["bbox", "mask"], op("vector.clip", "clip", .Layer, "Keeps the parts of features inside a bounding box, or inside the polygons of another layer; features with nothing inside are dropped.", [
+            param("bbox", .Bbox, false, "", "The box to keep."),
             param("crs", .Crs, false, "", "The CRS the box is given in, when it is not the layer's."),
+            param("mask", .Layer, false, "", "A layer whose polygons are the area to keep, instead of a box."),
         ], [
             example("Cut the countries to a box around Europe.", "countries.geojson", "europe.geojson", [("bbox", "-25,34,45,72")]),
             example("Cut them to a box around the Alps, given in the metres of Web Mercator.", "countries.geojson", "alps.fgb", [("bbox", "600000,5400000,1800000,6100000"), ("crs", "EPSG:3857")]),
-        ]),
+            example("Keep the stretches of the rivers that run through lakes.", "rivers.geojson", "in-lakes.geojson", [("mask", "lakes.geojson")]),
+        ])),
         op("vector.simplify", "simplify", .Layer, "Simplifies lines and polygons, by Douglas-Peucker or Visvalingam-Whyatt.", [
             param("tolerance", .Number, true, "", "How far a simplified line may stray from the original, in the layer's units; Visvalingam-Whyatt drops vertices whose triangles have less than its square for an area."),
             param("method", .Choice(["douglas-peucker", "visvalingam"]), false, "douglas-peucker", "Keep the vertices farthest from the line (Douglas-Peucker), or drop those making the smallest triangles with their neighbours (Visvalingam-Whyatt), which keeps shapes smoother."),
@@ -200,13 +217,15 @@ pub fn registry() -> Vec<Op> {
         not_idempotent(op("vector.swap_xy", "swap-xy", .Layer, "Swaps the x and y of every position, for data written latitude first.", [], [
             example("Swap the cities' x and y, which were the right way round, so swap-xy warns of the y coordinates beyond -90..90 that it makes.", "places.csv", "swapped.geojson", []),
         ])),
-        op("vector.repair", "repair", .Layer, "Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.", [
+        version(2, op("vector.repair", "repair", .Layer, "Makes every geometry valid: puts right positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes, then rebuilds what is still invalid, such as rings that cross themselves or polygons that overlap, into valid shapes covering the same ground.", [
             param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
             param("tolerance", .Number, false, "", "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut."),
+            param("gentle", .Flag, false, "false", "Make only the repairs that reshape nothing, as version 1 did, and leave what they cannot mend as it was, with a warning."),
         ], [
             example("Repair the countries: their rings are turned to run as RFC 7946 asks, and the spikes cut that made two of them cross themselves.", "countries.geojson", "repaired.geojson", []),
             example("Repair the lakes, dropping the positions that repeat, with their shells wound clockwise.", "lakes.geojson", "lakes-cw.fgb", [("orientation", "cw")]),
-        ]),
+            example("Repair the countries gently, reshaping nothing.", "countries.geojson", "gently.geojson", [("gentle", "true")]),
+        ])),
         op("vector.explode", "explode", .Layer, "Splits each multipart feature into a feature for each part, with the same fields.", [
             param("part", .Text, false, "", "A field to add, numbering each feature's parts from 1."),
         ], [
@@ -222,7 +241,74 @@ pub fn registry() -> Vec<Op> {
             example("Add the cities' populations in millions, to a decimal place.", "places.csv", "millions.csv", [("field", "millions"), ("expr", "round(pop_max / 1e6, 1)")]),
             example("Write in capitals the names of the cities of under 100,000 people, leaving the others as they are.", "places.csv", "caps.csv", [("field", "name"), ("expr", "upper(name)"), ("where", "pop_max < 1e5")]),
         ])),
+        not_idempotent(op("vector.buffer", "buffer", .Layer, "Replaces each geometry with the area within a distance of it, or, for a distance below 0, shrinks polygons by it.", [
+            param("distance", .Distance, true, "", "How far to reach, such as `10 km` or `500 m`: on the ground, for a longitude and latitude layer, or in the plane of a projected one. A number with no unit is in the layer's units."),
+            param("segments", .Number, false, "8", "The segments in each quarter circle of a rounded end or corner."),
+            param("cap", .Choice(["round", "flat", "square"]), false, "round", "How to end lines: rounded, cut straight across their ends, or squared off past them."),
+            param("join", .Choice(["round", "mitre", "bevel"]), false, "round", "How to turn outside corners: rounded, sharp, or cut straight across."),
+            param("mitre-limit", .Number, false, "5", "How far a sharp corner may reach past its vertex, in distances, before it is cut off."),
+        ], [
+            example("Draw the area within 50 km of each river.", "rivers.geojson", "near-rivers.geojson", [("distance", "50 km")]),
+            example("Draw a 20 km square round each city.", "places.csv", "squares.geojson", [("distance", "20 km"), ("segments", "1"), ("join", "mitre")]),
+            example("Shrink the lakes by 10 km, losing the narrowest.", "lakes.geojson", "shrunk.geojson", [("distance", "-10 km")]),
+        ])),
+        op("vector.erase", "erase", .Layer, "Takes away the parts of features inside the polygons of another layer; features with nothing left are dropped.", [
+            param("mask", .Layer, true, "", "A layer whose polygons are the area to take away."),
+        ], [
+            example("Take the lakes out of the countries.", "countries.geojson", "dry-land.geojson", [("mask", "lakes.geojson")]),
+            example("Take the lakes out of the rivers, leaving the stretches between them.", "rivers.geojson", "between-lakes.geojson", [("mask", "lakes.geojson")]),
+        ]),
+        not_idempotent(op("vector.dissolve", "dissolve", .Layer, "Merges the features that share the values of some fields, or all of them, into one feature each, with summaries of their fields.", [
+            param("by", .Fields, false, "", "The fields whose values the features of a group share; without them, every feature is merged into one."),
+            param("stats", .Stats, false, "", "What to keep of the other fields, as `FIELD:STAT`, such as `POP_EST:sum`; STAT is `sum`, `mean`, `min`, `max`, `count`, `first` or `last`, and `count` alone counts the features."),
+        ], [
+            example("Merge the countries into continents, adding up their populations.", "countries.geojson", "continents.geojson", [("by", "CONTINENT"), ("stats", "POP_EST:sum,count")]),
+            example("Merge all the lakes into one feature.", "lakes.geojson", "all-lakes.geojson", []),
+        ])),
+        op("vector.spatial_filter", "spatial-filter", .Layer, "Keeps the features that have a spatial relation to a feature of another layer: that meet one, lie within one, or are within a distance of one.", [
+            param("with", .Layer, true, "", "The layer whose features the relation is to."),
+            param("relation", .Choice(relation_names()), false, "intersects", "The relation each feature kept has to at least one of the other layer's: `disjoint` keeps those that meet none."),
+            param("distance", .Distance, false, "", "A distance, such as `50 km`: the relation is then to the area within it of the other layer's features."),
+        ], [
+            example("Keep the countries that a river runs through.", "countries.geojson", "with-rivers.geojson", [("with", "rivers.geojson")]),
+            example("Keep the cities within 100 km of a lake.", "places.csv", "lakeside.geojson", [("with", "lakes.geojson"), ("distance", "100 km")]),
+            example("Keep the cities that lie in no country, as Natural Earth draws them.", "places.csv", "at-sea.geojson", [("with", "countries.geojson"), ("relation", "disjoint")]),
+        ]),
     ]
+}
+
+/// The operations at versions no longer current, which `find` still gives by key, so that an op
+/// log of them can be replayed.
+priv fn retired() -> Vec<Op> {
+    [
+        op("vector.repair", "repair", .Layer, "Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.", [
+            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
+            param("tolerance", .Number, false, "", "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut."),
+        ], [
+            example("Repair the countries: their rings are turned to run as RFC 7946 asks, and the spikes cut that made two of them cross themselves.", "countries.geojson", "repaired.geojson", []),
+        ]),
+    ]
+}
+
+/// The names of the spatial relations, as `spatial-filter` takes them.
+priv fn relation_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for r in gtx.geom.Relation.all() { out.push(r.name()) }
+    out
+}
+
+/// `o` at version `n`.
+priv fn version(n: u64, move o: Op) -> Op {
+    let out = move o
+    out.version = n
+    out
+}
+
+/// `o`, taking exactly one of the parameters `names`.
+priv fn one_of(names: Vec<str>, move o: Op) -> Op {
+    let out = move o
+    out.one_of = names.clone()
+    out
 }
 
 /// `o`, which can give a different layer when run on its own output: swapping x and y twice gives
@@ -234,12 +320,15 @@ priv fn not_idempotent(move o: Op) -> Op {
 }
 
 /// The operation called `name`: its command (`clip`), id (`vector.clip`) or key
-/// (`vector.clip@1`).
+/// (`vector.clip@1`). A key can name a version no longer current, to replay an op log.
 pub fn find(name: str) -> Op fails { Error } {
     let names: Vec<str> = []
     for o in registry() {
         if o.command == name || o.id == name || o.key() == name { return o.clone() }
         names.push(o.command.clone())
+    }
+    for o in retired() {
+        if o.key() == name { return o.clone() }
     }
     let at = std.text.split(name, "@")
     if at.len() == 2 {
@@ -291,6 +380,9 @@ priv fn push_param_schema(mut out: str, p: Param) {
             }
             out.push("]")
         },
+        .Layer => out.push(",\"type\":\"string\",\"examples\":[\"lakes.geojson\",\"countries.fgb\"]"),
+        .Distance => out.push(",\"type\":[\"string\",\"number\"],\"examples\":[\"25 m\",\"10 km\",\"500 ft\",\"2 mi\"]"),
+        .Stats => out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\",\"pattern\":\"^(count|.+:(sum|mean|min|max|count|first|last))$$\"},\"minItems\":1"),
     }
     if p.default != "" {
         out.push(",\"default\":")
@@ -320,7 +412,18 @@ pub fn Op.schema(op: Op) -> str {
         first = false
         gtx.table.push_json_str(mut out, p.name)
     }
-    out.push("],\"additionalProperties\":false}")
+    out.push("]")
+    if op.one_of.len() > 0 {
+        out.push(",\"oneOf\":[")
+        for i in 0..op.one_of.len() {
+            if i > 0 { out.push(",") }
+            out.push("{\"required\":[")
+            gtx.table.push_json_str(mut out, op.one_of[i])
+            out.push("]}")
+        }
+        out.push("]")
+    }
+    out.push(",\"additionalProperties\":false}")
     out
 }
 

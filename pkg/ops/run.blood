@@ -13,6 +13,8 @@ pub struct Outcome {
     pub warnings: Vec<str>
     /// False when a check found errors.
     pub ok: bool
+    /// The rows of the input that `spatial-filter` kept, in order; empty for other operations.
+    pub kept: Vec<u64> = []
 }
 
 /// A parameter's value.
@@ -25,6 +27,10 @@ priv enum Arg {
     Crs(gtx.crs.Crs)
     Bbox(gtx.geom.Bbox)
     Fields(Vec<str>)
+    /// The path of another layer, which `run_with` is given read.
+    Layer(str)
+    /// A distance and its unit, `m`, `km`, `ft` or `mi`, or "" for the layer's units.
+    Distance(f64, str)
 }
 
 /// An operation's parameters, by name.
@@ -38,6 +44,37 @@ priv fn bad(move message: str) -> Error { Error { code: "param-invalid", message
 priv fn number_of(text: str) -> Option<f64> {
     try { .Some(std.num.parse_f64(std.text.trim(text))?) } catch { std.Malformed { .. } => .None }
 }
+
+/// The units a distance can be given in, with their lengths in metres.
+priv fn distance_units() -> Vec<(str, f64)> { [("km", 1000.0), ("mi", 1609.344), ("ft", 0.3048), ("m", 1.0)] }
+
+/// The length of `unit` in metres: 1 for "", the layer's units, which the caller scales.
+priv fn unit_metres(unit: str) -> f64 {
+    for (u, m) in distance_units() {
+        if u == unit { return m }
+    }
+    1.0
+}
+
+/// A distance written as `25 m`, `10km` or `-2 mi`, or a number alone, whose unit is "".
+priv fn distance_of(text: str) -> Option<(f64, str)> {
+    let t = std.text.lower(std.text.trim(text))
+    let unit = ""
+    let number = t.clone()
+    for (u, _) in distance_units() {
+        if std.text.ends_with(t, u) {
+            unit = u.clone()
+            number = t.strip_suffix(u) ?? ""
+            break
+        }
+    }
+    let x = number_of(number) ?? return .None
+    if !x.is_finite() { return .None }
+    .Some((x, unit))
+}
+
+/// The summaries `dissolve` can make of a field.
+priv fn stat_names() -> Vec<str> { ["sum", "mean", "min", "max", "count", "first", "last"] }
 
 /// The value of parameter `p` written as `text`.
 priv fn read_arg(o: Op, p: Param, text: str) -> Arg fails { Error } {
@@ -101,6 +138,37 @@ priv fn read_arg(o: Op, p: Param, text: str) -> Arg fails { Error } {
             }
             .Text(t)
         },
+        .Layer => {
+            let t = std.text.trim(text)
+            if t == "" { fail bad("$what needs a file") }
+            .Layer(t)
+        },
+        .Distance => {
+            let (x, unit) = distance_of(text) ?? fail bad("$what is a distance, such as `25 m`, `10 km`, `500 ft` or `2 mi`, or a number in the layer's units, not `$text`")
+            .Distance(x, unit)
+        },
+        .Stats => {
+            let items: Vec<str> = []
+            for part in std.text.split(text, ",") {
+                let item = std.text.trim(part)
+                if item == "" { continue }
+                if std.text.lower(item) == "count" {
+                    items.push("count")
+                    continue
+                }
+                let pair = std.text.rsplit_once(item, ":") ?? std.text.Pair { before: "", after: item.clone() }
+                let field = std.text.trim(pair.before)
+                let stat = std.text.lower(std.text.trim(pair.after))
+                if field == "" { fail bad("$what: `$item` is not `FIELD:STAT`, such as `POP_EST:sum`, or `count`") }
+                if !stat_names().contains(stat) {
+                    let hint = if gtx.table.closest(stat, stat_names()) is .Some(c) { "; did you mean `$c`?" } else { "" }
+                    fail bad("$what: `$stat` is not a summary; they are ${std.text.join(stat_names(), ", ")}$hint")
+                }
+                items.push("$field:$stat")
+            }
+            if items.len() == 0 { fail bad("$what needs at least one summary, such as `POP_EST:sum`") }
+            .Fields(items)
+        },
     }
 }
 
@@ -138,6 +206,19 @@ priv fn bind(o: Op, args: [(str, str)]) -> Args fails { Error } {
             values.push(.Unset)
         }
     }
+    if o.one_of.len() > 0 {
+        let given: Vec<str> = []
+        for n in o.one_of {
+            for (name, _) in args {
+                if name == n { given.push(n.clone()) }
+            }
+        }
+        let which: Vec<str> = []
+        for n in o.one_of { which.push("`$n`") }
+        let names_text = std.text.join(which, " or ")
+        if given.len() == 0 { fail Error { code: "param-missing", message: "`${o.command}` needs $names_text" } }
+        if given.len() > 1 { fail Error { code: "param-conflict", message: "`${o.command}` takes $names_text, not both" } }
+    }
     Args { names, values }
 }
 
@@ -151,6 +232,18 @@ priv fn arg(a: Args, name: str) -> Arg {
 priv fn text_arg(a: Args, name: str) -> str { if arg(a, name) is .Text(t) { t } else { "" } }
 
 priv fn crs_arg(a: Args, name: str) -> Option<gtx.crs.Crs> { if arg(a, name) is .Crs(c) { .Some(c) } else { .None } }
+
+/// The parameters of `o` that name other layers, and the paths given for them, written as on
+/// the command line: what a caller reads before `run_with`.
+pub fn layer_params(name: str, args: [(str, str)]) -> Vec<(str, str)> fails { Error } {
+    let o = find(name)?
+    let a = bind(o, args)?
+    let out: Vec<(str, str)> = []
+    for i in 0..a.names.len() {
+        if a.values[i] is .Layer(path) { out.push((a.names[i].clone(), path.clone())) }
+    }
+    out
+}
 
 /// A number for JSON: null when it is not finite.
 priv fn push_json_num(mut out: str, x: f64) {
@@ -185,7 +278,11 @@ priv fn report_start(o: Op) -> str {
 priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
 /// Runs the operation called `name` on `input`, with parameters written as on the command line.
-pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcome fails { Error } {
+pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcome fails { Error } { run_with(name, move input, args, [])? }
+
+/// `run`, for an operation whose parameters name other layers: `layers` holds them, read, each
+/// with the name of its parameter, as `layer_params` gives them.
+pub fn run_with(name: str, move input: gtx.table.Layer, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
     let o = find(name)?
     let a = bind(o, args)?
     let c = o.command
@@ -194,7 +291,7 @@ pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcom
     if c == "reproject" { return reproject(o, move input, a)? }
     if c == "filter" { return filter(o, input, a)? }
     if c == "select" { return select(o, input, a)? }
-    if c == "clip" { return clip(o, input, a)? }
+    if c == "clip" { return clip(o, input, a, layers)? }
     if c == "simplify" { return simplify(o, input, a)? }
     if c == "validate" { return validate(o, input, a)? }
     if c == "doctor" { return doctor(o, input) }
@@ -205,6 +302,10 @@ pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcom
     if c == "repair" { return repair(o, move input, a)? }
     if c == "explode" { return explode(o, move input, a)? }
     if c == "calc" { return calc(o, input, a)? }
+    if c == "buffer" { return buffer(o, move input, a)? }
+    if c == "erase" { return erase(o, input, a, layers)? }
+    if c == "dissolve" { return dissolve(o, input, a)? }
+    if c == "spatial-filter" { return spatial_filter(o, input, a, layers)? }
     fail Error { code: "op-unknown", message: "`${o.key()}` is registered but cannot run yet" }
 }
 
@@ -397,17 +498,87 @@ pub struct Window {
     pub crs: Option<gtx.crs.Crs>
 }
 
-/// The window of the operation called `name`, with parameters written as on the command line:
-/// the box `clip` keeps. `.None` for an operation that looks at every feature.
-pub fn window(name: str, args: [(str, str)]) -> Option<Window> fails { Error } {
+/// The window of the operation called `name`, with parameters written as on the command line
+/// and the other layers they name, read: the box `clip` keeps, the extent of its mask, or the
+/// extent of the layer `spatial-filter` looks for features meeting. `.None` for an operation that
+/// looks at every feature.
+pub fn window(name: str, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -> Option<Window> fails { Error } {
     let o = find(name)?
-    if o.command != "clip" { return .None }
-    .Some(clip_window(bind(o, args)?))
+    let a = bind(o, args)?
+    if o.command == "clip" {
+        if arg(a, "mask") is .Layer(_) {
+            if crs_arg(a, "crs") != .None { fail bad("`clip` `crs` is the CRS of `bbox`; a mask is in its own CRS") }
+            let m = given_layer(o, layers, "mask")?
+            return .Some(Window { bbox: m.bbox(), crs: .Some(m.crs.clone()) })
+        }
+        return .Some(clip_window(a))
+    }
+    if o.command == "spatial-filter" && text_arg(a, "relation") != "disjoint" && distance_arg(a) == .None {
+        let w = given_layer(o, layers, "with")?
+        return .Some(Window { bbox: w.bbox(), crs: .Some(w.crs.clone()) })
+    }
+    .None
 }
 
 priv fn clip_window(a: Args) -> Window {
     let bbox = if arg(a, "bbox") is .Bbox(b) { b } else { gtx.geom.Bbox.empty() }
     Window { bbox, crs: crs_arg(a, "crs") }
+}
+
+/// The distance given, and its unit; `.None` for none, or for 0, which changes nothing.
+priv fn distance_arg(a: Args) -> Option<(f64, str)> {
+    if arg(a, "distance") is .Distance(x, unit) {
+        if x != 0.0 { return .Some((x, unit)) }
+    }
+    .None
+}
+
+// ---- other layers
+
+/// The layer given for parameter `name`, as it was read.
+priv fn given_layer(o: Op, layers: [(str, gtx.table.Layer)], name: str) -> gtx.table.Layer fails { Error } {
+    for (n, l) in layers {
+        if n == name { return l.clone() }
+    }
+    fail Error { code: "layer-missing", message: "`${o.command}` `$name` names a layer that was not read" }
+}
+
+/// The layer given for parameter `name`, put in `crs`, the CRS of the layer the operation runs
+/// on, with the transformation's warnings added to `warnings`.
+priv fn other_layer(o: Op, layers: [(str, gtx.table.Layer)], name: str, crs: gtx.crs.Crs, mut warnings: Vec<str>) -> gtx.table.Layer fails { Error } {
+    let l = given_layer(o, layers, name)?
+    if l.crs == crs { return l }
+    let t = try { gtx.crs.Transformer.new(l.crs, crs)? } catch {
+        gtx.crs.Error { message, .. } => fail Error { code: "layer-crs", message: "cannot put `${l.name}`, in ${l.crs.label()}, in ${crs.label()}, the CRS of the layer `${o.command}` runs on: $message" }
+    }
+    for w in t.warnings { warnings.push("`${l.name}`: $w") }
+    let out = l
+    out.crs = crs.clone()
+    if t.is_identity() { return out }
+    let lost: u64 = 0
+    for i in 0..out.geoms.len() {
+        let g = t.apply_geometry(out.geoms[i])
+        if !finite_geometry(g) {
+            g = .Empty
+            lost += 1
+        }
+        out.geoms[i] = g
+    }
+    if lost > 0 { warnings.push("`${out.name}`: ${plural(lost, "feature has", "features have")} positions that ${crs.label()} cannot show, so ${if lost == 1 { "it is" } else { "they are" }} left out") }
+    out
+}
+
+/// `l` with every geometry in the plane, without Z or M, as overlay and buffers make them; a
+/// warning is added when it had them.
+priv fn planar(move l: gtx.table.Layer, mut warnings: Vec<str>) -> gtx.table.Layer {
+    let out = move l
+    if out.dims == .XY { return out }
+    warnings.push("the ${out.dims.name()} ordinates beyond X and Y are dropped: shapes are cut, merged and buffered in the plane")
+    for i in 0..out.geoms.len() {
+        out.geoms[i] = out.geoms[i].map_coords { c => c.keep(.XY) }
+    }
+    out.dims = .XY
+    out
 }
 
 /// The window's box in `crs`, the CRS of the layer it is a window on.
@@ -422,7 +593,8 @@ pub fn Window.in_crs(w: Window, crs: gtx.crs.Crs) -> gtx.geom.Bbox fails { Error
 
 // ---- clip and simplify
 
-priv fn clip(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+priv fn clip(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    if arg(a, "mask") is .Layer(_) { return clip_mask(o, l, a, layers)? }
     let b = clip_window(a).in_crs(l.crs)?
     let rows: Vec<u64> = []
     let geoms: Vec<gtx.geom.Geometry> = []
@@ -442,6 +614,243 @@ priv fn clip(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
     out.geoms = geoms
     let text = "kept ${out.len()} of ${plural(l.len(), "feature", "features")}; cut ${plural(cut, "feature", "features")} at the box's edge\n"
     layer_outcome(o, l, out, ",\"cut\":$cut", text, [])
+}
+
+// ---- masks: clip and erase
+
+/// The polygons of a mask layer, each ready to be tested against many features, in a tree by
+/// their boxes. They are not merged: overlay counts a place inside polygons that overlap once.
+priv struct Mask {
+    name: str
+    shapes: Vec<gtx.geom.Geometry>
+    prepared: Vec<gtx.geom.Prepared>
+    tree: gtx.index.Tree
+}
+
+/// The mask given for parameter `mask`, in `crs`.
+priv fn mask_of(o: Op, layers: [(str, gtx.table.Layer)], crs: gtx.crs.Crs, mut warnings: Vec<str>) -> Mask fails { Error } {
+    let m = other_layer(o, layers, "mask", crs, mut warnings)?
+    let shapes: Vec<gtx.geom.Geometry> = []
+    let others: u64 = 0
+    for g in m.geoms {
+        for s in move g.clone().singles() {
+            if s.kind() == .Polygon { shapes.push(s) } else { others += 1 }
+        }
+    }
+    if shapes.len() == 0 { fail Error { code: "mask-empty", message: "`${m.name}`, the mask, has no polygons" } }
+    if others > 0 { warnings.push("`${m.name}`, the mask, has ${plural(others, "point or line", "points and lines")} as well as polygons, which mask nothing") }
+    let boxes: Vec<gtx.geom.Bbox> = []
+    let prepared: Vec<gtx.geom.Prepared> = []
+    for s in shapes {
+        boxes.push(s.bbox())
+        prepared.push(s.prepare())
+    }
+    Mask { name: m.name.clone(), shapes, prepared, tree: gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE) }
+}
+
+/// What a mask is to a geometry.
+@derive(Copy, Eq, Show)
+priv enum Masked {
+    /// It meets none of the mask.
+    Outside
+    /// One polygon of the mask covers it.
+    Inside
+    /// It crosses the mask's edge.
+    Cut
+}
+
+/// Where `g` lies in `m`, and, when it crosses the mask's edge, the polygons of it that it meets,
+/// in `meeting`.
+priv fn masked(m: Mask, g: gtx.geom.Geometry, mut meeting: Vec<u64>) -> Masked {
+    meeting.clear()
+    let gb = g.bbox()
+    if gb.is_empty() { return .Outside }
+    for k in m.tree.search(gb) {
+        if !m.prepared[k].related(g, .Intersects) { continue }
+        if m.prepared[k].related(g, .CoveredBy) { return .Inside }
+        meeting.push(k)
+    }
+    if meeting.len() == 0 { .Outside } else { .Cut }
+}
+
+/// The polygons of `m` numbered `parts`, as one geometry.
+priv fn mask_parts(m: Mask, parts: [u64]) -> gtx.geom.Geometry {
+    if parts.len() == 1 { return m.shapes[parts[0]].clone() }
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    for k in parts {
+        if m.shapes[k] is .Polygon(rings) { polys.push(rings.clone()) }
+    }
+    .MultiPolygon(polys)
+}
+
+/// Whether `part`, what an overlay left of `g`, is all of it: as much area, length or as many
+/// points as it has, to within rounding. A feature that crosses only the edges a mask's polygons
+/// share, or only touches the mask, is left as it was.
+priv fn all_of(g: gtx.geom.Geometry, part: gtx.geom.Geometry) -> bool {
+    match g.kind() {
+        .Polygon | .MultiPolygon => close_to(part.area(), g.area()),
+        .LineString | .MultiLineString => close_to(part.length(), g.length()),
+        .MultiPoint => points_in(part) == points_in(g),
+        _ => false,
+    }
+}
+
+priv fn close_to(x: f64, y: f64) -> bool { (x - y).abs() <= 1e-12 * y.abs() }
+
+priv fn points_in(g: gtx.geom.Geometry) -> u64 {
+    match g {
+        .Point(_) => 1,
+        .MultiPoint(pts) => pts.len(),
+        _ => 0,
+    }
+}
+
+priv fn clip_mask(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    if crs_arg(a, "crs") != .None { fail bad("`clip` `crs` is the CRS of `bbox`; a mask is in its own CRS") }
+    let warnings: Vec<str> = []
+    let m = mask_of(o, layers, l.crs, mut warnings)?
+    let rows: Vec<u64> = []
+    let geoms: Vec<gtx.geom.Geometry> = []
+    let meeting: Vec<u64> = []
+    let cut: u64 = 0
+    for i in 0..l.len() {
+        let g = l.geoms[i]
+        match masked(m, g, mut meeting) {
+            .Outside => continue,
+            .Inside => geoms.push(g.clone()),
+            .Cut => {
+                let kept = g.intersection(mask_parts(m, meeting)).parts_like(g)
+                if kept.is_empty() { continue }
+                if all_of(g, kept) {
+                    // Inside the mask, across the edges its polygons share.
+                    geoms.push(g.clone())
+                } else {
+                    cut += 1
+                    geoms.push(kept)
+                }
+            },
+        }
+        rows.push(i)
+    }
+    let out = l.take(rows)
+    out.geoms = geoms
+    out = planar(move out, mut warnings)
+    let text = "kept ${out.len()} of ${plural(l.len(), "feature", "features")}; cut ${plural(cut, "feature", "features")} at the edge of `${m.name}`\n"
+    layer_outcome(o, l, out, ",\"cut\":$cut", text, warnings)
+}
+
+priv fn erase(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let warnings: Vec<str> = []
+    let m = mask_of(o, layers, l.crs, mut warnings)?
+    let rows: Vec<u64> = []
+    let geoms: Vec<gtx.geom.Geometry> = []
+    let meeting: Vec<u64> = []
+    let cut: u64 = 0
+    let erased: u64 = 0
+    for i in 0..l.len() {
+        let g = l.geoms[i]
+        if g.is_empty() {
+            erased += 1
+            continue
+        }
+        match masked(m, g, mut meeting) {
+            .Outside => geoms.push(g.clone()),
+            .Inside => {
+                erased += 1
+                continue
+            },
+            .Cut => {
+                let left = g.difference(mask_parts(m, meeting)).parts_like(g)
+                if left.is_empty() {
+                    erased += 1
+                    continue
+                }
+                if all_of(g, left) {
+                    // It only touches the mask.
+                    geoms.push(g.clone())
+                } else {
+                    cut += 1
+                    geoms.push(left)
+                }
+            },
+        }
+        rows.push(i)
+    }
+    let out = l.take(rows)
+    out.geoms = geoms
+    out = planar(move out, mut warnings)
+    let erasing = if erased == 0 { "" } else { "erased ${plural(erased, "feature", "features")} whole and " }
+    let text = "kept ${out.len()} of ${plural(l.len(), "feature", "features")}; ${erasing}cut ${plural(cut, "feature", "features")} at the edge of `${m.name}`\n"
+    layer_outcome(o, l, out, ",\"cut\":$cut,\"erased\":$erased", text, warnings)
+}
+
+// ---- buffer
+
+/// The options the parameters of `buffer` ask for.
+priv fn buffer_options(o: Op, a: Args) -> gtx.geom.BufferOptions fails { Error } {
+    let segments = whole_arg(o, a, "segments")? ?? 8
+    if segments < 1 || segments > 1000 { fail bad("`${o.command}` `segments` is from 1 to 1000, not $segments") }
+    let limit = if arg(a, "mitre-limit") is .Number(x) { x } else { 5.0 }
+    if !(limit > 0.0) { fail bad("`${o.command}` `mitre-limit` must be above 0, not ${shown(limit, 6)}") }
+    let cap_name = text_arg(a, "cap")
+    let join_name = text_arg(a, "join")
+    let cap: gtx.geom.BufferCap = if cap_name == "flat" { .Flat } else if cap_name == "square" { .Square } else { .Round }
+    let join: gtx.geom.BufferJoin = if join_name == "mitre" { .Mitre } else if join_name == "bevel" { .Bevel } else { .Round }
+    gtx.geom.BufferOptions { quadrant_segments: segments.to_u64(), cap, join, mitre_limit: limit }
+}
+
+/// `distance`, with its unit, for people: `50 km`, or `0.5 degrees` in the layer's units.
+priv fn distance_text(x: f64, unit: str, crs: gtx.crs.Crs) -> str {
+    if unit != "" { return "${shown(x, 6)} $unit" }
+    let name = crs.unit_name()
+    if x == 1.0 { "1 $name" } else { "${shown(x, 6)} ${name}s" }
+}
+
+/// `g` buffered by `x` in `unit`, in a layer in `crs`: on the ground for a distance with a unit
+/// in longitude and latitude, and otherwise in the plane.
+priv fn buffered(g: gtx.geom.Geometry, x: f64, unit: str, crs: gtx.crs.Crs, options: gtx.geom.BufferOptions) -> gtx.geom.Geometry {
+    if unit == "" { return g.buffer(x, options) }
+    let metres = x * unit_metres(unit)
+    if crs.is_geographic() { g.buffer_geographic(metres, options) } else { g.buffer(metres / crs.params.to_meter, options) }
+}
+
+/// The warning for a distance with no unit in longitude and latitude.
+priv fn degrees_warning(o: Op) -> str {
+    "the `${o.command}` distance has no unit, so it is in degrees, which shrink in longitude away from the equator; give one, such as `10 km`, to measure it on the ground"
+}
+
+priv fn buffer(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let options = buffer_options(o, a)?
+    let x = 0.0
+    let unit: str = ""
+    if arg(a, "distance") is .Distance(d, u) {
+        x = d
+        unit = u
+    }
+    let warnings: Vec<str> = []
+    if unit == "" && l.crs.is_geographic() { warnings.push(degrees_warning(o)) }
+    let n = l.len()
+    let out = planar(move l, mut warnings)
+    let emptied: u64 = 0
+    for i in 0..n {
+        let g = out.geoms[i]
+        if g.is_empty() { continue }
+        let b = buffered(g, x, unit, out.crs, options)
+        if b.is_empty() { emptied += 1 }
+        out.geoms[i] = b
+    }
+    if emptied > 0 {
+        let were = if emptied == 1 { "was" } else { "were" }
+        let why = if x > 0.0 { "" } else if x == 0.0 { ": points and lines have nothing within a distance of 0" } else { ": a polygon shrunk by more than half its width is gone, and points and lines cannot shrink" }
+        warnings.push("${plural(emptied, "feature", "features")} $were left empty$why")
+    }
+    let extra: str = ",\"distance\":"
+    push_json_num(mut extra, x)
+    extra.push(",\"unit\":")
+    if unit == "" { gtx.table.push_json_str(mut extra, out.crs.unit_name()) } else { gtx.table.push_json_str(mut extra, unit) }
+    extra.push(",\"emptied\":$emptied")
+    let text = "buffered ${plural(n, "feature", "features")} by ${distance_text(x, unit, out.crs)}\n"
+    counted_outcome(o, n, move out, extra, text, warnings)
 }
 
 priv fn simplify(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
@@ -901,16 +1310,30 @@ priv fn repair(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error
     if tol < 0.0 { fail bad("`${o.command}` `tolerance` cannot be negative") }
     let options = gtx.geom.RepairOptions { winding, tolerance: tol }
     let check = gtx.geom.ValidOptions { geographic }
+    // Version 1 made only the repairs that reshape nothing, as `gentle` does.
+    let gentle = o.version == 1 || arg(a, "gentle") == .Flag(true)
     let n = l.len()
     let out = move l
     let done = gtx.geom.Repairs {}
     let changed: u64 = 0
     let emptied: u64 = 0
+    let rebuilt: u64 = 0
     let invalid: Vec<u64> = []
     for i in 0..n {
         let before = done.total()
         let g = out.geoms[i].repair(options, mut done)
-        if done.total() != before {
+        let remade = false
+        if !gentle && !g.is_valid(check) {
+            // Rebuilt, the rings are wound as the polygon makes them, so they are wound again.
+            let fixed = g.make_valid()
+            if fixed != g {
+                let rewound = gtx.geom.Repairs {}
+                g = fixed.repair(options, mut rewound)
+                remade = true
+                rebuilt += 1
+            }
+        }
+        if remade || done.total() != before {
             changed += 1
             if g.is_empty() { emptied += 1 }
         }
@@ -933,7 +1356,12 @@ priv fn repair(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error
         extra.push("\"$code\":$count")
         if count > 0 { text.push("  $code: $what\n") }
     }
-    extra.push("},\"changed\":$changed,\"emptied\":$emptied,\"still_invalid\":${invalid.len()},\"tolerance\":")
+    extra.push("}")
+    if o.version >= 2 {
+        extra.push(",\"rebuilt\":$rebuilt")
+        if rebuilt > 0 { text.push("  rebuilt: remade ${plural(rebuilt, "geometry", "geometries")} still invalid after those as valid shapes over the same ground\n") }
+    }
+    extra.push(",\"changed\":$changed,\"emptied\":$emptied,\"still_invalid\":${invalid.len()},\"tolerance\":")
     push_json_num(mut extra, tol)
     let warnings: Vec<str> = []
     if invalid.len() > 0 {
@@ -942,7 +1370,13 @@ priv fn repair(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error
         let which = std.text.join(names, ", ")
         if invalid.len() > MOST_INVALID_NAMED { which.push(" and ${invalid.len() - MOST_INVALID_NAMED} more") }
         let are = if invalid.len() == 1 { "is" } else { "are" }
-        warnings.push("${plural(invalid.len(), "feature", "features")} $are still invalid, which repair cannot mend yet (rings that cross themselves other than at a spike, or each other, and parts that overlap): $which; `gtx validate` says why")
+        if o.version == 1 {
+            warnings.push("${plural(invalid.len(), "feature", "features")} $are still invalid, which repair cannot mend yet (rings that cross themselves other than at a spike, or each other, and parts that overlap): $which; `gtx validate` says why")
+        } else if gentle {
+            warnings.push("${plural(invalid.len(), "feature", "features")} $are still invalid, which a gentle repair cannot mend (rings that cross themselves other than at a spike, or each other, and parts that overlap): $which; without `gentle`, repair rebuilds them")
+        } else {
+            warnings.push("${plural(invalid.len(), "feature", "features")} $are still invalid: $which; `gtx validate` says why")
+        }
     }
     if emptied > 0 {
         let were = if emptied == 1 { "was" } else { "were" }
@@ -1086,3 +1520,230 @@ priv fn calc(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
     }
     layer_outcome(o, l, out, extra, text, warnings)
 }
+
+// ---- dissolve
+
+/// A summary `dissolve` makes: of the field in column `col`, or of the features, for `count`
+/// alone, named `name` in the layer it makes.
+priv struct Stat {
+    stat: str
+    col: Option<u64>
+    name: str
+    kind: gtx.table.FieldType
+}
+
+/// The summaries the `stats` parameter asks for, of the fields of `l`.
+priv fn stats_of(o: Op, l: gtx.table.Layer, a: Args, by: [str]) -> Vec<Stat> fails { Error } {
+    let out: Vec<Stat> = []
+    let items = if arg(a, "stats") is .Fields(f) { f } else { [] }
+    let names: Vec<str> = []
+    for n in by { names.push(n.clone()) }
+    for item in items {
+        let s = if item == "count" {
+            Stat { stat: "count", col: .None, name: "count", kind: .Int }
+        } else {
+            let pair = std.text.rsplit_once(item, ":") ?? std.text.Pair { before: item.clone(), after: "" }
+            let field = pair.before
+            let stat = pair.after
+            let col = try { l.require_field(field)? } catch { gtx.table.Error { message, .. } => fail Error { code: "dissolve-field", message } }
+            let fk = l.fields[col].kind
+            if (stat == "sum" || stat == "mean") && !(fk.is_numeric() || fk == .Null) {
+                fail Error { code: "dissolve-stats", message: "`$field` is a ${fk.name()} field, so it has no $stat; `sum` and `mean` need numbers" }
+            }
+            let kind: gtx.table.FieldType = if stat == "count" { .Int } else if stat == "mean" { .Float } else if stat == "sum" { if fk == .Int { .Int } else { .Float } } else { fk }
+            Stat { stat, col: .Some(col), name: "${stat}_$field", kind }
+        }
+        if names.contains(s.name) { fail Error { code: "dissolve-stats", message: "two of `${o.command}`'s fields would be named `${s.name}`" } }
+        names.push(s.name.clone())
+        out.push(s)
+    }
+    out
+}
+
+/// Summary `s` of the features at `rows` of `l`.
+priv fn summary(l: gtx.table.Layer, s: Stat, rows: [u64]) -> gtx.table.Value {
+    let col = s.col ?? (return .Int(rows.len().to_i64()))
+    let values = l.columns[col]
+    if s.stat == "first" || s.stat == "last" {
+        let found: gtx.table.Value = .Null
+        for r in rows {
+            if values[r].is_null() { continue }
+            found = values[r].clone()
+            if s.stat == "first" { break }
+        }
+        return found
+    }
+    if s.stat == "min" || s.stat == "max" {
+        let best: gtx.table.Value = .Null
+        for r in rows {
+            let v = values[r]
+            if v.is_null() { continue }
+            if best.is_null() {
+                best = v.clone()
+                continue
+            }
+            if v.compare(best) is .Some(order) {
+                if (s.stat == "min" && order == .Less) || (s.stat == "max" && order == .Greater) { best = v.clone() }
+            }
+        }
+        return best
+    }
+    if s.stat == "count" {
+        let c: i64 = 0
+        for r in rows {
+            if !values[r].is_null() { c += 1 }
+        }
+        return .Int(c)
+    }
+    let n: i64 = 0
+    let whole: i64 = 0
+    let total = 0.0
+    for r in rows {
+        if values[r] is .Int(i) { whole += i }
+        if values[r].as_f64() is .Some(x) {
+            n += 1
+            total += x
+        }
+    }
+    if n == 0 { return .Null }
+    if s.stat == "mean" { return .Float(total / n.to_f64()) }
+    if s.kind == .Int { .Int(whole) } else { .Float(total) }
+}
+
+priv fn dissolve(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let by = if arg(a, "by") is .Fields(f) { f } else { [] }
+    let cols: Vec<u64> = []
+    for name in by {
+        cols.push(try { l.require_field(name)? } catch { gtx.table.Error { message, .. } => fail Error { code: "dissolve-field", message } })
+    }
+    let stats = stats_of(o, l, a, by)?
+    // The groups, in the order their first features come, keyed by the JSON of their values.
+    let index: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for row in 0..l.len() {
+        let key: str = ""
+        for c in cols {
+            l.columns[c][row].push_json(mut key)
+            key.push(",")
+        }
+        if index.lookup(key) is .Some(g) {
+            groups[g].push(row)
+        } else {
+            index.insert(key, groups.len())
+            groups.push([row])
+        }
+    }
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    for c in cols {
+        out.fields.push(l.fields[c].clone())
+        let col: Vec<gtx.table.Value> = []
+        for rows in groups { col.push(l.columns[c][rows[0]].clone()) }
+        out.columns.push(col)
+    }
+    for s in stats {
+        out.fields.push(gtx.table.Field { name: s.name.clone(), kind: s.kind })
+        let col: Vec<gtx.table.Value> = []
+        for rows in groups { col.push(summary(l, s, rows)) }
+        out.columns.push(col)
+    }
+    for rows in groups {
+        let parts: Vec<gtx.geom.Geometry> = []
+        for r in rows { parts.push(l.geoms[r].clone()) }
+        out.geoms.push(gtx.geom.union_all(parts))
+        out.ids.push(.Null)
+    }
+    out.dims = l.dims
+    let warnings: Vec<str> = []
+    out = planar(move out, mut warnings)
+    let fields: Vec<str> = []
+    for name in by { fields.push("`$name`") }
+    let text = if by.len() == 0 {
+        "merged ${plural(l.len(), "feature", "features")} into ${if groups.len() == 0 { "none" } else { "one" }}\n"
+    } else {
+        "merged ${plural(l.len(), "feature", "features")} into ${plural(groups.len(), "group", "groups")} by ${std.text.join(fields, ", ")}\n"
+    }
+    layer_outcome(o, l, out, "", text, warnings)
+}
+
+// ---- spatial-filter
+
+/// The relation `r` in words, for `n` features: `meet`, or `meets` for one.
+priv fn relation_verb(r: gtx.geom.Relation, one: bool) -> str {
+    let (many, single) = match r {
+        .Intersects => ("meet", "meets"),
+        .Disjoint => ("meet no", "meets no"),
+        .Contains => ("contain", "contains"),
+        .Within => ("lie within", "lies within"),
+        .Covers => ("cover", "covers"),
+        .CoveredBy => ("are covered by", "is covered by"),
+        .Touches => ("touch", "touches"),
+        .Crosses => ("cross", "crosses"),
+        .Overlaps => ("overlap", "overlaps"),
+        .Equals => ("are the same shape as", "is the same shape as"),
+    }
+    if one { single } else { many }
+}
+
+priv fn spatial_filter(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let r = gtx.geom.Relation.parse(text_arg(a, "relation")) ?? .Intersects
+    let warnings: Vec<str> = []
+    let other = other_layer(o, layers, "with", l.crs, mut warnings)?
+    let reach = distance_arg(a)
+    if reach is .Some((x, unit)) {
+        if x < 0.0 { fail bad("`${o.command}` `distance` cannot be below 0, not `${distance_text(x, unit, l.crs)}`") }
+        if unit == "" && l.crs.is_geographic() { warnings.push(degrees_warning(o)) }
+    }
+    // The other layer's features, each buffered by the distance when there is one.
+    let boxes: Vec<gtx.geom.Bbox> = []
+    let shapes: Vec<gtx.geom.Prepared> = []
+    for g in other.geoms {
+        if g.is_empty() { continue }
+        let s = if reach is .Some((x, unit)) { buffered(g, x, unit, l.crs, gtx.geom.BufferOptions { quadrant_segments: REACH_SEGMENTS }) } else { g.clone() }
+        if s.is_empty() { continue }
+        boxes.push(s.bbox())
+        shapes.push(s.prepare())
+    }
+    let tree = gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE)
+    let rows: Vec<u64> = []
+    let tested: gtx.geom.Relation = if r == .Disjoint { .Intersects } else { r }
+    for row in 0..l.len() {
+        let g = l.geoms[row]
+        let gb = g.bbox()
+        let found = false
+        if !gb.is_empty() {
+            for k in tree.search(gb) {
+                if shapes[k].related(g, tested) {
+                    found = true
+                    break
+                }
+            }
+        }
+        if found != (r == .Disjoint) { rows.push(row) }
+    }
+    let out = l.take(rows)
+    let n = out.len()
+    let what = if reach is .Some((x, unit)) {
+        let d = distance_text(x, unit, l.crs)
+        if r == .Intersects {
+            "${if n == 1 { "lies" } else { "lie" }} within $d of a feature of `${other.name}`"
+        } else if r == .Disjoint {
+            "${if n == 1 { "lies" } else { "lie" }} further than $d from every feature of `${other.name}`"
+        } else {
+            "${relation_verb(r, n == 1)} the area within $d of a feature of `${other.name}`"
+        }
+    } else if r == .Disjoint {
+        "${relation_verb(r, n == 1)} feature of `${other.name}`"
+    } else {
+        "${relation_verb(r, n == 1)} a feature of `${other.name}`"
+    }
+    let which = if n == 1 { "the one that" } else { "those that" }
+    let text = "kept $n of ${plural(l.len(), "feature", "features")}, $which $what\n"
+    let extra = ",\"relation\":\"${r.name()}\""
+    let outcome = layer_outcome(o, l, out, extra, text, warnings)
+    outcome.kept = rows
+    outcome
+}
+
+/// The segments in a quarter circle of the buffers `spatial-filter` reaches with: enough that a
+/// buffer falls short of the distance by no more than an eight-hundredth of it.
+priv const REACH_SEGMENTS: u64 = 16

@@ -37,9 +37,35 @@ priv fn u_shape() -> gtx.geom.Geometry {
     ]])
 }
 
+/// A box's ring, counter-clockwise.
+priv fn ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<gtx.geom.Coord> {
+    [gtx.geom.xy(x0, y0), gtx.geom.xy(x1, y0), gtx.geom.xy(x1, y1), gtx.geom.xy(x0, y1), gtx.geom.xy(x0, y0)]
+}
+
+/// A layer called `name`, in `crs`, of `geoms`, with nothing else.
+priv fn layer_of(name: str, crs: gtx.crs.Crs, geoms: [gtx.geom.Geometry]) -> gtx.table.Layer {
+    let b = gtx.table.Builder.new(name.clone(), crs.clone())
+    for g in geoms { b.push(g.clone(), .Null, []) }
+    b.finish()
+}
+
+/// A mask of one box, in degrees.
+priv fn box_mask(x0: f64, y0: f64, x1: f64, y1: f64) -> gtx.table.Layer {
+    layer_of("box", gtx.crs.Crs.wgs84(), [.Polygon([ring(x0, y0, x1, y1)])])
+}
+
 priv fn op_error(name: str, l: gtx.table.Layer, args: [(str, str)]) -> Error {
     try {
         let _ = run(name, l.clone(), args)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn op_error_with(name: str, l: gtx.table.Layer, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -> Error {
+    try {
+        let _ = run_with(name, l.clone(), args, layers)?
         Error { code: "none", message: "" }
     } catch {
         e => e,
@@ -80,7 +106,10 @@ test "the registry has one entry per command, each with a JSON Schema" {
         assert s.get("additionalProperties")? == .Bool(false)
     }
     let clip = find("clip")?.schema()
-    assert std.text.contains(clip, "\"required\":[\"bbox\"]")
+    assert std.text.contains(clip, "\"required\":[],\"oneOf\":[{\"required\":[\"bbox\"]},{\"required\":[\"mask\"]}]")
+    assert std.text.contains(find("buffer")?.schema(), "\"distance\":{\"description\":\"How far to reach, such as `10 km` or `500 m`: on the ground, for a longitude and latitude layer, or in the plane of a projected one. A number with no unit is in the layer's units.\",\"type\":[\"string\",\"number\"],")
+    assert std.text.contains(find("dissolve")?.schema(), "\"items\":{\"type\":\"string\",\"pattern\":\"^(count|.+:(sum|mean|min|max|count|first|last))$$\"},\"minItems\":1}")
+    assert std.text.contains(find("erase")?.schema(), "\"mask\":{\"description\":\"A layer whose polygons are the area to take away.\",\"type\":\"string\",")
     assert std.text.contains(clip, "\"bbox\":{\"description\":\"The box to keep.\",\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4}")
     assert std.text.contains(find("area")?.schema(), "\"enum\":[\"m2\",\"km2\",\"ha\"],\"default\":\"m2\"")
     assert std.text.contains(find("centroid")?.schema(), "\"type\":\"boolean\",\"default\":false")
@@ -133,11 +162,15 @@ test "parameters are checked against the registry" {
     assert unknown.code == "param-unknown"
     assert unknown.message == "`clip` has no parameter `box`; did you mean `bbox`?"
     assert op_error("info", t, [("x", "1")]).message == "`info` has no parameter `x`; it takes none"
-    assert op_error("clip", t, [("zzz", "1")]).message == "`clip` has no parameter `zzz`; it takes bbox, crs"
+    assert op_error("clip", t, [("zzz", "1")]).message == "`clip` has no parameter `zzz`; it takes bbox, crs, mask"
     let none: Vec<(str, str)> = []
     let missing = op_error("clip", t, none)
     assert missing.code == "param-missing"
-    assert missing.message == "`clip` needs `bbox`: The box to keep."
+    assert missing.message == "`clip` needs `bbox` or `mask`"
+    let both = op_error("clip", t, [("bbox", "0,0,1,1"), ("mask", "lakes.geojson")])
+    assert both.code == "param-conflict" && both.message == "`clip` takes `bbox` or `mask`, not both"
+    assert op_error("erase", t, none).message == "`erase` needs `mask`: A layer whose polygons are the area to take away."
+    assert op_error("erase", t, [("mask", " ")]).message == "`erase` `mask` needs a file"
     assert op_error("clip", t, [("bbox", "0,0,1,1"), ("bbox", "0,0,2,2")]).code == "param-repeated"
     let short = op_error("clip", t, [("bbox", "0,0,1")])
     assert short.code == "param-invalid"
@@ -212,18 +245,18 @@ test "clip keeps what is inside the box" {
 }
 
 test "clip has a window, which a reader can read alone" {
-    let w = window("clip", [("bbox", "-200000,-200000,200000,200000"), ("crs", "EPSG:3857")])? ?? (fail Error { code: "test", message: "no window" })
+    let w = window("clip", [("bbox", "-200000,-200000,200000,200000"), ("crs", "EPSG:3857")], [])? ?? (fail Error { code: "test", message: "no window" })
     let merc = gtx.crs.Crs.parse("EPSG:3857")?
     assert w == Window { bbox: gtx.geom.Bbox.of(-200000.0, -200000.0, 200000.0, 200000.0), crs: .Some(merc.clone()) }
     assert w.in_crs(merc)? == w.bbox
     let deg = w.in_crs(gtx.crs.Crs.wgs84())?
     assert deg.maxx > 1.79 && deg.maxx < 1.8 && deg.minx == -deg.maxx
     // Without a CRS, the box is in the layer's.
-    let plain = window("vector.clip", [("bbox", "0,0,1,1")])? ?? (fail Error { code: "test", message: "no window" })
+    let plain = window("vector.clip", [("bbox", "0,0,1,1")], [])? ?? (fail Error { code: "test", message: "no window" })
     assert plain.in_crs(merc)? == gtx.geom.Bbox.of(0.0, 0.0, 1.0, 1.0)
-    assert window("filter", [("where", "pop > 1")])? == .None
+    assert window("filter", [("where", "pop > 1")], [])? == .None
     let none: Vec<(str, str)> = []
-    assert (try { window("clip", none)? }).is_err()
+    assert (try { window("clip", none, [])? }).is_err()
     // Reading the window alone, then clipping, gives what clipping the whole layer does.
     let t = towns()
     let whole = run("clip", t.clone(), [("bbox", "-1,-1,1,1")])?.layer
@@ -472,40 +505,69 @@ priv fn faulty() -> gtx.table.Layer {
     b.finish()
 }
 
-test "repair mends what it can and says what it cannot" {
+test "repair mends what it can and rebuilds the rest" {
     let r = run("repair", faulty(), [])?
     let j = std.json.Value.parse(r.report)?
     let fixed = j.get("fixed")?
     assert num(fixed, "duplicate-points") == 2.0 && num(fixed, "ring-not-closed") == 1.0
     assert num(fixed, "wrong-orientation") == 1.0 && num(fixed, "self-intersection") == 1.0 && num(fixed, "too-few-points") == 1.0
-    assert num(j, "changed") == 3.0 && num(j, "emptied") == 1.0 && num(j, "still_invalid") == 1.0
-    assert r.text == "changed 3 of 4 features\n  duplicate-points: dropped 2 repeated positions\n  ring-not-closed: closed 1 ring\n  wrong-orientation: turned 1 ring round\n  self-intersection: cut 1 spike\n  too-few-points: dropped 1 line or ring too small to keep\n"
-    assert r.warnings.len() == 2
-    assert r.warnings[0].starts_with("1 feature is still invalid, which repair cannot mend yet") && std.text.contains(r.warnings[0], "feature 2 (id 3) \"bowtie\"")
-    assert r.warnings[1] == "1 feature was left empty, with nothing big enough to keep"
+    assert num(j, "rebuilt") == 1.0 && num(j, "changed") == 4.0 && num(j, "emptied") == 1.0 && num(j, "still_invalid") == 0.0
+    assert r.text == "changed 4 of 4 features\n  duplicate-points: dropped 2 repeated positions\n  ring-not-closed: closed 1 ring\n  wrong-orientation: turned 1 ring round\n  self-intersection: cut 1 spike\n  too-few-points: dropped 1 line or ring too small to keep\n  rebuilt: remade 1 geometry still invalid after those as valid shapes over the same ground\n"
+    assert r.warnings == ["1 feature was left empty, with nothing big enough to keep"]
     let check = gtx.geom.ValidOptions { geographic: true }
-    assert r.layer.geoms[0].is_valid(check) && r.layer.geoms[1].is_valid(check) && r.layer.geoms[3] == .Empty
+    for g in r.layer.geoms { assert g.is_valid(check) }
+    assert r.layer.geoms[3] == .Empty
+    // The bow tie is its two triangles, wound as RFC 7946 asks.
+    let bow = r.layer.geoms[2]
+    assert bow.kind() == .MultiPolygon && near(bow.area(), 2.0, 1e-12)
+    for part in move bow.clone().singles() {
+        if part is .Polygon(rings) { assert gtx.geom.ring_is_ccw(rings[0]) }
+    }
     assert r.layer.ids == faulty().ids
     // What it made, it leaves as it is.
     let again = run("repair", r.layer.clone(), [])?
     assert num(std.json.Value.parse(again.report)?, "changed") == 0.0 && again.layer == r.layer
     // Rings are wound as asked, or left as they run.
     let cw = run("repair", r.layer.clone(), [("orientation", "cw")])?
-    assert num(std.json.Value.parse(cw.report)?.get("fixed")?, "wrong-orientation") == 2.0
+    assert num(std.json.Value.parse(cw.report)?.get("fixed")?, "wrong-orientation") == 4.0
     assert run("repair", cw.layer.clone(), [("orientation", "any")])?.layer == cw.layer
-    // A spike is cut only within the tolerance.
+    // A spike is cut only within the tolerance; past it, the ring is rebuilt.
     let tight = run("repair", faulty(), [("tolerance", "1e-9")])?
-    assert num(std.json.Value.parse(tight.report)?.get("fixed")?, "self-intersection") == 0.0
+    let tj = std.json.Value.parse(tight.report)?
+    assert num(tj.get("fixed")?, "self-intersection") == 0.0 && num(tj, "rebuilt") == 2.0 && num(tj, "still_invalid") == 0.0
     assert op_error("repair", faulty(), [("tolerance", "-1")]).message == "`repair` `tolerance` cannot be negative"
     assert find("repair")?.idempotent
+    // Parts that overlap are merged.
+    let b = gtx.table.Builder.new("overlapping", gtx.crs.Crs.wgs84())
+    b.push(.MultiPolygon([[ring(0.0, 0.0, 2.0, 2.0)], [ring(1.0, 1.0, 3.0, 3.0)]]), .Null, [])
+    let merged = run("repair", b.finish(), [])?.layer.geoms[0]
+    assert merged.kind() == .Polygon && merged.area() == 7.0 && merged.is_valid(check)
     provide { std.sys.Host } {
-        // The two countries that cross themselves do so at spikes.
+        // The two countries that cross themselves do so at spikes, so nothing is rebuilt.
         let countries = run("repair", ne("countries")?, [])?
         let cj = std.json.Value.parse(countries.report)?
-        assert num(cj, "still_invalid") == 0.0 && num(cj.get("fixed")?, "self-intersection") == 3.0
-        let v = run("validate", countries.layer, [])?
+        assert num(cj, "still_invalid") == 0.0 && num(cj.get("fixed")?, "self-intersection") == 3.0 && num(cj, "rebuilt") == 0.0
+        let v = run("validate", countries.layer.clone(), [])?
         assert v.ok && std.text.contains(v.text, "177 features, all valid")
+        assert run("vector.repair@1", ne("countries")?, [])?.layer == countries.layer
     }
+}
+
+test "a gentle repair, as version 1 made, reshapes nothing" {
+    let gentle = run("repair", faulty(), [("gentle", "")])?
+    let j = std.json.Value.parse(gentle.report)?
+    assert num(j, "rebuilt") == 0.0 && num(j, "changed") == 3.0 && num(j, "still_invalid") == 1.0
+    assert gentle.text == "changed 3 of 4 features\n  duplicate-points: dropped 2 repeated positions\n  ring-not-closed: closed 1 ring\n  wrong-orientation: turned 1 ring round\n  self-intersection: cut 1 spike\n  too-few-points: dropped 1 line or ring too small to keep\n"
+    assert gentle.warnings.len() == 2
+    assert gentle.warnings[0] == "1 feature is still invalid, which a gentle repair cannot mend (rings that cross themselves other than at a spike, or each other, and parts that overlap): feature 2 (id 3) \"bowtie\"; without `gentle`, repair rebuilds them"
+    assert gentle.layer.geoms[2] == faulty().geoms[2]
+    // Version 1, found by its key to replay a log, says what it did then.
+    let v1 = run("vector.repair@1", faulty(), [])?
+    assert v1.layer == gentle.layer && v1.text == gentle.text
+    assert !std.text.contains(v1.report, "\"rebuilt\"") && std.text.contains(v1.report, "\"op\":\"vector.repair@1\"")
+    assert v1.warnings[0] == "1 feature is still invalid, which repair cannot mend yet (rings that cross themselves other than at a spike, or each other, and parts that overlap): feature 2 (id 3) \"bowtie\"; `gtx validate` says why"
+    assert op_error("vector.repair@1", faulty(), [("gentle", "")]).code == "param-unknown"
+    assert find("vector.repair@1")?.params.len() == 2 && find("repair")?.key() == "vector.repair@2"
 }
 
 test "explode makes a feature of each part" {
@@ -571,4 +633,277 @@ test "calc sets a field from an expression" {
     let case = op_error("calc", t, [("field", "Name"), ("expr", "1")])
     assert case.code == "field-case" && case.message.starts_with("`towns` has a field `name`")
     assert !find("calc")?.idempotent
+}
+
+test "clip keeps what is inside the polygons of a mask" {
+    let m = box_mask(0.5, -1.0, 2.0, 2.0)
+    let c = run_with("clip", shapes(), [("mask", "box.geojson")], [("mask", m.clone())])?
+    assert c.text == "kept 2 of 2 features; cut 2 features at the edge of `box`\n" && c.warnings.len() == 0
+    assert c.report == "{\"op\":\"vector.clip@1\",\"features_in\":2,\"features_out\":2,\"cut\":2}"
+    // As the box does.
+    let by_box = run("clip", shapes(), [("bbox", "0.5,-1,2,2")])?
+    assert c.layer.geoms[0].area() == 0.5 && c.layer.geoms[1] == by_box.layer.geoms[1]
+    assert c.layer.value(0, "name") == .Str("square") && c.layer.ids == by_box.layer.ids
+    // What one polygon covers is kept as it is, and what the mask misses is dropped.
+    let t = run_with("clip", towns(), [("mask", "box.geojson")], [("mask", box_mask(-1.0, -1.0, 1.0, 1.0))])?
+    assert t.layer.len() == 3 && t.layer.geoms == towns().take([0, 1, 2]).geoms
+    assert t.text == "kept 3 of 4 features; cut 0 features at the edge of `box`\n"
+    // Across the edge two polygons of the mask share, a feature is inside, and kept as it was.
+    let halves = layer_of("halves", gtx.crs.Crs.wgs84(), [.Polygon([ring(0.0, 0.0, 1.0, 2.0)]), .Polygon([ring(1.0, 0.0, 2.0, 2.0)])])
+    let straddling = layer_of("s", gtx.crs.Crs.wgs84(), [.Polygon([ring(0.5, 0.5, 1.5, 1.5)]), .LineString([gtx.geom.xy(0.5, 1.0), gtx.geom.xy(1.5, 1.0)])])
+    let across = run_with("clip", straddling.clone(), [("mask", "halves.geojson")], [("mask", halves.clone())])?
+    assert across.layer.geoms == straddling.geoms && across.text == "kept 2 of 2 features; cut 0 features at the edge of `halves`\n"
+    // Polygons of the mask that overlap count once.
+    let twice = layer_of("twice", gtx.crs.Crs.wgs84(), [.Polygon([ring(0.0, 0.0, 1.0, 1.0)]), .Polygon([ring(0.5, 0.0, 1.5, 1.0)])])
+    let big = layer_of("big", gtx.crs.Crs.wgs84(), [.Polygon([ring(-1.0, -1.0, 3.0, 3.0)])])
+    let once = run_with("clip", big, [("mask", "twice.geojson")], [("mask", twice)])?
+    assert near(once.layer.geoms[0].area(), 1.5, 1e-12) && once.layer.geoms[0].kind() == .Polygon
+    // A mask in another CRS is put in the layer's.
+    let merc = run("reproject", m.clone(), [("to", "EPSG:3857")])?.layer
+    let moved = run_with("clip", shapes(), [("mask", "box.geojson")], [("mask", merc)])?
+    assert near(moved.layer.geoms[0].area(), 0.5, 1e-9)
+    // The mask's points and lines mask nothing.
+    let mixed = layer_of("mixed", gtx.crs.Crs.wgs84(), [.Polygon([ring(0.5, -1.0, 2.0, 2.0)]), .Point(gtx.geom.xy(0.0, 0.0))])
+    let warned = run_with("clip", shapes(), [("mask", "mixed.geojson")], [("mask", mixed)])?
+    assert warned.warnings == ["`mixed`, the mask, has 1 point or line as well as polygons, which mask nothing"]
+    // Z is dropped, since shapes are cut in the plane.
+    let high = shapes()
+    high.geoms[1] = .LineString([gtx.geom.xyz(0.0, 0.0, 5.0), gtx.geom.xyz(1.0, 0.0, 5.0)])
+    high.dims = .XYZ
+    let flat = run_with("clip", high, [("mask", "box.geojson")], [("mask", m.clone())])?
+    assert flat.layer.dims == .XY && flat.warnings == ["the XYZ ordinates beyond X and Y are dropped: shapes are cut, merged and buffered in the plane"]
+    // Mistakes.
+    let empty = op_error_with("clip", shapes(), [("mask", "towns.geojson")], [("mask", towns())])
+    assert empty.code == "mask-empty" && empty.message == "`towns`, the mask, has no polygons"
+    assert op_error_with("clip", shapes(), [("mask", "box.geojson"), ("crs", "EPSG:3857")], [("mask", m.clone())]).message == "`clip` `crs` is the CRS of `bbox`; a mask is in its own CRS"
+    assert op_error("clip", shapes(), [("mask", "box.geojson")]).code == "layer-missing"
+    assert layer_params("clip", [("mask", "box.geojson")])? == [("mask", "box.geojson")]
+    // The window is the mask's extent, in its CRS.
+    let w = window("clip", [("mask", "box.geojson")], [("mask", m.clone())])? ?? (fail Error { code: "test", message: "no window" })
+    assert w == Window { bbox: gtx.geom.Bbox.of(0.5, -1.0, 2.0, 2.0), crs: .Some(gtx.crs.Crs.wgs84()) }
+    provide { std.sys.Host } {
+        let lakes = ne("lakes")?
+        let wet = run_with("clip", ne("countries")?, [("mask", "lakes.geojson")], [("mask", lakes.clone())])?
+        assert wet.text == "kept 17 of 177 features; cut 17 features at the edge of `lakes`\n"
+        let total = 0.0
+        for g in wet.layer.geoms { total += g.area() }
+        let lake_area = 0.0
+        for g in lakes.geoms { lake_area += g.area() }
+        assert total > 0.9 * lake_area && total <= lake_area * (1.0 + 1e-9)
+        let rivers = run_with("clip", ne("rivers")?, [("mask", "lakes.geojson")], [("mask", lakes)])?
+        assert rivers.text == "kept 1 of 13 features; cut 1 feature at the edge of `lakes`\n"
+    }
+}
+
+test "erase takes away what is inside the polygons of a mask" {
+    let m = box_mask(0.5, -1.0, 2.0, 2.0)
+    let e = run_with("erase", shapes(), [("mask", "box.geojson")], [("mask", m.clone())])?
+    assert e.text == "kept 2 of 2 features; cut 2 features at the edge of `box`\n"
+    assert e.report == "{\"op\":\"vector.erase@1\",\"features_in\":2,\"features_out\":2,\"cut\":2,\"erased\":0}"
+    assert e.layer.geoms[0].area() == 0.5 && e.layer.geoms[1] == .LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(0.5, 0.0)])
+    // Clipped and erased by one mask, a polygon is in two parts that add up to it.
+    let c = run_with("clip", shapes(), [("mask", "box.geojson")], [("mask", m.clone())])?
+    assert c.layer.geoms[0].area() + e.layer.geoms[0].area() == shapes().geoms[0].area()
+    // What a polygon covers is erased whole, and what only touches the mask is left as it was.
+    let t = run_with("erase", towns(), [("mask", "box.geojson")], [("mask", box_mask(-1.0, -1.0, 1.0, 1.0))])?
+    assert t.layer.len() == 1 && t.layer.value(0, "name") == .Str("Di")
+    assert t.text == "kept 1 of 4 features; erased 3 features whole and cut 0 features at the edge of `box`\n"
+    let touching = run_with("erase", shapes(), [("mask", "box.geojson")], [("mask", box_mask(1.0, -1.0, 2.0, 2.0))])?
+    assert touching.layer.geoms == shapes().geoms && touching.text == "kept 2 of 2 features; cut 0 features at the edge of `box`\n"
+    // A hole is cut where the mask is inside a polygon.
+    let holed = run_with("erase", shapes(), [("mask", "box.geojson")], [("mask", box_mask(0.25, 0.25, 0.75, 0.75))])?
+    if holed.layer.geoms[0] is .Polygon(rings) { assert rings.len() == 2 } else { assert false }
+    assert holed.layer.geoms[0].area() == 0.75 && holed.layer.geoms[1] == shapes().geoms[1]
+    assert op_error_with("erase", shapes(), [("mask", "towns.geojson")], [("mask", towns())]).code == "mask-empty"
+    assert window("erase", [("mask", "box.geojson")], [("mask", m)])? == .None
+    provide { std.sys.Host } {
+        let lakes = ne("lakes")?
+        let dry = run_with("erase", ne("countries")?, [("mask", "lakes.geojson")], [("mask", lakes.clone())])?
+        assert dry.text == "kept 177 of 177 features; cut 17 features at the edge of `lakes`\n"
+        let wet = run_with("clip", ne("countries")?, [("mask", "lakes.geojson")], [("mask", lakes)])?
+        // Each country cut is in two parts, wet and dry, that add up to it.
+        let countries = ne("countries")?
+        let k: u64 = 0
+        for i in 0..countries.len() {
+            if dry.layer.geoms[i] == countries.geoms[i] { continue }
+            let whole = countries.geoms[i].area()
+            assert near(dry.layer.geoms[i].area() + wet.layer.geoms[k].area(), whole, 1e-9 * whole)
+            k += 1
+        }
+        assert k == 17
+    }
+}
+
+test "distances are read with their units" {
+    let p = layer_of("p", gtx.crs.Crs.parse("EPSG:3857")?, [.Point(gtx.geom.xy(0.0, 0.0))])
+    let widths: Vec<(str, f64)> = [("100", 100.0), ("100 m", 100.0), ("0.1km", 100.0), ("0.1 KM", 100.0), ("1 mi", 1609.344), ("1000 ft", 304.8), (" 25 m ", 25.0)]
+    for (d, metres) in widths {
+        let b = run("buffer", p.clone(), [("distance", d.clone())])?.layer.geoms[0].bbox()
+        assert near(b.maxx, metres, 1e-9 * metres)
+    }
+    for d in ["ten km", "10 kms", "km", "", "1e400 m", "nan"] {
+        let e = op_error("buffer", p, [("distance", d.clone())])
+        assert e.code == "param-invalid" && e.message == "`buffer` `distance` is a distance, such as `25 m`, `10 km`, `500 ft` or `2 mi`, or a number in the layer's units, not `$d`"
+    }
+}
+
+test "buffer reaches out by a distance, on the ground or in the plane" {
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let p = layer_of("p", merc, [.Point(gtx.geom.xy(0.0, 0.0))])
+    let round = run("buffer", p.clone(), [("distance", "100 m")])?
+    let circle = round.layer.geoms[0]
+    // Eight segments a quarter circle.
+    if circle is .Polygon(rings) { assert rings.len() == 1 && rings[0].len() == 33 } else { assert false }
+    assert near(circle.area(), 16.0 * 10000.0 * std.f64.sin(std.f64.PI / 16.0), 1e-6)
+    assert round.text == "buffered 1 feature by 100 m\n" && round.warnings.len() == 0
+    assert std.text.contains(round.report, ",\"distance\":100,\"unit\":\"m\",\"emptied\":0")
+    let bare = run("buffer", p.clone(), [("distance", "100")])?
+    assert bare.layer.geoms == round.layer.geoms && bare.text == "buffered 1 feature by 100 metres\n" && bare.warnings.len() == 0
+    let coarse = run("buffer", p.clone(), [("distance", "100"), ("segments", "1"), ("join", "mitre")])?
+    assert near(coarse.layer.geoms[0].area(), 20000.0, 1e-6)
+    // Lines end as asked.
+    let line = layer_of("l", merc, [.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(100.0, 0.0)])])
+    assert near(run("buffer", line.clone(), [("distance", "10"), ("cap", "flat")])?.layer.geoms[0].area(), 2000.0, 1e-9)
+    assert near(run("buffer", line.clone(), [("distance", "10"), ("cap", "square")])?.layer.geoms[0].area(), 2400.0, 1e-9)
+    // In longitude and latitude, a distance with a unit is on the ground: about a ninth of a
+    // degree each way at the equator.
+    let t = run("buffer", towns(), [("distance", "10 km")])?
+    assert t.text == "buffered 4 features by 10 km\n" && t.warnings.len() == 0
+    let di = t.layer.geoms[3].bbox()
+    let reach = 10000.0 / gtx.geom.EARTH_RADIUS * 180.0 / std.f64.PI
+    assert near(di.maxx - 40.0, reach, 1e-4) && near(di.maxy, reach, 1e-4) && near(40.0 - di.minx, reach, 1e-4)
+    assert t.layer.geoms[3].is_valid(gtx.geom.ValidOptions { geographic: true })
+    // A number alone is in degrees, which is warned of.
+    let deg = run("buffer", shapes(), [("distance", "-0.25")])?
+    assert deg.text == "buffered 2 features by -0.25 degrees\n"
+    assert deg.layer.geoms[0].area() == 0.25 && deg.layer.geoms[1] == .Empty
+    assert deg.warnings.len() == 2 && deg.warnings[0].starts_with("the `buffer` distance has no unit, so it is in degrees")
+    assert deg.warnings[1] == "1 feature was left empty: a polygon shrunk by more than half its width is gone, and points and lines cannot shrink"
+    assert std.text.contains(deg.report, ",\"distance\":-0.25,\"unit\":\"degree\",\"emptied\":1")
+    // Z is dropped.
+    let high = layer_of("h", merc, [.Point(gtx.geom.xyz(0.0, 0.0, 9.0))])
+    high.dims = .XYZ
+    let flat = run("buffer", high, [("distance", "1")])?
+    assert flat.layer.dims == .XY && flat.warnings.len() == 1
+    // Mistakes.
+    assert op_error("buffer", p, [("distance", "1"), ("segments", "0")]).message == "`buffer` `segments` is from 1 to 1000, not 0"
+    assert op_error("buffer", p, [("distance", "1"), ("segments", "2.5")]).message == "`buffer` `segments` must be a whole number, not 2.5"
+    assert op_error("buffer", p, [("distance", "1"), ("mitre-limit", "0")]).message == "`buffer` `mitre-limit` must be above 0, not 0"
+    assert op_error("buffer", p, [("distance", "1"), ("join", "miter")]).message == "`buffer` `join` is one of round, mitre, bevel, not `miter`; did you mean `mitre`?"
+    assert !find("buffer")?.idempotent
+    provide { std.sys.Host } {
+        let rivers = run("buffer", ne("rivers")?, [("distance", "10 km")])?
+        assert rivers.text == "buffered 13 features by 10 km\n"
+        for g in rivers.layer.geoms { assert g.is_valid(gtx.geom.ValidOptions { geographic: true }) && (g.kind() == .Polygon || g.kind() == .MultiPolygon) }
+    }
+}
+
+/// Four squares: two side by side of kind `x`, one apart of kind `y`, and one with no kind.
+priv fn plots() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("plots", gtx.crs.Crs.wgs84())
+    let rows: Vec<(f64, gtx.table.Value, gtx.table.Value, str)> = [(0.0, .Str("x"), .Int(1), "a"), (1.0, .Str("x"), .Int(2), "b"), (5.0, .Str("y"), .Int(3), "c"), (10.0, .Null, .Null, "d")]
+    for (x, kind, pop, name) in rows {
+        b.push(.Polygon([ring(x, 0.0, x + 1.0, 1.0)]), .Str(name.clone()), [prop("kind", kind.clone()), prop("pop", pop.clone()), prop("name", .Str(name.clone()))])
+    }
+    b.finish()
+}
+
+test "dissolve merges features by their fields, with summaries" {
+    let d = run("dissolve", plots(), [("by", "kind"), ("stats", "pop:sum, pop:mean, pop:min, pop:max, pop:count, name:first, name:last, count")])?
+    let l = d.layer
+    assert d.text == "merged 4 features into 3 groups by `kind`\n" && d.warnings.len() == 0
+    assert l.len() == 3
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    assert names == ["kind", "sum_pop", "mean_pop", "min_pop", "max_pop", "count_pop", "first_name", "last_name", "count"]
+    assert l.fields[1].kind == .Int && l.fields[2].kind == .Float && l.fields[5].kind == .Int && l.fields[6].kind == .Str
+    let x: Vec<gtx.table.Value> = [.Str("x"), .Int(3), .Float(1.5), .Int(1), .Int(2), .Int(2), .Str("a"), .Str("b"), .Int(2)]
+    let none: Vec<gtx.table.Value> = [.Null, .Null, .Null, .Null, .Null, .Int(0), .Str("d"), .Str("d"), .Int(1)]
+    for c in 0..names.len() {
+        assert l.columns[c][0] == x[c] && l.columns[c][2] == none[c]
+    }
+    assert l.value(1, "kind") == .Str("y") && l.value(1, "sum_pop") == .Int(3)
+    // A count is of the values that are not null, of any kind; the least and most of strings
+    // are by their characters' codes.
+    let words = run("dissolve", plots(), [("by", "kind"), ("stats", "name:count, name:min, name:max")])?.layer
+    assert words.fields[1].kind == .Int && words.value(0, "count_name") == .Int(2) && words.value(2, "count_name") == .Int(1)
+    assert words.value(0, "min_name") == .Str("a") && words.value(0, "max_name") == .Str("b")
+    // The squares side by side are one, and no group has an id.
+    assert l.geoms[0].kind() == .Polygon && l.geoms[0].area() == 2.0 && l.geoms[1] == plots().geoms[2]
+    let ids: Vec<gtx.table.Value> = [.Null, .Null, .Null]
+    assert l.ids == ids
+    // Without fields, everything is merged into one.
+    let all = run("dissolve", plots(), [])?
+    assert all.text == "merged 4 features into one\n" && all.layer.len() == 1 && all.layer.fields.len() == 0
+    assert all.layer.geoms[0].kind() == .MultiPolygon && all.layer.geoms[0].area() == 4.0
+    assert run("dissolve", plots().take([]), [])?.text == "merged 0 features into none\n"
+    // Mistakes.
+    assert op_error("dissolve", plots(), [("by", "knd")]).code == "dissolve-field"
+    let words = op_error("dissolve", plots(), [("stats", "name:sum")])
+    assert words.code == "dissolve-stats" && words.message == "`name` is a string field, so it has no sum; `sum` and `mean` need numbers"
+    assert op_error("dissolve", plots(), [("stats", "pop:total")]).message == "`dissolve` `stats`: `total` is not a summary; they are sum, mean, min, max, count, first, last"
+    assert op_error("dissolve", plots(), [("stats", "pop:mena")]).message == "`dissolve` `stats`: `mena` is not a summary; they are sum, mean, min, max, count, first, last; did you mean `mean`?"
+    assert op_error("dissolve", plots(), [("stats", "pop")]).message == "`dissolve` `stats`: `pop` is not `FIELD:STAT`, such as `POP_EST:sum`, or `count`"
+    assert op_error("dissolve", plots(), [("stats", "pop:sum, pop:SUM")]).message == "two of `dissolve`'s fields would be named `sum_pop`"
+    assert op_error("dissolve", plots(), [("stats", " , ")]).message == "`dissolve` `stats` needs at least one summary, such as `POP_EST:sum`"
+    provide { std.sys.Host } {
+        let countries = ne("countries")?
+        let continents = run("dissolve", countries.clone(), [("by", "CONTINENT"), ("stats", "POP_EST:sum")])?
+        assert continents.layer.len() == 8 && continents.text == "merged 177 features into 8 groups by `CONTINENT`\n"
+        let total = 0.0
+        for r in 0..countries.len() { total += countries.value(r, "POP_EST").as_f64() ?? 0.0 }
+        let summed = 0.0
+        for r in 0..8 { summed += continents.layer.value(r, "sum_POP_EST").as_f64() ?? 0.0 }
+        assert summed == total
+        let v = run("validate", continents.layer, [])?
+        assert v.ok && std.text.contains(v.text, "8 features, all valid")
+    }
+}
+
+test "spatial-filter keeps features by how they lie to another layer's" {
+    let sq = layer_of("square", gtx.crs.Crs.wgs84(), [.Polygon([square()])])
+    let meet = run_with("spatial-filter", towns(), [("with", "square.geojson")], [("with", sq.clone())])?
+    assert meet.layer.len() == 3 && meet.kept == [0, 1, 2]
+    assert meet.text == "kept 3 of 4 features, those that meet a feature of `square`\n"
+    assert std.text.contains(meet.report, ",\"relation\":\"intersects\"")
+    // The towns at the origin are on the square's corner: they touch it, but are not within it.
+    let counts: Vec<(str, u64)> = [("within", 0), ("touches", 3), ("covered-by", 3), ("disjoint", 1), ("contains", 0), ("crosses", 0)]
+    for (r, n) in counts {
+        assert run_with("spatial-filter", towns(), [("with", "square.geojson"), ("relation", r.clone())], [("with", sq.clone())])?.layer.len() == n
+    }
+    let apart = run_with("spatial-filter", towns(), [("with", "square.geojson"), ("relation", "disjoint")], [("with", sq.clone())])?
+    assert apart.text == "kept 1 of 4 features, the one that meets no feature of `square`\n" && apart.kept == [3]
+    // Within a distance: the origin is about 111 km from a degree east.
+    let east = layer_of("east", gtx.crs.Crs.wgs84(), [.Point(gtx.geom.xy(1.0, 0.0))])
+    let near_east = run_with("spatial-filter", towns(), [("with", "east.geojson"), ("distance", "120 km")], [("with", east.clone())])?
+    assert near_east.text == "kept 3 of 4 features, those that lie within 120 km of a feature of `east`\n"
+    assert run_with("spatial-filter", towns(), [("with", "east.geojson"), ("distance", "100 km")], [("with", east.clone())])?.layer.len() == 0
+    let far = run_with("spatial-filter", towns(), [("with", "east.geojson"), ("distance", "120 km"), ("relation", "disjoint")], [("with", east.clone())])?
+    assert far.text == "kept 1 of 4 features, the one that lies further than 120 km from every feature of `east`\n"
+    let inside = run_with("spatial-filter", towns(), [("with", "east.geojson"), ("distance", "120 km"), ("relation", "within")], [("with", east.clone())])?
+    assert inside.text == "kept 3 of 4 features, those that lie within the area within 120 km of a feature of `east`\n"
+    // A distance of 0 is none at all.
+    assert run_with("spatial-filter", towns(), [("with", "square.geojson"), ("distance", "0 km")], [("with", sq.clone())])?.layer.len() == 3
+    let deg = run_with("spatial-filter", towns(), [("with", "east.geojson"), ("distance", "1.5")], [("with", east.clone())])?
+    assert deg.layer.len() == 3 && deg.warnings.len() == 1 && deg.warnings[0].starts_with("the `spatial-filter` distance has no unit")
+    // Features are kept whole, with their Z.
+    let high = towns()
+    high.geoms[0] = .Point(gtx.geom.xyz(0.0, 0.0, 7.0))
+    high.dims = .XYZ
+    let kept = run_with("spatial-filter", high, [("with", "square.geojson")], [("with", sq.clone())])?
+    assert kept.layer.dims == .XYZ && kept.layer.geoms[0] == .Point(gtx.geom.xyz(0.0, 0.0, 7.0)) && kept.warnings.len() == 0
+    // Mistakes.
+    assert op_error_with("spatial-filter", towns(), [("with", "east.geojson"), ("distance", "-5 km")], [("with", east.clone())]).message == "`spatial-filter` `distance` cannot be below 0, not `-5 km`"
+    assert op_error("spatial-filter", towns(), [("with", "east.geojson"), ("relation", "touch")]).message == "`spatial-filter` `relation` is one of intersects, disjoint, contains, within, covers, covered-by, touches, crosses, overlaps, equals, not `touch`; did you mean `touches`?"
+    assert op_error("spatial-filter", towns(), []).message == "`spatial-filter` needs `with`: The layer whose features the relation is to."
+    // The window is the other layer's extent, unless the features kept may lie anywhere.
+    let w = window("spatial-filter", [("with", "square.geojson")], [("with", sq.clone())])? ?? (fail Error { code: "test", message: "no window" })
+    assert w.bbox == gtx.geom.Bbox.of(0.0, 0.0, 1.0, 1.0)
+    assert window("spatial-filter", [("with", "square.geojson"), ("relation", "disjoint")], [("with", sq.clone())])? == .None
+    assert window("spatial-filter", [("with", "square.geojson"), ("distance", "1 km")], [("with", sq.clone())])? == .None
+    provide { std.sys.Host } {
+        let rivers = ne("rivers")?
+        assert run_with("spatial-filter", ne("countries")?, [("with", "rivers.geojson")], [("with", rivers.clone())])?.layer.len() == 35
+        assert run_with("spatial-filter", ne("countries")?, [("with", "rivers.geojson")], [("with", rivers.take([0, 1, 2]))])?.layer.len() == 11
+    }
 }

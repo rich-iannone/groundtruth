@@ -412,6 +412,50 @@ test "an entry says the directory it ran in, and a replay finds its files from t
     }
 }
 
+test "an entry logs the other layers it read, and a replay finds them from where it ran" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let lakes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/lakes.geojson")? }
+    let broken = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/invalid/broken.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("countries.geojson", countries)?
+        std.sys.Fs.write("lakes.geojson", lakes)?
+        std.sys.Fs.write("broken.geojson", broken)?
+        assert ran(["clip", "countries.geojson", "out/wet.geojson", "--mask", "lakes.geojson", "--quiet", "--log", "ops.jsonl"])?.code == 0
+        assert ran(["vector.repair@1", "broken.geojson", "out/fixed.geojson", "--quiet", "--log", "ops.jsonl"])?.code == 0
+        let wet = std.sys.Fs.read("out/wet.geojson")?
+        let fixed = std.sys.Fs.read("out/fixed.geojson")?
+        // The mask is a parameter as it was given, and a file read, with its hash.
+        let entries = gtx.ops.read_log(log_text("ops.jsonl")?)?
+        assert entries[0].params == gtx.ops.given_params("clip", [("mask", "lakes.geojson")])?
+        assert entries[0].read == [gtx.ops.FileDigest.of("countries.geojson", countries), gtx.ops.FileDigest.of("lakes.geojson", lakes)]
+        // A version kept for replay is named as it ran.
+        assert entries[1].op == "vector.repair@1"
+        let history = ran(["log", "ops.jsonl"])?.out
+        assert std.text.contains(history, "\n1. gtx clip countries.geojson out/wet.geojson --mask lakes.geojson\n")
+        assert std.text.contains(history, "\n   read lakes.geojson: 14.0 kB, blake3 ${hash8(lakes)}\n")
+        assert std.text.contains(history, "\n2. gtx vector.repair@1 broken.geojson out/fixed.geojson\n")
+        // From elsewhere, the mask is found where the entry ran, as INPUT is.
+        let lines = log_lines("ops.jsonl")?
+        put_log("atlas.jsonl", [ran_in(lines[0].clone(), "/atlas"), ran_in(lines[1].clone(), "/atlas")])?
+        std.sys.Fs.make_dir_all("/atlas")?
+        std.sys.Fs.write("/atlas/countries.geojson", countries)?
+        std.sys.Fs.write("/atlas/lakes.geojson", lakes)?
+        std.sys.Fs.write("/atlas/broken.geojson", broken)?
+        let check = ran(["replay", "atlas.jsonl", "--check"])?
+        let said: str = "checked 1: gtx clip /atlas/countries.geojson /atlas/out/wet.geojson --mask /atlas/lakes.geojson\n"
+        said.push("checked 2: gtx vector.repair@1 /atlas/broken.geojson /atlas/out/fixed.geojson\n")
+        said.push("checked 2 operations of atlas.jsonl: each still reads what it read, and makes what it made\n")
+        assert check == Ran { code: 0, out: "", err: said }
+        assert ran(["replay", "atlas.jsonl", "--quiet"])? == Ran { code: 0, out: "", err: "" }
+        assert std.sys.Fs.read("/atlas/out/wet.geojson")? == wet && std.sys.Fs.read("/atlas/out/fixed.geojson")? == fixed
+        // A mask that has changed is found before anything runs.
+        std.sys.Fs.write("/atlas/lakes.geojson", countries)?
+        assert ran(["replay", "atlas.jsonl", "--check", "--quiet"])?.err.starts_with("error[replay-input]: entry 1: `/atlas/lakes.geojson` has changed since it was read: ")
+        std.sys.Fs.remove("/atlas/lakes.geojson")?
+        assert ran(["replay", "atlas.jsonl", "--quiet"])?.err == "error[replay-input]: entry 1: `/atlas/lakes.geojson` was read then, and is not there now\n"
+    }
+}
+
 test "an operation on this computer logs the directory it ran in" {
     provide { std.sys.Host } {
         let here = std.sys.Fs.resolve(".")?
