@@ -1,10 +1,23 @@
 /// What opens over the window: the command palette, the CRS picker, the sheet to download an area,
-/// and the keyboard shortcuts.
+/// the keyboard shortcuts, the sheet to open a URL, and the question of whether to save the
+/// changes.
 namespace gtx.app
 
 /// What closes the box over the window called `key`.
 priv fn close_of(key: str) -> Msg {
-    if key == "palette" { Msg.Palette { on: false } } else if key == "crs" { Msg.CrsPicker { on: false } } else if key == "download" { Msg.DownloadSheet { on: false } } else { Msg.Help { on: false } }
+    if key == "palette" {
+        Msg.Palette { on: false }
+    } else if key == "crs" {
+        Msg.CrsPicker { on: false }
+    } else if key == "download" {
+        Msg.DownloadSheet { on: false }
+    } else if key == "url" {
+        Msg.UrlSheet { on: false }
+    } else if key == "unsaved" {
+        Msg.Unsaved { answer: .Cancel }
+    } else {
+        Msg.Help { on: false }
+    }
 }
 
 /// A box `w` points wide, `top` points down the window, over the rest dimmed: a click on that
@@ -102,8 +115,12 @@ priv fn crs_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
 pub fn shortcuts() -> Vec<(str, str)> {
     [
         ("⌘K  or  /", "Search commands, layers, tools, projections, features and places"),
-        ("⌘O", "Open files"),
+        ("⌘O", "Open files, or a project"),
+        ("⌘⇧O", "Open a layer at a URL"),
         ("⌘V", "Open the files on the clipboard"),
+        ("⌘Z  ⌘⇧Z", "Undo, and redo"),
+        ("⌘S  ⌘⇧S", "Save the map as a project; or as another"),
+        ("⌘N", "Start a new map"),
         ("⌘0  or  0", "Fit the map to the window"),
         ("⌘=  ⌘−", "Zoom in and out; + and − too"),
         ("⌘[  ⌘]", "Back to the view before, and forward again"),
@@ -120,7 +137,7 @@ pub fn shortcuts() -> Vec<(str, str)> {
         ("Delete", "Take the last point measured back"),
         ("Return", "Finish the measurement, keeping it"),
         ("⌘1  ⌘2", "Show the Inspector, or the measurements"),
-        ("⌘3  ⌘4", "Show the active layer's style and info, or the tools"),
+        ("⌘3  ⌘4  ⌘5", "Show the active layer's style and info, the tools, or the history"),
         ("⌥⌘I", "Show or hide the panel at the right"),
         ("L", "Show or hide the labels"),
         ("P", "Change the map's projection"),
@@ -144,6 +161,7 @@ pub fn gestures() -> Vec<(str, str)> {
         ("⇧-click", "Add a feature to the selection, or take it out"),
         ("⇧-drag", "Zoom to the box drawn"),
         ("⌘-drag", "Select what the box drawn holds; with ⇧ too, add it"),
+        ("⌥⌘-drag", "Select what the loop drawn holds, a lasso; with ⇧ too, add it"),
         ("Right-click", "What may be done there: zoom, center, copy the place, measure, download"),
         ("Double-click, measuring", "Finish the measurement at the last point; an area's first point closes it too"),
         ("Drag, drawing an area", "Draw the box of the area to download"),
@@ -279,6 +297,59 @@ priv fn download_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
             } else {
                 v.button_styled("download", "Download", k.primary, Msg.Download)
             }
+        }
+    }
+}
+
+/// The sheet that opens a layer at a public https URL: the URL, what is wrong with it, and how
+/// it is fetched.
+priv fn url_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    modal("url", 560.0, 72.0, k, mut v) { v =>
+        v.text("title", "Open a layer at a URL", k.strong)
+        v.field("url", "https://example.com/rivers.geojson", s.url_text, ui.FieldSpec { h: .Fixed(34.0), style: k.big_field }, |move t| Msg.UrlText { text: t })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.OpenUrl)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.UrlSheet { on: false })
+        if s.url_error != "" {
+            v.text_box("error", capital_first(s.url_error), .Fill, .Hug, k.error)
+        } else if s.downloads.fetching != "" {
+            v.text_box("busy", "Reading ${clipped(s.downloads.fetching, 60)}…", .Fill, .Hug, k.body)
+        } else {
+            v.text_box("hint", "A GeoJSON, FlatGeobuf, GeoParquet, GeoPackage or CSV file, as gtx reads it, at an https address anyone may read: without a name and password in it, or a token.", .Fill, .Hug, k.dim)
+        }
+        v.text_box("note", url_note(), .Fill, .Hug, k.dim)
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.space()
+            v.button_styled("close", "Close", k.button, Msg.UrlSheet { on: false })
+            v.button_styled("open", "Open", k.primary, Msg.OpenUrl)
+        }
+    }
+}
+
+/// How a URL is fetched, as `gtx` says it: with Blood's TLS, for public data only.
+pub fn url_note() -> str {
+    let note = gtx.cli.net_note()
+    capital_first(if note.starts_with("note: ") { note[6..].clone() } else { note })
+}
+
+/// The question of whether to save the changes before the map is closed, to go on to `then`.
+priv fn unsaved_overlay(s: App, then: Then, k: Looks, mut v: ui.View<Msg>) {
+    let named: str = if s.project is .Some(p) { p.name.clone() } else { "" }
+    let title = if named != "" { "Save the changes to “$named”?" } else { "Save the map as a project?" }
+    let going = match then {
+        .Quit => "GroundTruth quits",
+        .New => "a new map is started",
+        .Open { .. } => "another is opened",
+    }
+    let why = if named != "" { "What has changed since it was saved is lost if $going without saving it." } else { "Layers made here, by the tools or taken from the Earth, are saved nowhere yet, and are lost if $going without saving the map as a project, with how it looks." }
+    modal("unsaved", 460.0, 120.0, k, mut v) { v =>
+        v.text("title", title, k.strong)
+        v.text_box("why", why, .Fill, .Hug, k.dim)
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Unsaved { answer: .Save })
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("discard", "Don’t Save", k.button, Msg.Unsaved { answer: .Discard })
+            v.space()
+            v.button_styled("cancel", "Cancel", k.button, Msg.Unsaved { answer: .Cancel })
+            v.button_styled("save", if named != "" { "Save" } else { "Save…" }, k.primary, Msg.Unsaved { answer: .Save })
         }
     }
 }
