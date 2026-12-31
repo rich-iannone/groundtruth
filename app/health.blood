@@ -51,7 +51,7 @@ pub fn health_of(l: gtx.table.Layer) -> Vec<HealthLine> {
         if w { warnings += 1 }
     }
     let n = l.len()
-    // Repairing is offered once: for the errors, when it may mend them, or else for the warnings.
+    // Repairing is offered once: for the errors, which it mends, or else for the warnings.
     let repairing = false
     if n == 0 {
         out.push(health_line("Geometry", "No features", false))
@@ -59,15 +59,13 @@ pub fn health_of(l: gtx.table.Layer) -> Vec<HealthLine> {
         out.push(health_line("Geometry", if n == 1 { "Valid" } else { "All ${grouped(n)} valid" }, false))
     } else {
         let line = health_line("Geometry", "${grouped(errors)} of ${grouped(n)} invalid: ${named(error_codes)}", true)
-        if repairs_any(error_codes) {
-            line.fix = .Some(repair_fix("put right what can be without reshaping, and say what is left"))
-            repairing = true
-        }
+        line.fix = .Some(repair_fix("make every geometry valid, remaking what crosses or overlaps over the same ground"))
+        repairing = true
         out.push(line)
     }
     if warnings > 0 {
         let line = health_line("Warnings", "${grouped(warnings)} with ${named(warning_codes)}", false)
-        if !repairing && repairs_any(warning_codes) { line.fix = .Some(repair_fix("turn the rings the way they should run, and drop the repeated positions")) }
+        if !repairing && mends_any(warning_codes) { line.fix = .Some(repair_fix("turn the rings the way they should run, and drop the repeated positions")) }
         out.push(line)
     }
     let d = gtx.validate.diagnose(l)
@@ -94,12 +92,11 @@ pub fn health_of(l: gtx.table.Layer) -> Vec<HealthLine> {
     out
 }
 
-/// Whether `gtx repair` mends some of what `codes` name: a ring that crosses itself may cross
-/// only at a spike.
-priv fn repairs_any(codes: [str]) -> bool {
-    let mended: Vec<str> = ["non-finite", "duplicate-points", "ring-not-closed", "wrong-orientation", "too-few-points", "self-intersection"]
+/// Whether `gtx repair` mends some of the warnings `codes` name: it drops repeated positions and
+/// turns rings round.
+priv fn mends_any(codes: [str]) -> bool {
     for c in codes {
-        if mended.contains(c) { return true }
+        if c == "duplicate-points" || c == "wrong-orientation" { return true }
     }
     false
 }
