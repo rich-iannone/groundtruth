@@ -26,7 +26,84 @@ priv fn titles() -> Vec<(str, str)> {
         ("erase", "Erase"),
         ("dissolve", "Dissolve"),
         ("spatial-filter", "Select by location"),
+        ("intersect", "Intersect"),
+        ("union", "Union"),
+        ("identity", "Identity"),
+        ("symmetric-difference", "Symmetric difference"),
+        ("spatial-join", "Join by location"),
+        ("ring-buffer", "Ring buffers"),
+        ("near", "Nearest feature"),
+        ("near-table", "Near table"),
+        ("voronoi", "Voronoi polygons"),
+        ("delaunay", "Delaunay triangles"),
+        ("hull", "Hulls"),
+        ("split", "Split by polygons"),
+        ("summarize-within", "Summarize within"),
+        ("boundary", "Polygons to lines"),
     ]
+}
+
+/// How the Tools tab groups the operations, by their commands, each group picked by its name.
+priv fn groups() -> Vec<(str, Vec<str>)> {
+    [
+        ("Layer", ["info", "convert", "filter", "select", "calc"]),
+        ("CRS", ["reproject", "doctor", "set-crs", "swap-xy"]),
+        ("Geometry", ["validate", "repair", "explode", "simplify", "centroid", "boundary"]),
+        ("Measure", ["area", "length", "summarize-within"]),
+        ("Overlay", ["clip", "erase", "intersect", "union", "identity", "symmetric-difference", "split"]),
+        ("Proximity", ["buffer", "ring-buffer", "spatial-filter", "spatial-join", "near", "near-table"]),
+        ("Shapes", ["dissolve", "hull", "voronoi", "delaunay"]),
+    ]
+}
+
+/// The groups the Tools tab offers, each with its operations by their places in the registry; an
+/// operation no group names is listed last, under Other.
+pub fn tool_groups() -> Vec<(str, Vec<u64>)> {
+    let ops = gtx.ops.registry()
+    let placed: Vec<bool> = Vec.filled(ops.len(), false)
+    let out: Vec<(str, Vec<u64>)> = []
+    for (title, commands) in groups() {
+        let at: Vec<u64> = []
+        for c in commands {
+            for k in 0..ops.len() {
+                if ops[k].command == c && !placed[k] {
+                    at.push(k)
+                    placed[k] = true
+                }
+            }
+        }
+        if at.len() > 0 { out.push((title.clone(), at)) }
+    }
+    let rest: Vec<u64> = []
+    for k in 0..ops.len() {
+        if !placed[k] { rest.push(k) }
+    }
+    if rest.len() > 0 { out.push(("Other", rest)) }
+    out
+}
+
+/// The place in `tool_groups()` of the group that lists tool `at`.
+pub fn group_of(at: u64) -> u64 {
+    let groups = tool_groups()
+    for g in 0..groups.len() {
+        let (_, tools) = groups[g]
+        if tools.contains(at) { return g }
+    }
+    0
+}
+
+/// Whether layer parameter `param` of `o` takes only layers with areas: a mask, or the polygons
+/// that are overlaid or split by.
+priv fn takes_areas(o: gtx.ops.Op, param: gtx.ops.Param) -> bool {
+    if param.name == "mask" { return true }
+    let overlaid: Vec<str> = ["union", "identity", "symmetric-difference", "split"]
+    param.name == "with" && overlaid.contains(o.command)
+}
+
+/// The layer parameter of `o` whose fields its parameter `param` names, as `split`'s `field` names
+/// one of the fields of the layer it splits by; empty for none.
+pub fn fields_of_param(o: gtx.ops.Op, param: gtx.ops.Param) -> str {
+    if o.command == "split" && param.name == "field" { "with" } else { "" }
 }
 
 /// What the Tools tab calls `o`.
@@ -54,12 +131,15 @@ pub fn App.choose_tool(mut s: App, at: u64) {
     if at >= ops.len() { return }
     s.tool = at
     s.tool_args = tool_defaults(at)
+    s.tool_group = group_of(at)
     let o = ops[at]
     for i in 0..o.params.len() {
         let param = o.params[i]
         if param.kind == .Expr && param.name == "where" { s.tool_args[i] = std.text.trim(s.draft) }
-        // A distance to buffer by starts as one that shows at the scale of a country.
+        // A distance to buffer by starts as one that shows at the scale of a country, and rings as
+        // a few of them.
         if param.kind == .Distance && param.required { s.tool_args[i] = "10 km" }
+        if param.kind == .Distances && param.required { s.tool_args[i] = "50, 100, 200 km" }
         // A layer that is needed starts as another file open, if one can be; the Earth's are
         // left to be picked.
         if param.kind == .Layer && param.required {
@@ -90,10 +170,11 @@ pub struct LayerChoice {
     pub file: Option<u64>
 }
 
-/// The layers `param` can name: the open files, then the Earth's; for a mask, only those with
-/// areas.
+/// The layers `param` of tool `s.tool` can name: the open files, then the Earth's; for a mask, or
+/// polygons to overlay or split by, only those with areas.
 pub fn App.layer_choices(s: App, param: gtx.ops.Param) -> Vec<LayerChoice> {
-    let areas = param.name == "mask"
+    let ops = gtx.ops.registry()
+    let areas = if s.tool < ops.len() { takes_areas(ops[s.tool], param) } else { param.name == "mask" }
     let out: Vec<LayerChoice> = []
     for i in 0..s.files.len() {
         let f = s.files[i]
@@ -192,7 +273,12 @@ pub fn App.tool_command(s: App) -> (str, str) {
     let o = ops[s.tool]
     let f = s.files[s.active]
     let input = if f.path != "" { f.path.clone() } else { "${f.name}.geojson" }
-    let output = if o.output == .Layer { "${f.name}-${o.command}.geojson" } else { "" }
+    let output = match o.output {
+        .Layer => "${f.name}-${o.command}.geojson",
+        // Several layers go in a folder.
+        .Layers => "${f.name}-${o.command}",
+        .Report => "",
+    }
     // A layer is named in a shell by its file.
     let params: Vec<(str, str)> = []
     for (name, v) in s.tool_params(o) {
@@ -219,7 +305,8 @@ pub fn App.tool_command(s: App) -> (str, str) {
 }
 
 /// Runs the tool on the active file, or on its features selected: a new layer is added to the
-/// map, on top, as a file not yet saved; a report is shown in the tab.
+/// map, on top, as a file not yet saved, or the several a split makes, the first topmost; a report
+/// is shown in the tab.
 pub fn App.run_tool(mut s: App) {
     let (_, why) = s.tool_command()
     if why != "" {
@@ -283,9 +370,32 @@ pub fn App.run_tool(mut s: App) {
         s.note = if n == 0 { "nothing selected" } else { "selected ${grouped(n)}" }
         return
     }
+    let n = s.files.len()
+    if o.output == .Layers {
+        // Each layer made is named for the file and the part, as `rivers-Africa`; the last added
+        // goes on top, so they are added last first.
+        let parts = out.parts
+        let added: Vec<(str, gtx.table.Layer)> = []
+        let k = parts.len()
+        while k > 0 {
+            k -= 1
+            let (part, made) = parts[k]
+            let layer = made.clone()
+            layer.name = "$name-$part"
+            added.push(("", layer))
+        }
+        s.rebuild(added, false)
+        s.tool_text = said
+        let more = s.files.len() - n
+        if more > 0 {
+            s.note = if more == 1 { "added `${s.files[s.active].name}`" } else { "added ${grouped(more)} layers" }
+            s.sel_rows = []
+            s.record_as("${tool_title(o)}: $name", .None)
+        }
+        return
+    }
     let made = out.layer
     made.name = "${name}-${o.command}"
-    let n = s.files.len()
     s.rebuild([("", made)], false)
     s.tool_text = said
     if s.files.len() > n {
@@ -293,6 +403,32 @@ pub fn App.run_tool(mut s: App) {
         s.sel_rows = []
         s.record_as("${tool_title(o)}: $name", .None)
     }
+}
+
+/// The fields of the layer that tool `s.tool`'s parameter `p` names the fields of, as `split`'s
+/// `field` names those of the layer it splits by: a field holding text first; empty when it names
+/// none, or no layer is chosen.
+pub fn App.param_fields(s: App, p: u64) -> Vec<str> {
+    let ops = gtx.ops.registry()
+    if s.tool >= ops.len() || p >= ops[s.tool].params.len() { return [] }
+    let o = ops[s.tool]
+    let of = fields_of_param(o, o.params[p])
+    if of == "" { return [] }
+    let at = for i in 0..o.params.len() {
+        if o.params[i].name == of { break i }
+    } else {
+        return []
+    }
+    let token = std.text.trim(s.tool_arg(at))
+    if token == "" { return [] }
+    let l = s.tool_layer(token, false) ?? return []
+    let texts: Vec<str> = []
+    let rest: Vec<str> = []
+    for f in l.fields {
+        if f.kind.is_numeric() { rest.push(f.name.clone()) } else { texts.push(f.name.clone()) }
+    }
+    for f in rest { texts.push(f.clone()) }
+    texts
 }
 
 /// A tool to run as the op log records it, once the window is drawn: operation `op` of the
