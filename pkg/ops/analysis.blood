@@ -1,0 +1,1092 @@
+/// The analysis toolbox: overlays of two layers, joins by where features lie, rings round them,
+/// the nearest features, triangulations and Voronoi polygons, hulls, and splitting and summarizing
+/// by polygons.
+namespace gtx.ops
+
+/// No row: a piece of an overlay that is outside the other layer, or an edge with no polygon on
+/// one side.
+priv const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFF
+
+// ---- shared
+
+/// `name`, or, when one of `taken` is the same in any case, `name_2`, `name_3` and so on: GeoPackage,
+/// shapefiles and SQL take two names that differ only in case for one.
+priv fn unique_name(name: str, taken: [str]) -> str {
+    let lower: Vec<str> = []
+    for t in taken { lower.push(std.text.lower(t)) }
+    let out = name.clone()
+    let n: u64 = 1
+    while lower.contains(std.text.lower(out)) {
+        n += 1
+        out = "${name}_$n"
+    }
+    out
+}
+
+priv fn field_names(l: gtx.table.Layer) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in l.fields { out.push(f.name.clone()) }
+    out
+}
+
+/// Adds a field named `name` to `out`, with `values`, or, when `taken` has the name, one named as
+/// `unique_name` gives it.
+priv fn push_column(mut out: gtx.table.Layer, name: str, kind: gtx.table.FieldType, move values: Vec<gtx.table.Value>, mut taken: Vec<str>) {
+    let n = unique_name(name, taken)
+    taken.push(n.clone())
+    out.fields.push(gtx.table.Field { name: n, kind })
+    out.columns.push(values)
+}
+
+/// Adds the fields of `l` to `out`, with the values of its rows `rows`, none for `NO_ROW`, each
+/// named as `push_column` names it.
+priv fn add_columns(mut out: gtx.table.Layer, l: gtx.table.Layer, rows: [u64], mut taken: Vec<str>) {
+    for c in 0..l.fields.len() {
+        let src = l.columns[c]
+        let col: Vec<gtx.table.Value> = Vec.with_capacity(rows.len())
+        for r in rows {
+            col.push(if r == NO_ROW { .Null } else { src[r].clone() })
+        }
+        push_column(mut out, l.fields[c].name, l.fields[c].kind, move col, mut taken)
+    }
+}
+
+/// `items` as a list for people: `a`, `a and b`, `a, b and c`.
+priv fn listed(items: [str]) -> str {
+    if items.len() == 0 { return "" }
+    if items.len() == 1 { return items[0].clone() }
+    let out = std.text.join(items[0..items.len() - 1].to_vec(), ", ")
+    out.push(" and ")
+    out.push(items[items.len() - 1])
+    out
+}
+
+/// What geometries of kind `k` are, in a word.
+priv fn kind_words(k: gtx.geom.Kind) -> str {
+    match k {
+        .Empty => "nothing",
+        .Point | .MultiPoint => "points",
+        .LineString | .MultiLineString => "lines",
+        .Polygon | .MultiPolygon => "polygons",
+        .GeometryCollection => "collections of geometries",
+    }
+}
+
+/// Fails unless every feature of `l` is polygons, or empty: `does` says what the operation does,
+/// such as `overlays layers of polygons`.
+priv fn need_polygons(o: Op, l: gtx.table.Layer, does: str) fails { Error } {
+    for g in l.geoms {
+        let k = g.kind()
+        if k == .Empty || k == .Polygon || k == .MultiPolygon || g.is_empty() { continue }
+        fail Error { code: "geometry-kind", message: "`${o.command}` $does, and `${l.name}` has ${kind_words(k)}" }
+    }
+}
+
+/// The polygons of `l` at `rows`, as one geometry.
+priv fn polygons_at(l: gtx.table.Layer, rows: [u64]) -> gtx.geom.Geometry {
+    if rows.len() == 1 { return l.geoms[rows[0]].clone() }
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    for r in rows {
+        match l.geoms[r] {
+            .Polygon(rings) => polys.push(rings.clone()),
+            .MultiPolygon(ps) => for p in ps { polys.push(p.clone()) },
+            _ => {},
+        }
+    }
+    .MultiPolygon(polys)
+}
+
+/// The features of another layer, each ready to be tested against many, in a tree by their boxes.
+priv struct Others {
+    layer: gtx.table.Layer
+    prepared: Vec<gtx.geom.Prepared>
+    tree: gtx.index.Tree
+}
+
+priv fn others_of(move l: gtx.table.Layer) -> Others {
+    let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(l.len())
+    let prepared: Vec<gtx.geom.Prepared> = Vec.with_capacity(l.len())
+    for g in l.geoms {
+        boxes.push(g.bbox())
+        prepared.push(g.prepare())
+    }
+    let tree = gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE)
+    Others { layer: l, prepared, tree }
+}
+
+/// The rows of `others` whose features meet `g`, in order.
+priv fn meeting_rows(others: Others, g: gtx.geom.Geometry) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let gb = g.bbox()
+    if gb.is_empty() { return out }
+    for j in others.tree.search(gb) {
+        if others.prepared[j].related(g, .Intersects) { out.push(j) }
+    }
+    out
+}
+
+/// The piece of `g` where it meets feature `j` of `others`, of the lower dimension of the two, so
+/// that a line cut by a polygon stays a line, and whether it is all of `g`. Where one covers the
+/// other, the piece is the one covered, as it was.
+priv fn piece_of(g: gtx.geom.Geometry, others: Others, j: u64) -> (gtx.geom.Geometry, bool) {
+    let h = others.layer.geoms[j]
+    let dg = g.dimension()
+    let dh = h.dimension()
+    if dh == 2 && dg <= dh && others.prepared[j].related(g, .CoveredBy) { return (g.clone(), true) }
+    if dg == 2 && dh <= dg && others.prepared[j].related(g, .Covers) { return (h.clone(), false) }
+    let cut = g.intersection(h)
+    if dg <= dh { (cut.parts_like(g), false) } else { (cut.parts_like(h), false) }
+}
+
+/// The pieces of an overlay: each with the row of the input it is part of and the row of the
+/// other layer, either `NO_ROW` for none.
+priv struct Pieces {
+    rows: Vec<u64>
+    other_rows: Vec<u64>
+    geoms: Vec<gtx.geom.Geometry>
+}
+
+priv fn Pieces.add(mut p: Pieces, row: u64, other_row: u64, move g: gtx.geom.Geometry) {
+    p.rows.push(row)
+    p.other_rows.push(other_row)
+    p.geoms.push(g)
+}
+
+/// The layer of the pieces `p` of `l` and `other`: the fields of `l`, then those of `other`, each
+/// with no values where a piece is not part of that layer. Pieces have no ids, and are in the
+/// plane.
+priv fn pieces_layer(l: gtx.table.Layer, other: gtx.table.Layer, move p: Pieces, mut warnings: Vec<str>) -> gtx.table.Layer {
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let taken: Vec<str> = []
+    add_columns(mut out, l, p.rows, mut taken)
+    add_columns(mut out, other, p.other_rows, mut taken)
+    out.ids = Vec.filled(p.geoms.len(), gtx.table.Value.Null)
+    out.geoms = p.geoms
+    out.dims = l.dims.union(other.dims)
+    planar(move out, mut warnings)
+}
+
+/// How distances to the nearest features are measured in a layer in `crs`: on the sphere, in
+/// meters, for longitude and latitude, and in the plane of a projected CRS, in its units.
+priv fn near_metric(crs: gtx.crs.Crs) -> gtx.geom.Metric { if crs.is_geographic() { .Sphere } else { .Planar } }
+
+/// The meters in a unit of distance as `near_metric` measures it.
+priv fn metric_meters(crs: gtx.crs.Crs) -> f64 { if crs.is_geographic() { 1.0 } else { crs.params.to_meter } }
+
+/// The distance `x` in `unit` as `near_metric` measures it: "" is the layer's units.
+priv fn in_metric(x: f64, unit: str, crs: gtx.crs.Crs) -> f64 {
+    if unit == "" { return x }
+    x * unit_meters(unit) / metric_meters(crs)
+}
+
+/// Why a distance with no unit is refused where the nearest features are found on the ground.
+priv fn unit_needed(o: Op, name: str) -> str {
+    "`${o.command}` `$name` needs a unit, such as `500 km`: in longitude and latitude, the nearest features are found on the ground, in meters"
+}
+
+/// The warning for an operation that works in the plane of longitude and latitude.
+priv fn degrees_plane_warning(o: Op, what: str) -> str {
+    "`${o.command}` draws $what in the plane of longitude and latitude, not on the ground, so they are stretched east and west away from the equator; project the layer first to draw them true to distance"
+}
+
+// ---- intersect
+
+priv fn intersect(o: Op, l: gtx.table.Layer, _a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let warnings: Vec<str> = []
+    let others = others_of(other_layer(o, layers, "with", l.crs, mut warnings)?)
+    let p = Pieces { rows: [], other_rows: [], geoms: [] }
+    let met: u64 = 0
+    for i in 0..l.len() {
+        let g = l.geoms[i]
+        let before = p.geoms.len()
+        for j in meeting_rows(others, g) {
+            let (piece, _) = piece_of(g, others, j)
+            if !piece.is_empty() { p.add(i, j, piece) }
+        }
+        if p.geoms.len() > before { met += 1 }
+    }
+    let n = p.geoms.len()
+    let out = pieces_layer(l, others.layer, move p, mut warnings)
+    let text = "cut $met of ${plural(l.len(), "feature", "features")} into ${plural(n, "piece", "pieces")} where they meet `${others.layer.name}`\n"
+    layer_outcome(o, l, out, ",\"met\":$met", text, warnings)
+}
+
+// ---- union, identity and symmetric-difference
+
+/// What an overlay of two layers keeps.
+@derive(Copy, Eq)
+priv enum Kept {
+    /// The pieces where they meet, and the rest of each.
+    Union
+    /// The pieces where they meet, and the rest of the input.
+    Identity
+    /// The rest of each.
+    Apart
+}
+
+priv fn union(o: Op, l: gtx.table.Layer, _a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let kept: Kept = if o.command == "union" { .Union } else { .Apart }
+    overlay_both(o, l, layers, kept)?
+}
+
+priv fn identity(o: Op, l: gtx.table.Layer, _a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    overlay_both(o, l, layers, .Identity)?
+}
+
+/// The rest of `g` outside the polygons of `l` at `rows`, as it was when it only touches them.
+priv fn rest_of(g: gtx.geom.Geometry, l: gtx.table.Layer, rows: [u64]) -> gtx.geom.Geometry {
+    if rows.len() == 0 { return g.clone() }
+    let rest = g.difference(polygons_at(l, rows)).parts_like(g)
+    if !rest.is_empty() && all_of(g, rest) { g.clone() } else { rest }
+}
+
+priv fn overlay_both(o: Op, l: gtx.table.Layer, layers: [(str, gtx.table.Layer)], kept: Kept) -> Outcome fails { Error } {
+    let does = if kept == .Identity { "cuts by polygons" } else { "overlays layers of polygons" }
+    if kept != .Identity { need_polygons(o, l, does)? }
+    let warnings: Vec<str> = []
+    let others = others_of(other_layer(o, layers, "with", l.crs, mut warnings)?)
+    need_polygons(o, others.layer, does)?
+    let p = Pieces { rows: [], other_rows: [], geoms: [] }
+    // The input's features that each of the other layer's meets.
+    let met_by: Vec<Vec<u64>> = Vec.filled(others.layer.len(), [])
+    let both: u64 = 0
+    let input_only: u64 = 0
+    let with_only: u64 = 0
+    for i in 0..l.len() {
+        let g = l.geoms[i]
+        if g.is_empty() { continue }
+        let meeting = meeting_rows(others, g)
+        let whole = false
+        for j in meeting {
+            met_by[j].push(i)
+            if kept == .Apart { continue }
+            let (piece, all) = piece_of(g, others, j)
+            if all { whole = true }
+            if piece.is_empty() { continue }
+            p.add(i, j, piece)
+            both += 1
+        }
+        if whole { continue }
+        let rest = rest_of(g, others.layer, meeting)
+        if rest.is_empty() { continue }
+        p.add(i, NO_ROW, rest)
+        input_only += 1
+    }
+    if kept != .Identity {
+        for j in 0..others.layer.len() {
+            let h = others.layer.geoms[j]
+            if h.is_empty() { continue }
+            let rest = rest_of(h, l, met_by[j])
+            if rest.is_empty() { continue }
+            p.add(NO_ROW, j, rest)
+            with_only += 1
+        }
+    }
+    let n = p.geoms.len()
+    let out = pieces_layer(l, others.layer, move p, mut warnings)
+    let a_name = l.name
+    let b_name = others.layer.name
+    let text = match kept {
+        .Union => "made ${plural(n, "piece", "pieces")}: $both where `$a_name` and `$b_name` overlap, $input_only of `$a_name` alone and $with_only of `$b_name` alone\n",
+        .Identity => "cut ${plural(l.len(), "feature", "features")} into ${plural(n, "piece", "pieces")}: $both inside `$b_name` and $input_only outside it\n",
+        .Apart => "kept ${plural(input_only, "piece", "pieces")} of `$a_name` outside `$b_name`, and $with_only of `$b_name` outside `$a_name`\n",
+    }
+    layer_outcome(o, l, out, ",\"both\":$both,\"input_only\":$input_only,\"with_only\":$with_only", text, warnings)
+}
+
+// ---- spatial-join
+
+priv fn spatial_join(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let warnings: Vec<str> = []
+    let other = other_layer(o, layers, "with", l.crs, mut warnings)?
+    let relation = text_arg(a, "relation")
+    let nearest = relation == "nearest"
+    let many = arg(a, "many") == .Flag(true)
+    let matched = arg(a, "matched") == .Flag(true)
+    let summing = arg(a, "stats") != .Unset
+    if many && summing { fail Error { code: "param-conflict", message: "`spatial-join` takes `many`, a feature for each feature joined, or `stats`, summaries of them, not both" } }
+    let stats = stats_of(o, other, a, [])?
+    let reach = distance_arg(a)
+    if arg(a, "distance") is .Distance(x, unit) {
+        if x < 0.0 { fail bad("`${o.command}` `distance` cannot be below 0, not `${distance_text(x, unit, l.crs)}`") }
+        if unit == "" && l.crs.is_geographic() {
+            if nearest { fail bad(unit_needed(o, "distance")) }
+            if x != 0.0 { warnings.push(degrees_warning(o)) }
+        }
+    }
+    let matches: Vec<Vec<u64>> = []
+    // How far the nearest feature is from each, in meters; not a number for none.
+    let gaps: Vec<f64> = []
+    if nearest {
+        let within = std.f64.INFINITY
+        if arg(a, "distance") is .Distance(x, unit) { within = in_metric(x, unit, l.crs) }
+        let metric = near_metric(l.crs)
+        let index = gtx.geom.NearIndex.of(other.geoms, metric)
+        for g in l.geoms {
+            let f = g.facets(metric)
+            let found = index.nearest(f, 1, within)
+            let rows: Vec<u64> = []
+            let gap = std.f64.NAN
+            if found.len() > 0 {
+                let d = found[0].1.distance
+                gap = d * metric_meters(l.crs)
+                if many {
+                    // All those as near.
+                    for (j, _) in index.nearest(f, index.len(), d) { rows.push(j) }
+                } else {
+                    rows.push(found[0].0)
+                }
+            }
+            matches.push(rows)
+            gaps.push(gap)
+        }
+    } else {
+        let r = gtx.geom.Relation.parse(relation) ?? .Intersects
+        matches = related_rows(l, other, r, reach)
+    }
+    let rows: Vec<u64> = []
+    let joined: Vec<u64> = []
+    let met: u64 = 0
+    for i in 0..l.len() {
+        let m = matches[i]
+        if m.len() == 0 {
+            if matched { continue }
+            rows.push(i)
+            joined.push(NO_ROW)
+            continue
+        }
+        met += 1
+        if many {
+            for j in m {
+                rows.push(i)
+                joined.push(j)
+            }
+        } else {
+            rows.push(i)
+            joined.push(m[0])
+        }
+    }
+    let out = l.take(rows)
+    if many { out.ids = Vec.filled(out.len(), gtx.table.Value.Null) }
+    let taken = field_names(l)
+    let counts: Vec<gtx.table.Value> = Vec.with_capacity(rows.len())
+    for i in rows { counts.push(.Int(matches[i].len().to_i64())) }
+    push_column(mut out, "join_count", .Int, move counts, mut taken)
+    if nearest {
+        let d: Vec<gtx.table.Value> = Vec.with_capacity(rows.len())
+        for i in rows { d.push(if gaps[i].is_nan() { .Null } else { .Float(gaps[i]) }) }
+        push_column(mut out, "join_distance", .Float, move d, mut taken)
+    }
+    if summing {
+        for s in stats {
+            let values: Vec<gtx.table.Value> = Vec.with_capacity(rows.len())
+            for i in rows { values.push(summary(other, s, matches[i])) }
+            push_column(mut out, s.name, s.kind, move values, mut taken)
+        }
+    } else {
+        add_columns(mut out, other, joined, mut taken)
+    }
+    let making = if many { ", in ${plural(out.len(), "feature", "features")}" } else { "" }
+    let text = "joined $met of ${plural(l.len(), "feature", "features")} to ${joined_to(relation, reach, other.name, l.crs)}$making\n"
+    let extra: str = ",\"relation\":"
+    gtx.table.push_json_str(mut extra, relation)
+    extra.push(",\"matched\":$met")
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+/// For each feature of `l`, the rows of `other` it has relation `r` to, or to the area within
+/// `reach` of, in order.
+priv fn related_rows(l: gtx.table.Layer, other: gtx.table.Layer, r: gtx.geom.Relation, reach: Option<(f64, str)>) -> Vec<Vec<u64>> {
+    let shapes: Vec<gtx.geom.Geometry> = Vec.with_capacity(other.len())
+    let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(other.len())
+    for g in other.geoms {
+        let s = if g.is_empty() {
+            gtx.geom.Geometry.Empty
+        } else if reach is .Some((x, unit)) {
+            buffered(g, x, unit, l.crs, gtx.geom.BufferOptions { quadrant_segments: REACH_SEGMENTS })
+        } else {
+            g.clone()
+        }
+        boxes.push(s.bbox())
+        shapes.push(s)
+    }
+    let tree = gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE)
+    // A feature that contains or covers others is made ready once, and tested against them;
+    // otherwise each of the others is.
+    let converse: Option<gtx.geom.Relation> = match r {
+        .Contains => .Some(.Within),
+        .Covers => .Some(.CoveredBy),
+        _ => .None,
+    }
+    let prepared: Vec<gtx.geom.Prepared> = []
+    if converse == .None {
+        for s in shapes { prepared.push(s.prepare()) }
+    }
+    let tested: gtx.geom.Relation = if r == .Disjoint { .Intersects } else { r }
+    let out: Vec<Vec<u64>> = Vec.with_capacity(l.len())
+    for g in l.geoms {
+        let gb = g.bbox()
+        let rows: Vec<u64> = []
+        if gb.is_empty() {
+            out.push(rows)
+            continue
+        }
+        if converse is .Some(c) {
+            let pg = g.prepare()
+            for k in tree.search(gb) {
+                if pg.related(shapes[k], c) { rows.push(k) }
+            }
+        } else {
+            for k in tree.search(gb) {
+                if prepared[k].related(g, tested) { rows.push(k) }
+            }
+        }
+        if r == .Disjoint {
+            let apart: Vec<u64> = []
+            let at: u64 = 0
+            for k in 0..shapes.len() {
+                if at < rows.len() && rows[at] == k {
+                    at += 1
+                    continue
+                }
+                if !shapes[k].is_empty() { apart.push(k) }
+            }
+            rows = apart
+        }
+        out.push(rows)
+    }
+    out
+}
+
+/// What `spatial-join` joins each feature to, in words.
+priv fn joined_to(relation: str, reach: Option<(f64, str)>, other: str, crs: gtx.crs.Crs) -> str {
+    let d = if reach is .Some((x, unit)) { distance_text(x, unit, crs) } else { "" }
+    if relation == "nearest" {
+        return if d == "" { "the nearest feature of `$other`" } else { "the nearest feature of `$other` within $d" }
+    }
+    let r = gtx.geom.Relation.parse(relation) ?? .Intersects
+    if d != "" {
+        if r == .Intersects { return "the features of `$other` within $d" }
+        if r == .Disjoint { return "the features of `$other` further than $d away" }
+        return "the features of `$other` whose area within $d they ${relation_verb(r, false)}"
+    }
+    if r == .Disjoint { return "the features of `$other` they do not meet" }
+    "the features of `$other` they ${relation_verb(r, false)}"
+}
+
+// ---- ring-buffer
+
+priv fn ring_buffer(o: Op, move l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let given: Vec<(f64, str)> = if arg(a, "distances") is .Distances(d) { d } else { [] }
+    let field = text_arg(a, "field")
+    if field == "" { fail bad("`${o.command}` `field` cannot be empty") }
+    let disks = arg(a, "disks") == .Flag(true)
+    let dissolve = arg(a, "dissolve") == .Flag(true)
+    if !dissolve {
+        for f in l.fields {
+            if std.text.lower(f.name) == std.text.lower(field) { fail Error { code: "field-exists", message: "`${l.name}` already has a field `${f.name}`; name another with `field`" } }
+        }
+    }
+    let options = buffer_options(o, a)?
+    // The distances, the least first: each with its length in meters, or the layer's units.
+    let order: Vec<(f64, u64)> = []
+    for k in 0..given.len() {
+        let (x, unit) = given[k]
+        if !(x > 0.0) { fail bad("`${o.command}` `distances` must each be above 0, not `${distance_text(x, unit, l.crs)}`") }
+        order.push((x * unit_meters(unit), k))
+    }
+    order.sort_by_key { e => e }
+    for k in 1..order.len() {
+        if order[k].0 == order[k - 1].0 {
+            let (x, unit) = given[order[k].1]
+            fail bad("`${o.command}` `distances` has `${distance_text(x, unit, l.crs)}` twice")
+        }
+    }
+    let last = given[given.len() - 1].1
+    let warnings: Vec<str> = []
+    if last == "" && l.crs.is_geographic() { warnings.push(degrees_warning(o)) }
+    // Each distance, in the unit of the last given.
+    let values: Vec<f64> = []
+    let shown_values: Vec<str> = []
+    for (m, k) in order {
+        let x = given[k].0
+        let v = if last == "" { x } else { m / unit_meters(last) }
+        values.push(v)
+        shown_values.push(shown(v, 6))
+    }
+    let n = l.len()
+    let flat = planar(move l, mut warnings)
+    let empty: u64 = 0
+    for g in flat.geoms {
+        if g.is_empty() { empty += 1 }
+    }
+    let out = gtx.table.Layer.new(flat.name.clone(), flat.crs.clone())
+    let column: Vec<gtx.table.Value> = []
+    if dissolve {
+        let prev: gtx.geom.Geometry = .Empty
+        for k in 0..order.len() {
+            let (x, unit) = given[order[k].1]
+            let parts: Vec<gtx.geom.Geometry> = []
+            for g in flat.geoms {
+                if !g.is_empty() { parts.push(buffered(g, x, unit, flat.crs, options)) }
+            }
+            let disk = gtx.geom.union_all(parts)
+            let ring = if disks || k == 0 { disk.clone() } else { disk.difference(prev).parts_like(disk) }
+            prev = disk
+            if ring.is_empty() { continue }
+            out.geoms.push(ring)
+            out.ids.push(.Null)
+            column.push(.Float(values[k]))
+        }
+        push_column(mut out, field, .Float, move column, mut [])
+    } else {
+        let rows: Vec<u64> = []
+        let geoms: Vec<gtx.geom.Geometry> = []
+        for i in 0..n {
+            let g = flat.geoms[i]
+            if g.is_empty() { continue }
+            let prev: gtx.geom.Geometry = .Empty
+            for k in 0..order.len() {
+                let (x, unit) = given[order[k].1]
+                let disk = buffered(g, x, unit, flat.crs, options)
+                let ring = if disks || k == 0 { disk.clone() } else { disk.difference(prev).parts_like(disk) }
+                prev = disk
+                if ring.is_empty() { continue }
+                rows.push(i)
+                geoms.push(ring)
+                column.push(.Float(values[k]))
+            }
+        }
+        out = flat.take(rows)
+        out.geoms = geoms
+        if order.len() > 1 { out.ids = Vec.filled(out.len(), gtx.table.Value.Null) }
+        let taken = field_names(flat)
+        push_column(mut out, field, .Float, move column, mut taken)
+    }
+    if empty > 0 { warnings.push("${plural(empty, "feature is", "features are")} empty, so ${if empty == 1 { "has" } else { "have" }} no rings") }
+    let unit_name = if last != "" { last.clone() } else { flat.crs.unit_name() }
+    let at = if values.len() == 1 { distance_text(values[0], last, flat.crs) } else if last != "" { "${listed(shown_values)} $last" } else { "${listed(shown_values)} ${unit_name}s" }
+    let noun = if disks { ("area", "areas") } else { ("ring", "rings") }
+    let round = if dissolve { "all ${plural(n - empty, "feature", "features")}" } else { plural(n - empty, "feature", "features") }
+    let text = "drew ${plural(out.len(), noun.0, noun.1)} round $round at $at\n"
+    let extra: str = ",\"distances\":["
+    for k in 0..values.len() {
+        if k > 0 { extra.push(",") }
+        push_json_num(mut extra, values[k])
+    }
+    extra.push("],\"unit\":")
+    gtx.table.push_json_str(mut extra, unit_name)
+    counted_outcome(o, n, move out, extra, text, warnings)
+}
+
+// ---- near and near-table
+
+/// What `near` and `near-table` look in: the other layer, its features made ready, how far to
+/// look, and the unit asked for, per unit of distance as `near_metric` measures it.
+priv struct Looking {
+    to: gtx.table.Layer
+    index: gtx.geom.NearIndex
+    metric: gtx.geom.Metric
+    within: f64
+    scale: f64
+    unit: str
+    /// ` within 500 km`, or nothing.
+    reach: str
+}
+
+priv fn looking(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)], mut warnings: Vec<str>) -> Looking fails { Error } {
+    let to = other_layer(o, layers, "to", l.crs, mut warnings)?
+    let metric = near_metric(l.crs)
+    let within = std.f64.INFINITY
+    let reach: str = ""
+    if arg(a, "within") is .Distance(x, unit) {
+        if x < 0.0 { fail bad("`${o.command}` `within` cannot be below 0, not `${distance_text(x, unit, l.crs)}`") }
+        if unit == "" && l.crs.is_geographic() { fail bad(unit_needed(o, "within")) }
+        within = in_metric(x, unit, l.crs)
+        reach = " within ${distance_text(x, unit, l.crs)}"
+    }
+    let unit = text_arg(a, "unit")
+    let index = gtx.geom.NearIndex.of(to.geoms, metric)
+    Looking { to, index, metric, within, scale: metric_meters(l.crs) / unit_meters(unit), unit, reach }
+}
+
+priv fn near(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let warnings: Vec<str> = []
+    let s = looking(o, l, a, layers, mut warnings)?
+    let rows: Vec<gtx.table.Value> = Vec.with_capacity(l.len())
+    let dists: Vec<gtx.table.Value> = Vec.with_capacity(l.len())
+    let found_n: u64 = 0
+    for g in l.geoms {
+        let found = s.index.nearest(g.facets(s.metric), 1, s.within)
+        if found.len() == 0 {
+            rows.push(.Null)
+            dists.push(.Null)
+            continue
+        }
+        found_n += 1
+        rows.push(.Int(found[0].0.to_i64()))
+        dists.push(.Float(found[0].1.distance * s.scale))
+    }
+    let out = l.clone()
+    let taken = field_names(l)
+    push_column(mut out, "near_row", .Int, move rows, mut taken)
+    push_column(mut out, "near_dist", .Float, move dists, mut taken)
+    let text = "found the nearest feature of `${s.to.name}`${s.reach} to $found_n of ${plural(l.len(), "feature", "features")}\n"
+    let extra: str = ",\"found\":$found_n,\"unit\":"
+    gtx.table.push_json_str(mut extra, s.unit)
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+priv fn near_table(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let closest = whole_arg(o, a, "closest")? ?? 1
+    if closest < 1 { fail bad("`${o.command}` `closest` is at least 1, not $closest") }
+    let warnings: Vec<str> = []
+    let s = looking(o, l, a, layers, mut warnings)?
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let ins: Vec<gtx.table.Value> = []
+    let nears: Vec<gtx.table.Value> = []
+    let ranks: Vec<gtx.table.Value> = []
+    let dists: Vec<gtx.table.Value> = []
+    let found_n: u64 = 0
+    for i in 0..l.len() {
+        let found = s.index.nearest(l.geoms[i].facets(s.metric), closest.to_u64(), s.within)
+        if found.len() > 0 { found_n += 1 }
+        for k in 0..found.len() {
+            let (j, c) = found[k]
+            out.geoms.push(.LineString([gtx.geom.xy(c.a.x, c.a.y), gtx.geom.xy(c.b.x, c.b.y)]))
+            ins.push(.Int(i.to_i64()))
+            nears.push(.Int(j.to_i64()))
+            ranks.push(.Int((k + 1).to_i64()))
+            dists.push(.Float(c.distance * s.scale))
+        }
+    }
+    let taken: Vec<str> = []
+    push_column(mut out, "in_row", .Int, move ins, mut taken)
+    push_column(mut out, "near_row", .Int, move nears, mut taken)
+    push_column(mut out, "near_rank", .Int, move ranks, mut taken)
+    push_column(mut out, "near_dist", .Float, move dists, mut taken)
+    out.ids = Vec.filled(out.len(), gtx.table.Value.Null)
+    let which = if closest == 1 { "the nearest feature" } else { "the $closest nearest features" }
+    let text = "drew ${plural(out.len(), "line", "lines")} from $found_n of ${plural(l.len(), "feature", "features")} to $which of `${s.to.name}`${s.reach}\n"
+    let extra: str = ",\"found\":$found_n,\"unit\":"
+    gtx.table.push_json_str(mut extra, s.unit)
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+// ---- voronoi and delaunay
+
+priv fn voronoi(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    for g in l.geoms {
+        let k = g.kind()
+        if k != .Empty && k != .Point && k != .MultiPoint && !g.is_empty() { fail Error { code: "geometry-kind", message: "`${o.command}` draws the polygons of points, and `${l.name}` has ${kind_words(k)}" } }
+    }
+    let warnings: Vec<str> = []
+    // Every position, with the feature it is of.
+    let sites: Vec<gtx.geom.Coord> = []
+    let owner: Vec<u64> = []
+    let env = gtx.geom.Bbox.empty()
+    for i in 0..l.len() {
+        l.geoms[i].each_coord { c =>
+            if c.is_finite() {
+                sites.push(gtx.geom.xy(c.x, c.y))
+                owner.push(i)
+                env = env.add(c)
+            }
+        }
+    }
+    let extent = if arg(a, "extent") is .Bbox(b) {
+        if !env.is_empty() && !(b.minx <= env.minx && b.miny <= env.miny && b.maxx >= env.maxx && b.maxy >= env.maxy) {
+            fail bad("`${o.command}` `extent` must hold the points, and they reach outside it")
+        }
+        b
+    } else {
+        voronoi_extent(env, l.crs.is_geographic())
+    }
+    let cells = gtx.geom.voronoi_cells(sites, extent)
+    let per: Vec<Vec<gtx.geom.Geometry>> = Vec.filled(l.len(), [])
+    for k in 0..cells.len() {
+        if !cells[k].is_empty() { per[owner[k]].push(cells[k].clone()) }
+    }
+    let out = l.clone()
+    let none: u64 = 0
+    for i in 0..l.len() {
+        let parts = per[i]
+        out.geoms[i] = if parts.len() == 0 { .Empty } else if parts.len() == 1 { parts[0].clone() } else { gtx.geom.union_all(parts) }
+        if parts.len() == 0 && !l.geoms[i].is_empty() { none += 1 }
+    }
+    if none > 0 { warnings.push("${plural(none, "feature is", "features are")} where one before ${if none == 1 { "it" } else { "them" }} is, so ${if none == 1 { "has" } else { "have" }} no polygon of ${if none == 1 { "its" } else { "their" }} own") }
+    let cut_to: str = ""
+    if arg(a, "mask") is .Layer(_) {
+        let m = mask_of(o, layers, l.crs, mut warnings)?
+        let meeting: Vec<u64> = []
+        let gone: u64 = 0
+        for i in 0..out.len() {
+            let g = out.geoms[i]
+            if g.is_empty() { continue }
+            let kept: gtx.geom.Geometry = match masked(m, g, mut meeting) {
+                .Outside => .Empty,
+                .Inside => g.clone(),
+                .Cut => g.intersection(mask_parts(m, meeting)).parts_like(g),
+            }
+            if kept.is_empty() { gone += 1 }
+            out.geoms[i] = kept
+        }
+        if gone > 0 { warnings.push("${plural(gone, "feature's polygon is", "features' polygons are")} outside `${m.name}`, the mask, so ${if gone == 1 { "it is" } else { "they are" }} empty") }
+        cut_to = ", cut to `${m.name}`"
+    }
+    if l.crs.is_geographic() { warnings.push(degrees_plane_warning(o, "the polygons")) }
+    out = planar(move out, mut warnings)
+    let text = "drew the Voronoi polygons of ${plural(l.len(), "feature", "features")}$cut_to\n"
+    let extra: str = ",\"extent\":"
+    push_json_box(mut extra, extent)
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+/// The box Voronoi polygons fill when none is given, as GEOS fills it: the points' box, grown on
+/// each side by the larger of its width and height, or by 1 for one point; in longitude and
+/// latitude, no further than the world.
+priv fn voronoi_extent(env: gtx.geom.Bbox, geographic: bool) -> gtx.geom.Bbox {
+    if env.is_empty() { return env }
+    let grow = std.f64.max(env.width(), env.height())
+    let b = env.expand(if grow > 0.0 { grow } else { 1.0 })
+    if !geographic { return b }
+    gtx.geom.Bbox.of(std.f64.max(b.minx, std.f64.min(-180.0, env.minx)), std.f64.max(b.miny, std.f64.min(-90.0, env.miny)), std.f64.min(b.maxx, std.f64.max(180.0, env.maxx)), std.f64.min(b.maxy, std.f64.max(90.0, env.maxy)))
+}
+
+priv fn delaunay(o: Op, l: gtx.table.Layer, a: Args) -> Outcome {
+    let edges = arg(a, "edges") == .Flag(true)
+    // Every position, and the first feature at each place.
+    let pts: Vec<gtx.geom.Coord> = []
+    let first: std.Map<(f64, f64), u64> = std.Map.new()
+    for i in 0..l.len() {
+        l.geoms[i].each_coord { c =>
+            if c.is_finite() {
+                let key = (c.x + 0.0, c.y + 0.0)
+                if !first.contains(key) { first.insert(key, i) }
+                pts.push(gtx.geom.xy(c.x, c.y))
+            }
+        }
+    }
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let a_rows: Vec<gtx.table.Value> = []
+    let b_rows: Vec<gtx.table.Value> = []
+    let c_rows: Vec<gtx.table.Value> = []
+    if edges {
+        for (p, q) in gtx.geom.delaunay_edges(pts) {
+            out.geoms.push(.LineString([p, q]))
+            a_rows.push(row_at(first, p))
+            b_rows.push(row_at(first, q))
+        }
+    } else {
+        for (p, q, r) in gtx.geom.delaunay(pts) {
+            out.geoms.push(.Polygon([[p, q, r, p]]))
+            a_rows.push(row_at(first, p))
+            b_rows.push(row_at(first, q))
+            c_rows.push(row_at(first, r))
+        }
+    }
+    let taken: Vec<str> = []
+    push_column(mut out, "a_row", .Int, move a_rows, mut taken)
+    push_column(mut out, "b_row", .Int, move b_rows, mut taken)
+    if !edges { push_column(mut out, "c_row", .Int, move c_rows, mut taken) }
+    out.ids = Vec.filled(out.len(), gtx.table.Value.Null)
+    let warnings: Vec<str> = []
+    if l.dims != .XY { warnings.push("the ${l.dims.name()} ordinates beyond X and Y are dropped: the triangles are drawn in the plane") }
+    if l.crs.is_geographic() { warnings.push(degrees_plane_warning(o, "the triangles")) }
+    let made = if edges { plural(out.len(), "edge", "edges") } else { plural(out.len(), "triangle", "triangles") }
+    let text = "drew $made between the ${plural(first.len(), "place", "places")} of ${plural(l.len(), "feature", "features")}\n"
+    layer_outcome(o, l, out, ",\"places\":${first.len()}", text, warnings)
+}
+
+/// The row of the first feature at `c`, as `delaunay` keeps them.
+priv fn row_at(first: std.Map<(f64, f64), u64>, c: gtx.geom.Coord) -> gtx.table.Value {
+    if first.lookup((c.x + 0.0, c.y + 0.0)) is .Some(i) { .Int(i.to_i64()) } else { .Null }
+}
+
+// ---- hull
+
+/// The hull `hull` draws.
+@derive(Copy)
+priv enum HullShape {
+    Convex
+    /// By edge length ratio, and whether it may have holes.
+    Concave(f64, bool)
+}
+
+priv fn hull_of(g: gtx.geom.Geometry, s: HullShape) -> gtx.geom.Geometry {
+    match s {
+        .Convex => g.convex_hull(),
+        .Concave(ratio, holes) => g.concave_hull(ratio, holes),
+    }
+}
+
+priv fn hull(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let concave = text_arg(a, "method") == "concave"
+    let ratio = if arg(a, "ratio") is .Number(x) { x } else { 0.3 }
+    if !(ratio >= 0.0 && ratio <= 1.0) { fail bad("`${o.command}` `ratio` is from 0 to 1, not ${shown(ratio, 6)}") }
+    let holes = arg(a, "holes") == .Flag(true)
+    if holes && !concave { fail Error { code: "param-conflict", message: "`${o.command}` `holes` is for concave hulls: give `method` `concave` as well" } }
+    let by: Vec<str> = if arg(a, "by") is .Fields(f) { f } else { [] }
+    let all = arg(a, "all") == .Flag(true)
+    if all && by.len() > 0 { fail Error { code: "param-conflict", message: "`${o.command}` takes `by`, a hull for each group, or `all`, one of every feature, not both" } }
+    let shape: HullShape = if concave { .Concave(ratio, holes) } else { .Convex }
+    let method = if concave { "concave" } else { "convex" }
+    let warnings: Vec<str> = []
+    if by.len() == 0 && !all {
+        let out = l.clone()
+        for i in 0..out.len() { out.geoms[i] = hull_of(l.geoms[i], shape) }
+        out = planar(move out, mut warnings)
+        let text = "drew the $method ${if l.len() == 1 { "hull" } else { "hulls" }} of ${plural(l.len(), "feature", "features")}\n"
+        return layer_outcome(o, l, out, "", text, warnings)
+    }
+    let cols: Vec<u64> = []
+    for name in by {
+        cols.push(try { l.require_field(name)? } catch { gtx.table.Error { message, .. } => fail Error { code: "hull-field", message } })
+    }
+    // The groups, in the order their first features come, keyed by the JSON of their values.
+    let index: std.Map<str, u64> = std.Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for row in 0..l.len() {
+        let key: str = ""
+        for c in cols {
+            l.columns[c][row].push_json(mut key)
+            key.push(",")
+        }
+        if index.lookup(key) is .Some(g) {
+            groups[g].push(row)
+        } else {
+            index.insert(key, groups.len())
+            groups.push([row])
+        }
+    }
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let taken: Vec<str> = []
+    for c in cols {
+        let col: Vec<gtx.table.Value> = []
+        for rows in groups { col.push(l.columns[c][rows[0]].clone()) }
+        push_column(mut out, l.fields[c].name, l.fields[c].kind, move col, mut taken)
+    }
+    let counts: Vec<gtx.table.Value> = []
+    for rows in groups {
+        let pts: Vec<gtx.geom.Coord> = []
+        for r in rows {
+            l.geoms[r].each_coord { c =>
+                if c.is_finite() { pts.push(gtx.geom.xy(c.x, c.y)) }
+            }
+        }
+        out.geoms.push(hull_of(.MultiPoint(pts), shape))
+        out.ids.push(.Null)
+        counts.push(.Int(rows.len().to_i64()))
+    }
+    push_column(mut out, "count", .Int, move counts, mut taken)
+    let text = if all {
+        "drew the $method hull of all ${plural(l.len(), "feature", "features")}\n"
+    } else {
+        let fields: Vec<str> = []
+        for name in by { fields.push("`$name`") }
+        "drew the $method hulls of ${plural(groups.len(), "group", "groups")} of ${plural(l.len(), "feature", "features")} by ${std.text.join(fields, ", ")}\n"
+    }
+    layer_outcome(o, l, out, ",\"groups\":${groups.len()}", text, warnings)
+}
+
+// ---- split
+
+priv fn split(o: Op, move l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let warnings: Vec<str> = []
+    let zones = other_layer(o, layers, "with", l.crs, mut warnings)?
+    need_polygons(o, zones, "splits by polygons")?
+    let field = text_arg(a, "field")
+    let col = try { zones.require_field(field)? } catch { gtx.table.Error { message, .. } => fail Error { code: "split-field", message } }
+    // The polygons with each value, in the order the values first come, keyed by their JSON.
+    let index: std.Map<str, u64> = std.Map.new()
+    let names: Vec<str> = []
+    let groups: Vec<Vec<gtx.geom.Geometry>> = []
+    let nulls: u64 = 0
+    for row in 0..zones.len() {
+        let v = zones.columns[col][row]
+        if v.is_null() {
+            if !zones.geoms[row].is_empty() { nulls += 1 }
+            continue
+        }
+        let key: str = ""
+        v.push_json(mut key)
+        let g = if index.lookup(key) is .Some(k) {
+            k
+        } else {
+            index.insert(key, groups.len())
+            names.push(unique_name(file_name_of(v.to_text()), names))
+            groups.push([])
+            groups.len() - 1
+        }
+        for s in move zones.geoms[row].clone().singles() {
+            if s.kind() == .Polygon { groups[g].push(s) }
+        }
+    }
+    if nulls > 0 { warnings.push("${plural(nulls, "polygon", "polygons")} of `${zones.name}` ${if nulls == 1 { "has" } else { "have" }} no `$field`, so nothing is split into ${if nulls == 1 { "it" } else { "them" }}") }
+    let flat = planar(l.clone(), mut warnings)
+    let parts: Vec<(str, gtx.table.Layer)> = []
+    let meeting: Vec<u64> = []
+    let placed: Vec<bool> = Vec.filled(flat.len(), false)
+    let features_out: u64 = 0
+    for k in 0..groups.len() {
+        if groups[k].len() == 0 { continue }
+        let m = mask_from(names[k], groups[k].clone())
+        let rows: Vec<u64> = []
+        let geoms: Vec<gtx.geom.Geometry> = []
+        for i in 0..flat.len() {
+            let g = flat.geoms[i]
+            match masked(m, g, mut meeting) {
+                .Outside => continue,
+                .Inside => geoms.push(g.clone()),
+                .Cut => {
+                    let kept = g.intersection(mask_parts(m, meeting)).parts_like(g)
+                    if kept.is_empty() { continue }
+                    geoms.push(if all_of(g, kept) { g.clone() } else { kept })
+                },
+            }
+            rows.push(i)
+            placed[i] = true
+        }
+        if rows.len() == 0 { continue }
+        let part = flat.take(rows)
+        part.geoms = geoms
+        part.name = names[k].clone()
+        features_out += part.len()
+        parts.push((names[k].clone(), part))
+    }
+    let outside: u64 = 0
+    for i in 0..flat.len() {
+        if !placed[i] && !flat.geoms[i].is_empty() { outside += 1 }
+    }
+    let n = l.len()
+    let report = report_start(o)
+    report.push(",\"features_in\":$n,\"features_out\":$features_out,\"field\":")
+    gtx.table.push_json_str(mut report, field)
+    report.push(",\"outside\":$outside,\"layers\":[")
+    let shown_names: Vec<str> = []
+    for k in 0..parts.len() {
+        let (name, part) = parts[k]
+        if k > 0 { report.push(",") }
+        report.push("{\"name\":")
+        gtx.table.push_json_str(mut report, name)
+        report.push(",\"features\":${part.len()}}")
+        if k < 10 { shown_names.push(name.clone()) }
+    }
+    report.push("]}")
+    if parts.len() > 10 { shown_names.push("${parts.len() - 10} more") }
+    let into = if parts.len() == 0 { "no layers: none of them meets a polygon of `${zones.name}`" } else { "${plural(parts.len(), "layer", "layers")}: ${listed(shown_names)}" }
+    let text = "split ${plural(n, "feature", "features")} by `$field` of `${zones.name}` into $into\n"
+    if outside > 0 && parts.len() > 0 { text.push("left out ${plural(outside, "feature", "features")} outside every polygon\n") }
+    Outcome { layer: l, report, text, warnings, ok: true, parts }
+}
+
+/// `text` as the name of a file: the characters file systems refuse, and a leading `.`, made `_`.
+priv fn file_name_of(text: str) -> str {
+    let out: str = ""
+    for c in std.text.trim(text).chars() {
+        let refused = c < ' ' || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || (out == "" && c == '.')
+        if refused { out.push("_") } else { std.text.push_char(mut out, c) }
+    }
+    if out == "" { "_" } else { out }
+}
+
+// ---- summarize-within
+
+priv fn summarize_within(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    need_polygons(o, l, "summarizes what is within polygons")?
+    let warnings: Vec<str> = []
+    let other = other_layer(o, layers, "with", l.crs, mut warnings)?
+    let stats = stats_of(o, other, a, [])?
+    let unit = text_arg(a, "unit")
+    // What is measured of the parts inside: the length of lines, the area of polygons.
+    let dim: i64 = -1
+    for g in other.geoms { dim = std.num.max(dim, g.dimension()) }
+    let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(other.len())
+    for g in other.geoms { boxes.push(g.bbox()) }
+    let tree = gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE)
+    let geographic = l.crs.is_geographic()
+    let per = if geographic { 1.0 } else { l.crs.params.to_meter } / unit_meters(unit)
+    let matches: Vec<Vec<u64>> = Vec.with_capacity(l.len())
+    let measures: Vec<gtx.table.Value> = Vec.with_capacity(l.len())
+    let with_some: u64 = 0
+    for g in l.geoms {
+        let rows: Vec<u64> = []
+        let total = 0.0
+        let gb = g.bbox()
+        if !gb.is_empty() {
+            let p = g.prepare()
+            for j in tree.search(gb) {
+                let h = other.geoms[j]
+                if !p.related(h, .Intersects) { continue }
+                if h.dimension() >= 1 {
+                    let piece = if p.related(h, .CoveredBy) { h.clone() } else { h.intersection(g).parts_like(h) }
+                    if piece.is_empty() { continue }
+                    if h.dimension() == dim {
+                        total += if dim == 1 {
+                            if geographic { piece.sphere_length() } else { piece.length() }
+                        } else if geographic {
+                            piece.sphere_area()
+                        } else {
+                            piece.area()
+                        }
+                    }
+                }
+                rows.push(j)
+            }
+        }
+        if rows.len() > 0 { with_some += 1 }
+        matches.push(rows)
+        measures.push(.Float(if dim == 2 { total * per * per } else { total * per }))
+    }
+    let out = l.clone()
+    let taken = field_names(l)
+    let counts: Vec<gtx.table.Value> = []
+    for rows in matches { counts.push(.Int(rows.len().to_i64())) }
+    push_column(mut out, "count", .Int, move counts, mut taken)
+    let measured = if dim == 1 { "length" } else if dim == 2 { "area" } else { "" }
+    if measured != "" { push_column(mut out, measured, .Float, move measures, mut taken) }
+    for s in stats {
+        let values: Vec<gtx.table.Value> = Vec.with_capacity(l.len())
+        for rows in matches { values.push(summary(other, s, rows)) }
+        push_column(mut out, s.name, s.kind, move values, mut taken)
+    }
+    let adding = if dim == 1 { ", and the length of them inside it in $unit" } else if dim == 2 { ", and the area of them inside it in square $unit" } else { "" }
+    let text = "counted the features of `${other.name}` that meet each of ${plural(l.len(), "polygon", "polygons")}$adding; $with_some ${if with_some == 1 { "has" } else { "have" }} some\n"
+    let extra: str = ",\"with_some\":$with_some,\"measured\":"
+    gtx.table.push_json_str(mut extra, measured)
+    extra.push(",\"unit\":")
+    gtx.table.push_json_str(mut extra, unit)
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+// ---- boundary
+
+priv fn boundary(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    need_polygons(o, l, "draws the edges of polygons")?
+    let warnings: Vec<str> = []
+    if arg(a, "neighbors") != .Flag(true) {
+        let out = l.clone()
+        for i in 0..out.len() { out.geoms[i] = l.geoms[i].boundary() }
+        let text = "drew the outlines of ${plural(l.len(), "feature", "features")}\n"
+        return layer_outcome(o, l, out, "", text, warnings)
+    }
+    if l.dims != .XY { warnings.push("the ${l.dims.name()} ordinates beyond X and Y are dropped: the edges are found in the plane") }
+    let edges = gtx.geom.shared_edges(l.geoms)
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let lefts: Vec<gtx.table.Value> = []
+    let rights: Vec<gtx.table.Value> = []
+    let shared: u64 = 0
+    for e in edges {
+        out.geoms.push(.LineString(e.line.clone()))
+        lefts.push(if e.left == NO_ROW { .Null } else { .Int(e.left.to_i64()) })
+        rights.push(if e.right == NO_ROW { .Null } else { .Int(e.right.to_i64()) })
+        if e.left != NO_ROW && e.right != NO_ROW { shared += 1 }
+    }
+    let taken: Vec<str> = []
+    push_column(mut out, "left_row", .Int, move lefts, mut taken)
+    push_column(mut out, "right_row", .Int, move rights, mut taken)
+    out.ids = Vec.filled(out.len(), gtx.table.Value.Null)
+    let outer = out.len() - shared
+    let text = "drew ${plural(out.len(), "edge", "edges")} of ${plural(l.len(), "feature", "features")}: $shared between two and $outer with one alone\n"
+    layer_outcome(o, l, out, ",\"shared\":$shared,\"outer\":$outer", text, warnings)
+}
