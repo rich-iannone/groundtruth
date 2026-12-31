@@ -1,0 +1,316 @@
+---
+title: "Projects"
+guide-section: "The App"
+---
+
+# Projects
+
+A project keeps a map, to open again as it was: its layers, where each is read from and how it is
+drawn; how the map is drawn and where it looks; its bookmarks and measurements; and the op log of
+the operations that made its layers. It is a folder of text, such as `Atlas.gt`, to read, diff
+and keep in git, and it is shared as a zip of that folder, `Atlas.gtz`. GroundTruth saves and opens
+projects (see [Projects](the-app.qmd#projects) in the app), and `gtx project` checks one, runs its
+op log again and zips it.
+
+## What a Project Holds
+
+A project made from three files of Natural Earth, with the rivers buffered by 50 km and the
+buffers dissolved, is a folder beside them:
+
+```text
+atlas/
+  countries.geojson
+  lakes.geojson
+  rivers.geojson
+  Atlas.gt/
+    project.json                      the layers, how each is drawn, the map and the view
+    bookmarks.geojson                 the views kept
+    measurements.geojson              the measurements kept
+    oplog.jsonl                       the op log of the operations that made data/'s layers
+    data/
+      rivers-buffer.geojson
+      rivers-buffer-dissolve.geojson
+```
+
+The project's name is its folder's, without `.gt`. Each of its files is one that `gtx` reads on its
+own: the bookmarks and measurements are GeoJSON, as the app keeps its own (see
+[Bookmarks](the-app.qmd#bookmarks) and [Keeping Measurements](the-app.qmd#keeping-measurements)),
+and the op log is one as `gtx --log` writes (see [The Op Log](op-log.qmd)).
+
+### project.json
+
+`project.json` says which layers the map shows, the top one first, and how:
+
+```{.json filename="Atlas.gt/project.json"}
+{
+  "format": "groundtruth-project",
+  "version": 1,
+  "writer": "GroundTruth 0.1.0",
+  "layers": [
+    {
+      "name": "rivers-buffer-dissolve",
+      "source": "data/rivers-buffer-dissolve.geojson",
+      "style": {
+        "color": "water"
+      }
+    },
+    {
+      "name": "rivers-buffer",
+      "source": "data/rivers-buffer.geojson",
+      "shown": false,
+      "style": {
+        "color": "water"
+      }
+    },
+    {
+      "name": "countries",
+      "source": "../countries.geojson",
+      "style": {
+        "color": "sand",
+        "color_by": "POP_EST"
+      }
+    },
+    {
+      "name": "rivers",
+      "source": "../rivers.geojson",
+      "style": {
+        "color": "water"
+      }
+    },
+    {
+      "name": "lakes",
+      "source": "../lakes.geojson",
+      "style": {
+        "color": "water"
+      }
+    }
+  ],
+  "active": "rivers-buffer-dissolve",
+  "map": {
+    "crs": "EPSG:8857",
+    "globe": false,
+    "basemap": "map",
+    "labels": true,
+    "graticule": true,
+    "halo": true,
+    "streets": true
+  },
+  "view": {
+    "center": [20, 2],
+    "zoom": 2.4
+  }
+}
+```
+
+| Key | What it holds |
+|---|---|
+| `format`, `version` | `groundtruth-project` and `1`. A project that a later GroundTruth wrote, of a later version, is refused rather than read wrongly. |
+| `writer` | What wrote it. |
+| `layers` | The layers, the top one first, each with its `name`, which no other layer has; its `source`; `shown`, which is left out unless it is `false`; and its `style`. |
+| `active` | The name of the layer worked on. |
+| `map` | The `crs` the map is drawn in when flat, as `gtx` takes one (`""` for the one it starts in); whether it shows the `globe`; the `basemap`, `imagery`, `map` or `none`; and whether the Earth's `labels`, the `graticule`, the globe's `halo` and the `streets` are drawn. |
+| `view` | Where the map looks: its `center`, as a longitude and latitude, and its `zoom`, as a web map's. Without it, the map is fitted to its layers. |
+
+A layer's `style` leaves out what is as a layer starts:
+
+| Key | What it is | As a layer starts |
+|---|---|---|
+| `color` | `sand`, `water`, `red`, `orange`, `gold`, `green`, `teal`, `blue`, `purple`, `gray` or `ink` | the color for its kind |
+| `opacity` | from 0, unseen, to 1 | `1` |
+| `size` | how thick its lines, and how big its points: `fine`, `normal`, `bold` or `heavy` | `normal` |
+| `color_by` | the field its features are colored by | none |
+| `classes` | how many classes a field of numbers is colored in, from 2 to 7 | `5` |
+| `method` | how the classes are found: `quantile`, `equal` or `natural` | `quantile` |
+| `ramp` | `viridis`, `blues`, `greens`, `heat`, `purples` or `cool-warm` | `viridis` |
+| `labels` | whether its features are labeled | `true` |
+| `label_by` | the field they are labeled by | its name field |
+| `filter` | the condition its features are drawn by, as `gtx filter --where` takes it | all are drawn |
+| `size_by` | the field the circles at its features' middles are sized by | none |
+| `largest` | how big the largest circle is: `small`, `medium` or `large` | `medium` |
+
+What `project.json` holds that this version doesn't know is passed over, so a project keeps
+opening as later versions add to it.
+
+### Where the Layers Are Read From
+
+A layer's `source` is:
+
+- **A path relative to the project's folder**, for a file in the folder the project is in, or
+  in one under it, such as `../countries.geojson`, so that the project and its files move
+  together.
+- **An absolute path**, for a file anywhere else on the computer.
+- **An https URL**, for a layer read over the network (see
+  [Opening a URL](the-app.qmd#opening-a-url)).
+- **A path in `data/`**, for a layer made in the project: by a tool, from the Earth or the street
+  map, or from a measurement. A tool's layer is the file the tool wrote, which the op log
+  names; the others are saved as GeoJSON.
+
+A project doesn't copy the files it reads, so it stays small. When one is moved or renamed, the
+project opens without it, the status bar says which, and the layer is kept to be saved as it
+was, for when the file is back; `gtx project` gives it as an error (see
+[Checking a Project](#checking-a-project)).
+
+### The Op Log
+
+`oplog.jsonl` has a line for each operation the app's tools ran on a file, with what it read and
+wrote, and each file's BLAKE3 hash. The app runs an operation in the project's folder, wherever
+that is, so its line has no `cwd`, the layer it made is in `data/`, and the file it read outside
+the folder is named by its absolute path. The log only grows: an operation undone after the
+project was saved stays in it, as a command run in a shell stays in a log.
+
+`gtx log` and `gtx replay` read it as any log. Since what the app ran logged no directory, run
+them from inside the project's folder:
+
+```{.bash filename="Terminal"}
+cd Atlas.gt
+gtx log oplog.jsonl --script
+```
+
+## Checking a Project
+
+`gtx project` reads a project as the app would open it, and checks it:
+
+```{.bash filename="Terminal"}
+gtx project Atlas.gt
+```
+
+```text
+Atlas.gt: a GroundTruth project of 5 layers, written by GroundTruth 0.1.0
+
+Layers, from the top:
+  rivers-buffer-dissolve  data/rivers-buffer-dissolve.geojson: 1 area
+  rivers-buffer           data/rivers-buffer.geojson: 13 areas, hidden
+  countries               ../countries.geojson: 177 areas
+  rivers                  ../rivers.geojson: 13 lines
+  lakes                   ../lakes.geojson: 24 areas
+
+Bookmarks: 1
+Measurements: 1
+Op log: 2 operations
+
+checked Atlas.gt: no errors
+```
+
+It checks that:
+
+- `project.json` is a project's, of a version this `gtx` reads
+- each layer is there, and is read as `gtx` reads it
+- each style names fields the layer has, and a `filter` that can be used on it
+- each file the op log made is there, and is what it made, by its size and hash
+- the bookmarks and measurements are GeoJSON
+
+Layers at https URLs are not fetched. A file that is missing, or one that has changed since the op
+log made it, is an error, and the exit status is 1:
+
+```text
+error: layer `countries`: `../countries.geojson` is not there
+
+checked Atlas.gt: 1 error
+```
+
+```text
+error: `data/rivers-buffer.geojson` has changed since the op log made it: its BLAKE3 hash was 47ebd7a2, and is f04ef12d
+```
+
+A warning leaves the exit status 0, as for a file in `data/` that no layer or operation reads:
+
+```text
+warning: `data/old-lakes.geojson` is in the data folder, and no layer or operation reads it
+```
+
+The project can be named by its folder, by the `project.json` in it, or by the `.gtz` it is
+shared as, which is checked as it is, without being unzipped.
+
+### Running the Op Log Again
+
+With `--replay`, the op log is run again, as `gtx replay --check` runs one, from the project's
+folder and without writing anything, and what it makes is checked against what `data/` holds:
+
+```{.bash filename="Terminal"}
+gtx project Atlas.gt --replay
+```
+
+```text
+checked 1: gtx buffer rivers.geojson Atlas.gt/data/rivers-buffer.geojson --distance '50 km'
+checked 2: gtx dissolve Atlas.gt/data/rivers-buffer.geojson Atlas.gt/data/rivers-buffer-dissolve.geojson
+Atlas.gt: a GroundTruth project of 5 layers, written by GroundTruth 0.1.0
+
+Layers, from the top:
+  rivers-buffer-dissolve  data/rivers-buffer-dissolve.geojson: 1 area
+  rivers-buffer           data/rivers-buffer.geojson: 13 areas, hidden
+  countries               ../countries.geojson: 177 areas
+  rivers                  ../rivers.geojson: 13 lines
+  lakes                   ../lakes.geojson: 24 areas
+
+Bookmarks: 1
+Measurements: 1
+Op log: 2 operations; run again, each still reads what it read, and makes what it made
+
+checked Atlas.gt: no errors
+```
+
+So a project's layers can be made again from the files it started with: an operation that would
+now make something else, because a file it read has changed, or because `gtx` has, is an error.
+
+## Sharing a Project
+
+`--zip` writes the project to a `.gtz`, to share:
+
+```{.bash filename="Terminal"}
+gtx project Atlas.gt --zip Atlas.gtz
+```
+
+```text
+wrote Atlas.gtz (270.8 kB)
+```
+
+The zip holds the project's folder, and each file of this computer that a layer or the op log
+reads from outside it, put in its `data/`, with the layers and the log made to read them there.
+Their bytes, and so their hashes, are the same, so the op log checks in the zip as it did in the
+folder. A shapefile's other files go with it. URLs are left as they are. Nothing is written when
+the check finds an error, so a project with a layer missing isn't shared without it.
+
+```text
+Atlas.gt/project.json
+Atlas.gt/oplog.jsonl
+Atlas.gt/bookmarks.geojson
+Atlas.gt/data/rivers-buffer-dissolve.geojson
+Atlas.gt/data/rivers-buffer.geojson
+Atlas.gt/measurements.geojson
+Atlas.gt/data/countries.geojson
+Atlas.gt/data/rivers.geojson
+Atlas.gt/data/lakes.geojson
+```
+
+A `.gtz` is an ordinary zip, deflated, which any unzip tool opens, and the folder in it is the
+project. GroundTruth opens one by unzipping it beside itself, into `Atlas.gt`, or into
+`Atlas 2.gt` when a folder of that name holds other files. It unzips up to 4 GB, and refuses a
+zip with a path that would reach out of the folder, such as an absolute one or one with `..`, as
+well as one that is encrypted or in zip64.
+
+## As JSON
+
+`--json` prints what was found as JSON, for a script or an agent, here for the shared project:
+
+```{.bash filename="Terminal"}
+gtx project Atlas.gtz --json
+```
+
+```json
+{"project":"Atlas.gtz","writer":"GroundTruth 0.1.0","layers":[{"name":"rivers-buffer-dissolve","source":"data/rivers-buffer-dissolve.geojson","shown":true,"features":1,"summary":"1 area"},{"name":"rivers-buffer","source":"data/rivers-buffer.geojson","shown":false,"features":13,"summary":"13 areas"},{"name":"countries","source":"data/countries.geojson","shown":true,"features":177,"summary":"177 areas"},{"name":"rivers","source":"data/rivers.geojson","shown":true,"features":13,"summary":"13 lines"},{"name":"lakes","source":"data/lakes.geojson","shown":true,"features":24,"summary":"24 areas"}],"bookmarks":1,"measurements":1,"operations":2,"replayed":false,"warnings":[],"errors":[]}
+```
+
+## Errors
+
+What keeps a project from being read at all is an error with a code, and the exit status 1:
+
+| Code | What is wrong |
+|------|---------------|
+| `project-read` | there is no project there, or its `project.json`, or a file it holds, cannot be read |
+| `project-invalid` | `project.json` is not a project, or is not UTF-8 text; the message says why |
+| `project-version` | a later GroundTruth wrote it, at a version this one doesn't read |
+| `zip-invalid` | the `.gtz` is not a zip, or is damaged |
+| `zip-project` | the zip doesn't hold one folder ending in `.gt`, with a `project.json` in it |
+| `zip-unsafe` | a path in the zip would reach out of its folder, or isn't a plain path, or the zip holds a path twice |
+| `zip-unsupported` | the zip is split, encrypted, in zip64, or compressed other than by deflate |
+| `zip-large` | the zip would be, or would unzip to, more than 4 GB |
