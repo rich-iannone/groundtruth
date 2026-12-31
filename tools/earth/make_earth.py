@@ -170,7 +170,7 @@ def main() -> None:
                 versions.add(version.read_text().strip())
             dst = out / f"{name}.fgb"
             if name == "seas":
-                # Seas are labelled at a point inside each, found once here.
+                # Seas are labeled at a point inside each, found once here.
                 inside = work / "seas-inside.fgb"
                 gtx(exe, "centroid", str(shp), str(inside), "--inside")
                 gtx(exe, "select", str(inside), str(dst), "--fields", ",".join(fields))
