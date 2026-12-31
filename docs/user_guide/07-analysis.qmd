@@ -1,0 +1,544 @@
+---
+title: "Analysis"
+guide-section: "Working with Layers"
+lightbox: auto
+---
+
+# Analysis
+
+The analysis commands answer the questions asked of layers most often: what lies where, what is
+near what, and how much of one layer falls in each feature of another. Four overlay two layers,
+each piece with the fields of both: `gtx intersect`, `gtx union`, `gtx identity` and
+`gtx symmetric-difference`. `gtx spatial-join` adds to each feature the fields of the features it
+lies in, contains or is nearest to, or summaries of them. `gtx ring-buffer` draws rings at several
+distances, and `gtx near` and `gtx near-table` find the nearest features and how far they are.
+`gtx voronoi` and `gtx delaunay` draw the Voronoi polygons and the Delaunay triangles of points,
+and `gtx hull` the convex or concave hulls of features. `gtx split` makes a layer for each value
+of a field of some polygons, `gtx summarize-within` counts and measures what is inside each
+polygon, and `gtx boundary` turns polygons into lines.
+
+They are built on the geometry engine of [Overlay and Buffers](overlay-and-buffers.qmd#how-overlay-works),
+and the other layer they take, with `--with` or `--to`, can be in any format and any CRS, since
+it is read whole and put into the CRS of the layer being changed. The examples use the Natural
+Earth layers of [the Quickstart](quickstart.qmd).
+
+## Overlaying Two Layers
+
+`gtx intersect` cuts each feature into the pieces where it meets the features of the `--with`
+layer, and gives each piece the fields of both. What meets nothing is dropped:
+
+```{.bash filename="Terminal"}
+gtx intersect rivers.geojson river-countries.geojson --with countries.geojson
+gtx length river-countries.geojson river-km.geojson --unit km
+```
+
+```text
+cut 13 of 13 features into 41 pieces where they meet `countries`
+wrote river-countries.geojson (41 features)
+added `length` (km, geodesic); the total is 45257.28 km
+wrote river-km.geojson (41 features)
+```
+
+Natural Earth calls the Danube by its German name. It is cut into a piece for each country it
+runs through:
+
+| `name` | `NAME_2` | `length` (km) |
+|--------|----------|--------------:|
+| Donau | Germany | 423.1 |
+| Donau | Austria | 282.2 |
+| Donau | Slovakia | 94.2 |
+| Donau | Hungary | 376.2 |
+| Donau | Croatia | 46.9 |
+| Donau | Serbia | 397.9 |
+| Donau | Romania | 892.6 |
+| Donau | Bulgaria | 420.1 |
+| Donau | Ukraine | 81.1 |
+
+The countries' `NAME` became `NAME_2`, since the rivers have a `name`, and GeoPackage, shapefiles
+and SQL take two names that differ only in case for one. A field of the `--with` layer whose name
+the input has is renamed so, with `_3` and on for more. Each piece is of the lower dimension of
+the two features it comes from: a line cut by polygons stays a line, a point in a polygon stays a
+point, and two polygons that only touch along an edge make no piece, rather than a line.
+
+The other three take polygons, and differ in what they keep of the ground the two layers do not
+share:
+
+| Command | Keeps | With the fields of |
+|---------|-------|--------------------|
+| `intersect` | the pieces where the two meet | both |
+| `union` | those, and the rest of each layer | both where they meet, and each layer's own elsewhere |
+| `identity` | those, and the rest of the input | both where they meet, and the input's elsewhere |
+| `symmetric-difference` | the rest of each layer, but not where they meet | each layer's own |
+
+A field a piece has no part in has no value. `union` takes polygons in both layers, and gives the
+ground each piece covers once, whichever layers it is in:
+
+```{.bash filename="Terminal"}
+gtx union lakes.geojson lakes-and-countries.geojson --with countries.geojson
+```
+
+```text
+made 213 pieces: 36 where `lakes` and `countries` overlap, 0 of `lakes` alone and 177 of `countries` alone
+wrote lakes-and-countries.geojson (213 features)
+```
+
+Lake Victoria, which Uganda, Kenya and Tanzania share, is three of the 36, one in each, and each
+country is one more piece with its lakes cut out. No lake is alone, since Natural Earth's lakes
+lie over the countries rather than being cut out of them.
+
+`identity` keeps every part of the input, the parts outside the `--with` layer with no values for
+its fields, so it can cut lines as well as polygons. Here the rivers are cut by the countries of
+Europe:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson europe.geojson --where "CONTINENT = 'Europe'"
+gtx identity rivers.geojson rivers-europe.geojson --with europe.geojson
+```
+
+```text
+kept 39 of 177 features
+wrote europe.geojson (39 features)
+cut 13 features into 22 pieces: 11 inside `europe` and 11 outside it
+wrote rivers-europe.geojson (22 features)
+```
+
+Inside are the Danube's nine pieces, the Lena and the Ob's lower reaches, the last two in Russia,
+which Natural Earth puts in Europe, and outside are the rest of the Ob and the ten other rivers. `symmetric-difference` keeps the ground that
+only one of two layers covers:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson africa.geojson --where "CONTINENT = 'Africa'"
+gtx symmetric-difference lakes.geojson lake-or-africa.geojson --with africa.geojson
+```
+
+```text
+kept 51 of 177 features
+wrote africa.geojson (51 features)
+kept 20 pieces of `lakes` outside `africa`, and 51 of `africa` outside `lakes`
+wrote lake-or-africa.geojson (71 features)
+```
+
+Africa's four lakes at Natural Earth's small scale, Victoria, Tanganyika, Malawi and Tana, are
+gone: they lie wholly in Africa, so none of them is kept, and the countries round them have holes
+where they were.
+
+## Joining by Location
+
+`gtx spatial-join` adds to each feature the fields of a feature of the `--with` layer it has a
+relation to. Without `--relation`, the relation is `intersects`. Here each place gets the fields
+of the country it lies in:
+
+```{.bash filename="Terminal"}
+gtx spatial-join places.csv places-countries.geojson --with countries.geojson --relation within
+```
+
+```text
+joined 210 of 243 features to the features of `countries` they lie within
+wrote places-countries.geojson (243 features)
+```
+
+The relations are those of [Selecting by Location](overlay-and-buffers.qmd#selecting-by-location),
+and `nearest` besides. Every feature is kept, and the field `join_count` says how many features
+it has the relation to; a place in no country, such as Palikir, Majuro and the other capitals of
+islands Natural Earth's small scale leaves out, has 0 and no values for the countries' fields.
+Istanbul and Mumbai are among them too: at this scale, the coast runs inland of them. Where a
+feature has the relation to several, the fields are the first's. Three parameters change that:
+
+`--many`
+:   A feature for each one joined, with its fields, so that a place within 50 km of three
+    countries is three features.
+
+`--stats FIELD:STAT,...`
+:   Summaries of the fields of all those joined, as [`gtx dissolve`](overlay-and-buffers.qmd#dissolving)
+    makes them, instead of the first one's fields.
+
+`--matched`
+:   Keeps only the features joined to something.
+
+With `contains` and `--stats`, each country gets the sum of the populations of its places, and
+how many there are:
+
+```{.bash filename="Terminal"}
+gtx spatial-join countries.geojson country-places.geojson --with places.csv --relation contains \
+  --stats pop_max:sum,count
+```
+
+```text
+joined 161 of 177 features to the features of `places` they contain
+wrote country-places.geojson (177 features)
+```
+
+| `NAME` | `sum_pop_max` | `count` |
+|--------|--------------:|--------:|
+| United States of America | 65,181,000 | 9 |
+| Japan | 48,775,000 | 3 |
+| China | 40,997,000 | 5 |
+| Brazil | 34,309,996 | 3 |
+| Mexico | 22,740,000 | 2 |
+
+`nearest` joins the nearest feature, however far, or, with `--distance`, the nearest within it,
+and adds `join_distance`, how far it is in meters, on the ground for a layer in longitude and
+latitude, or in the plane of a projected one:
+
+```{.bash filename="Terminal"}
+gtx spatial-join places.csv place-rivers.geojson --with rivers.geojson --relation nearest \
+  --distance "100 km" --matched
+```
+
+```text
+joined 17 of 243 features to the nearest feature of `rivers` within 100 km
+wrote place-rivers.geojson (17 features)
+```
+
+They are the 17 places that [Selecting by Location](overlay-and-buffers.qmd#selecting-by-location)
+finds within 100 km of a river, now with the river: Brazzaville is 624 m from the Congo, and
+Cairo 1.1 km from the Nile. With another relation, `--distance` makes the relation one to the
+area within that distance of the other layer's features, as `spatial-filter`'s does.
+
+## Rings at Several Distances
+
+`gtx ring-buffer` draws, round each feature, the area within the first distance, and then the
+ring between each distance and the next, each a feature with the input's fields and the field
+`distance`:
+
+```{.bash filename="Terminal"}
+gtx ring-buffer places.csv place-rings.geojson --distances "100, 250, 500 km"
+```
+
+```text
+drew 729 rings round 243 features at 100, 250 and 500 km
+wrote place-rings.geojson (729 features)
+```
+
+The distances are measured as [`gtx buffer`](overlay-and-buffers.qmd#buffering) measures them,
+and can be given in any order, each with its own unit, as `500 m, 2 km`; a unit at the end is
+the unit of all those without one. `distance` holds each ring's outer distance in the unit of the
+last given, and `--field` names it otherwise. `--disks` draws the whole area within each
+distance, so that they overlap, and `--dissolve` merges the rings at each distance into one
+feature, with the distance as its only field:
+
+```{.bash filename="Terminal"}
+gtx ring-buffer places.csv rings.geojson --distances "100, 250, 500 km" --dissolve
+gtx area rings.geojson ring-areas.geojson --unit km2
+```
+
+```text
+drew 3 rings round all 243 features at 100, 250 and 500 km
+wrote rings.geojson (3 features)
+added `area` (km2, geodesic); the total is 103017442.52 km2
+wrote ring-areas.geojson (3 features)
+```
+
+Within 100 km of a place are 7,061,044 km², from 100 to 250 km another 29,823,040, and from 250
+to 500 km 66,133,359: a fifth of the Earth is within 500 km of one of the 243.
+
+## The Nearest Features
+
+`gtx near` adds to each feature the row of the nearest feature of the `--to` layer, counting from
+0, as `near_row`, and how far it is, as `near_dist`:
+
+```{.bash filename="Terminal"}
+gtx near places.csv near-river.geojson --to rivers.geojson --unit km
+```
+
+```text
+found the nearest feature of `rivers` to 243 of 243 features
+wrote near-river.geojson (243 features)
+```
+
+| `name` | The nearest river | `near_dist` (km) |
+|--------|-------------------|-----------------:|
+| Cairo | Nile | 1.1 |
+| Vienna | Donau | 7.5 |
+| Lima | Amazonas | 323.4 |
+| Paris | Donau | 443.6 |
+| Canberra | Mekong | 6,697.6 |
+
+In longitude and latitude, the distance is on the ground, along great circles, to anywhere along
+a line or inside a polygon, so Canberra's is across the sea to the Mekong. In a projected CRS, it
+is in the plane. `--unit` is `m`, `km`, `ft` or `mi`, and `--within` says how far to look, such
+as `500 km`; a feature with nothing so near has no values. A distance needs its unit in longitude
+and latitude, since the distances are not in degrees.
+
+`gtx near-table` makes a table of the nearest instead, as lines from each feature to each of its
+`--closest` nearest, with `in_row`, `near_row`, the rank from 1 and the distance. A layer against
+itself finds each feature nearest itself, at 0, so ask for one more:
+
+```{.bash filename="Terminal"}
+gtx near-table places.csv near-capitals.geojson --to places.csv --closest 3 --unit km
+```
+
+```text
+drew 729 lines from 243 of 243 features to the 3 nearest features of `places`
+wrote near-capitals.geojson (729 features)
+```
+
+Vienna's are itself, Bratislava, 56.1 km away, and Budapest, 217.1 km; Wellington's are itself,
+Auckland, 495.0 km away, and Sydney, 2,226.2 km. Each line runs between the nearest two positions
+of the two features, so for polygons and lines it shows where they are nearest.
+
+## Voronoi and Delaunay
+
+`gtx voronoi` gives each point the polygon of the ground nearer to it than to any other point,
+cut to a box, and `--mask` cuts them to the polygons of another layer too. `gtx delaunay` draws
+the triangles between the points whose circles hold no other point, the Delaunay triangulation.
+The two are drawn in the plane of the layer's coordinates, so for longitude and latitude they say
+so, with a warning, and they are best drawn in an equal-area projection. Here the places of
+Europe are projected to the European Union's LAEA Europe first:
+
+```{.bash filename="Terminal"}
+gtx spatial-filter places.csv european-places.geojson --with europe.geojson --relation within
+gtx reproject european-places.geojson european-places.fgb --to EPSG:3035
+gtx voronoi european-places.fgb european-cells.fgb --mask europe.geojson
+gtx delaunay european-places.fgb european-edges.fgb --edges
+```
+
+```text
+kept 46 of 243 features, those that lie within a feature of `europe`
+wrote european-places.geojson (46 features)
+warning: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m
+wrote european-places.fgb (46 features)
+drew the Voronoi polygons of 46 features, cut to `europe`
+warning: `europe`: WGS84 and ETRS89 are treated as the same datum; they differ by up to about 2 m
+wrote european-cells.fgb (46 features)
+drew 131 edges between the 46 places of 46 features
+wrote european-edges.fgb (131 features)
+```
+
+With the style `voronoi.json`, the polygons are drawn in shades, the triangles' edges in red over
+them:
+
+```{.bash filename="Terminal"}
+gtx render --style voronoi.json -o voronoi.svg --bbox -12,35,42,64 --width 700
+```
+
+![The Voronoi polygons and Delaunay triangles of the places of Europe](images/voronoi.svg){fig-alt="A map of Europe in the LAEA Europe projection, with Europe's countries cut into polygons in five pale shades, one round each of 46 places, and red lines joining each place to its neighbors in triangles. Moscow's polygon runs east off the map, and Reykjavík's covers Iceland."}
+
+Each edge between two polygons is halfway between two places a Delaunay edge joins. A Voronoi
+polygon is a feature's own, with its fields, and a feature of several points gets the union of
+theirs. Without `--extent`, the box is the points' own, grown on each side by the larger of its
+width and height, as GEOS grows it, and in longitude and latitude no further than the world. A
+point where one before it is has no polygon, and a polygon outside the mask is empty, with a
+warning. `delaunay` uses every position of every feature, so it triangulates the corners of
+polygons as well as points, and gives each triangle the rows its corners are of, `a_row`, `b_row`
+and `c_row`; `--edges` makes each edge once, as a line with `a_row` and `b_row`.
+
+## Hulls
+
+`gtx hull` replaces each feature with its convex hull, the smallest convex polygon that holds it.
+`--by` makes one hull of each group of features that share the values of some fields, with those
+fields and a `count`, and `--all` one hull of every feature:
+
+```{.bash filename="Terminal"}
+gtx hull countries.geojson continent-hulls.geojson --by CONTINENT
+```
+
+```text
+drew the convex hulls of 8 groups of 177 features by `CONTINENT`
+wrote continent-hulls.geojson (8 features)
+```
+
+Hulls are found in the plane of the layer's coordinates, so Oceania's and Europe's run round the
+world, from −180 to 180, since Natural Earth cuts Fiji and Russia at the antimeridian. Projected
+first, to a projection whose seam is far from them, they would not.
+
+`--method concave` draws a concave hull, which follows the positions more closely, and `--ratio`
+says how closely, from 0, the tightest, to 1, the convex hull; the default is 0.3. A concave hull
+is cut from the Delaunay triangulation of the positions, as GEOS cuts one: the triangles on the
+outside are taken off while their outer edge is longer than that much of the way from the shortest edge to
+the longest, so that 1 keeps them all. `--holes` lets it take off triangles inside too:
+
+```{.bash filename="Terminal"}
+gtx hull places.csv place-hull.geojson --all --method concave
+```
+
+```text
+drew the concave hull of all 243 features
+wrote place-hull.geojson (1 feature)
+```
+
+## Splitting by Polygons
+
+`gtx split` writes a layer for each value of a field of the `--with` polygons, with the parts of
+the features inside the polygons with that value. OUTPUT is a folder, made when it is missing,
+and each layer is a file in it named for its value, in the format of `--format`, GeoJSON by
+default:
+
+```{.bash filename="Terminal"}
+gtx split rivers.geojson rivers-by-continent --with countries.geojson --field CONTINENT
+```
+
+```text
+split 13 features by `CONTINENT` of `countries` into 5 layers: Africa, North America, Asia, South America and Europe
+wrote rivers-by-continent (5 layers, 14 features)
+```
+
+The layers come in the order their values first come in the `--with` layer. The Ob is in two of
+them, Asia's and Europe's: Natural Earth's Ob, with the Irtysh, rises in China and Mongolia and
+flows through Kazakhstan into Russia. Features outside every polygon are left out, with a note, and polygons with no value
+are passed over, with a warning. In a value, the characters a file name cannot have, such as
+`/`, become `_`.
+
+## Summarizing Within Polygons
+
+`gtx summarize-within` adds to each polygon a `count` of the features of the `--with` layer that
+meet it, and, of lines, the `length` of them inside it, or, of polygons, the `area`:
+
+```{.bash filename="Terminal"}
+gtx summarize-within countries.geojson country-rivers.geojson --with rivers.geojson
+gtx summarize-within countries.geojson country-lakes.geojson --with lakes.geojson
+```
+
+```text
+counted the features of `rivers` that meet each of 177 polygons, and the length of them inside it in km; 35 have some
+wrote country-rivers.geojson (177 features)
+counted the features of `lakes` that meet each of 177 polygons, and the area of them inside it in square km; 17 have some
+wrote country-lakes.geojson (177 features)
+```
+
+| `NAME` | Rivers | `length` (km) | | `NAME` | Lakes | `area` (km²) |
+|--------|-------:|--------------:|-|--------|------:|-------------:|
+| China | 5 | 7,800.4 | | Canada | 10 | 215,360.7 |
+| Russia | 2 | 5,807.4 | | United States of America | 7 | 156,327.4 |
+| United States of America | 1 | 4,218.5 | | Russia | 3 | 65,692.1 |
+| Brazil | 2 | 3,517.0 | | Tanzania | 3 | 54,662.8 |
+| Dem. Rep. Congo | 1 | 3,496.8 | | Uganda | 1 | 26,118.0 |
+
+A lake shared by several countries counts in each, with the area of the part inside it.
+`--unit` is `km`, `m` or `mi`, squared for areas, and the lengths and areas are on the ground in
+longitude and latitude, as `gtx length` and `gtx area` measure them, or in a projected CRS's
+plane. `--stats` adds summaries of the fields of the features that meet each polygon, as
+`spatial-join`'s does.
+
+## Boundaries and Borders
+
+`gtx boundary` replaces each polygon with the lines of its rings, keeping its fields:
+
+```{.bash filename="Terminal"}
+gtx boundary countries.geojson outlines.geojson
+```
+
+```text
+drew the outlines of 177 features
+wrote outlines.geojson (177 features)
+```
+
+With `--neighbors`, it makes each edge once instead: a line for each stretch of edge between two
+polygons, or along one alone, with the rows of the polygons on its left and right, from 0, as
+`left_row` and `right_row`. An edge with one polygon alone has it on its left, and no
+`right_row`:
+
+```{.bash filename="Terminal"}
+gtx boundary countries.geojson borders.geojson --neighbors
+gtx filter borders.geojson land-borders.geojson --where "right_row IS NOT NULL"
+gtx length land-borders.geojson land-km.geojson --unit km
+```
+
+```text
+drew 605 edges of 177 features: 331 between two and 274 with one alone
+wrote borders.geojson (605 features)
+kept 331 of 605 features
+wrote land-borders.geojson (331 features)
+added `length` (km, geodesic); the total is 198178.3 km
+wrote land-km.geojson (331 features)
+```
+
+The world's land borders, at Natural Earth's small scale, run for 198,178 km, and the other 274
+edges are coasts. With the style `borders.json`, which draws the borders in red and the coasts in
+blue:
+
+```{.bash filename="Terminal"}
+gtx render --style borders.json -o borders.svg --crs "+proj=laea +lat_0=0 +lon_0=17" \
+  --bbox -20,-36,55,38 --width 600
+```
+
+![Africa's borders and coasts](images/borders.svg){fig-alt="A map of Africa with the borders between countries drawn in dark red and the coasts in blue, each country a pale fill."}
+
+Two polygons share an edge where their edges run along each other; polygons that are near but do
+not meet make two edges, each with one polygon alone. Where polygons overlap, an edge inside the
+overlap has on that side the first of them that holds it.
+
+## How Analysis Is Checked
+
+The geometry the analysis commands make is checked against GEOS 3.14.1, through shapely 2.2.0,
+by `tools/oracle/geos.py`, along with the overlays and relations they are built on:
+
+| What is compared | Cases | Agree | GroundTruth right, by exact arithmetic |
+|------------------|------:|------:|---------------------------------------:|
+| Boundaries | 2,320 | 2,320 | |
+| Convex hulls | 9,733 | 9,733 | |
+| Concave hulls | 2,470 | 2,453 | 17 |
+| Delaunay triangles and edges | 142 | 130 | 12 |
+| Voronoi polygons | 142 | 136 | 6 |
+| Distances and the shortest lines, in the plane | 3,526 | 3,526 | |
+
+The points are made to be hard: grids, points round a circle, a grid turned, and points a hair
+apart. Where the triangles differ, the in-circle test, worked exactly in fractions, judges the
+two triangulations. GroundTruth's in-circle test is exact, and GEOS's is in floating point, so
+where positions are all but on one circle, GEOS leaves edges that are not Delaunay, and its
+Voronoi polygons, made from its triangles, overlap there. Where four positions are on one circle,
+as the corners of a grid's squares are, either diagonal is right, and the two take different
+ones. Concave hulls, cut from the triangles, differ where they do.
+
+## How Fast
+
+The analysis commands are timed against GDAL 3.13 and GeoPandas 1.2, with shapely 2.2, by
+`tools/bench/analysis_bench.py`. The layers are Natural Earth's at 1:10m: 56,600 roads, 258
+countries, 4,596 states and provinces, 7,342 places and 1,355 lakes, with the places, roads and
+countries in Equal Earth for the jobs measured in meters. GDAL does the jobs it has a command for,
+and a split by clipping the roads to each continent in turn; GeoPandas does every job. Each output
+is FlatGeobuf, and is read back, its features counted and its areas or lengths summed. On an
+Apple M3 Pro, the median of three runs, with the ratio of `gtx`'s time to the faster tool's:
+
+| Job | On | gtx | GDAL | GeoPandas | Ratio |
+|-----|----|----:|-----:|----------:|------:|
+| `intersect` | roads, countries | 2.7 s | 127.9 s | 59.3 s | 0.04 |
+| `identity` | roads, countries | 3.4 s | 156.2 s | 112.1 s | 0.03 |
+| `union` | countries, lakes | 6.2 s | 29.8 s | 26.1 s | 0.24 |
+| `symmetric-difference` | countries, lakes | 5.3 s | 26.3 s | 23.4 s | 0.23 |
+| `spatial-join --relation within` | places, states | 244 ms | | 445 ms | 0.55 |
+| `spatial-join --stats POP_MAX:sum` | countries, places | 114 ms | | 119 ms | 0.97 |
+| `near` | places, roads | 233 ms | | 308 ms | 0.75 |
+| `near-table --closest 1` | places, roads | 213 ms | | 168 ms | 1.26 |
+| `ring-buffer`, at 10, 25 and 50 km | places | 1.1 s | | 786 ms | 1.43 |
+| `ring-buffer --dissolve` | places | 2.5 s | | 1.8 s | 1.40 |
+| `voronoi` | places | 80 ms | | 250 ms | 0.32 |
+| `delaunay` | places | 55 ms | | 69 ms | 0.80 |
+| `delaunay --edges` | places | 56 ms | | 75 ms | 0.75 |
+| `hull` | states | 156 ms | 181 ms | 247 ms | 0.86 |
+| `hull --method concave --ratio 0.3` | states | 870 ms | 3.4 s | 1.2 s | 0.70 |
+| `hull --by admin` | states | 149 ms | | 321 ms | 0.46 |
+| `split --field CONTINENT` | roads, countries | 1.6 s | 396.7 s | 163.9 s | 0.01 |
+| `summarize-within` | countries, roads | 2.1 s | | 53.1 s | 0.04 |
+| `boundary` | states | 113 ms | 116 ms | 253 ms | 0.97 |
+| `boundary --neighbors` | states | 2.3 s | | 1.6 s | 1.42 |
+
+Every job takes less than one and a half times the faster tool's time, and the geometric mean of
+`gtx`'s time over the faster's is 0.37. The overlays, the split and `summarize-within` are where
+`gtx` is fastest, since it nodes each road only against the parts of the countries near it (see
+[How Overlay Works](overlay-and-buffers.qmd#how-overlay-works)). Its ring buffers and near tables
+are slower than GeoPandas's, and so is `boundary --neighbors`, which also makes the coasts, which
+the GeoPandas recipe leaves out. GeoPandas is timed from reading its inputs to writing its output,
+which leaves out the 0.3 s that Python takes to start and import it, as in a session that has
+already started.
+
+The tools make the same features, but for where they draw the line differently. GDAL keeps the
+points where a road only touches a country, and in the split, GDAL and GeoPandas keep a ferry that
+touches New Zealand's coast only at its two ends; `gtx` keeps only the parts of a feature's own
+kind, as [clipping](overlay-and-buffers.qmd#clipping-to-shapes) does. In `identity`, GDAL and
+GeoPandas keep 238 pieces of road outside every country, none longer than 10⁻¹³ degrees, where a
+road crosses from one country into the next, and in `union` and `symmetric-difference` 21 slivers
+of 10⁻¹⁶ square degrees or less, where a lake's edge and a country's run together. Worked exactly,
+neither is there. GDAL's concave hulls are 2.8% smaller in all, since the GEOS it is built with is
+3.15, whose concave hulls are not those of GEOS 3.14; `gtx`'s and GeoPandas's are the same, feature
+for feature.
+
+On the overlays of the roads, `gtx` uses about 1.1 GB, as GeoPandas does, and four times what GDAL
+does, since it reads each layer whole.
+
+## In the App
+
+The Tools view of [the app](the-app.qmd#running-the-tools) runs all of these on the layer chosen,
+with the other layer picked from the files open or the Earth's own layers, so the Earth's places
+can be joined to its countries, or its rivers split by continent, with no file at all. A split
+adds a layer for each value.
