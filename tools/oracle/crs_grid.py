@@ -1,5 +1,5 @@
 """Compare GroundTruth's transformations with PROJ's on a grid of points, for Phase 1's exit
-criterion: agreement with PROJ, through pyproj, within a millimetre in projected coordinates and
+criterion: agreement with PROJ, through pyproj, within a millimeter in projected coordinates and
 1e-9 degrees in geographic ones.
 
 Every CRS in the registry is checked, and so are the UTM zones and the PROJ strings that
@@ -7,7 +7,7 @@ tools/oracle/gen_crs.py makes test vectors for, which cover the methods no regis
 gets a grid of points over its area of use, edges included, in the geographic CRS it is based
 on, and two checks:
 
-1. Forward: gtx and PROJ project the grid, and their positions are compared, in metres.
+1. Forward: gtx and PROJ project the grid, and their positions are compared, in meters.
 2. Inverse: gtx and PROJ take PROJ's projected positions back to longitude and latitude, and
    their answers are compared, in degrees of arc: the difference in latitude, or in longitude
    times the cosine of the latitude, whichever is larger.
@@ -52,8 +52,8 @@ from gen_crs import EXTRA_VECTORS, REGISTRY, area  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# The tolerances: a millimetre, and 1e-9 degrees, about 0.1 mm on the ground.
-METRES = 1e-3
+# The tolerances: a millimeter, and 1e-9 degrees, about 0.1 mm on the ground.
+METERS = 1e-3
 DEGREES = 1e-9
 
 # Points a side of each grid.
@@ -277,7 +277,7 @@ def check(exe, work, spec, turn):
         w, g = back[j], got_b[j]
         return verdict(w, g, w is not None and arc(w, p) <= DEGREES, g is not None and arc(g, p) <= DEGREES)
 
-    r["forward"] = compare(pts, want, got, lambda w, g: math.hypot(w[0] - g[0], w[1] - g[1]) * to_m, METRES, judge_forward, pts)
+    r["forward"] = compare(pts, want, got, lambda w, g: math.hypot(w[0] - g[0], w[1] - g[1]) * to_m, METERS, judge_forward, pts)
     r["inverse"] = compare(xy, back, got_b, arc, DEGREES, judge_inverse, from_pt)
     return r
 
@@ -438,11 +438,11 @@ li {{ margin-bottom: .5rem; }}
 </style></head><body>
 <h1>Transformations against PROJ</h1>
 <p class="meta">{html.escape(meta['gtx'])} · PROJ {html.escape(meta['proj'])}, through pyproj {html.escape(meta['pyproj'])} · {html.escape(meta['at'])}</p>
-<p class="verdict">Over {len(results)} CRSs, <b>{fwd_ok:,} of {fwd_pts:,}</b> points project to within a millimetre of PROJ's
+<p class="verdict">Over {len(results)} CRSs, <b>{fwd_ok:,} of {fwd_pts:,}</b> points project to within a millimeter of PROJ's
 (the largest difference is {fwd_worst * 1000:.6f} mm), and <b>{inv_ok:,} of {inv_pts:,}</b> go back to within 1e-9 degrees
 (the largest is {inv_worst:.1e}°), which {verdict} Phase 1's criterion.{f' {refused} CRSs were refused.' if refused else ''}{summary}</p>
 <p>Each CRS gets a grid of {SIDE} by {SIDE} points over its area of use, edges included, in the geographic CRS it is based on.
-<b>Forward</b>, gtx and PROJ project the grid, and their positions are compared, in metres. <b>Inverse</b>, both take PROJ's
+<b>Forward</b>, gtx and PROJ project the grid, and their positions are compared, in meters. <b>Inverse</b>, both take PROJ's
 projected positions back to longitude and latitude, and their answers are compared in degrees of arc: the difference in latitude, or
 in longitude times the cosine of the latitude, whichever is larger, so that any longitude is the same place at a pole. A point that
 neither can transform, such as one on the far side of the globe in an orthographic projection, agrees, and one that only one of them
