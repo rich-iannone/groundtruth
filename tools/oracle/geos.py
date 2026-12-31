@@ -1,5 +1,6 @@
 """Check gtx.geom's second tier against GEOS: relations, overlay, union, buffers, validity and
-make-valid, on Natural Earth and on shapes made to be awkward.
+make-valid, and the analysis toolbox's geometry, boundaries, hulls, Delaunay triangles, Voronoi
+polygons and distances, on Natural Earth and on shapes made to be awkward.
 
 The cases go through build/geomcheck, which runs gtx.geom on hex WKB a line at a time, and
 through shapely, which is GEOS. Each family is compared its own way:
@@ -14,12 +15,23 @@ through shapely, which is GEOS. Each family is compared its own way:
 - buffer: the same, within 1e-6 of the buffer's area and of its distance, since a buffer is an
   approximation that GEOS and gtx make by the same method but round differently.
 - valid: the verdict must be the same.
+- boundary, convex hull, concave hull: the results must cover the same ground, as overlay's do.
+- delaunay: the triangles, and the edges, must be the same, position for position.
+- voronoi: each point's polygon must cover the same ground as GEOS's, within 1e-9 of the box's
+  area, the box being one both are cut to.
+- distance: the shortest line's length must be GEOS's distance, and its ends must be on the two
+  geometries, within 1e-12 of their extent.
 
 Every polygon gtx makes must be valid by GEOS's test, whatever the case. The bars are 99.9% of
-cases agreeing in each family and every result valid.
+cases in each family agreeing, or differing where exact arithmetic shows gtx's answer is right,
+and every result valid. The referee is the in-circle test worked in fractions: a triangulation is
+Delaunay when no edge has the far corner of the triangle across it inside the other's circle, and
+where four positions are on one circle either diagonal is. A difference is put down to it only
+when gtx's triangulation is Delaunay and GEOS's is not, or both are and they differ in ties.
 
 Where gtx and GEOS differ, the difference is shown and put down to a cause in CAUSES, which says
-what was found when it was looked into, or counted as unexplained. The results go to
+what was found when it was looked into, or counted as unexplained; a cause marked `referee` is one
+the exact test settles. The results go to
 DATA/results.json and DATA/index.html. The status is 1 when a bar is not met.
 
 Usage: uv run --with shapely==2.2.0 python tools/oracle/geos.py [--data DIR] [--quick]
@@ -30,6 +42,7 @@ build/geomcheck`, and build/gtx, `blood build gtx.main -o build/gtx`, to read th
 
 import argparse
 import datetime
+import fractions
 import html
 import json
 import math
@@ -52,6 +65,7 @@ GTX = ROOT / "build" / "gtx"
 
 OVERLAY_TOL = 1e-9
 BUFFER_TOL = 1e-6
+DISTANCE_TOL = 1e-12
 BAR = 0.999
 
 PREDICATES = ["intersects", "disjoint", "contains", "within", "covers", "covered_by", "touches", "crosses", "overlaps", "equals"]
@@ -68,6 +82,43 @@ CAUSES = [
                 "exterior, so the exterior-boundary cell is 0, as gtx has it (F0FFFF102, and FF10F0FF2 the other way round). "
                 "GEOS 3.14 gives F there (F0FFFF1F2 and FF10FFFF2). It gives 0 against the point (1 1), and for one line from "
                 "(0 0) to (1 1) by way of (1 0), so it is only the boundary point away from the point that it misses.",
+    },
+    {
+        "family": "delaunay",
+        "test": lambda x: x.get("geos_faults", 0) > 0 and x.get("gtx_faults", 1) == 0,
+        "title": "GEOS leaves edges that are not Delaunay where positions are all but on one circle (GEOS is wrong)",
+        "referee": True,
+        "text": "GEOS 3.14's in-circle test, isInCircleRobust for all its name, works in floating point, and where round-off leaves it unsure "
+                "it answers that the position is on the circle, so the edge is not flipped. Where positions are all but on one circle, as "
+                "8 and 32 points round a circle or a grid turned by 0.3 rad are once rounded, that leaves edges whose far corner is inside "
+                "the circle of the triangle across them, by exact arithmetic: the case gives how many of GEOS's there are, and gtx, "
+                "whose in-circle test is exact, has none.",
+    },
+    {
+        "family": "delaunay",
+        "test": lambda x: x.get("ties", 0) > 0 and x.get("geos_faults", 1) == 0 and x.get("gtx_faults", 1) == 0,
+        "title": "Four or more positions on one circle (both are right)",
+        "referee": True,
+        "text": "The corners of each square of a grid are on one circle, so a Delaunay triangulation may take either diagonal of it: "
+                "the two triangulations are both Delaunay, by exact arithmetic, and differ only in which diagonals they take.",
+    },
+    {
+        "family": "voronoi",
+        "test": lambda x: x.get("geos_overlap", False) and x.get("gtx_faults", 1) == 0,
+        "title": "GEOS's Voronoi polygons overlap where its triangulation is not Delaunay (GEOS is wrong)",
+        "referee": True,
+        "text": "GEOS makes the Voronoi polygons from its Delaunay triangulation, and where that has edges that are not Delaunay, as "
+                "above, the polygons built round them cover more than the box, overlap one another, and some miss their own point. "
+                "gtx's cover the box once, each holding its point.",
+    },
+    {
+        "family": "concave_hull",
+        "test": lambda x: (x.get("ties", 0) > 0 or x.get("geos_faults", 0) > 0) and x.get("gtx_faults", 1) == 0,
+        "title": "The triangulations the hulls are cut from differ, as above",
+        "referee": True,
+        "text": "A concave hull is made by taking triangles off the Delaunay triangulation of the positions, so where the two "
+                "triangulations differ, because positions are four by four on circles or because GEOS's has edges that are not Delaunay, "
+                "the hulls can differ too, most of all at a ratio of 0, which takes off all it can.",
     },
     {
         "family": "relate",
@@ -518,6 +569,206 @@ def family_valid(shapes):
     return cases
 
 
+def family_shape(op, shapes, want_of):
+    """`op` of each of `shapes`, a geometry each, against `want_of` it by GEOS. A shape is a
+    feature, or (feature, the numbers to pass after it)."""
+    specs = [x if isinstance(x, tuple) else (x, ()) for x in shapes]
+    lines = ["\t".join([op, hexwkb(f["geom"])] + [str(v) for v in extra]) for f, extra in specs]
+    got = gtx_answers(lines)
+    cases = []
+    for (f, extra), g in zip(specs, got):
+        mine = from_hex(g)
+        want = want_of(f["geom"], *extra)
+        area, diag = scales(f["geom"])
+        area = max(area, shapely.area(want), 1e-300)
+        agree, m = same_ground(mine, want, area, diag, OVERLAY_TOL)
+        case = {"a": f["label"], "b": ", ".join(str(v) for v in extra), "op": op.replace("_", " "), "agree": agree, "measures": m,
+                "valid": gtx_polygons_valid(mine), "gtx_kind": mine.geom_type if mine is not None else "error",
+                "geos_kind": want.geom_type}
+        if not agree and op == "concave_hull":
+            case.update(how_triangulated(f["geom"]))
+        cases.append(case)
+    return cases
+
+
+def concave(g, ratio, holes):
+    return shapely.concave_hull(g, ratio=ratio, allow_holes=bool(holes))
+
+
+def in_circle(a, b, c, d):
+    """How far `d` is inside the circle through `a`, `b` and `c`, in exact arithmetic: above 0
+    inside, 0 on it."""
+    a, b, c, d = [(fractions.Fraction(p[0]), fractions.Fraction(p[1])) for p in (a, b, c, d)]
+    m = [(p[0] - d[0], p[1] - d[1]) for p in (a, b, c)]
+    m = [(x, y, x * x + y * y) for x, y in m]
+    det = (m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2]) - m[0][1] * (m[1][0] * m[2][2] - m[2][0] * m[1][2])
+           + m[0][2] * (m[1][0] * m[2][1] - m[2][0] * m[1][1]))
+    turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return det if turn > 0 else -det
+
+
+def triangulation_faults(g):
+    """Of a triangulation, the inner edges whose far corner is on the circle of the triangle across
+    them, where either diagonal would do, and those where it is inside, which no Delaunay
+    triangulation has: (ties, faults), by exact arithmetic."""
+    by_edge = {}
+    for p in shapely.get_parts(g):
+        t = tuple(map(tuple, shapely.get_coordinates(p)[:3]))
+        for i in range(3):
+            by_edge.setdefault(frozenset((t[i], t[(i + 1) % 3])), []).append(t)
+    ties = faults = 0
+    for e, ts in by_edge.items():
+        if len(ts) == 2:
+            far = [q for q in ts[1] if q not in e][0]
+            s = in_circle(*ts[0], far)
+            ties += s == 0
+            faults += s > 0
+    return ties, faults
+
+
+def how_triangulated(g):
+    """For a case that differs: the ties in gtx's Delaunay triangulation of `g`'s positions, and
+    the faults in each of the two."""
+    mine = from_hex(gtx_answers([f"delaunay\t{hexwkb(g)}\t0"])[0])
+    ties, mine_faults = triangulation_faults(mine)
+    _, geos_faults = triangulation_faults(shapely.delaunay_triangles(g))
+    return {"ties": ties, "gtx_faults": mine_faults, "geos_faults": geos_faults}
+
+
+def corners_of(g):
+    """A triangle, or an edge, as the set of its positions."""
+    return frozenset(map(tuple, shapely.get_coordinates(g)))
+
+
+def family_delaunay(sets):
+    """The triangles and the edges of each of `sets`, a feature of points each."""
+    lines, meta = [], []
+    for f in sets:
+        for edges in (0, 1):
+            lines.append(f"delaunay\t{hexwkb(f['geom'])}\t{edges}")
+            meta.append((f, edges))
+    got = gtx_answers(lines)
+    cases = []
+    for (f, edges), g in zip(meta, got):
+        mine = from_hex(g)
+        want = shapely.delaunay_triangles(f["geom"], only_edges=bool(edges))
+        mine_set = {corners_of(p) for p in shapely.get_parts(mine)} if mine is not None else set()
+        want_set = {corners_of(p) for p in shapely.get_parts(want)}
+        noun = "edges" if edges else "triangles"
+        case = {"a": f["label"], "b": noun, "op": "delaunay", "agree": mine is not None and mine_set == want_set,
+                "gtx": f"{len(mine_set)} {noun}, {len(mine_set - want_set)} not GEOS's", "geos": f"{len(want_set)}"}
+        if not case["agree"]:
+            case.update(how_triangulated(f["geom"]))
+            case["geos"] += f"; by exact arithmetic, {case['ties']} edges of gtx's could be either diagonal, and {case['gtx_faults']} of gtx's and {case['geos_faults']} of GEOS's are not Delaunay"
+        cases.append(case)
+    return cases
+
+
+def family_voronoi(sets):
+    """The Voronoi polygons of each of `sets`, (feature of distinct points, box), against GEOS's
+    in the order of the points."""
+    lines = [f"voronoi\t{hexwkb(f['geom'])}\t" + "\t".join(repr(float(v)) for v in b) for f, b in sets]
+    got = gtx_answers(lines)
+    cases = []
+    for (f, b), g in zip(sets, got):
+        mine = from_hex(g)
+        want = shapely.voronoi_polygons(f["geom"], extend_to=box(*b), ordered=True)
+        area = (b[2] - b[0]) * (b[3] - b[1])
+        mine_cells = list(shapely.get_parts(mine)) if mine is not None else []
+        want_cells = list(shapely.get_parts(want))
+        if len(mine_cells) != len(want_cells):
+            cases.append({"a": f["label"], "b": "", "op": "voronoi", "agree": False, "measures": {"area": math.inf},
+                          "valid": gtx_polygons_valid(mine), "gtx_kind": f"{len(mine_cells)} polygons", "geos_kind": f"{len(want_cells)}"})
+            continue
+        worst = max((shapely.area(shapely.symmetric_difference(x, y)) / area for x, y in zip(mine_cells, want_cells)), default=0.0)
+        case = {"a": f["label"], "b": f"{len(want_cells)} polygons", "op": "voronoi", "agree": bool(worst <= OVERLAY_TOL),
+                "measures": {"area": float(worst)}, "valid": gtx_polygons_valid(mine), "gtx_kind": "polygons", "geos_kind": "polygons"}
+        if not case["agree"]:
+            # Polygons that are a tiling of the box cover it once, and each holds its own point.
+            pts = shapely.get_parts(f["geom"])
+            case["geos_overlap"] = bool(sum(shapely.area(w) for w in want_cells) > area * (1 + OVERLAY_TOL)
+                                        or not all(shapely.covers(w, p) for w, p in zip(want_cells, pts)))
+            case.update(how_triangulated(f["geom"]))
+            case["geos_kind"] = "polygons that overlap" if case["geos_overlap"] else "polygons"
+        cases.append(case)
+    return cases
+
+
+def family_distance(pairs):
+    lines = [f"distance\t{hexwkb(a['geom'])}\t{hexwkb(b['geom'])}" for a, b in pairs]
+    got = gtx_answers(lines)
+    cases = []
+    for (a, b), g in zip(pairs, got):
+        mine = from_hex(g)
+        want = shapely.distance(a["geom"], b["geom"])
+        _, diag = scales(a["geom"], b["geom"])
+        if mine is None:
+            cases.append({"a": a["label"], "b": b["label"], "agree": False, "gtx": "error", "geos": f"{want:.17g}"})
+            continue
+        ends = shapely.get_coordinates(mine)
+        off = max(shapely.distance(Point(ends[0]), a["geom"]), shapely.distance(Point(ends[-1]), b["geom"])) / diag
+        gap = abs(shapely.length(mine) - want) / diag
+        cases.append({"a": a["label"], "b": b["label"], "agree": bool(gap <= DISTANCE_TOL and off <= DISTANCE_TOL),
+                      "gtx": f"{shapely.length(mine):.17g} (ends {off:.1e} off)", "geos": f"{want:.17g}"})
+    return cases
+
+
+def points_feature(label, pts):
+    return {"label": label, "geom": MultiPoint([tuple(p) for p in pts])}
+
+
+def point_sets(c):
+    """Sets of points to triangulate: Natural Earth's places, the corners of countries, random
+    clouds, clusters, and points on grids and circles, where many are on one circle."""
+    rng = random.Random(21)
+    sets = [points_feature("Natural Earth 1:110m places", [f["geom"].coords[0] for f in c["places110"]]),
+            points_feature("Earth places", [f["geom"].coords[0] for f in c["places"]])]
+    for f in c["countries110"][::4]:
+        sets.append(points_feature(f"corners of {f['label']}", shapely.get_coordinates(f["geom"])))
+    for n in (3, 4, 10, 100, 1000, 5000):
+        sets.append(points_feature(f"{n} random points", [(rng.uniform(0, 100), rng.uniform(0, 100)) for _ in range(n)]))
+    for k in range(10):
+        pts = []
+        for _ in range(rng.randint(2, 6)):
+            cx, cy, r = rng.uniform(0, 100), rng.uniform(0, 100), rng.uniform(0.01, 5)
+            pts += [(rng.gauss(cx, r), rng.gauss(cy, r)) for _ in range(rng.randint(5, 60))]
+        sets.append(points_feature(f"clusters {k}", pts))
+    for n in (3, 5, 10):
+        sets.append(points_feature(f"{n}×{n} grid", [(i, j) for i in range(n) for j in range(n)]))
+    sets.append(points_feature("10×10 grid turned 0.3 rad", [(i * math.cos(0.3) - j * math.sin(0.3), i * math.sin(0.3) + j * math.cos(0.3)) for i in range(10) for j in range(10)]))
+    for n in (8, 32):
+        sets.append(points_feature(f"{n} points on a circle", [(math.cos(2 * math.pi * i / n), math.sin(2 * math.pi * i / n)) for i in range(n)]))
+    sets.append(points_feature("points on a line", [(i, 2 * i) for i in range(8)]))
+    sets.append(points_feature("points a hair apart", [(0, 0), (1e-9, 0), (1, 0), (0, 1), (1, 1 + 1e-12), (0.5, 0.5)]))
+    return sets
+
+
+def distinct(f):
+    """`f`'s points, each once, in the order they come."""
+    seen, pts = set(), []
+    for p in map(tuple, shapely.get_coordinates(f["geom"])):
+        if p not in seen:
+            seen.add(p)
+            pts.append(p)
+    return points_feature(f["label"], pts)
+
+
+def voronoi_box(f, grow):
+    """The box GEOS cuts Voronoi polygons to by default, the points' box grown on each side by its
+    larger side, grown again by `grow` times that."""
+    x0, y0, x1, y1 = shapely.bounds(f["geom"])
+    d = max(x1 - x0, y1 - y0) * (1 + grow)
+    return (x0 - d, y0 - d, x1 + d, y1 + d)
+
+
+def u_shape():
+    """Points along a U, the shape a concave hull is made to follow."""
+    pts = [(x / 4, 0) for x in range(41)] + [(10, y / 4) for y in range(1, 41)] + [(0, y / 4) for y in range(1, 41)]
+    pts += [(x / 4, 10) for x in range(1, 13)] + [(10 - x / 4, 10) for x in range(1, 13)]
+    pts += [(3, y / 4) for y in range(12, 40)] + [(7, y / 4) for y in range(12, 40)] + [(x / 4, 3) for x in range(13, 28)]
+    return points_feature("points along a U", pts)
+
+
 # ---------------------------------------------------------------------------------------------
 # The run.
 
@@ -600,6 +851,26 @@ def build_cases(c, quick):
     touching_invalid = [f for f in touching if not f["geom"].is_valid]
     add("make_valid", "Make valid", family_make_valid, invalid + take(touching_invalid, 600))
     add("valid", "Validity", family_valid, invalid + touching + grid + take(c["countries110"], 177) + take(c["countries"], 242) + take(c["lakes"], 412) + take(c["rivers"], 478))
+
+    touching_valid = [f for f in touching if f["geom"].is_valid]
+    outlines = grid + c["countries110"] + c["lakes110"] + c["rivers110"] + take(countries, 242) + take(c["rivers"], 300) + take(touching_valid, 300)
+    add("boundary", "Boundaries", family_shape, "boundary", outlines, shapely.boundary)
+    points = point_sets(c)
+    add("convex_hull", "Convex hulls", family_shape, "convex_hull", outlines + take(c["places"], 50) + points, shapely.convex_hull)
+    hulls = []
+    for f in [u_shape()] + points + take(countries110, 60):
+        for ratio in (0.0, 0.05, 0.2, 0.5, 1.0):
+            for holes in (0, 1):
+                hulls.append((f, (ratio, holes)))
+    add("concave_hull", "Concave hulls", family_shape, "concave_hull", hulls, concave)
+    add("delaunay", "Delaunay triangles", family_delaunay, points)
+    add("voronoi", "Voronoi polygons", family_voronoi, [(distinct(f), voronoi_box(distinct(f), grow)) for f in points for grow in (0.0, 2.0)
+                                                         if len(distinct(f)["geom"].geoms) > 1])
+    far_pairs = [(a, b) for a, b in zip(countries110, countries110[7:] + countries110[:7])]
+    river_lake = neighbors(c["rivers110"], c["lakes110"]) + [(a, b) for a, b in zip(c["rivers110"], c["lakes110"])]
+    places_rivers = [(p, r) for p in take(c["places110"], 243) for r in c["rivers110"][::3]]
+    add("distance", "Distances", family_distance, take(grid_pairs, 300) + far_pairs + river_lake + take(places_rivers, 1000)
+        + take(river_pairs, 200) + take(lake_pairs, 200) + awkward + moved_pairs)
     return families
 
 
@@ -617,12 +888,13 @@ def report(data, meta, families):
     for name, fam in families.items():
         cases = fam["cases"]
         agree = sum(x["agree"] for x in cases)
+        settled = sum(1 for x in cases if not x["agree"] and (causes_for(name, x) or {}).get("referee", False))
         invalid = sum(not x.get("valid", True) for x in cases)
-        share = agree / len(cases) if cases else 1.0
+        share = (agree + settled) / len(cases) if cases else 1.0
         ok = share >= BAR and invalid == 0
         passed &= ok
         rows.append(f"<tr class='{'' if ok else 'bad'}'><td>{html.escape(fam['title'])}</td><td class='n'>{len(cases):,}</td>"
-                    f"<td class='n'>{agree:,}</td><td class='n'>{100 * share:.3f}%</td><td class='n'>{invalid:,}</td>"
+                    f"<td class='n'>{agree:,}</td><td class='n'>{settled:,}</td><td class='n'>{100 * share:.3f}%</td><td class='n'>{invalid:,}</td>"
                     f"<td class='n'>{fam['seconds']:.1f}</td></tr>")
         diffs = [x for x in cases if not x["agree"] or not x.get("valid", True)]
         if not diffs:
@@ -637,6 +909,9 @@ def report(data, meta, families):
             if "measures" in x:
                 m = x["measures"]
                 detail = ", ".join(f"{k} {v:.2e}" for k, v in m.items() if isinstance(v, float)) + f"; gtx {x['gtx_kind']}, GEOS {x['geos_kind']}"
+                if "ties" in x:
+                    detail += (f"; by exact arithmetic, {x['ties']} edges of gtx's triangulation could be either diagonal, and "
+                               f"{x['gtx_faults']} of its edges and {x['geos_faults']} of GEOS's are not Delaunay")
             else:
                 detail = f"gtx {x['gtx']}" + (f" (prepared {x['prepared']})" if x.get("prepared", x["gtx"]) != x["gtx"] else "") + f", GEOS {x['geos']}"
                 if x.get("reason"):
@@ -667,14 +942,21 @@ li {{ margin-bottom: .5rem; }}
 </style></head><body>
 <h1>Geometry against GEOS</h1>
 <p class="meta">gtx.geom, through build/geomcheck · GEOS {html.escape(meta['geos'])}, through shapely {html.escape(meta['shapely'])} · {html.escape(meta['at'])}</p>
-<p class="verdict">The bars are {100 * BAR:.1f}% of cases agreeing in each family and every polygon gtx makes valid by GEOS's test. They are <b>{'met' if passed else 'not met'}</b>.</p>
-<table><thead><tr><th>Family</th><th>Cases</th><th>Agree</th><th>Share</th><th>Invalid results</th><th>Seconds</th></tr></thead>
+<p class="verdict">The bars are {100 * BAR:.1f}% of cases in each family agreeing, or differing where exact arithmetic shows gtx's answer is right, and every polygon gtx makes valid by GEOS's test. They are <b>{'met' if passed else 'not met'}</b>.</p>
+<table><thead><tr><th>Family</th><th>Cases</th><th>Agree</th><th>gtx right by exact arithmetic</th><th>Share</th><th>Invalid results</th><th>Seconds</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table>
 <p>Relations must give the same DE-9IM matrix, and the same answer to each named relation, from the matrix and from the second geometry
 prepared. Overlay, union and make-valid results must cover the same ground: the area where they differ may be no more than
 {OVERLAY_TOL:g} of the inputs' areas, and their lines and points must lie within {OVERLAY_TOL:g} of the inputs' extent of each other.
 Buffers are held to {BUFFER_TOL:g} of the buffer's area and of its distance. GEOS's make-valid is its structure method, with collapsed
-parts dropped, as gtx's is.</p>
+parts dropped, as gtx's is. Boundaries and convex and concave hulls must cover the same ground, as overlay results must. Delaunay
+triangles and edges must be the same, position for position; each Voronoi polygon must cover the same ground as GEOS's for the same
+point, within {OVERLAY_TOL:g} of the box both are cut to; and the shortest line between two geometries must be as long as GEOS's
+distance, with its ends on the two, within {DISTANCE_TOL:g} of their extent.</p>
+<p>Where Delaunay triangles, Voronoi polygons or concave hulls differ, the in-circle test worked exactly, in fractions, judges the two
+triangulations they come from. A difference counts toward the bar only when gtx's triangulation is Delaunay and GEOS's is not, or
+when both are and they differ only in which diagonal they take where four positions are on one circle. The point sets are made to be
+hard: grids, points round a circle, a grid turned, points a hair apart.</p>
 <h2>What the differences are</h2>
 <ul>{causes or '<li>There are none to explain.</li>'}</ul>
 {''.join(sections)}
