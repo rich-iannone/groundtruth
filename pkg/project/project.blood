@@ -1,0 +1,635 @@
+/// A GroundTruth project is a folder, `NAME.gt`, that keeps a map as text a person can read, diff
+/// and keep in git. `project.json` says which layers the map shows, the top first, where each is
+/// read from and how it is drawn; how the map is drawn; and where it looks. `bookmarks.geojson`
+/// and `measurements.geojson` keep its bookmarks and measurements, `oplog.jsonl` is the op log of
+/// the operations that made its layers, and `data/` holds the layers made in it, as GeoJSON. A
+/// project is shared as a zip of the folder, `NAME.gtz`.
+namespace gtx.project
+
+/// What `project.json`'s `format` says, and the version of it this reads and writes.
+pub const FORMAT: str = "groundtruth-project"
+pub const FORMAT_VERSION: u64 = 1
+
+/// The files and folder a project holds, by their paths in it.
+pub const PROJECT_FILE: str = "project.json"
+pub const LOG_FILE: str = "oplog.jsonl"
+pub const BOOKMARKS_FILE: str = "bookmarks.geojson"
+pub const MEASUREMENTS_FILE: str = "measurements.geojson"
+pub const DATA_DIR: str = "data"
+
+/// A project folder's extension, and its zip's.
+pub const EXTENSION: str = ".gt"
+pub const ZIP_EXTENSION: str = ".gtz"
+
+/// The most a view zooms in, as a web map's zoom.
+pub const MAX_ZOOM: f64 = 22.0
+
+/// A failure: `code` is stable and kebab-case; `message` is for people.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "project-invalid", message } }
+
+// ---- What a project keeps
+
+/// How a layer is drawn. The words are those `colors`, `sizes`, `methods`, `ramps` and
+/// `largest_sizes` list.
+@derive(Eq, Show)
+pub struct Style {
+    /// Its color, or `""` for the one a layer of its kind starts with.
+    pub color: str
+    /// From 0, unseen, to 1.
+    pub opacity: f64
+    /// How thick its lines and how big its points are drawn.
+    pub size: str
+    /// The field its features are colored by, from `ramp` in `classes` classes found by `method`;
+    /// `""` to draw them all in `color`.
+    pub color_by: str
+    pub classes: u64
+    pub method: str
+    pub ramp: str
+    /// Whether its features are labeled, and by which field: `""` for its name field.
+    pub labels: bool
+    pub label_by: str
+    /// The condition its features are drawn by, as `gtx filter --where` takes it; `""` for all.
+    pub filter: str
+    /// The field circles at its features' middles are sized by, and how big the largest is;
+    /// `""` for none.
+    pub size_by: str
+    pub largest: str
+}
+
+/// A layer drawn as a layer starts.
+pub fn Style.default() -> Style {
+    Style { color: "", opacity: 1.0, size: "normal", color_by: "", classes: 5, method: "quantile", ramp: "viridis", labels: true, label_by: "", filter: "", size_by: "", largest: "medium" }
+}
+
+/// A layer of the map.
+@derive(Eq, Show)
+pub struct Layer {
+    /// Its name, which no other layer of the project has.
+    pub name: str
+    /// Where it is read from: a path relative to the project's folder (`data/rivers.geojson`,
+    /// `../countries.fgb`), an absolute path, or an https URL.
+    pub source: str
+    pub shown: bool
+    pub style: Style
+}
+
+/// How the map is drawn.
+@derive(Eq, Show)
+pub struct Settings {
+    /// The CRS it is drawn in when flat, as `gtx` takes one (`EPSG:8857`); `""` for the one the
+    /// map starts in.
+    pub crs: str
+    /// Whether it shows the globe.
+    pub globe: bool
+    /// What is drawn under the layers: `imagery`, `map` or `none`.
+    pub basemap: str
+    /// Whether the basemap's places are labeled, the graticule drawn, the globe's halo drawn,
+    /// and the streets drawn as the map is zoomed in.
+    pub labels: bool
+    pub graticule: bool
+    pub halo: bool
+    pub streets: bool
+}
+
+/// The map drawn as it starts.
+pub fn Settings.default() -> Settings {
+    Settings { crs: "", globe: true, basemap: "imagery", labels: true, graticule: true, halo: true, streets: true }
+}
+
+/// Where the map looks: the longitude and latitude at its middle, and the zoom, as a web map's.
+@derive(Copy, Eq, Show)
+pub struct View {
+    pub lon: f64
+    pub lat: f64
+    pub zoom: f64
+}
+
+/// What `project.json` keeps.
+@derive(Eq, Show)
+pub struct Project {
+    /// What wrote it: `GroundTruth 0.1.0`.
+    pub writer: str
+    /// Its layers, the top one first.
+    pub layers: Vec<Layer>
+    /// The name of the layer worked on; `""` for none.
+    pub active: str
+    pub map: Settings
+    /// Where the map looks; `.None` to frame its layers.
+    pub view: Option<View>
+}
+
+/// A project with nothing in it.
+pub fn Project.new(writer: str) -> Project {
+    Project { writer: writer.clone(), layers: [], active: "", map: Settings.default(), view: .None }
+}
+
+/// The layer called `name`.
+pub fn Project.layer(p: Project, name: str) -> Option<u64> {
+    for i in 0..p.layers.len() {
+        if p.layers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// ---- The words a style takes
+
+/// The colors a layer is drawn in, in the order the app shows them.
+pub fn colors() -> Vec<str> { ["sand", "water", "red", "orange", "gold", "green", "teal", "blue", "purple", "gray", "ink"] }
+
+/// How thick lines, and how big points, are drawn, thinnest first.
+pub fn sizes() -> Vec<str> { ["fine", "normal", "bold", "heavy"] }
+
+/// How the classes of a field colored by are found: with as many features in each, of equal
+/// widths, or at natural breaks (Jenks).
+pub fn methods() -> Vec<str> { ["quantile", "equal", "natural"] }
+
+/// The color ramps a field is colored from.
+pub fn ramps() -> Vec<str> { ["viridis", "blues", "greens", "heat", "purples", "cool-warm"] }
+
+/// How big the largest circle sized by a field is.
+pub fn largest_sizes() -> Vec<str> { ["small", "medium", "large"] }
+
+/// What the map can draw under the layers.
+pub fn basemaps() -> Vec<str> { ["imagery", "map", "none"] }
+
+/// The fewest and most classes a field is colored in.
+pub const FEWEST_CLASSES: u64 = 2
+pub const MOST_CLASSES: u64 = 7
+
+/// Where `word` is in `words`.
+pub fn index_of(words: [str], word: str) -> Option<u64> {
+    for i in 0..words.len() {
+        if words[i] == word { return .Some(i) }
+    }
+    .None
+}
+
+/// `words` as a list for a message: "a, b or c".
+priv fn listed(words: [str]) -> str {
+    let head: Vec<str> = []
+    if words.len() < 2 {
+        for w in words { head.push(w.clone()) }
+        return std.text.join(head, "")
+    }
+    for i in 0..words.len() - 1 { head.push(words[i].clone()) }
+    "${std.text.join(head, ", ")} or ${words[words.len() - 1]}"
+}
+
+// ---- JSON
+
+priv fn str_json(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn bool_json(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn number_json(x: f64) -> std.json.Value {
+    let text: str = ""
+    text.push_f64_shortest_compact(x)
+    .Number { value: std.json.Number { text } }
+}
+
+priv fn list_json(items: [std.json.Value]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for v in items { b.push(v.clone()) }
+    .List { items: move b }
+}
+
+priv fn style_json(s: Style) -> std.json.Value {
+    let d = Style.default()
+    let o = std.json.object()
+    if s.color != d.color { o.push("color", str_json(s.color)) }
+    if s.opacity != d.opacity { o.push("opacity", number_json(s.opacity)) }
+    if s.size != d.size { o.push("size", str_json(s.size)) }
+    if s.color_by != d.color_by {
+        o.push("color_by", str_json(s.color_by))
+        if s.classes != d.classes { o.push("classes", std.json.Value.from_u64(s.classes)) }
+        if s.method != d.method { o.push("method", str_json(s.method)) }
+        if s.ramp != d.ramp { o.push("ramp", str_json(s.ramp)) }
+    }
+    if s.labels != d.labels { o.push("labels", bool_json(s.labels)) }
+    if s.label_by != d.label_by { o.push("label_by", str_json(s.label_by)) }
+    if s.filter != d.filter { o.push("filter", str_json(s.filter)) }
+    if s.size_by != d.size_by {
+        o.push("size_by", str_json(s.size_by))
+        if s.largest != d.largest { o.push("largest", str_json(s.largest)) }
+    }
+    o.finish()
+}
+
+priv fn layer_json(l: Layer) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", str_json(l.name))
+    o.push("source", str_json(l.source))
+    if !l.shown { o.push("shown", bool_json(false)) }
+    let style = style_json(l.style)
+    if style.len() > 0 { o.push("style", style) }
+    o.finish()
+}
+
+priv fn settings_json(m: Settings) -> std.json.Value {
+    let o = std.json.object()
+    if m.crs != "" { o.push("crs", str_json(m.crs)) }
+    o.push("globe", bool_json(m.globe))
+    o.push("basemap", str_json(m.basemap))
+    o.push("labels", bool_json(m.labels))
+    o.push("graticule", bool_json(m.graticule))
+    o.push("halo", bool_json(m.halo))
+    o.push("streets", bool_json(m.streets))
+    o.finish()
+}
+
+/// `x` to `places` decimal places, as far as a double holds them.
+pub fn rounded(x: f64, places: u64) -> f64 {
+    let k = std.f64.pow(10.0, places.to_f64())
+    std.f64.round(x * k) / k
+}
+
+/// The project as `project.json` holds it: laid out over lines, two spaces in for each level,
+/// with what is as a layer starts left out of its style, and a newline at the end.
+pub fn Project.to_json(p: Project) -> str {
+    let o = std.json.object()
+    o.push("format", str_json(FORMAT))
+    o.push("version", std.json.Value.from_u64(FORMAT_VERSION))
+    if p.writer != "" { o.push("writer", str_json(p.writer)) }
+    let layers: Vec<std.json.Value> = []
+    for l in p.layers { layers.push(layer_json(l)) }
+    o.push("layers", list_json(layers))
+    if p.active != "" { o.push("active", str_json(p.active)) }
+    o.push("map", settings_json(p.map))
+    if p.view is .Some(v) {
+        let view = std.json.object()
+        let center: Vec<std.json.Value> = [number_json(rounded(v.lon, 6)), number_json(rounded(v.lat, 6))]
+        view.push("center", list_json(center))
+        view.push("zoom", number_json(rounded(v.zoom, 2)))
+        o.push("view", view.finish())
+    }
+    pretty(o.finish())
+}
+
+/// `v` as JSON laid out over lines: two spaces in for each level, and an array of numbers,
+/// strings and booleans on one line; with a newline at the end.
+pub fn pretty(v: std.json.Value) -> str {
+    let out: str = ""
+    pretty_into(mut out, v, 0)
+    out.push("\n")
+    out
+}
+
+priv fn indent(mut out: str, depth: u64) {
+    for _ in 0..depth { out.push("  ") }
+}
+
+priv fn is_flat(v: std.json.Value) -> bool {
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let x = items.get(i)
+            if x is .List { .. } { return false }
+            if x is .Object { .. } { return false }
+        }
+    }
+    true
+}
+
+priv fn pretty_into(mut out: str, v: std.json.Value, depth: u64) {
+    if v is .Object { keys, values } {
+        let n = std.num.min(keys.len(), values.len())
+        if n == 0 {
+            out.push("{}")
+            return
+        }
+        out.push("{\n")
+        for i in 0..n {
+            indent(mut out, depth + 1)
+            let k: str = ""
+            k.push(keys.get(i))
+            out.push(str_json(k).encode())
+            out.push(": ")
+            pretty_into(mut out, values.get(i).clone(), depth + 1)
+            if i + 1 < n { out.push(",") }
+            out.push("\n")
+        }
+        indent(mut out, depth)
+        out.push("}")
+        return
+    }
+    if v is .List { items } {
+        if items.len() == 0 {
+            out.push("[]")
+            return
+        }
+        if is_flat(v) {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(items.get(i).encode()) }
+            out.push("[${std.text.join(parts, ", ")}]")
+            return
+        }
+        out.push("[\n")
+        for i in 0..items.len() {
+            indent(mut out, depth + 1)
+            pretty_into(mut out, items.get(i).clone(), depth + 1)
+            if i + 1 < items.len() { out.push(",") }
+            out.push("\n")
+        }
+        indent(mut out, depth)
+        out.push("]")
+        return
+    }
+    out.push(v.encode())
+}
+
+// ---- Reading it
+
+priv fn member(j: std.json.Value, key: str) -> Option<std.json.Value> {
+    if j.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// The string member `key` of `j`, or `fallback` when it is not there; a failure, naming it as
+/// `what` does, when it is no string, or there is no fallback.
+priv fn text_member(j: std.json.Value, key: str, fallback: Option<str>, what: str) -> str fails { Error } {
+    if member(j, key) is .Some(v) {
+        return v.as_str() ?? fail invalid("$what`$key` must be a string")
+    }
+    (fallback ?? fail invalid("$what`$key` is missing")).clone()
+}
+
+priv fn bool_member(j: std.json.Value, key: str, fallback: bool, what: str) -> bool fails { Error } {
+    if member(j, key) is .Some(v) {
+        return v.as_bool() ?? fail invalid("$what`$key` must be true or false")
+    }
+    fallback
+}
+
+priv fn number_member(j: std.json.Value, key: str, fallback: f64, what: str) -> f64 fails { Error } {
+    if member(j, key) is .Some(v) {
+        let x = v.as_f64() ?? fail invalid("$what`$key` must be a number")
+        if !x.is_finite() { fail invalid("$what`$key` must be a number") }
+        return x
+    }
+    fallback
+}
+
+/// The member `key` of `j`, one of `words`.
+priv fn word_member(j: std.json.Value, key: str, words: [str], fallback: str, what: str) -> str fails { Error } {
+    let w = text_member(j, key, .Some(fallback.clone()), what)?
+    if index_of(words, w) == .None { fail invalid("$what`$key` is ${listed(words)}, not `$w`") }
+    w
+}
+
+/// An object member `key` of `j`: a failure when it is there but no object.
+priv fn object_member(j: std.json.Value, key: str, what: str) -> Option<std.json.Value> fails { Error } {
+    let v = member(j, key) ?? (return .None)
+    if !(v is .Object { .. }) { fail invalid("$what`$key` must be an object") }
+    .Some(v)
+}
+
+priv fn style_of(j: std.json.Value, what: str) -> Style fails { Error } {
+    let d = Style.default()
+    let color = text_member(j, "color", .Some(d.color), what)?
+    if color != "" && index_of(colors(), color) == .None { fail invalid("$what`color` is ${listed(colors())}, not `$color`") }
+    let opacity = number_member(j, "opacity", d.opacity, what)?
+    if opacity < 0.0 || opacity > 1.0 { fail invalid("$what`opacity` is from 0 to 1, not $opacity") }
+    let classes = d.classes
+    if member(j, "classes") is .Some(v) {
+        classes = v.as_u64() ?? fail invalid("$what`classes` must be a whole number")
+    }
+    if classes < FEWEST_CLASSES || classes > MOST_CLASSES { fail invalid("$what`classes` is from $FEWEST_CLASSES to $MOST_CLASSES, not $classes") }
+    Style {
+        color
+        opacity
+        size: word_member(j, "size", sizes(), d.size, what)?
+        color_by: text_member(j, "color_by", .Some(d.color_by), what)?
+        classes
+        method: word_member(j, "method", methods(), d.method, what)?
+        ramp: word_member(j, "ramp", ramps(), d.ramp, what)?
+        labels: bool_member(j, "labels", d.labels, what)?
+        label_by: text_member(j, "label_by", .Some(d.label_by), what)?
+        filter: text_member(j, "filter", .Some(d.filter), what)?
+        size_by: text_member(j, "size_by", .Some(d.size_by), what)?
+        largest: word_member(j, "largest", largest_sizes(), d.largest, what)?
+    }
+}
+
+priv fn layer_of(j: std.json.Value, at: u64) -> Layer fails { Error } {
+    let what = "layer ${at + 1}: "
+    if !(j is .Object { .. }) { fail invalid("layer ${at + 1} must be an object") }
+    let name = text_member(j, "name", .None, what)?
+    if std.text.trim(name) == "" { fail invalid("$what`name` must not be empty") }
+    let source = text_member(j, "source", .None, "layer `$name`: ")?
+    if std.text.trim(source) == "" { fail invalid("layer `$name`: `source` must not be empty") }
+    let style = if object_member(j, "style", "layer `$name`: ")? is .Some(s) { style_of(s, "layer `$name`: style's ")? } else { Style.default() }
+    Layer { name, source, shown: bool_member(j, "shown", true, "layer `$name`: ")?, style }
+}
+
+priv fn settings_of(j: std.json.Value) -> Settings fails { Error } {
+    let d = Settings.default()
+    let what = "map's "
+    Settings {
+        crs: text_member(j, "crs", .Some(d.crs), what)?
+        globe: bool_member(j, "globe", d.globe, what)?
+        basemap: word_member(j, "basemap", basemaps(), d.basemap, what)?
+        labels: bool_member(j, "labels", d.labels, what)?
+        graticule: bool_member(j, "graticule", d.graticule, what)?
+        halo: bool_member(j, "halo", d.halo, what)?
+        streets: bool_member(j, "streets", d.streets, what)?
+    }
+}
+
+priv fn view_of(j: std.json.Value) -> View fails { Error } {
+    let c = member(j, "center") ?? fail invalid("view's `center` is missing")
+    let xs: Vec<f64> = []
+    if c is .List { items } {
+        for i in 0..items.len() {
+            let x = items.get(i).as_f64() ?? fail invalid("view's `center` must be [longitude, latitude]")
+            xs.push(x)
+        }
+    }
+    if xs.len() != 2 { fail invalid("view's `center` must be [longitude, latitude]") }
+    let lon = xs[0]
+    let lat = xs[1]
+    if !(lon.is_finite() && lat.is_finite() && std.f64.abs(lon) <= 180.0 && std.f64.abs(lat) <= 90.0) { fail invalid("view's `center` must be a longitude from -180 to 180 and a latitude from -90 to 90") }
+    let zoom = number_member(j, "zoom", 0.0, "view's ")?
+    if zoom < 0.0 || zoom > MAX_ZOOM { fail invalid("view's `zoom` is from 0 to 22, not $zoom") }
+    View { lon, lat, zoom }
+}
+
+/// The project `project.json` holds as `text`. Fails with `project-version` when a newer
+/// GroundTruth wrote it, and with `project-invalid`, saying why, when it is not one; what it
+/// holds that this does not know is passed over.
+pub fn Project.parse(text: str) -> Project fails { Error } {
+    let j = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let e = std.json.Bad { at, field, expected, found }
+            fail invalid("it is not JSON: ${e.format_in(text)}")
+        },
+    }
+    if !(j is .Object { .. }) { fail invalid("it is not a JSON object") }
+    if text_member(j, "format", .Some(""), "")? != FORMAT { fail invalid("it is not a GroundTruth project: its `format` is not `$FORMAT`") }
+    let version = if member(j, "version") is .Some(v) { v.as_u64() ?? fail invalid("`version` must be a whole number") } else { fail invalid("`version` is missing") }
+    if version == 0 { fail invalid("`version` is from 1") }
+    if version > FORMAT_VERSION { fail Error { code: "project-version", message: "it is version $version of the project format, from a newer GroundTruth; this one reads version $FORMAT_VERSION" } }
+    let layers: Vec<Layer> = []
+    if member(j, "layers") is .Some(ls) {
+        if !(ls is .List { .. }) { fail invalid("`layers` must be an array") }
+        if ls is .List { items } {
+            for i in 0..items.len() {
+                let l = layer_of(items.get(i).clone(), i)?
+                for k in layers {
+                    if k.name == l.name { fail invalid("two layers are called `${l.name}`") }
+                }
+                layers.push(l)
+            }
+        }
+    }
+    let active = text_member(j, "active", .Some(""), "")?
+    let p = Project {
+        writer: text_member(j, "writer", .Some(""), "")?
+        layers
+        active
+        map: if object_member(j, "map", "")? is .Some(m) { settings_of(m)? } else { Settings.default() }
+        view: if object_member(j, "view", "")? is .Some(v) { .Some(view_of(v)?) } else { .None }
+    }
+    if p.active != "" && p.layer(p.active) == .None { fail invalid("`active` is `${p.active}`, which no layer is called") }
+    p
+}
+
+// ---- Where its layers are
+
+/// Whether `source` is a URL rather than a path.
+pub fn is_url(source: str) -> bool { std.text.contains(source, "://") }
+
+/// The file at `path`, an absolute path, as the project in the folder `dir` names it: relative
+/// to `dir` when it is in the folder `dir` is in, so that the two move together, and else as it
+/// is. A URL, or a relative path, is as it is.
+pub fn source_of(dir: str, path: str) -> str {
+    let f = std.path.host_flavor()
+    if is_url(path) || !std.path.is_abs_in(f, path) { return path.clone() }
+    let above = (try { std.path.parent_in(f, dir)? }).ok() ?? return path.clone()
+    if std.path.is_root_in(f, above) || !std.path.is_under_in(f, path, above) { return path.clone() }
+    let r = std.path.relative_in(f, dir, path)
+    if r == "" { path.clone() } else { r }
+}
+
+/// Where the layer the project in the folder `dir` reads from `source` is: relative to `dir`
+/// when it is a relative path, and else as it is.
+pub fn source_path(dir: str, source: str) -> str {
+    let f = std.path.host_flavor()
+    if is_url(source) || std.path.is_abs_in(f, source) { return source.clone() }
+    std.path.normalize_in(f, std.path.join_in(f, dir, source))
+}
+
+/// Whether `source` is in the project's own `data/` folder.
+pub fn is_data(source: str) -> bool { source.starts_with("$DATA_DIR/") && !std.text.contains(source, "..") }
+
+/// A name for a file of `data/` made from `name`: its letters, digits, dots, dashes and
+/// underscores, with a dash for anything else; `layer` when that leaves nothing.
+pub fn file_stem(name: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = name
+    for c in b {
+        let plain = (c >= 0x61u8 && c <= 0x7au8) || (c >= 0x41u8 && c <= 0x5au8) || (c >= 0x30u8 && c <= 0x39u8) || c == 0x2eu8 || c == 0x2du8 || c == 0x5fu8 || c >= 0x80u8
+        if plain {
+            out.push(c)
+        } else if out.len() > 0 && out[out.len() - 1] != 0x2du8 {
+            out.push(0x2du8)
+        }
+    }
+    let t = std.text.trim_matches(std.text.from_utf8_lossy(out), "-.")
+    if t == "" { "layer" } else { t }
+}
+
+/// The project's name: its folder's, without `.gt`.
+pub fn name_of(dir: str) -> str {
+    let f = std.path.host_flavor()
+    let base = (try { std.path.file_name_in(f, std.path.trim_dir_in(f, dir))? }).ok() ?? dir.clone()
+    if base.ends_with(EXTENSION) && base.len() > EXTENSION.len() { base[..base.len() - EXTENSION.len()].clone() } else { base }
+}
+
+/// Whether `path` names a project: its folder, ending in `.gt`, or its `project.json` in one.
+pub fn is_project(path: str) -> bool {
+    let f = std.path.host_flavor()
+    let p = std.path.trim_dir_in(f, path)
+    if p.ends_with(EXTENSION) { return true }
+    let base = (try { std.path.file_name_in(f, p)? }).ok() ?? ""
+    if base != PROJECT_FILE { return false }
+    let dir = (try { std.path.parent_in(f, p)? }).ok() ?? ""
+    dir.ends_with(EXTENSION)
+}
+
+/// The folder of the project `path` names: itself, or the folder its `project.json` is in.
+pub fn folder_of(path: str) -> str {
+    let f = std.path.host_flavor()
+    let p = std.path.trim_dir_in(f, path)
+    if p.ends_with(EXTENSION) { return p }
+    (try { std.path.parent_in(f, p)? }).ok() ?? p
+}
+
+// ---- The files it holds
+
+/// The files in the project folder `dir`, by their paths in it, with `/` between folders,
+/// sorted: all but hidden ones, such as `.DS_Store`, and links, which a project does not follow.
+pub fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    walk(dir, "", mut out, 0)?
+    out
+}
+
+priv fn walk(dir: str, at: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } fails { Error } {
+    if depth > 16 { fail invalid("`$at` is folders more than 16 deep") }
+    let f = std.path.host_flavor()
+    let here = if at == "" { dir.clone() } else { std.path.join_in(f, dir, at) }
+    let listed = try { std.sys.Fs.list(here)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: "project-read", message: "cannot read the folder `$here`: ${kind.message()}" },
+    }
+    let names: Vec<(str, bool)> = []
+    for e in listed {
+        if e.name.starts_with(".") { continue }
+        if e.kind == .File { names.push((e.name.clone(), false)) } else if e.kind == .Dir { names.push((e.name.clone(), true)) }
+    }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    for (name, folder) in names {
+        let rel = if at == "" { name.clone() } else { "$at/$name" }
+        if folder { walk(dir, rel, mut out, depth + 1)? } else { out.push(rel) }
+    }
+}
+
+/// The project folder `dir`'s files, as members of a zip under its own name: `Atlas.gt/...`.
+pub fn members_of(dir: str) -> Vec<Member> needs { std.sys.Fs } fails { Error } {
+    let f = std.path.host_flavor()
+    let top = (try { std.path.file_name_in(f, std.path.trim_dir_in(f, dir))? }).ok() ?? "project.gt"
+    let out: Vec<Member> = []
+    for rel in files_in(dir)? {
+        let path = std.path.join_in(f, dir, rel)
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => fail Error { code: "project-read", message: "cannot read `$path`: ${kind.message()}" },
+        }
+        out.push(Member { path: "$top/$rel", bytes })
+    }
+    out
+}
+
+/// The project a zip holds, from its members: the name of the one folder they are all in, which
+/// ends in `.gt` and holds a `project.json`, and its files by their paths in it.
+pub fn project_in(members: [Member]) -> (str, Vec<Member>) fails { Error } {
+    let top = ""
+    let out: Vec<Member> = []
+    for m in members {
+        let cut = std.text.split_once(m.path, "/") ?? fail Error { code: "zip-project", message: "`${m.path}` is not in a project's folder" }
+        if top == "" { top = cut.before.clone() }
+        if cut.before != top { fail Error { code: "zip-project", message: "it holds more than one folder: `$top` and `${cut.before}`" } }
+        out.push(Member { path: cut.after.clone(), bytes: m.bytes.clone() })
+    }
+    if top == "" { fail Error { code: "zip-project", message: "it holds no project" } }
+    if !top.ends_with(EXTENSION) { fail Error { code: "zip-project", message: "its folder, `$top`, is not a project's: its name does not end in `$EXTENSION`" } }
+    let has = for m in out {
+        if m.path == PROJECT_FILE { break true }
+    } else {
+        false
+    }
+    if !has { fail Error { code: "zip-project", message: "`$top` holds no `$PROJECT_FILE`" } }
+    (top, out)
+}
