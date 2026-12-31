@@ -523,7 +523,7 @@ function index() {
     ctx.setTransform(s, 0, 0, s, 0, 0);
     const hit = pos => result?.touched.has(pos);
 
-    // Each country is in its group's colour: strong when it was read, faint when it was not.
+    // Each country is in its group's color: strong when it was read, faint when it was not.
     paths.forEach((p, k) => {
       const pos = leaves[k];
       ctx.fillStyle = color(group[pos], !result ? 0.42 : hit(pos) ? 0.78 : 0.16);
@@ -732,7 +732,7 @@ const CRS_PRESETS = [
   { label: "Europe", kind: "WKT", file: "crs/europe.wkt" },
   { label: "The United States", kind: "WKT", file: "crs/conus.wkt" },
   { label: "The Pacific", kind: "PROJJSON", file: "crs/pacific.json" },
-  { label: "Centred on Finland", kind: "PROJJSON", file: "crs/finland.json" },
+  { label: "Centered on Finland", kind: "PROJJSON", file: "crs/finland.json" },
 ];
 
 function kindOf(text) {
