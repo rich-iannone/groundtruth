@@ -2722,6 +2722,114 @@ pub fn LiveMap.within(m: LiveMap, v: Viewport, j: u64, x0: f64, y0: f64, x1: f64
     out
 }
 
+/// Whether (`x`, `y`) is inside `ring`, by even-odd.
+priv fn in_ring(x: f64, y: f64, ring: [gtx.geom.Coord]) -> bool {
+    let inside = false
+    if ring.len() < 3 { return false }
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[j]
+        if (a.y > y) != (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+/// Which side of the line from `a` to `b` (`x`, `y`) is on: above zero to the left.
+priv fn side_of(a: gtx.geom.Coord, b: gtx.geom.Coord, x: f64, y: f64) -> f64 {
+    (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+}
+
+/// Whether the segment from (`ax`, `ay`) to (`bx`, `by`) crosses an edge of `ring`, whose box
+/// is `around`.
+priv fn segment_crosses(ax: f64, ay: f64, bx: f64, by: f64, ring: [gtx.geom.Coord], around: gtx.geom.Bbox) -> bool {
+    if std.f64.max(ax, bx) < around.minx || std.f64.min(ax, bx) > around.maxx || std.f64.max(ay, by) < around.miny || std.f64.min(ay, by) > around.maxy { return false }
+    let p = gtx.geom.xy(ax, ay)
+    let q = gtx.geom.xy(bx, by)
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        let c = ring[j]
+        let d = ring[i]
+        j = i
+        let d1 = side_of(p, q, c.x, c.y)
+        let d2 = side_of(p, q, d.x, d.y)
+        if (d1 > 0.0 && d2 > 0.0) || (d1 < 0.0 && d2 < 0.0) { continue }
+        let d3 = side_of(c, d, ax, ay)
+        let d4 = side_of(c, d, bx, by)
+        if (d3 > 0.0 && d4 > 0.0) || (d3 < 0.0 && d4 < 0.0) { continue }
+        return true
+    }
+    false
+}
+
+/// Whether feature `r` meets `ring`, in projected units, whose box is `around`: a position of
+/// it is inside the ring, a line or a ring of it crosses the ring's edge, or the ring is inside
+/// the area it fills.
+priv fn Shapes.meets_ring(s: Shapes, r: u64, ring: [gtx.geom.Coord], around: gtx.geom.Bbox) -> bool {
+    if s.points {
+        let x = s.xy[2 * r]
+        return !x.is_nan() && in_ring(x, s.xy[2 * r + 1], ring)
+    }
+    let cx = ring[0].x
+    let cy = ring[0].y
+    let inside = false
+    for k in s.feature_at[r]..s.feature_at[r + 1] {
+        let rk = s.kinds[k]
+        if rk == RUN_OUTLINE { continue }
+        let a = s.run_at[k]
+        let e = s.run_at[k + 1]
+        for i in a..e {
+            let x = s.xy[2 * i]
+            let y = s.xy[2 * i + 1]
+            if in_ring(x, y, ring) { return true }
+            if i > a && rk != RUN_POINTS && segment_crosses(s.xy[2 * i - 2], s.xy[2 * i - 1], x, y, ring, around) { return true }
+        }
+        if (rk == RUN_POLYGON || rk == RUN_RING) && e > a {
+            if segment_crosses(s.xy[2 * e - 2], s.xy[2 * e - 1], s.xy[2 * a], s.xy[2 * a + 1], ring, around) { return true }
+            let j = e - 1
+            for i in a..e {
+                let xi = s.xy[2 * i]
+                let yi = s.xy[2 * i + 1]
+                let xj = s.xy[2 * j]
+                let yj = s.xy[2 * j + 1]
+                if (yi > cy) != (yj > cy) && cx < (xj - xi) * (cy - yi) / (yj - yi) + xi { inside = !inside }
+                j = i
+            }
+        }
+    }
+    inside
+}
+
+/// The features of source `j` drawn in view `v` that meet the ring through the pixels `ring`,
+/// in order, as `within` finds those a box meets: a lasso drawn around them, closed from its
+/// last pixel to its first.
+pub fn LiveMap.within_ring(m: LiveMap, v: Viewport, j: u64, ring: [gtx.geom.Coord]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !m.current(j) || ring.len() < 3 { return out }
+    let zoom = m.zoom(v)
+    let at: Vec<gtx.geom.Coord> = []
+    let b = gtx.geom.Bbox.empty()
+    for p in ring {
+        let q = v.to_map(p.x, p.y)
+        b = b.union(gtx.geom.Bbox.of(q.x, q.y, q.x, q.y))
+        at.push(q)
+    }
+    let s = m.shapes[j]
+    for i in 0..m.style.layers.len() {
+        let sl = m.style.layers[i]
+        if sl.kind == .Background || sl.kind == .Symbol || sl.kind == .Raster || !sl.pickable || m.source_of[i] != .Some(j) || !m.drawable(i, zoom) { continue }
+        let centered = m.centers(i)
+        for r in m.rows_in(i, j, b, zoom) {
+            let meets = if centered { m.anchors[j].meets_ring(r, at, b) } else { s.meets_ring(r, at, b) }
+            if meets { out.push(r) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
 /// A picture of one feature for showing over a view, and where it goes.
 @derive(Copy, Eq, Show)
 pub struct Highlight {
