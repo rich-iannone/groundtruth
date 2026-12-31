@@ -96,7 +96,7 @@ def geometry_layer():
         feature("square", "Polygon", [sq(0, 0, 4)]),
         feature("clockwise", "Polygon", [back(sq(10, 0, 4))]),
         feature("holed", "Polygon", [sq(20, 0, 10), back(sq(22, 2, 2))]),
-        feature("hole-counter-clockwise", "Polygon", [sq(40, 0, 10), sq(42, 2, 2)]),
+        feature("hole-counterclockwise", "Polygon", [sq(40, 0, 10), sq(42, 2, 2)]),
         feature("bowtie", "Polygon", [[[60, 0], [62, 2], [62, 0], [60, 2], [60, 0]]]),
         feature("hole-outside", "Polygon", [sq(70, 0, 2), back(sq(75, 0, 1))]),
         feature("rings-cross", "Polygon", [sq(80, 0, 4), back(sq(83, 1, 2))]),

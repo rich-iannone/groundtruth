@@ -91,9 +91,9 @@ errors
   feature 4 "United States of America": self-intersection: a ring crosses or touches itself at -140.986, 69.712
   feature 14 "Sudan": self-intersection: a ring crosses or touches itself at 33.963393, 9.464285
 warnings
-  wrong-orientation: the shell runs clockwise; RFC 7946 wants counter-clockwise: 177 features, the first feature 0 "Fiji"
+  wrong-orientation: the shell runs clockwise; RFC 7946 wants counterclockwise: 177 features, the first feature 0 "Fiji"
   duplicate-points: consecutive positions repeat: 4 features, the first feature 4 "United States of America"
-  wrong-orientation: a hole runs counter-clockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
+  wrong-orientation: a hole runs counterclockwise; RFC 7946 wants clockwise: feature 25 "South Africa"
 $ echo $?
 1
 """
