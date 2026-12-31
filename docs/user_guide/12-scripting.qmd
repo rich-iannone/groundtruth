@@ -212,14 +212,20 @@ Each report has `op`, the operation that made it, and then the members for that 
 | `doctor` | `crs.doctor@1` | `features`, `crs`, `label`, `extent`, `lonlat`, `fits`, `findings`, `candidates`, `ok` |
 | `set-crs` | `layer.set_crs@1` | `features_in`, `features_out`, `crs`, `was` |
 | `swap-xy` | `vector.swap_xy@1` | `features_in`, `features_out`, `positions` |
-| `repair` | `vector.repair@1` | `features_in`, `features_out`, `fixed`, `changed`, `emptied`, `still_invalid`, `tolerance` |
+| `repair` | `vector.repair@2` | `features_in`, `features_out`, `fixed`, `rebuilt`, `changed`, `emptied`, `still_invalid`, `tolerance` |
 | `explode` | `vector.explode@1` | `features_in`, `features_out`, `split` |
 | `calc` | `table.calculate@1` | `features_in`, `features_out`, `field`, `added`, `set`, `nulls`, `type` |
+| `buffer` | `vector.buffer@1` | `features_in`, `features_out`, `distance`, `unit`, `emptied` |
+| `erase` | `vector.erase@1` | `features_in`, `features_out`, `cut`, `erased` |
+| `dissolve` | `vector.dissolve@1` | `features_in`, `features_out` |
+| `spatial-filter` | `vector.spatial_filter@1` | `features_in`, `features_out`, `relation` |
 
-`cut` is the number of features that crossed the edge of the box, `emptied` the number left empty
-because the CRS cannot show them, or with nothing to keep once repaired, and `total` the sum of
-the new field, in its `unit`. `fixed` counts a repair's fixes by the code `validate` gives each
-problem, and `split` is the number of features that had more than one part. A clip's report:
+`cut` is the number of features that crossed the edge of the box or the mask, and `erased` the
+number an erase took away whole. `emptied` is the number left empty because the CRS cannot show
+them, with nothing to keep once repaired, or shrunk away by a buffer, and `total` the sum of the
+new field, in its `unit`. `fixed` counts a repair's gentle fixes by the code `validate` gives each
+problem, and `rebuilt` the geometries it rebuilt. `split` is the number of features that had more
+than one part, and `relation` the relation a spatial filter kept features by. A clip's report:
 
 ```{.bash filename="Terminal"}
 gtx clip countries.geojson europe.geojson --bbox -25,34,45,72 --json --quiet
@@ -411,7 +417,7 @@ The examples work on the Natural Earth layers of the repository's `tests/fixture
 runs every one. `gtx help COMMAND` lists them, and the [operation reference](../operations/index.qmd)
 gives a page to each operation, made from the same JSON.
 
-`gtx ops --json` gives all seventeen operations as one JSON array. That is enough for a program, or
+`gtx ops --json` gives all twenty-one operations as one JSON array. That is enough for a program, or
 an AI agent, to learn what `gtx` can do and call it correctly without reading its help.
 
 Each property of `params` is an option of the same name, so `bbox` is `--bbox`. On the command
@@ -442,8 +448,8 @@ The `hints` say how an operation behaves:
 Each operation has an id, such as `vector.clip`, and a version. The version goes up when a change
 to its parameters would break the commands that use it, and the `key`, `vector.clip@1`, has both.
 Reports name the key in `op`. `gtx ops` takes an id or a key as well as a command, and a key
-whose version is not the current one is an error, so a script can check that the operations it
-was written for are still the same:
+whose version `gtx` does not have is an error, so a script can check that the operations it was
+written for are still there:
 
 ```{.bash filename="Terminal"}
 gtx ops vector.clip@2
@@ -454,8 +460,17 @@ error[op-version]: `vector.clip` has no version 2; the current one is vector.cli
 run `gtx help ops` for usage
 ```
 
-An [op log](op-log.qmd) records the key of each operation run, so a log can be replayed by the
-versions of the operations that made it.
+When a new version changes what an operation does, the old one is kept, and runs with its key
+in place of the command. `vector.repair@1` makes only the repairs that reshape nothing, as repair
+did before it could rebuild a geometry:
+
+```{.bash filename="Terminal"}
+gtx vector.repair@1 broken.geojson gently.geojson
+```
+
+`gtx ops vector.repair@1` gives its schema, but `gtx ops` and `gtx ops --json` list only the
+current versions. An [op log](op-log.qmd) records the key of each operation run, so a log can be
+replayed by the versions of the operations that made it.
 
 `gtx --version` gives the version of `gtx` itself:
 
