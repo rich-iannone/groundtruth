@@ -43,6 +43,10 @@ GUIDE = {
     "repair": ("checking-geometry#repairing", "Repairing"),
     "explode": ("clipping-and-simplifying#splitting-multipart-features", "Splitting Multipart Features"),
     "calc": ("filtering-and-selecting#calculating-fields", "Calculating Fields"),
+    "buffer": ("overlay-and-buffers#buffering", "Buffering"),
+    "erase": ("overlay-and-buffers#erasing", "Erasing"),
+    "dissolve": ("overlay-and-buffers#dissolving", "Dissolving"),
+    "spatial-filter": ("overlay-and-buffers#selecting-by-location", "Selecting by Location"),
 }
 
 # How each operation treats coordinates, their units and their CRS.
@@ -68,7 +72,11 @@ NOTES = {
     "clip": "The box is in the layer's CRS and its units, unless `crs` gives another. Then the box used is "
     "the smallest one in the layer's CRS that holds the box given, so its edges are straight lines in the "
     "layer's CRS; [A Box in Another CRS](../user-guide/clipping-and-simplifying.qmd#a-box-in-another-crs) "
-    "shows one. Where an edge is cut, the new position's Z and M values are interpolated along it.",
+    "shows one. Where an edge is cut, the new position's Z and M values are interpolated along it. A "
+    "`mask` in another CRS is put into the layer's first, and the clip is made in the plane of the layer's "
+    "coordinates, so in longitude and latitude an edge of the mask is a straight line in degrees; the "
+    "geometries it gives have no Z or M values. [Clipping to "
+    "Shapes](../user-guide/overlay-and-buffers.qmd#clipping-to-shapes) has more.",
     "simplify": "The tolerance is in the layer's units: degrees for longitude and latitude, and usually "
     "metres in a projected CRS. A tolerance of a degree or more gets a warning. Reprojecting first "
     "simplifies by a distance on the ground. The positions that are kept keep their Z and M values.",
@@ -108,13 +116,30 @@ NOTES = {
     "`tolerance` is in the layer's units: by default 1e-6 in longitude and latitude, about 10 cm at the "
     "equator, and 10 cm in a projected CRS, which is 0.1 in metres and about 0.33 in US survey feet. "
     "Which way a ring runs is judged in the plane of the coordinates, as `validate` judges it. The "
-    "positions that are kept keep their Z and M values.",
+    "positions that are kept keep their Z and M values. What is still invalid after the gentle repairs "
+    "is rebuilt in the plane of the coordinates too, so in longitude and latitude an edge is a straight "
+    "line in degrees.",
     "explode": "Each part keeps its coordinates as they were, Z and M values included, and the layer keeps "
     "its CRS: nothing is moved or measured.",
     "calc": "The expression reads the fields, so the CRS matters only to the functions that read the "
     "geometry. In longitude and latitude, `area()` is in square metres and `length()` in metres, "
     "measured on the sphere; in a projected CRS, they are in its units, in the plane. `x()` and `y()` "
     "are a point's coordinates in the layer's CRS. The geometry is kept as it was.",
+    "buffer": "In longitude and latitude, a distance with a unit is measured on the ground: each part of a "
+    "geometry is projected about its own centre with the azimuthal equidistant projection, buffered there "
+    "and projected back, in pieces where it is longer than 1,000 km, on the sphere that `area` and "
+    "`length` use. In a projected CRS, it is in the plane, in the CRS's units converted from the unit "
+    "given. A distance with no unit is in the layer's own units, which in longitude and latitude are "
+    "degrees, with a warning. The buffers have no Z or M values. "
+    "[Buffering](../user-guide/overlay-and-buffers.qmd#buffering) has more.",
+    "erase": "A `mask` in another CRS is put into the layer's first, and the erasing is done in the plane "
+    "of the layer's coordinates, so in longitude and latitude an edge of the mask is a straight line in "
+    "degrees. The geometries it gives have no Z or M values.",
+    "dissolve": "The geometries are merged in the plane of the layer's coordinates, and the layer keeps "
+    "its CRS. The merged geometries have no Z or M values.",
+    "spatial-filter": "The `with` layer is put into the layer's CRS first, and the relations are found in "
+    "the plane of the layer's coordinates. `distance` is measured as `buffer` measures it, so it can be "
+    "given in a unit in any CRS. The features kept are as they were, Z and M values included.",
 }
 
 HEADER = "<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->\n"
@@ -145,6 +170,8 @@ def value_kind(p):
             return " or ".join(words)
         return "one of " + ", ".join(words[:-1]) + " or " + words[-1]
     t = p["type"]
+    if isinstance(t, list):
+        t = " or ".join(t)
     if t == "array":
         item = p["items"]["type"]
         n = p.get("minItems")
@@ -176,10 +203,12 @@ def usage(command):
     sys.exit(f"make-ops: `gtx help {command}` has no usage line")
 
 
-def option(name, line):
+def option(name, p, line):
     """`--name` with the value the usage line gives it, but for a choice of words, which the
     table lists beside it."""
-    m = re.search(rf"--{re.escape(name)}(?: ([^\s\]]+))?", line)
+    if "enum" in p:
+        return f"--{name}"
+    m = re.search(rf"--{re.escape(name)}(?: ([^\s\])]+))?", line)
     if m and m.group(1) and not m.group(1).startswith("[") and "|" not in m.group(1):
         return f"--{name} {m.group(1)}"
     return f"--{name}"
@@ -227,10 +256,16 @@ def op_page(op, work):
             "| Parameter | Option | Takes | Default | Description |",
             "|-----------|--------|-------|---------|-------------|",
         ]
+        # Parameters of which one is needed, as `bbox` or `mask` for a clip.
+        either = [n for c in params.get("oneOf", []) for n in c.get("required", [])]
         for name, p in props.items():
             required = name in params["required"]
-            default = "required" if required else default_text(p)
-            out.append(f"| `{name}` | {code(option(name, line))} | {cell(value_kind(p))} | {default} | {cell(p['description'])} |")
+            if name in either:
+                others = [code(n) for n in either if n != name]
+                default = "required, or " + " or ".join(others)
+            else:
+                default = "required" if required else default_text(p)
+            out.append(f"| `{name}` | {code(option(name, p, line))} | {cell(value_kind(p))} | {default} | {cell(p['description'])} |")
         out += [
             "",
             "On the command line, each parameter is the option of the same name. An array is written with "

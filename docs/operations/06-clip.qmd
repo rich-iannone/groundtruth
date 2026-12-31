@@ -4,10 +4,10 @@ title: "vector.clip"
 
 <!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
 
-Keeps the parts of features inside a bounding box; features with nothing inside are dropped.
+Keeps the parts of features inside a bounding box, or inside the polygons of another layer; features with nothing inside are dropped.
 
 ```text
-gtx clip INPUT [OUTPUT] --bbox MINX,MINY,MAXX,MAXY [--crs CRS] [OPTIONS]
+gtx clip INPUT [OUTPUT] (--bbox MINX,MINY,MAXX,MAXY | --mask FILE) [--crs CRS] [OPTIONS]
 ```
 
 | Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
@@ -18,8 +18,9 @@ gtx clip INPUT [OUTPUT] --bbox MINX,MINY,MAXX,MAXY [--crs CRS] [OPTIONS]
 
 | Parameter | Option | Takes | Default | Description |
 |-----------|--------|-------|---------|-------------|
-| `bbox` | `--bbox MINX,MINY,MAXX,MAXY` | 4 numbers | required | The box to keep. |
+| `bbox` | `--bbox MINX,MINY,MAXX,MAXY` | 4 numbers | required, or `mask` | The box to keep. |
 | `crs` | `--crs CRS` | string, such as `EPSG:3857`, `OGC:CRS84` or `+proj=ortho +lat_0=40 +lon_0=-100` |  | The CRS the box is given in, when it is not the layer's. |
+| `mask` | `--mask FILE` | string, such as `lakes.geojson` or `countries.fgb` | required, or `bbox` | A layer whose polygons are the area to keep, instead of a box. |
 
 On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
 
@@ -27,7 +28,7 @@ Every operation also takes the options for reading its INPUT and writing its OUT
 
 ## Units and CRS
 
-The box is in the layer's CRS and its units, unless `crs` gives another. Then the box used is the smallest one in the layer's CRS that holds the box given, so its edges are straight lines in the layer's CRS; [A Box in Another CRS](../user-guide/clipping-and-simplifying.qmd#a-box-in-another-crs) shows one. Where an edge is cut, the new position's Z and M values are interpolated along it.
+The box is in the layer's CRS and its units, unless `crs` gives another. Then the box used is the smallest one in the layer's CRS that holds the box given, so its edges are straight lines in the layer's CRS; [A Box in Another CRS](../user-guide/clipping-and-simplifying.qmd#a-box-in-another-crs) shows one. Where an edge is cut, the new position's Z and M values are interpolated along it. A `mask` in another CRS is put into the layer's first, and the clip is made in the plane of the layer's coordinates, so in longitude and latitude an edge of the mask is a straight line in degrees; the geometries it gives have no Z or M values. [Clipping to Shapes](../user-guide/overlay-and-buffers.qmd#clipping-to-shapes) has more.
 
 ## Examples
 
@@ -57,6 +58,19 @@ wrote alps.fgb (8 features)
 
 Its parameters, as JSON: `{"bbox":[600000,5400000,1800000,6100000],"crs":"EPSG:3857"}`
 
+Keep the stretches of the rivers that run through lakes.
+
+```{.bash filename="Terminal"}
+gtx clip rivers.geojson in-lakes.geojson --mask lakes.geojson
+```
+
+```text
+kept 1 of 13 features; cut 1 feature at the edge of `lakes`
+wrote in-lakes.geojson (1 feature)
+```
+
+Its parameters, as JSON: `{"mask":"lakes.geojson"}`
+
 ## JSON Schema
 
 The parameters as [JSON Schema](https://json-schema.org), as `gtx ops clip` gives them in `params`:
@@ -65,7 +79,7 @@ The parameters as [JSON Schema](https://json-schema.org), as `gtx ops clip` give
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "vector.clip@1",
-  "description": "Keeps the parts of features inside a bounding box; features with nothing inside are dropped.",
+  "description": "Keeps the parts of features inside a bounding box, or inside the polygons of another layer; features with nothing inside are dropped.",
   "type": "object",
   "properties": {
     "bbox": {
@@ -85,10 +99,28 @@ The parameters as [JSON Schema](https://json-schema.org), as `gtx ops clip` give
         "OGC:CRS84",
         "+proj=ortho +lat_0=40 +lon_0=-100"
       ]
+    },
+    "mask": {
+      "description": "A layer whose polygons are the area to keep, instead of a box.",
+      "type": "string",
+      "examples": [
+        "lakes.geojson",
+        "countries.fgb"
+      ]
     }
   },
-  "required": [
-    "bbox"
+  "required": [],
+  "oneOf": [
+    {
+      "required": [
+        "bbox"
+      ]
+    },
+    {
+      "required": [
+        "mask"
+      ]
+    }
   ],
   "additionalProperties": false
 }

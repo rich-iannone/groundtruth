@@ -4,15 +4,15 @@ title: "vector.repair"
 
 <!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
 
-Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.
+Makes every geometry valid: puts right positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes, then rebuilds what is still invalid, such as rings that cross themselves or polygons that overlap, into valid shapes covering the same ground.
 
 ```text
-gtx repair INPUT [OUTPUT] [--orientation rfc7946|ccw|cw|any] [--tolerance N] [OPTIONS]
+gtx repair INPUT [OUTPUT] [--orientation rfc7946|ccw|cw|any] [--tolerance N] [--gentle] [OPTIONS]
 ```
 
 | Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
 |-----|---------|-------|-----------|-------------|------------|---------------|
-| `vector.repair@1` | `gtx repair` | a new layer | no | no | yes | yes |
+| `vector.repair@2` | `gtx repair` | a new layer | no | no | yes | yes |
 
 ## Parameters
 
@@ -20,6 +20,7 @@ gtx repair INPUT [OUTPUT] [--orientation rfc7946|ccw|cw|any] [--tolerance N] [OP
 |-----------|--------|-------|---------|-------------|
 | `orientation` | `--orientation` | one of `rfc7946`, `ccw`, `cw` or `any` | `rfc7946` | How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run. |
 | `tolerance` | `--tolerance N` | number |  | How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut. |
+| `gentle` | `--gentle` | boolean | `false` | Make only the repairs that reshape nothing, as version 1 did, and leave what they cannot mend as it was, with a warning. |
 
 On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
 
@@ -27,7 +28,7 @@ Every operation also takes the options for reading its INPUT and writing its OUT
 
 ## Units and CRS
 
-Repairs are made on the layer's coordinates, whatever its CRS, and the CRS is kept. `tolerance` is in the layer's units: by default 1e-6 in longitude and latitude, about 10 cm at the equator, and 10 cm in a projected CRS, which is 0.1 in metres and about 0.33 in US survey feet. Which way a ring runs is judged in the plane of the coordinates, as `validate` judges it. The positions that are kept keep their Z and M values.
+Repairs are made on the layer's coordinates, whatever its CRS, and the CRS is kept. `tolerance` is in the layer's units: by default 1e-6 in longitude and latitude, about 10 cm at the equator, and 10 cm in a projected CRS, which is 0.1 in metres and about 0.33 in US survey feet. Which way a ring runs is judged in the plane of the coordinates, as `validate` judges it. The positions that are kept keep their Z and M values. What is still invalid after the gentle repairs is rebuilt in the plane of the coordinates too, so in longitude and latitude an edge is a straight line in degrees.
 
 ## Examples
 
@@ -59,6 +60,22 @@ wrote lakes-cw.fgb (24 features)
 
 Its parameters, as JSON: `{"orientation":"cw"}`
 
+Repair the countries gently, reshaping nothing.
+
+```{.bash filename="Terminal"}
+gtx repair countries.geojson gently.geojson --gentle
+```
+
+```text
+changed 177 of 177 features
+  duplicate-points: dropped 5 repeated positions
+  wrong-orientation: turned 289 rings round
+  self-intersection: cut 3 spikes
+wrote gently.geojson (177 features)
+```
+
+Its parameters, as JSON: `{"gentle":true}`
+
 ## JSON Schema
 
 The parameters as [JSON Schema](https://json-schema.org), as `gtx ops repair` gives them in `params`:
@@ -66,8 +83,8 @@ The parameters as [JSON Schema](https://json-schema.org), as `gtx ops repair` gi
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "vector.repair@1",
-  "description": "Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.",
+  "title": "vector.repair@2",
+  "description": "Makes every geometry valid: puts right positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes, then rebuilds what is still invalid, such as rings that cross themselves or polygons that overlap, into valid shapes covering the same ground.",
   "type": "object",
   "properties": {
     "orientation": {
@@ -84,6 +101,11 @@ The parameters as [JSON Schema](https://json-schema.org), as `gtx ops repair` gi
     "tolerance": {
       "description": "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut.",
       "type": "number"
+    },
+    "gentle": {
+      "description": "Make only the repairs that reshape nothing, as version 1 did, and leave what they cannot mend as it was, with a warning.",
+      "type": "boolean",
+      "default": false
     }
   },
   "required": [],
