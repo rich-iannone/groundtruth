@@ -393,6 +393,40 @@ test "regional CRSs frame their area of use" {
     }
 }
 
+/// The farthest a position of `g`'s lines lies from the line through `a` and `b`.
+priv fn farthest_off_line(g: gtx.geom.Geometry, a: gtx.geom.Coord, b: gtx.geom.Coord) -> f64 {
+    let lines: Vec<Vec<gtx.geom.Coord>> = match g {
+        .LineString(pts) => [pts.clone()],
+        .MultiLineString(ls) => ls.clone(),
+        _ => [],
+    }
+    let far = 0.0
+    for l in lines {
+        for c in l {
+            let off = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / std.f64.hypot(b.x - a.x, b.y - a.y)
+            far = std.f64.max(far, off)
+        }
+    }
+    far
+}
+
+test "the edges of a layer in a projected CRS stay straight drawn in it" {
+    let laea = gtx.crs.Crs.parse("EPSG:3035")?
+    let a = gtx.geom.xy(3000000.0, 2000000.0)
+    let b = gtx.geom.xy(6000000.0, 4500000.0)
+    let plane = gtx.table.Builder.new("plane", laea.clone())
+    plane.push(.LineString([a, b]), .Null, [])
+    let pr = Projector.new(laea.clone())?
+    let (drawn, _) = pr.project_layer(plane.finish())?
+    assert farthest_off_line(drawn[0], a, b) < 1000.0
+    // The same ends in longitude/latitude make an edge straight there, which curves here.
+    let t = gtx.crs.Transformer.new(laea, gtx.crs.Crs.wgs84())?
+    let lonlat = gtx.table.Builder.new("lonlat", gtx.crs.Crs.wgs84())
+    lonlat.push(.LineString([t.apply(a), t.apply(b)]), .Null, [])
+    let (curved, _) = pr.project_layer(lonlat.finish())?
+    assert farthest_off_line(curved[0], a, b) > 50000.0
+}
+
 test "inline sources, gtx:where and labels that collide" {
     let st = style_of(r##"{"version":8,"sources":{"p":{"type":"geojson","data":{"type":"FeatureCollection","features":[
             {"type":"Feature","properties":{"name":"Ava","pop":5000},"geometry":{"type":"Point","coordinates":[0,0]}},
