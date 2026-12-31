@@ -1,0 +1,608 @@
+namespace gtx.ops
+
+/// A layer called `name` of boxes in degrees, each with its name as its id and in its field
+/// `name`.
+priv fn boxes(name: str, rows: [(str, f64, f64, f64, f64)]) -> gtx.table.Layer {
+    let b = gtx.table.Builder.new(name.clone(), gtx.crs.Crs.wgs84())
+    for (n, x0, y0, x1, y1) in rows {
+        b.push(.Polygon([ring(x0, y0, x1, y1)]), .Str(n.clone()), [prop("name", .Str(n.clone()))])
+    }
+    b.finish()
+}
+
+/// `A`, and `B` apart from it.
+priv fn ab() -> gtx.table.Layer { boxes("ab", [("A", 0.0, 0.0, 2.0, 2.0), ("B", 5.0, 5.0, 6.0, 6.0)]) }
+
+/// `Z`, which overlaps a quarter of `A`.
+priv fn zed() -> gtx.table.Layer { boxes("z", [("Z", 1.0, 1.0, 3.0, 3.0)]) }
+
+/// A line across `Z`, two degrees of it inside.
+priv fn across() -> gtx.table.Layer {
+    layer_of("across", gtx.crs.Crs.wgs84(), [.LineString([gtx.geom.xy(-1.0, 1.5), gtx.geom.xy(4.0, 1.5)])])
+}
+
+/// Two boxes round the towns: `West` round the three at the origin, `East` round the one east.
+priv fn regions() -> gtx.table.Layer { boxes("regions", [("West", -1.0, -1.0, 1.0, 1.0), ("East", 39.0, -1.0, 41.0, 1.0)]) }
+
+/// Two places a degree from the towns: east of the three at the origin, and west of the other.
+priv fn marks() -> gtx.table.Layer {
+    layer_of("marks", gtx.crs.Crs.wgs84(), [.Point(gtx.geom.xy(1.0, 0.0)), .Point(gtx.geom.xy(39.0, 0.0))])
+}
+
+/// Four points at the corners of a box 10 m wide.
+priv fn corners() -> gtx.table.Layer fails { gtx.crs.Error } {
+    let pts: Vec<gtx.geom.Geometry> = []
+    let at: Vec<(f64, f64)> = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)]
+    for (x, y) in at { pts.push(.Point(gtx.geom.xy(x, y))) }
+    layer_of("corners", gtx.crs.Crs.parse("EPSG:3857")?, pts)
+}
+
+priv fn nulls(n: u64) -> Vec<gtx.table.Value> { Vec.filled(n, gtx.table.Value.Null) }
+
+priv fn float_of(v: gtx.table.Value) -> f64 { v.as_f64() ?? std.f64.NAN }
+
+/// A degree of a great circle, in meters.
+priv fn degree() -> f64 { gtx.geom.EARTH_RADIUS * std.f64.PI / 180.0 }
+
+priv fn areas_of(l: gtx.table.Layer) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for g in l.geoms { out.push(g.area()) }
+    out
+}
+
+test "intersect cuts features into the pieces where they meet another layer's" {
+    let cut = run_with("intersect", ab(), [("with", "z.geojson")], [("with", zed())])?
+    assert cut.text == "cut 1 of 2 features into 1 piece where they meet `z`\n" && cut.warnings.len() == 0
+    assert std.text.contains(cut.report, "\"features_in\":2,\"features_out\":1,\"met\":1}")
+    let l = cut.layer
+    assert l.geoms[0].area() == 1.0 && l.geoms[0].bbox() == gtx.geom.Bbox.of(1.0, 1.0, 2.0, 2.0)
+    // The fields of both, the other's renamed where the names are the same in any case, and no id.
+    assert field_names(l) == ["name", "name_2"] && l.value(0, "name") == .Str("A") && l.value(0, "name_2") == .Str("Z")
+    assert l.ids == nulls(1)
+    // Lines cut by polygons stay lines, and polygons cut by lines are lines.
+    let stretch = run_with("intersect", across(), [("with", "z.geojson")], [("with", zed())])?.layer.geoms[0]
+    assert stretch.kind() == .LineString && stretch.length() == 2.0
+    let crossed = run_with("intersect", zed(), [("with", "across.geojson")], [("with", across())])?.layer.geoms[0]
+    assert crossed.kind() == .LineString && crossed.length() == 2.0
+    // A polygon inside another is kept as it was; one across two is cut into a piece in each.
+    let inner = boxes("inner", [("I", 1.5, 1.5, 2.5, 2.5)])
+    assert run_with("intersect", inner.clone(), [("with", "z.geojson")], [("with", zed())])?.layer.geoms == inner.geoms
+    let halves = boxes("halves", [("P", 0.0, 0.0, 1.0, 2.0), ("Q", 1.0, 0.0, 2.0, 2.0)])
+    let both = run_with("intersect", boxes("mid", [("M", 0.5, 0.5, 1.5, 1.5)]), [("with", "halves.geojson")], [("with", halves)])?
+    assert both.text == "cut 1 of 1 feature into 2 pieces where they meet `halves`\n"
+    assert areas_of(both.layer) == [0.5, 0.5] && both.layer.value(1, "name_2") == .Str("Q")
+    // Points on an edge meet it, and are kept as they are.
+    let sq = layer_of("square", gtx.crs.Crs.wgs84(), [.Polygon([square()])])
+    let on = run_with("intersect", towns(), [("with", "square.geojson")], [("with", sq)])?
+    assert on.layer.len() == 3 && on.layer.geoms[2] == towns().geoms[2] && field_names(on.layer) == ["name", "kind", "pop"]
+    // The window is the other layer's extent: nothing outside it meets it.
+    let w = window("intersect", [("with", "z.geojson")], [("with", zed())])? ?? (fail Error { code: "test", message: "no window" })
+    assert w.bbox == gtx.geom.Bbox.of(1.0, 1.0, 3.0, 3.0)
+    assert op_error("intersect", ab(), []).message == "`intersect` needs `with`: The layer to cut by: each piece has the fields of the feature of it that the piece is in. A piece is of the lower dimension of the two features, so lines cut by polygons stay lines."
+}
+
+test "union overlays two layers of polygons, and symmetric-difference keeps what they do not share" {
+    let u = run_with("union", ab(), [("with", "z.geojson")], [("with", zed())])?
+    assert u.text == "made 4 pieces: 1 where `ab` and `z` overlap, 2 of `ab` alone and 1 of `z` alone\n" && u.warnings.len() == 0
+    assert std.text.contains(u.report, "\"features_in\":2,\"features_out\":4,\"both\":1,\"input_only\":2,\"with_only\":1}")
+    let l = u.layer
+    assert areas_of(l) == [1.0, 3.0, 1.0, 3.0]
+    let mine: Vec<gtx.table.Value> = [.Str("A"), .Str("A"), .Str("B"), .Null]
+    let theirs: Vec<gtx.table.Value> = [.Str("Z"), .Null, .Null, .Str("Z")]
+    assert l.columns[0] == mine && l.columns[1] == theirs && l.ids == nulls(4)
+    // B meets nothing, so is as it was.
+    assert l.geoms[2] == ab().geoms[1]
+    let apart = run_with("symmetric-difference", ab(), [("with", "z.geojson")], [("with", zed())])?
+    assert apart.text == "kept 2 pieces of `ab` outside `z`, and 1 of `z` outside `ab`\n"
+    assert apart.layer.len() == 3 && apart.layer.geoms[0] == l.geoms[1] && apart.layer.geoms[2] == l.geoms[3]
+    assert apart.layer.value(2, "name") == .Null && apart.layer.value(2, "name_2") == .Str("Z")
+    // Polygons that only touch are each kept whole.
+    let left = boxes("left", [("L", 0.0, 0.0, 1.0, 1.0)])
+    let right = boxes("right", [("R", 1.0, 0.0, 2.0, 1.0)])
+    let touch = run_with("union", left.clone(), [("with", "right.geojson")], [("with", right.clone())])?
+    assert touch.text == "made 2 pieces: 0 where `left` and `right` overlap, 1 of `left` alone and 1 of `right` alone\n"
+    assert touch.layer.geoms[0] == left.geoms[0] && touch.layer.geoms[1] == right.geoms[0]
+    // Points and lines are refused.
+    let e = op_error_with("union", across(), [("with", "z.geojson")], [("with", zed())])
+    assert e.code == "geometry-kind" && e.message == "`union` overlays layers of polygons, and `across` has lines"
+    assert op_error_with("symmetric-difference", zed(), [("with", "towns.geojson")], [("with", towns())]).message == "`symmetric-difference` overlays layers of polygons, and `towns` has points"
+}
+
+test "identity cuts features by polygons, and keeps the pieces outside them" {
+    let cut = run_with("identity", across(), [("with", "z.geojson")], [("with", zed())])?
+    assert cut.text == "cut 1 feature into 2 pieces: 1 inside `z` and 1 outside it\n"
+    let l = cut.layer
+    assert l.geoms[0].length() == 2.0 && l.geoms[1].kind() == .MultiLineString && l.geoms[1].length() == 3.0
+    let theirs: Vec<gtx.table.Value> = [.Str("Z"), .Null]
+    assert field_names(l) == ["name"] && l.columns[0] == theirs
+    let polys = run_with("identity", ab(), [("with", "z.geojson")], [("with", zed())])?
+    assert polys.text == "cut 2 features into 3 pieces: 1 inside `z` and 2 outside it\n" && areas_of(polys.layer) == [1.0, 3.0, 1.0]
+    // Points are whole, inside or out.
+    let sq = boxes("square", [("S", 0.0, 0.0, 1.0, 1.0)])
+    let t = run_with("identity", towns(), [("with", "square.geojson")], [("with", sq)])?
+    assert t.text == "cut 4 features into 4 pieces: 3 inside `square` and 1 outside it\n" && t.layer.geoms == towns().geoms
+    assert t.layer.value(0, "name_2") == .Str("S") && t.layer.value(3, "name_2") == .Null
+    assert op_error_with("identity", ab(), [("with", "across.geojson")], [("with", across())]).message == "`identity` cuts by polygons, and `across` has lines"
+}
+
+test "spatial-join adds the fields of the features each has a relation to" {
+    let j = run_with("spatial-join", towns(), [("with", "regions.geojson")], [("with", regions())])?
+    assert j.text == "joined 4 of 4 features to the features of `regions` they meet\n" && j.warnings.len() == 0
+    assert std.text.contains(j.report, "\"features_in\":4,\"features_out\":4,\"relation\":\"intersects\",\"matched\":4}")
+    let l = j.layer
+    assert field_names(l) == ["name", "kind", "pop", "join_count", "name_2"]
+    assert l.value(0, "name_2") == .Str("West") && l.value(3, "name_2") == .Str("East") && l.value(3, "join_count") == .Int(1)
+    assert l.ids == towns().ids
+    // Summaries of the towns each region contains.
+    let s = run_with("spatial-join", regions(), [("with", "towns.geojson"), ("relation", "contains"), ("stats", "pop:sum, name:first, count")], [("with", towns())])?
+    assert s.text == "joined 2 of 2 features to the features of `towns` they contain\n"
+    assert field_names(s.layer) == ["name", "join_count", "sum_pop", "first_name", "count"]
+    assert s.layer.value(0, "join_count") == .Int(3) && s.layer.value(0, "sum_pop") == .Int(5550) && s.layer.value(0, "first_name") == .Str("Ava")
+    assert s.layer.value(1, "count") == .Int(1) && s.layer.ids == regions().ids
+    // A feature for each joined, with no ids.
+    let many = run_with("spatial-join", regions(), [("with", "towns.geojson"), ("relation", "contains"), ("many", "true")], [("with", towns())])?
+    assert many.text == "joined 2 of 2 features to the features of `towns` they contain, in 4 features\n"
+    assert many.layer.len() == 4 && many.layer.value(2, "name_2") == .Str("Cy") && many.layer.value(3, "name") == .Str("East")
+    assert many.layer.ids == nulls(4) && many.layer.value(1, "join_count") == .Int(3)
+    // What has nothing joined to it has no values, unless only those matched are kept.
+    let sq = layer_of("square", gtx.crs.Crs.wgs84(), [.Polygon([square()])])
+    let corner = run_with("spatial-join", towns(), [("with", "square.geojson"), ("relation", "within")], [("with", sq.clone())])?
+    assert corner.text == "joined 0 of 4 features to the features of `square` they lie within\n"
+    assert corner.layer.len() == 4 && corner.layer.value(0, "join_count") == .Int(0)
+    assert run_with("spatial-join", towns(), [("with", "square.geojson"), ("matched", "true")], [("with", sq.clone())])?.layer.len() == 3
+    let apart = run_with("spatial-join", towns(), [("with", "regions.geojson"), ("relation", "disjoint")], [("with", regions())])?
+    assert apart.text == "joined 4 of 4 features to the features of `regions` they do not meet\n" && apart.layer.value(0, "name_2") == .Str("East")
+    // Within a distance, on the ground.
+    let east = layer_of("east", gtx.crs.Crs.wgs84(), [.Point(gtx.geom.xy(1.0, 0.0))])
+    let reach = run_with("spatial-join", towns(), [("with", "east.geojson"), ("distance", "120 km")], [("with", east.clone())])?
+    assert reach.text == "joined 3 of 4 features to the features of `east` within 120 km\n"
+    let far = run_with("spatial-join", towns(), [("with", "east.geojson"), ("distance", "120 km"), ("relation", "disjoint")], [("with", east.clone())])?
+    assert far.text == "joined 1 of 4 features to the features of `east` further than 120 km away\n"
+    let deg = run_with("spatial-join", towns(), [("with", "east.geojson"), ("distance", "1.5")], [("with", east.clone())])?
+    assert deg.layer.value(0, "join_count") == .Int(1) && deg.warnings.len() == 1 && deg.warnings[0].starts_with("the `spatial-join` distance has no unit")
+    // The nearest, however far, with how far it is in meters.
+    let near = run_with("spatial-join", towns(), [("with", "marks.geojson"), ("relation", "nearest")], [("with", marks())])?
+    assert near.text == "joined 4 of 4 features to the nearest feature of `marks`\n"
+    assert field_names(near.layer) == ["name", "kind", "pop", "join_count", "join_distance"]
+    assert about(float_of(near.layer.value(0, "join_distance")), degree(), 1e-6) && about(float_of(near.layer.value(3, "join_distance")), degree(), 1e-6)
+    let short = run_with("spatial-join", towns(), [("with", "marks.geojson"), ("relation", "nearest"), ("distance", "100 km")], [("with", marks())])?
+    assert short.text == "joined 0 of 4 features to the nearest feature of `marks` within 100 km\n" && short.layer.value(0, "join_distance") == .Null
+    // With `many`, all those as near.
+    let ties = layer_of("ties", gtx.crs.Crs.wgs84(), [.Point(gtx.geom.xy(1.0, 0.0)), .Point(gtx.geom.xy(-1.0, 0.0))])
+    let both = run_with("spatial-join", towns(), [("with", "ties.geojson"), ("relation", "nearest"), ("many", "true")], [("with", ties)])?
+    assert both.text == "joined 4 of 4 features to the nearest feature of `ties`, in 7 features\n" && both.layer.value(0, "join_count") == .Int(2)
+    // Mistakes.
+    assert op_error_with("spatial-join", towns(), [("with", "marks.geojson"), ("relation", "nearest"), ("distance", "1")], [("with", marks())]).message == "`spatial-join` `distance` needs a unit, such as `500 km`: in longitude and latitude, the nearest features are found on the ground, in meters"
+    let both_ways = op_error_with("spatial-join", regions(), [("with", "towns.geojson"), ("many", "true"), ("stats", "count")], [("with", towns())])
+    assert both_ways.code == "param-conflict" && both_ways.message == "`spatial-join` takes `many`, a feature for each feature joined, or `stats`, summaries of them, not both"
+    assert op_error_with("spatial-join", regions(), [("with", "towns.geojson"), ("stats", "popp:sum")], [("with", towns())]).code == "stats-field"
+    assert op_error_with("spatial-join", regions(), [("with", "towns.geojson"), ("stats", "name:sum")], [("with", towns())]).code == "stats-invalid"
+    assert op_error_with("spatial-join", towns(), [("with", "east.geojson"), ("distance", "-1 km")], [("with", east)]).message == "`spatial-join` `distance` cannot be below 0, not `-1 km`"
+}
+
+test "ring-buffer draws rings round features at several distances" {
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let p = layer_of("p", merc, [.Point(gtx.geom.xy(0.0, 0.0))])
+    // A circle of 32 segments is this much of the square of its radius.
+    let circle = 16.0 * std.f64.sin(std.f64.PI / 16.0)
+    let r = run("ring-buffer", p.clone(), [("distances", "100, 200")])?
+    assert r.text == "drew 2 rings round 1 feature at 100 and 200 meters\n" && r.warnings.len() == 0
+    assert about(r.layer.geoms[0].area(), circle * 1e4, 1e-6) && about(r.layer.geoms[1].area(), circle * 3e4, 1e-6)
+    assert field_names(r.layer) == ["distance"] && r.layer.value(1, "distance") == .Float(200.0) && r.layer.ids == nulls(2)
+    assert std.text.contains(r.report, "\"features_in\":1,\"features_out\":2,\"distances\":[100,200],\"unit\":\"meter\"}")
+    // A ring's hole is the area within the distance before.
+    if r.layer.geoms[1] is .Polygon(rings) { assert rings.len() == 2 } else { assert false }
+    // Disks overlap; the distances are in the unit of the last, the least first.
+    let k = run("ring-buffer", p.clone(), [("distances", "2 km, 500 m"), ("disks", "true")])?
+    assert k.text == "drew 2 areas round 1 feature at 500 and 2000 m\n" && about(k.layer.geoms[1].area(), circle * 4e6, 1e-3)
+    let km = run("ring-buffer", p.clone(), [("distances", "500 m, 2 km")])?
+    assert km.layer.value(0, "distance") == .Float(0.5) && km.layer.value(1, "distance") == .Float(2.0)
+    assert std.text.contains(km.report, ",\"distances\":[0.5,2],\"unit\":\"km\"}")
+    // Merged, the rings at each distance are one feature.
+    let two = layer_of("two", merc, [.Point(gtx.geom.xy(0.0, 0.0)), .Point(gtx.geom.xy(150.0, 0.0))])
+    let merged = run("ring-buffer", two, [("distances", "100, 200"), ("dissolve", "true")])?
+    assert merged.text == "drew 2 rings round all 2 features at 100 and 200 meters\n" && merged.layer.len() == 2
+    assert field_names(merged.layer) == ["distance"] && merged.layer.geoms[0].kind() == .Polygon
+    assert merged.layer.geoms[0].intersection(merged.layer.geoms[1]).area() < 1e-6
+    // Each feature's fields are kept.
+    let t = run("ring-buffer", towns(), [("distances", "10, 20 km")])?
+    assert t.text == "drew 8 rings round 4 features at 10 and 20 km\n" && t.layer.len() == 8
+    assert field_names(t.layer) == ["name", "kind", "pop", "distance"] && t.layer.value(1, "name") == .Str("Ava") && t.layer.value(1, "distance") == .Float(20.0)
+    let deg = run("ring-buffer", towns(), [("distances", "0.1, 0.2")])?
+    assert deg.warnings.len() == 1 && deg.warnings[0].starts_with("the `ring-buffer` distance has no unit")
+    let gap = layer_of("gap", merc, [.Point(gtx.geom.xy(0.0, 0.0)), .Empty])
+    let g = run("ring-buffer", gap, [("distances", "10")])?
+    assert g.text == "drew 1 ring round 1 feature at 10 meters\n" && g.warnings == ["1 feature is empty, so has no rings"]
+    // Mistakes.
+    assert op_error("ring-buffer", p, [("distances", "100 m, 5")]).message == "`ring-buffer` `distances` are all with units or all in the layer's units, not `100 m, 5`"
+    assert run("ring-buffer", p.clone(), [("distances", "0.1, 0.2 km")])?.text == "drew 2 rings round 1 feature at 0.1 and 0.2 km\n"
+    assert op_error("ring-buffer", p, [("distances", "100 m, 0.1 km")]).message == "`ring-buffer` `distances` has `0.1 km` twice"
+    assert op_error("ring-buffer", p, [("distances", "-5, 10")]).message == "`ring-buffer` `distances` must each be above 0, not `-5 meters`"
+    assert op_error("ring-buffer", p, [("distances", "5, ten")]).message == "`ring-buffer` `distances` are distances, such as `50, 100, 200 km` or `500 m, 2 km`, and `ten` is not one"
+    let clash = op_error("ring-buffer", towns(), [("distances", "1 km"), ("field", "POP")])
+    assert clash.code == "field-exists" && clash.message == "`towns` already has a field `pop`; name another with `field`"
+}
+
+test "near adds the row of the nearest feature of another layer, and how far it is" {
+    let n = run_with("near", towns(), [("to", "marks.geojson"), ("unit", "km")], [("to", marks())])?
+    assert n.text == "found the nearest feature of `marks` to 4 of 4 features\n" && n.warnings.len() == 0
+    assert std.text.contains(n.report, "\"features_in\":4,\"features_out\":4,\"found\":4,\"unit\":\"km\"}")
+    assert field_names(n.layer) == ["name", "kind", "pop", "near_row", "near_dist"]
+    assert n.layer.value(0, "near_row") == .Int(0) && n.layer.value(3, "near_row") == .Int(1)
+    assert about(float_of(n.layer.value(3, "near_dist")), degree() / 1000.0, 1e-9)
+    let none = run_with("near", towns(), [("to", "marks.geojson"), ("within", "100 km")], [("to", marks())])?
+    assert none.text == "found the nearest feature of `marks` within 100 km to 0 of 4 features\n"
+    assert none.layer.value(0, "near_row") == .Null && none.layer.value(0, "near_dist") == .Null
+    // In a projected layer, in the plane; to a line, the nearest place on it; inside a polygon, 0.
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let at = layer_of("at", merc, [.Point(gtx.geom.xy(0.0, 0.0))])
+    let to = layer_of("to", merc, [.Point(gtx.geom.xy(300.0, 400.0)), .Point(gtx.geom.xy(1000.0, 0.0))])
+    assert run_with("near", at.clone(), [("to", "to.geojson")], [("to", to)])?.layer.value(0, "near_dist") == .Float(500.0)
+    let line = layer_of("line", merc, [.LineString([gtx.geom.xy(-10.0, 5.0), gtx.geom.xy(10.0, 5.0)])])
+    assert run_with("near", at.clone(), [("to", "line.geojson"), ("unit", "km")], [("to", line)])?.layer.value(0, "near_dist") == .Float(0.005)
+    let around = layer_of("around", merc, [.Polygon([ring(-1.0, -1.0, 1.0, 1.0)])])
+    assert run_with("near", at.clone(), [("to", "around.geojson")], [("to", around)])?.layer.value(0, "near_dist") == .Float(0.0)
+    // Mistakes.
+    assert op_error_with("near", towns(), [("to", "marks.geojson"), ("within", "1")], [("to", marks())]).message == "`near` `within` needs a unit, such as `500 km`: in longitude and latitude, the nearest features are found on the ground, in meters"
+    assert op_error_with("near", towns(), [("to", "marks.geojson"), ("within", "-1 km")], [("to", marks())]).message == "`near` `within` cannot be below 0, not `-1 km`"
+    assert op_error_with("near", towns(), [("to", "marks.geojson"), ("unit", "yd")], [("to", marks())]).message == "`near` `unit` is one of m, km, ft, mi, not `yd`"
+}
+
+test "near-table draws lines to the nearest features of another layer" {
+    let t = run_with("near-table", towns(), [("to", "marks.geojson"), ("closest", "2"), ("unit", "km")], [("to", marks())])?
+    assert t.text == "drew 8 lines from 4 of 4 features to the 2 nearest features of `marks`\n" && t.warnings.len() == 0
+    let l = t.layer
+    assert field_names(l) == ["in_row", "near_row", "near_rank", "near_dist"] && l.ids == nulls(8)
+    assert l.value(6, "in_row") == .Int(3) && l.value(6, "near_row") == .Int(1) && l.value(7, "near_row") == .Int(0) && l.value(7, "near_rank") == .Int(2)
+    assert l.geoms[6] == .LineString([gtx.geom.xy(40.0, 0.0), gtx.geom.xy(39.0, 0.0)])
+    assert about(float_of(l.value(0, "near_dist")), degree() / 1000.0, 1e-9)
+    let one = run_with("near-table", towns(), [("to", "marks.geojson")], [("to", marks())])?
+    assert one.text == "drew 4 lines from 4 of 4 features to the nearest feature of `marks`\n" && one.layer.value(0, "near_rank") == .Int(1)
+    let none = run_with("near-table", towns(), [("to", "marks.geojson"), ("within", "50 km")], [("to", marks())])?
+    assert none.text == "drew 0 lines from 0 of 4 features to the nearest feature of `marks` within 50 km\n"
+    // Between the nearest places of lines.
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let a = layer_of("a", merc, [.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(10.0, 0.0)])])
+    let b = layer_of("b", merc, [.LineString([gtx.geom.xy(5.0, 3.0), gtx.geom.xy(5.0, 9.0)])])
+    let ab_lines = run_with("near-table", a, [("to", "b.geojson")], [("to", b)])?.layer
+    assert ab_lines.geoms[0] == .LineString([gtx.geom.xy(5.0, 0.0), gtx.geom.xy(5.0, 3.0)]) && ab_lines.value(0, "near_dist") == .Float(3.0)
+    // Mistakes.
+    assert op_error_with("near-table", towns(), [("to", "marks.geojson"), ("closest", "0")], [("to", marks())]).message == "`near-table` `closest` is at least 1, not 0"
+    assert op_error_with("near-table", towns(), [("to", "marks.geojson"), ("closest", "1.5")], [("to", marks())]).message == "`near-table` `closest` must be a whole number, not 1.5"
+}
+
+test "voronoi draws the area nearest each point" {
+    let four = corners()?
+    let v = run("voronoi", four.clone(), [])?
+    assert v.text == "drew the Voronoi polygons of 4 features\n" && v.warnings.len() == 0
+    // The points' box, grown by its width on each side.
+    assert std.text.contains(v.report, "\"features_in\":4,\"features_out\":4,\"extent\":[-10,-10,20,20]}")
+    assert areas_of(v.layer) == [225.0, 225.0, 225.0, 225.0] && v.layer.geoms[0].bbox() == gtx.geom.Bbox.of(-10.0, -10.0, 5.0, 5.0)
+    let boxed = run("voronoi", four.clone(), [("extent", "-1,-1,11,11")])?
+    assert areas_of(boxed.layer) == [36.0, 36.0, 36.0, 36.0]
+    // A point where one before it is has no polygon; a multipoint's polygons are one.
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let pairs = layer_of("pairs", merc, [.Point(gtx.geom.xy(0.0, 0.0)), .Point(gtx.geom.xy(10.0, 0.0)), .Point(gtx.geom.xy(0.0, 0.0)), .MultiPoint([gtx.geom.xy(0.0, 10.0), gtx.geom.xy(10.0, 10.0)])])
+    let d = run("voronoi", pairs, [])?
+    assert d.layer.geoms[2] == .Empty && d.warnings == ["1 feature is where one before it is, so has no polygon of its own"]
+    assert d.layer.geoms[3].kind() == .Polygon && d.layer.geoms[3].area() == 450.0
+    // Cut to a mask.
+    let land = layer_of("land", merc, [.Polygon([ring(0.0, 0.0, 5.0, 5.0)])])
+    let cut = run_with("voronoi", four.clone(), [("mask", "land.geojson")], [("mask", land)])?
+    assert cut.text == "drew the Voronoi polygons of 4 features, cut to `land`\n"
+    assert cut.layer.geoms[0].area() == 25.0 && cut.layer.geoms[1] == .Empty && cut.layer.len() == 4
+    assert cut.warnings == ["3 features' polygons are outside `land`, the mask, so they are empty"]
+    // In longitude and latitude, in the plane, and no further than the world.
+    let t = run("voronoi", towns(), [])?
+    assert t.warnings.len() == 2 && t.warnings[0] == "2 features are where one before them is, so have no polygon of their own"
+    assert t.warnings[1] == "`voronoi` draws the polygons in the plane of longitude and latitude, not on the ground, so they are stretched east and west away from the equator; project the layer first to draw them true to distance"
+    assert t.layer.geoms[0].bbox() == gtx.geom.Bbox.of(-40.0, -40.0, 20.0, 40.0)
+    let wide = layer_of("wide", gtx.crs.Crs.wgs84(), [.Point(gtx.geom.xy(-170.0, 10.0)), .Point(gtx.geom.xy(170.0, -10.0))])
+    assert std.text.contains(run("voronoi", wide, [])?.report, "\"extent\":[-180,-90,180,90]}")
+    // Mistakes.
+    let lines = op_error("voronoi", across(), [])
+    assert lines.code == "geometry-kind" && lines.message == "`voronoi` draws the polygons of points, and `across` has lines"
+    assert op_error("voronoi", four, [("extent", "1,1,11,11")]).message == "`voronoi` `extent` must hold the points, and they reach outside it"
+}
+
+test "delaunay joins positions into triangles" {
+    let four = corners()?
+    let d = run("delaunay", four.clone(), [])?
+    assert d.text == "drew 2 triangles between the 4 places of 4 features\n" && d.warnings.len() == 0
+    assert std.text.contains(d.report, "\"features_in\":4,\"features_out\":2,\"places\":4}")
+    let l = d.layer
+    assert field_names(l) == ["a_row", "b_row", "c_row"] && l.ids == nulls(2)
+    assert l.geoms[0].area() + l.geoms[1].area() == 100.0
+    for r in 0..2 {
+        let rows: Vec<f64> = []
+        for f in ["a_row", "b_row", "c_row"] { rows.push(l.value(r, f).as_f64() ?? -1.0) }
+        rows.sort()
+        rows.dedup()
+        assert rows.len() == 3 && rows[0] >= 0.0 && rows[2] < 4.0
+    }
+    let e = run("delaunay", four.clone(), [("edges", "true")])?
+    assert e.text == "drew 5 edges between the 4 places of 4 features\n" && field_names(e.layer) == ["a_row", "b_row"]
+    // The positions of lines and polygons, each place once, are the first feature's there.
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let sq = layer_of("sq", merc, [.Polygon([ring(0.0, 0.0, 10.0, 10.0)]), .Point(gtx.geom.xy(5.0, 5.0)), .Point(gtx.geom.xy(10.0, 10.0))])
+    let inner = run("delaunay", sq, [])?
+    assert inner.text == "drew 4 triangles between the 5 places of 3 features\n"
+    for r in 0..4 {
+        assert inner.layer.value(r, "a_row") != .Int(2) && inner.layer.value(r, "b_row") != .Int(2) && inner.layer.value(r, "c_row") != .Int(2)
+    }
+    // Positions in a row have edges, and no triangles.
+    let row = layer_of("row", merc, [.Point(gtx.geom.xy(0.0, 0.0)), .Point(gtx.geom.xy(1.0, 0.0)), .Point(gtx.geom.xy(2.0, 0.0))])
+    assert run("delaunay", row.clone(), [])?.layer.len() == 0
+    assert run("delaunay", row, [("edges", "true")])?.layer.len() == 2
+    let t = run("delaunay", towns(), [])?
+    assert t.text == "drew 0 triangles between the 2 places of 4 features\n"
+    assert t.warnings == ["`delaunay` draws the triangles in the plane of longitude and latitude, not on the ground, so they are stretched east and west away from the equator; project the layer first to draw them true to distance"]
+}
+
+test "hull draws the convex or concave hull of each feature, each group of them, or all of them" {
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let u = layer_of("u", merc, [u_shape()])
+    let h = run("hull", u.clone(), [])?
+    assert h.text == "drew the convex hull of 1 feature\n" && h.layer.geoms[0].area() == 9.0 && h.warnings.len() == 0
+    let c = run("hull", u.clone(), [("method", "concave"), ("ratio", "0")])?
+    let tight = c.layer.geoms[0].prepare()
+    assert c.text == "drew the concave hull of 1 feature\n" && c.layer.geoms[0].area() < 9.0
+    u_shape().each_coord { p => assert tight.related(.Point(p), .CoveredBy) }
+    assert run("hull", u.clone(), [("method", "concave"), ("ratio", "1")])?.layer.geoms[0].area() == 9.0
+    // By group, with a count of the features in each.
+    let g = run("hull", towns(), [("by", "kind")])?
+    assert g.text == "drew the convex hulls of 3 groups of 4 features by `kind`\n"
+    assert std.text.contains(g.report, "\"features_in\":4,\"features_out\":3,\"groups\":3}")
+    assert field_names(g.layer) == ["kind", "count"] && g.layer.value(1, "kind") == .Str("town") && g.layer.value(1, "count") == .Int(2)
+    assert g.layer.geoms[0] == .Point(gtx.geom.xy(0.0, 0.0)) && g.layer.geoms[1].kind() == .LineString && g.layer.geoms[1].length() == 40.0
+    assert g.layer.ids == nulls(3)
+    let all = run("hull", towns(), [("all", "true")])?
+    assert all.text == "drew the convex hull of all 4 features\n" && all.layer.len() == 1 && all.layer.value(0, "count") == .Int(4)
+    // Mistakes.
+    assert op_error("hull", u, [("ratio", "2")]).message == "`hull` `ratio` is from 0 to 1, not 2"
+    let holes = op_error("hull", u, [("holes", "true")])
+    assert holes.code == "param-conflict" && holes.message == "`hull` `holes` is for concave hulls: give `method` `concave` as well"
+    assert op_error("hull", towns(), [("by", "kind"), ("all", "true")]).message == "`hull` takes `by`, a hull for each group, or `all`, one of every feature, not both"
+    assert op_error("hull", towns(), [("by", "knd")]).code == "hull-field"
+}
+
+/// Polygons with a `region`: two side by side, a second `West` apart, one named with a slash,
+/// and one with no region.
+priv fn split_zones() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("zones", gtx.crs.Crs.wgs84())
+    let rows: Vec<(gtx.table.Value, f64, f64, f64, f64)> = [
+        (.Str("West"), 0.0, 0.0, 2.0, 2.0), (.Str("East"), 2.0, 0.0, 4.0, 2.0), (.Str("West"), 10.0, 10.0, 11.0, 11.0),
+        (.Str("a/b"), 20.0, 20.0, 21.0, 21.0), (.Null, 30.0, 30.0, 31.0, 31.0),
+    ]
+    for (value, x0, y0, x1, y1) in rows {
+        b.push(.Polygon([ring(x0, y0, x1, y1)]), .Null, [prop("region", value.clone())])
+    }
+    b.finish()
+}
+
+/// A line across `West` and `East`, one inside the second `West`, and one far from them all.
+priv fn split_lines() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("lines", gtx.crs.Crs.wgs84())
+    let rows: Vec<(str, f64, f64, f64, f64)> = [("long", -1.0, 1.0, 5.0, 1.0), ("short", 10.2, 10.5, 10.8, 10.5), ("far", 50.0, 50.0, 51.0, 51.0)]
+    for (name, x0, y0, x1, y1) in rows {
+        b.push(.LineString([gtx.geom.xy(x0, y0), gtx.geom.xy(x1, y1)]), .Str(name.clone()), [prop("name", .Str(name.clone()))])
+    }
+    b.finish()
+}
+
+test "split makes a layer for each value of a field of the polygons it splits by" {
+    let s = run_with("split", split_lines(), [("with", "zones.geojson"), ("field", "region")], [("with", split_zones())])?
+    assert s.text == "split 3 features by `region` of `zones` into 2 layers: West and East\nleft out 1 feature outside every polygon\n"
+    assert s.report == "{\"op\":\"vector.split@1\",\"features_in\":3,\"features_out\":3,\"field\":\"region\",\"outside\":1,\"layers\":[{\"name\":\"West\",\"features\":2},{\"name\":\"East\",\"features\":1}]}"
+    assert s.warnings == ["1 polygon of `zones` has no `region`, so nothing is split into it"]
+    // The input is as it was; each part has its fields and ids.
+    assert s.layer == split_lines() && s.parts.len() == 2
+    let (west_name, west) = s.parts[0]
+    assert west_name == "West" && west.name == "West" && west.len() == 2 && field_names(west) == ["name"]
+    assert west.geoms[0].length() == 2.0 && west.geoms[1] == split_lines().geoms[1] && west.ids[1] == .Str("short")
+    let (east_name, east) = s.parts[1]
+    assert east_name == "East" && east.geoms[0] == .LineString([gtx.geom.xy(2.0, 1.0), gtx.geom.xy(4.0, 1.0)])
+    // Names are made fit to be files, and kept apart in any case.
+    let into = split_lines()
+    into.geoms[2] = .LineString([gtx.geom.xy(20.2, 20.5), gtx.geom.xy(20.8, 20.5)])
+    let named = run_with("split", into, [("with", "zones.geojson"), ("field", "region")], [("with", split_zones())])?
+    assert named.parts.len() == 3 && named.parts[2].0 == "a_b" && !std.text.contains(named.text, "left out")
+    assert file_name_of(" .hidden ") == "_hidden" && file_name_of("a:b*c?") == "a_b_c_" && file_name_of("  ") == "_" && file_name_of("São Paulo") == "São Paulo"
+    assert unique_name("west", ["West", "east"]) == "west_2" && unique_name("x", ["X", "x_2"]) == "x_3"
+    // Nothing in any polygon.
+    let lost = split_lines().take([2])
+    let none = run_with("split", lost, [("with", "zones.geojson"), ("field", "region")], [("with", split_zones())])?
+    assert none.text == "split 1 feature by `region` of `zones` into no layers: none of them meets a polygon of `zones`\n" && none.parts.len() == 0
+    // Mistakes.
+    assert op_error_with("split", split_lines(), [("with", "zones.geojson"), ("field", "regoin")], [("with", split_zones())]).code == "split-field"
+    assert op_error_with("split", split_lines(), [("with", "lines.geojson"), ("field", "name")], [("with", split_lines())]).message == "`split` splits by polygons, and `lines` has lines"
+}
+
+test "summarize-within counts and measures what is inside each polygon" {
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let zb = gtx.table.Builder.new("zones", merc.clone())
+    zb.push(.Polygon([ring(0.0, 0.0, 1000.0, 1000.0)]), .Null, [prop("name", .Str("A"))])
+    zb.push(.Polygon([ring(2000.0, 0.0, 3000.0, 1000.0)]), .Null, [prop("name", .Str("B"))])
+    zb.push(.Polygon([ring(5000.0, 0.0, 6000.0, 1000.0)]), .Null, [prop("name", .Str("C"))])
+    let zones = zb.finish()
+    let rb = gtx.table.Builder.new("roads", merc.clone())
+    rb.push(.LineString([gtx.geom.xy(-500.0, 500.0), gtx.geom.xy(1500.0, 500.0)]), .Null, [prop("lanes", .Int(2))])
+    rb.push(.LineString([gtx.geom.xy(2100.0, 100.0), gtx.geom.xy(2100.0, 900.0)]), .Null, [prop("lanes", .Int(1))])
+    rb.push(.LineString([gtx.geom.xy(2500.0, -100.0), gtx.geom.xy(2500.0, 100.0)]), .Null, [prop("lanes", .Int(3))])
+    // Touching A at a point, so not in it.
+    rb.push(.LineString([gtx.geom.xy(1000.0, 200.0), gtx.geom.xy(1400.0, 200.0)]), .Null, [prop("lanes", .Int(9))])
+    let roads = rb.finish()
+    let s = run_with("summarize-within", zones.clone(), [("with", "roads.geojson"), ("stats", "lanes:sum")], [("with", roads)])?
+    assert s.text == "counted the features of `roads` that meet each of 3 polygons, and the length of them inside it in km; 2 have some\n"
+    assert std.text.contains(s.report, "\"features_in\":3,\"features_out\":3,\"with_some\":2,\"measured\":\"length\",\"unit\":\"km\"}")
+    let l = s.layer
+    assert field_names(l) == ["name", "count", "length", "sum_lanes"]
+    assert l.value(0, "count") == .Int(1) && l.value(0, "length") == .Float(1.0) && l.value(0, "sum_lanes") == .Int(2)
+    assert l.value(1, "count") == .Int(2) && about(float_of(l.value(1, "length")), 0.9, 1e-12) && l.value(1, "sum_lanes") == .Int(4)
+    assert l.value(2, "count") == .Int(0) && l.value(2, "length") == .Float(0.0) && l.value(2, "sum_lanes") == .Null
+    // Points are counted, on the edge too; polygons are measured by area.
+    let pts = layer_of("pts", merc, [.Point(gtx.geom.xy(500.0, 500.0)), .Point(gtx.geom.xy(1000.0, 500.0)), .Point(gtx.geom.xy(9000.0, 0.0))])
+    let p = run_with("summarize-within", zones.clone(), [("with", "pts.geojson"), ("stats", "count")], [("with", pts)])?
+    assert p.text == "counted the features of `pts` that meet each of 3 polygons; 1 has some\n"
+    assert field_names(p.layer) == ["name", "count", "count_2"] && p.layer.value(0, "count") == .Int(2) && p.layer.value(0, "count_2") == .Int(2)
+    let wide = layer_of("wide", merc, [.Polygon([ring(500.0, 0.0, 2500.0, 1000.0)])])
+    let a = run_with("summarize-within", zones.clone(), [("with", "wide.geojson"), ("unit", "m")], [("with", wide)])?
+    assert a.text == "counted the features of `wide` that meet each of 3 polygons, and the area of them inside it in square m; 2 have some\n"
+    assert a.layer.value(0, "area") == .Float(5e5) && a.layer.value(1, "area") == .Float(5e5)
+    // In longitude and latitude, on the ground.
+    let sq = boxes("square", [("S", 0.0, 0.0, 1.0, 1.0)])
+    let mid = layer_of("mid", gtx.crs.Crs.wgs84(), [.LineString([gtx.geom.xy(-1.0, 0.0), gtx.geom.xy(2.0, 0.0)])])
+    let ground = run_with("summarize-within", sq, [("with", "mid.geojson")], [("with", mid)])?
+    assert about(float_of(ground.layer.value(0, "length")), degree() / 1000.0, 1e-9)
+    // Mistakes.
+    assert op_error_with("summarize-within", across(), [("with", "z.geojson")], [("with", zed())]).message == "`summarize-within` summarizes what is within polygons, and `across` has lines"
+    assert op_error_with("summarize-within", zones, [("with", "towns.geojson"), ("stats", "popp:sum")], [("with", towns())]).code == "stats-field"
+}
+
+test "boundary draws the outlines of polygons, or each edge between them once" {
+    let b = run("boundary", ab(), [])?
+    assert b.text == "drew the outlines of 2 features\n" && b.warnings.len() == 0
+    assert b.layer.geoms[0] == .LineString(ring(0.0, 0.0, 2.0, 2.0)) && field_names(b.layer) == ["name"] && b.layer.ids == ab().ids
+    let halves = boxes("halves", [("P", 0.0, 0.0, 1.0, 2.0), ("Q", 1.0, 0.0, 2.0, 2.0)])
+    let n = run("boundary", halves, [("neighbors", "true")])?
+    assert n.text == "drew 3 edges of 2 features: 1 between two and 2 with one alone\n"
+    assert std.text.contains(n.report, "\"features_in\":2,\"features_out\":3,\"shared\":1,\"outer\":2}")
+    let l = n.layer
+    assert field_names(l) == ["left_row", "right_row"] && l.ids == nulls(3)
+    assert l.value(0, "left_row") == .Int(0) && l.value(0, "right_row") == .Int(1) && l.value(1, "right_row") == .Null && l.value(2, "left_row") == .Int(1)
+    let total = 0.0
+    for g in l.geoms { total += g.length() }
+    assert total == 10.0
+    let e = op_error("boundary", across(), [])
+    assert e.code == "geometry-kind" && e.message == "`boundary` draws the edges of polygons, and `across` has lines"
+}
+
+/// The total `area` or `length` of a layer's features, in its plane, or on the ground with
+/// `ground area` and `ground length`.
+priv fn total_of(l: gtx.table.Layer, measure: str) -> f64 {
+    let t = 0.0
+    for g in l.geoms {
+        t += match measure {
+            "area" => g.area(),
+            "length" => g.length(),
+            "ground area" => g.sphere_area(),
+            _ => g.sphere_length(),
+        }
+    }
+    t
+}
+
+priv fn column_total(l: gtx.table.Layer, field: str) -> f64 {
+    let t = 0.0
+    for i in 0..l.len() { t += l.value(i, field).as_f64() ?? 0.0 }
+    t
+}
+
+/// Whether `a` is within `rel` of `b`, as a share of it.
+priv fn near_share(a: f64, b: f64, rel: f64) -> bool { (a - b).abs() <= rel * b.abs() }
+
+test "the analysis toolbox agrees with itself on Natural Earth" {
+    provide { std.sys.Host } {
+        let countries = ne("countries")?
+        let lakes = ne("lakes")?
+        let rivers = ne("rivers")?
+        let places = ne("places")?
+        let by_countries: Vec<(str, str)> = [("with", "countries.geojson")]
+        // The rivers cut by the countries: a stretch on a border is in both, as GEOS makes it too.
+        let cut = run_with("intersect", rivers.clone(), by_countries, [("with", countries.clone())])?
+        assert cut.text == "cut 13 of 13 features into 41 pieces where they meet `countries`\n"
+        assert near_share(total_of(cut.layer, "length"), 483.6212050921381, 1e-12)
+        // Cut by the land, with the pieces outside the countries, they are the rivers.
+        let id = run_with("identity", rivers.clone(), by_countries, [("with", countries.clone())])?
+        assert id.text == "cut 13 features into 45 pieces: 41 inside `countries` and 4 outside it\n"
+        let outside = 0.0
+        for i in 0..id.layer.len() {
+            if id.layer.value(i, "NAME_2") == .Null { outside += id.layer.geoms[i].length() }
+        }
+        assert near_share(outside, 0.09075014389777593, 1e-12)
+        let land = run("dissolve", countries.clone(), [])?.layer
+        let on_land = run_with("intersect", rivers.clone(), [("with", "land.geojson")], [("with", land)])?
+        assert near_share(total_of(on_land.layer, "length") + outside, total_of(rivers, "length"), 1e-12)
+        // The lakes are all on land, so the union has no piece of a lake alone, and the
+        // symmetric difference is the land less the lakes.
+        let wet = run_with("intersect", lakes.clone(), by_countries, [("with", countries.clone())])?
+        assert wet.text == "cut 24 of 24 features into 36 pieces where they meet `countries`\n"
+        let by_lakes: Vec<(str, str)> = [("with", "lakes.geojson")]
+        let u = run_with("union", countries.clone(), by_lakes, [("with", lakes.clone())])?
+        assert u.text == "made 213 pieces: 36 where `countries` and `lakes` overlap, 177 of `countries` alone and 0 of `lakes` alone\n"
+        assert near_share(total_of(u.layer, "area"), total_of(countries, "area"), 1e-9)
+        let x = run_with("symmetric-difference", countries.clone(), by_lakes, [("with", lakes.clone())])?
+        assert x.text == "kept 177 pieces of `countries` outside `lakes`, and 0 of `lakes` outside `countries`\n"
+        assert near_share(total_of(x.layer, "area") + total_of(wet.layer, "area"), total_of(countries, "area"), 1e-9)
+        // Joins and nearness.
+        let j = run_with("spatial-join", places.clone(), by_countries, [("with", countries.clone())])?
+        assert j.text == "joined 213 of 243 features to the features of `countries` they meet\n"
+        let c = run_with("spatial-join", countries.clone(), [("with", "places.geojson"), ("relation", "contains")], [("with", places.clone())])?
+        assert c.text == "joined 162 of 177 features to the features of `places` they contain\n"
+        let to_rivers: Vec<(str, gtx.table.Layer)> = [("to", rivers.clone())]
+        let nearest = run_with("spatial-join", places.clone(), [("with", "rivers.geojson"), ("relation", "nearest")], [("with", rivers.clone())])?
+        assert nearest.text == "joined 243 of 243 features to the nearest feature of `rivers`\n"
+        let n = run_with("near", places.clone(), [("to", "rivers.geojson")], to_rivers)?
+        assert n.text == "found the nearest feature of `rivers` to 243 of 243 features\n"
+        let t = run_with("near-table", places.clone(), [("to", "rivers.geojson"), ("closest", "3")], to_rivers)?
+        assert t.text == "drew 729 lines from 243 of 243 features to the 3 nearest features of `rivers`\n"
+        for i in 0..places.len() {
+            let d = float_of(n.layer.value(i, "near_dist"))
+            assert d == float_of(nearest.layer.value(i, "join_distance")) && d == float_of(t.layer.value(i * 3, "near_dist"))
+            assert t.layer.value(i * 3, "near_row") == n.layer.value(i, "near_row") && t.layer.value(i * 3, "near_rank") == .Int(1)
+            assert float_of(t.layer.value(i * 3 + 1, "near_dist")) >= d
+        }
+        // Rings and disks.
+        let rings = run_with("ring-buffer", lakes.clone(), [("distances", "50, 100, 200 km")], [])?
+        assert rings.text == "drew 72 rings round 24 features at 50, 100 and 200 km\n"
+        let disks = run_with("ring-buffer", places.clone(), [("distances", "100, 300 km"), ("disks", "true"), ("dissolve", "true")], [])?
+        assert disks.text == "drew 2 areas round all 243 features at 100 and 300 km\n"
+        assert disks.layer.geoms[0].area() < disks.layer.geoms[1].area()
+        // The Voronoi polygons fill the world; the Delaunay triangles fill the hull, and
+        // the 13 places on it fix their number.
+        let v = run("voronoi", places.clone(), [])?
+        assert v.text == "drew the Voronoi polygons of 243 features\n" && v.warnings.len() == 1
+        assert near_share(total_of(v.layer, "area"), 360.0 * 180.0, 1e-9)
+        let masked = run_with("voronoi", places.clone(), [("mask", "countries.geojson")], [("mask", countries.clone())])?
+        assert masked.warnings[0] == "14 features' polygons are outside `countries`, the mask, so they are empty"
+        let d = run("delaunay", places.clone(), [])?
+        assert d.text == "drew 471 triangles between the 243 places of 243 features\n"
+        let e = run("delaunay", places.clone(), [("edges", "true")])?
+        assert e.text == "drew 713 edges between the 243 places of 243 features\n"
+        let h = run("hull", places.clone(), [("all", "true")])?
+        assert h.text == "drew the convex hull of all 243 features\n" && h.layer.len() == 1
+        assert near_share(total_of(d.layer, "area"), h.layer.geoms[0].area(), 1e-9)
+        if h.layer.geoms[0] is .Polygon(rings) { assert rings[0].len() == 14 } else { assert false }
+        let concave = run("hull", places.clone(), [("all", "true"), ("method", "concave")])?
+        assert concave.layer.geoms[0].area() < h.layer.geoms[0].area()
+        let continents = run("hull", countries.clone(), [("by", "CONTINENT")])?
+        assert continents.text == "drew the convex hulls of 8 groups of 177 features by `CONTINENT`\n"
+        assert column_total(continents.layer, "count") == 177.0
+        // Splitting and summing.
+        let s = run_with("split", rivers.clone(), [("with", "countries.geojson"), ("field", "CONTINENT")], [("with", countries.clone())])?
+        let names: Vec<str> = []
+        let pieces: u64 = 0
+        for (name, part) in s.parts {
+            names.push(name.clone())
+            pieces += part.len()
+        }
+        assert names == ["Africa", "North America", "Asia", "South America", "Europe"] && pieces == 14
+        let sum = run_with("summarize-within", countries.clone(), [("with", "rivers.geojson")], [("with", rivers.clone())])?
+        assert sum.text == "counted the features of `rivers` that meet each of 177 polygons, and the length of them inside it in km; 35 have some\n"
+        assert near_share(column_total(sum.layer, "length"), total_of(cut.layer, "ground length") / 1000.0, 1e-9)
+        let wet_sum = run_with("summarize-within", countries.clone(), [("with", "lakes.geojson")], [("with", lakes.clone())])?
+        assert std.text.contains(wet_sum.text, "in square km; 17 have some\n")
+        assert near_share(column_total(wet_sum.layer, "area"), total_of(wet.layer, "ground area") / 1e6, 1e-9)
+        // Each edge between two countries once: the outlines, with the shared edges twice, to
+        // within the sliver where Canada and the United States overlap at the Arctic coast.
+        let b = run("boundary", countries.clone(), [("neighbors", "true")])?
+        assert b.text == "drew 605 edges of 177 features: 331 between two and 274 with one alone\n"
+        let shared = 0.0
+        let alone = 0.0
+        for i in 0..b.layer.len() {
+            if b.layer.value(i, "right_row") == .Null { alone += b.layer.geoms[i].length() } else { shared += b.layer.geoms[i].length() }
+        }
+        let outlines = run("boundary", countries.clone(), [])?
+        assert near_share(alone + 2.0 * shared, total_of(outlines.layer, "length"), 3e-9)
+    }
+}
