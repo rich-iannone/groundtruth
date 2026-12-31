@@ -273,8 +273,8 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   by their paths, each with its style, those the tools made in its `data/` with the op log of
   how, and its view, bookmarks and measurements. Share it as a `.gtz`, a zip with the files it
   reads, and check it from a shell with `gtx project`, which can run its op log again.
-- **Change the projection.** Pick any of the CRSs GroundTruth knows, or type a PROJ string, and
-  the map redraws in it, the Earth too, with the world's edge and graticule.
+- **Change the projection.** On the flat map, pick any of the CRSs GroundTruth knows, or type a
+  PROJ string, and the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
   a PNG; or copy the map as a picture with ⌥⌘C.
 - **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
@@ -283,7 +283,8 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 - **A Mac app.** Its own menus in the menu bar, a menu at the pointer on a right-click, pinch and
   smart zoom on the trackpad, and **Open With** from the Finder. The toolbar shows its tools as
   SF Symbols with their names under them, or as icons alone in rounded groups, or as text. A
-  right-click on it picks which, and a tooltip names each tool and its key. At its far right,
+  right-click on it picks which, and a tooltip names each tool and its key, or, for one grayed
+  out, says why it can't be used yet. At its far right,
   **Inspector**, **Measure**, **Layer**, **Tools** and **History** pick what the panel at the
   right shows;
   picking the one shown, or ⌥⌘I, hides the panel.
@@ -373,7 +374,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 | ⌘3, ⌘4 and ⌘5 | Show the active layer's style and info, the tools, or the history |
 | ⌥⌘I | Show or hide the panel at the right |
 | L | Show or hide the labels |
-| P | Pick a projection |
+| P | Pick a projection, on the flat map |
 | ⌘E | Export the layer |
 | ⌘⇧E | Save the map as a picture |
 | ? | Show the shortcuts |
