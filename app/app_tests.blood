@@ -823,6 +823,51 @@ test "a tool runs on the layer, or its selection, and says the command that does
     }
 }
 
+/// Clicks the middle of `id`, if it is laid out.
+priv fn clicked(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id) -> bool {
+    if w.rect_of(id) is .Some(r) {
+        w.input_with(mut s, .Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, on)
+        w.input_with(mut s, .Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, on)
+        return true
+    }
+    false
+}
+
+test "the Tools view shows one group of tools, the chosen tool's, with its form in view" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = framed([COUNTRIES])
+        let pics = Pictures.new()
+        let groups = tool_groups()
+        let intersect = tool_at("intersect")
+        let _ = sent(mut s, Msg.Tool { at: intersect })
+        settle(mut s, mut sh, mut w, mut pics)
+        let (title, _) = groups[s.tool_group]
+        assert title == "Overlay"
+        // The form is under the group's tools, with Run in the window.
+        let body = ui.key("root").child("main").child("body").child("side").child("pane").child("body")
+        assert w.rect_of(body.child("run").child("run")) is .Some(r) && r.y + r.h <= 800.0
+        // Another group's chip shows its tools; the tool chosen stays so until one of them is.
+        let shapes = groups.len()
+        for g in 0..groups.len() {
+            let (name, _) = groups[g]
+            if name == "Shapes" { shapes = g }
+        }
+        let chip = body.child("groups").index(shapes - shapes % 4).child("g${shapes % 4}")
+        assert clicked(mut w, mut s, chip)
+        settle(mut s, mut sh, mut w, mut pics)
+        assert s.tool_group == shapes && s.tool == intersect
+        assert clicked(mut w, mut s, body.child("list").index(0).child("t0"))
+        let (_, tools) = groups[shapes]
+        assert s.tool == tools[0] && s.tool_group == shapes
+        // The palette's tools open their group too.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("near") })
+        let (near, _) = groups[s.tool_group]
+        assert near == "Proximity"
+    }
+}
+
 test "the Layer view checks a file's health when asked, and opens the tools that fix it" {
     let swapped = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"Tokyo\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[35.68,139.69]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"Osaka\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[34.69,135.5]}}]}"
     let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
