@@ -69,7 +69,8 @@ priv enum Mode {
 priv struct Done {
     status: u8
     input: str
-    /// OUTPUT: `-` for standard output, or empty for a report.
+    /// OUTPUT: `-` for standard output, empty for a report, or the directory of the layers an
+    /// operation that makes several wrote.
     output: str
     /// The parameters, as they were given.
     params: Vec<(str, str)>
@@ -103,12 +104,14 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
         output = o_path
     }
     let to_stdout = output == "" || output == "-"
+    let several = o.output == .Layers
+    // A bad OUTPUT is found before INPUT is read.
+    let as_format = if several { layers_format(cmd, output, p)? } else { Format.GeoJson }
     let json = has_flag(p, "json")
     if json && !is_report(o) && to_stdout {
         fail usage("`--json` prints the report on standard output, where the layer would go; give an OUTPUT file")
     }
-    // A bad OUTPUT is found before INPUT is read.
-    if !is_report(o) { let _ = output_format(output, p)? }
+    if !is_report(o) && !several { let _ = output_format(output, p)? }
     // A version kept for replay takes only the parameters it had.
     for param in find_op(cmd)?.params {
         let own = for q in o.params {
@@ -168,6 +171,34 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
         }
         say(if json { "${r.report}\n" } else { r.text.clone() })?
         for w in r.warnings { tell(p, "warning: $w") }
+        return done
+    }
+    if several {
+        // Each layer is a file in the directory OUTPUT, named for it.
+        let (files, lost) = layers_files(r.parts, output, as_format, p, at)?
+        if hash { done.wrote = digests_of(files) }
+        if hold {
+            for w in r.warnings { warned.push(w.clone()) }
+            for w in lost { warned.push(w.clone()) }
+            for (path, bytes) in files { done.held.push((path.clone(), bytes.clone())) }
+            done.text = r.text.clone()
+            done.warnings = warned
+            return done
+        }
+        if r.text != "" { tell(p, std.text.trim_end(r.text)) }
+        for w in r.warnings { tell(p, "warning: $w") }
+        if mode is .Replay(e, write) {
+            same_writes(e, done.wrote)?
+            same_report(e, r.report)?
+            for (path, bytes) in files { done.held.push((path.clone(), bytes.clone())) }
+            if !write { return done }
+        }
+        for w in lost { tell(p, "warning: $w") }
+        for w in write_layers(r.parts, output, as_format, files)? { tell(p, "warning: $w") }
+        let features: u64 = 0
+        for (_, part) in r.parts { features += part.len() }
+        tell(p, "wrote $output (${plural(r.parts.len(), "layer", "layers")}, ${plural(features, "feature", "features")})")
+        if json { say("${r.report}\n")? }
         return done
     }
     if hold {
@@ -284,6 +315,7 @@ pub fn run_for_log(call: OpCall) -> LoggedRun needs { std.sys.Fs, std.sys.Stdio,
     try {
         let o = find_op(call.command)?
         if is_report(o) { fail usage("`${o.command}` makes a report, not a layer") }
+        if o.output == .Layers { fail usage("`${o.command}` makes a folder of layers, not one layer") }
         let x = gtx.ops.Example { about: "", input: call.input.clone(), output: call.output.clone(), params: call.params.clone() }
         let args = try { o.example_args(x)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
         let line: Vec<str> = [args[0].clone(), "--quiet"]
@@ -497,7 +529,7 @@ priv fn expression_rows() -> Vec<(str, str)> {
 priv fn op_help(o: gtx.ops.Op) -> str {
     let cmd = o.command
     let out: str = "${wrapped(o.summary, 0, COLUMNS)}\n\nUsage: gtx $cmd INPUT"
-    if !is_report(o) { out.push(" [OUTPUT]") }
+    if o.output == .Layers { out.push(" OUTPUT") } else if !is_report(o) { out.push(" [OUTPUT]") }
     let either: Vec<str> = []
     for param in o.params {
         if o.one_of.contains(param.name) { either.push(param_usage(param)) }
@@ -524,13 +556,24 @@ priv fn op_help(o: gtx.ops.Op) -> str {
             ("--quiet", "Print no warnings on standard error."),
             log_row(),
         ]
+    } else if o.output == .Layers {
+        [
+            ("OUTPUT", "The directory to write the layers to, which is made if it is not there: each is a file in it named for its layer, as `West.geojson`. Files in it with other names are left as they are."),
+            ("-o, --output PATH", "OUTPUT, given as an option instead."),
+            ("--format FORMAT", "The format of the files: ${format_names()}. The default is GeoJSON."),
+            ("--digits N", "Decimal places for coordinates in GeoJSON and CSV; without it each is written in the shortest form that reads back exactly."),
+            ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counterclockwise, holes clockwise."),
+            ("--json", "Print the operation's report as JSON on standard output."),
+            ("--quiet", "Print no summary or warnings on standard error."),
+            log_row(),
+        ]
     } else {
         [
             ("[OUTPUT]", "Where to write the result. GeoJSON goes to standard output when there is none, or it is `-`. A .shp is written with a .shx, .dbf, .prj and .cpg beside it. A .arrow or .feather is an Arrow IPC file, and a .arrows an Arrow IPC stream."),
             ("-o, --output PATH", "OUTPUT, given as an option instead."),
             ("--format FORMAT", "${format_names()}, when OUTPUT's name does not say."),
             ("--digits N", "Decimal places for coordinates in GeoJSON and CSV; without it each is written in the shortest form that reads back exactly."),
-            ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counter-clockwise, holes clockwise."),
+            ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counterclockwise, holes clockwise."),
             ("--json", "Print the operation's report as JSON on standard output; needs an OUTPUT file."),
             ("--quiet", "Print no summary or warnings on standard error."),
             log_row(),
@@ -586,12 +629,78 @@ priv fn op_help(o: gtx.ops.Op) -> str {
     if cmd == "calc" {
         out.push("\n${wrapped("The expression is worked out for each feature from the values it had, so `--field pop --expr \"pop * 2\"` doubles each population once. A field whose name differs only in case from one the layer has cannot be added, since GeoPackage and shapefiles cannot keep both.", 0, COLUMNS)}\n")
     }
+    if analysis_notes(cmd) != "" { out.push("\n${wrapped(analysis_notes(cmd), 0, COLUMNS)}\n") }
     if o.examples.len() > 0 {
         out.push("\nExamples:\n")
-        for x in o.examples { out.push("  ${o.example_line(x)}\n") }
+        for x in o.examples { out.push(example_rows(o.example_line(x))) }
     }
     out.push("\n${wrapped("This is operation ${o.key()}; `gtx ops $cmd` gives its parameters as JSON Schema.", 0, COLUMNS)}\n")
     out
+}
+
+/// An example's command line as rows of the help: where it is wider than the terminal, it is
+/// broken before an option, with a `\` to go on, as a shell reads it.
+priv fn example_rows(line: str) -> str {
+    let pieces = std.text.split(line, " --")
+    let out: str = ""
+    let row: str = "  ${pieces[0]}"
+    for piece in pieces[1..] {
+        let next = "--$piece"
+        if std.text.char_count(row) + 1 + std.text.char_count(next) + 2 > COLUMNS {
+            out.push("$row \\\n")
+            row = "      $next"
+        } else {
+            row.push(" $next")
+        }
+    }
+    out.push("$row\n")
+    out
+}
+
+/// What `gtx OP --help` says of how an operation of the analysis toolbox works, or nothing.
+priv fn analysis_notes(cmd: str) -> str {
+    let other = "The other layer is read whole and put into INPUT's CRS."
+    let clash = "A field whose name the layer has already, in any case, is named with `_2`, `_3` and so on."
+    let plane = "It works in the plane, so Z and M are dropped."
+    if cmd == "intersect" {
+        return "$other From FlatGeobuf and GeoParquet, only the features of INPUT whose boxes meet its box are read. Each feature is cut by each feature of the other layer that it meets, so a feature that meets two makes two pieces, and features that overlap in one layer make pieces that overlap. A piece has the fields of both features and no id. $clash $plane"
+    }
+    if cmd == "union" || cmd == "symmetric-difference" {
+        let kept = if cmd == "union" { "A piece where two features overlap has the fields of both; one" } else { "Where two features overlap, nothing is kept; a piece" }
+        return "Both layers must be polygons. $other $kept that is of one layer alone has its fields, with no values for the other's. Polygons of the same layer that overlap are not merged first, so their pieces overlap too. Pieces have no ids. $clash $plane"
+    }
+    if cmd == "identity" {
+        return "INPUT can be points, lines or polygons, and the other layer must be polygons. $other Each feature is cut into a piece inside each polygon it meets, with the fields of both, and the rest outside them all, with no values for the polygons' fields. Pieces have no ids. $clash $plane"
+    }
+    if cmd == "spatial-join" {
+        return "$other The relation is of each feature of INPUT to those of the other layer, so `within` joins each city to the country it lies in. `join_count` is how many features have the relation, and, with `nearest`, `join_distance` is how far the nearest is, in meters: on a sphere the size of the Earth in longitude and latitude, where `--distance` then needs a unit. Without `--many` or `--stats`, the first feature in the other layer's order is joined. With `--many`, a feature joined to none is kept once, with no values for the other's fields, unless `--matched` is given, and the features made have no ids. $clash"
+    }
+    if cmd == "ring-buffer" {
+        return "Each ring is the area within its distance less the area within the one before, so a feature's rings do not overlap; with `--disks`, each is the whole area within its distance. A feature makes a feature for each ring, with its fields and the ring's distance, and with more than one distance, no id; with `--dissolve`, the rings of every feature at each distance merge into one. Distances are measured as `gtx buffer` measures them. $plane"
+    }
+    if cmd == "near" || cmd == "near-table" {
+        let cols = if cmd == "near" { "`near_row` is the row of the nearest feature of the other layer, counting from 0, and `near_dist` how far it is, in `--unit`." } else { "Each line runs from the position of the feature nearest the other to the position of the other nearest it, so it has no length where they meet. `in_row` and `near_row` are the rows of the two, counting from 0, `near_rank` is 1 for the nearest, and `near_dist` is how far apart they are, in `--unit`. Features as near as each other are ranked in the other layer's order." }
+        return "$other $cols In longitude and latitude, distances are measured on a sphere the size of the Earth, along great circles, and `--within` needs a unit; in a projected layer, they are measured in its plane. A feature is 0 from one it meets, and one with nothing within `--within` has no values."
+    }
+    if cmd == "voronoi" {
+        return "INPUT must be points. A multipoint's polygon is the union of those of its points, and a point at the same place as one before it has none, so it is left empty. With `--mask`, each polygon is cut to the mask's polygons, and one outside them all is left empty. The polygons are drawn in the plane, so in longitude and latitude they are true to degrees, not to distance, and Z and M are dropped."
+    }
+    if cmd == "delaunay" {
+        return "Every position of every feature is a corner, so the vertices of lines and polygons are joined too, and positions at the same place count once. `a_row`, `b_row` and `c_row` are the rows of the first features at the corners, counting from 0. The triangles are drawn in the plane, so in longitude and latitude they are true to degrees, not to distance, and Z and M are dropped."
+    }
+    if cmd == "hull" {
+        return "A hull is of a feature's positions, so the convex hull of one point is that point, and of two, the line between them. With `--by` or `--all`, the hulls have only the `--by` fields and `count`, the number of features, and no ids. Hulls are drawn in the plane, so Z and M are dropped."
+    }
+    if cmd == "split" {
+        return "$other The polygons with each value of `--field` make one layer, named for the value, with the characters a file name cannot have made `_`, and with `_2`, `_3` and so on for a name that differs only in case from one before it. A feature in polygons with several values goes into each of their layers, cut to their polygons, and one that meets none is left out. Features keep their fields and ids. Splitting works in the plane, so Z and M are dropped."
+    }
+    if cmd == "summarize-within" {
+        return "INPUT must be polygons. $other `count` is how many features of the other layer meet each polygon, so one that meets two counts in both. Of lines, `length` is how long their parts inside it are, and of polygons, `area` is how much of them is inside it, in `--unit` or its square: on a sphere the size of the Earth in longitude and latitude, and in the plane of a projected layer. When the other layer has lines and polygons, only the polygons are measured. $clash"
+    }
+    if cmd == "boundary" {
+        return "Without `--neighbors`, each polygon becomes the lines of its rings, with its fields and id. With it, each edge is made once, as long as it keeps the same polygons on either side: `left_row` and `right_row` are the rows of the polygons on its left and right, counting from 0, the lower on the left, and no value for the outside. Polygons share an edge where their edges run together, so two that only touch at a corner share none. Edges have no ids, and are found in the plane, so Z and M are dropped."
+    }
+    ""
 }
 
 priv fn ops_spec(mut s: cli.Spec) {
@@ -621,11 +730,11 @@ priv fn ops_command(p: Parsed) -> u8 needs { std.sys.Stdio } fails { Failure } {
     let gap = padded("", 2 + w + 2)
     let out: str = "Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n"
     for o in ops {
-        let kind = if is_report(o) { "reports on its input" } else { "writes a layer" }
+        let kind = if is_report(o) { "reports on its input" } else if o.output == .Layers { "writes a folder of layers" } else { "writes a layer" }
         out.push("  ${padded(o.command, w)}  ${wrapped(o.summary, 2 + w + 2, COLUMNS)}\n$gap${o.key()}, $kind\n")
     }
     out.push("\n")
-    out.push(wrapped("A layer operation writes a new layer; a report describes its input. `gtx help COMMAND` shows a command's parameters, `gtx ops COMMAND` gives them as JSON Schema, and `gtx ops --json` gives every operation.", 0, COLUMNS))
+    out.push(wrapped("A layer operation writes a new layer, or a folder of them; a report describes its input. `gtx help COMMAND` shows a command's parameters, `gtx ops COMMAND` gives them as JSON Schema, and `gtx ops --json` gives every operation.", 0, COLUMNS))
     out.push("\n")
     say(out)?
     0
