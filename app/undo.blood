@@ -1,0 +1,561 @@
+/// Undoing and redoing: what changes the map is a step of its history, which keeps the map as the
+/// step left it, so that going back to a step shows the map as it was then; with the operation a
+/// tool ran, as the op log records it, when the step ran one.
+namespace gtx.app
+
+/// The most steps the history keeps: past them, the first is let go.
+pub const MOST_STEPS: u64 = 100
+
+/// The most of the op log's operations the History view lists, the latest.
+pub const SHOWN_OPERATIONS: u64 = 6
+
+/// A file as a step of the history keeps it: which it is, and how it is named, shown and drawn.
+@derive(Eq, Show)
+pub struct DocFile {
+    pub id: u64
+    pub name: str
+    pub shown: bool
+    pub look: Look
+}
+
+/// The map as a step of the history keeps it: its files, and their ids from the top of the map
+/// down; how it is drawn; and the measurements and bookmarks kept. Not where it looks, which
+/// undoing leaves as it is.
+@derive(Eq, Show)
+pub struct Doc {
+    pub files: Vec<DocFile>
+    pub order: Vec<u64>
+    pub crs: Option<gtx.crs.Crs>
+    pub globe: bool
+    pub basemap: Basemap
+    pub labels: bool
+    pub graticule: bool
+    pub halo: bool
+    pub streets: bool
+    pub measures: Vec<Measurement>
+    pub bookmarks: Vec<Bookmark>
+}
+
+/// A map with nothing on it, as a window opens: the globe, as `App.new` has it.
+pub fn Doc.empty() -> Doc {
+    Doc { files: [], order: [], crs: .None, globe: true, basemap: .Imagery, labels: true, graticule: true, halo: true, streets: true, measures: [], bookmarks: [] }
+}
+
+/// A step of the history: what the History view and the menus call it; what a change that goes
+/// on from it is kept in it as, rather than as a step of its own, as each letter of a name typed
+/// is, or "" for none; the map as it left it; and the operation it ran, if it ran one.
+pub struct Step {
+    pub label: str
+    pub key: str
+    pub doc: Doc
+    pub entry: Option<gtx.ops.Entry>
+}
+
+/// What has been done to the map: how it began, and the map then, or after the last step let go;
+/// the steps since, of which the first `at` are done and the rest undone, to redo; and the
+/// operations of the steps let go, which are done.
+pub struct Steps {
+    pub begun: str
+    pub start: Doc
+    pub list: Vec<Step>
+    pub at: u64
+    pub dropped: Vec<gtx.ops.Entry>
+}
+
+pub fn Steps.new() -> Steps { Steps { begun: "Start", start: Doc.empty(), list: [], at: 0, dropped: [] } }
+
+/// Starts the history again from `doc`, as `begun` says it began.
+pub fn Steps.reset(mut st: Steps, move doc: Doc, begun: str) {
+    st.begun = begun.clone()
+    st.start = doc
+    st.list = []
+    st.at = 0
+    st.dropped = []
+}
+
+/// The map as the history has it now: as the last step done left it.
+pub fn Steps.doc_at(st: Steps) -> Doc { if st.at == 0 { st.start.clone() } else { st.list[st.at - 1].doc.clone() } }
+
+/// Whether the history has the map as `d` now.
+priv fn Steps.has(st: Steps, d: Doc) -> bool { if st.at == 0 { st.start == d } else { st.list[st.at - 1].doc == d } }
+
+/// A file taken off the map, with its layer, while a step of the history has it.
+pub struct Banked {
+    pub file: File
+    pub layer: gtx.table.Layer
+}
+
+/// The map as a step of the history keeps it.
+pub fn App.doc(s: App) -> Doc {
+    let files: Vec<DocFile> = []
+    for f in s.files { files.push(DocFile { id: f.id, name: f.name.clone(), shown: f.shown, look: f.look.clone() }) }
+    let order: Vec<u64> = []
+    for i in s.order {
+        if i < s.files.len() { order.push(s.files[i].id) }
+    }
+    Doc {
+        files
+        order
+        crs: s.crs.clone()
+        globe: s.globe
+        basemap: s.basemap
+        labels: s.labels
+        graticule: s.graticule
+        halo: s.halo
+        streets: s.streets.on
+        measures: s.measures.kept.clone()
+        bookmarks: s.bookmarks.kept.clone()
+    }
+}
+
+/// Starts the history again from the map as it is, as `begun` says it began.
+pub fn App.reset_steps(mut s: App, begun: str) {
+    let d = s.doc()
+    s.steps.reset(d, begun)
+    s.prune()
+}
+
+/// Keeps what has changed of the map since the last step done, if anything has, as a step.
+pub fn App.record(mut s: App) { s.record_as("", .None) }
+
+/// Keeps what has changed of the map since the last step done as a step called `label`, or, with
+/// "", as what changed says; with `entry`, the operation that changed it, which is a step even
+/// when nothing else changed. The steps undone are let go.
+pub fn App.record_as(mut s: App, label: str, move entry: Option<gtx.ops.Entry>) {
+    let now = s.doc()
+    if s.steps.has(now) && entry is .None { return }
+    let (said, key) = if label != "" { (label.clone(), "") } else { step_label(s.steps.doc_at(), now) }
+    s.steps.list.truncate(s.steps.at)
+    let n = s.steps.list.len()
+    let goes_on = key != "" && entry is .None && n > 0 && s.steps.list[n - 1].key == key && s.steps.list[n - 1].entry is .None
+    if goes_on {
+        // A change that goes on from the last, as a name being typed, is kept in its step, called
+        // for what the two did, as a bookmark kept and then named is; the step goes, when the
+        // change came back to the map as it was before it.
+        let back = if n > 1 { s.steps.list[n - 2].doc == now } else { s.steps.start == now }
+        if back {
+            let _ = s.steps.list.try_pop()
+        } else {
+            let (again, _) = if n > 1 { step_label(s.steps.list[n - 2].doc, now) } else { step_label(s.steps.start, now) }
+            s.steps.list[n - 1].label = again
+            s.steps.list[n - 1].doc = now
+        }
+    } else {
+        s.steps.list.push(Step { label: said, key, doc: now, entry })
+        if s.steps.list.len() > MOST_STEPS {
+            let first = s.steps.list.try_remove(0)
+            if move first is .Some(f) {
+                let ran = f.entry
+                s.steps.start = f.doc
+                if move ran is .Some(e) { s.steps.dropped.push(e) }
+            }
+        }
+    }
+    s.steps.at = s.steps.list.len()
+    s.prune()
+}
+
+/// The position of the file `id` in `files`.
+priv fn file_at(files: [DocFile], id: u64) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// What a step that changed the map from `was` to `now` is called, and what a change going on
+/// from it is kept in it as, as `Step` says.
+pub fn step_label(was: Doc, now: Doc) -> (str, str) {
+    let added: Vec<str> = []
+    for f in now.files {
+        if file_at(was.files, f.id) == .None { added.push(f.name.clone()) }
+    }
+    let removed: Vec<str> = []
+    for f in was.files {
+        if file_at(now.files, f.id) == .None { removed.push(f.name.clone()) }
+    }
+    if removed.len() == 0 && added.len() > 0 { return (if added.len() == 1 { "Add ${added[0]}" } else { "Add ${added.len()} layers" }, "") }
+    if added.len() == 0 && removed.len() > 0 { return (if removed.len() == 1 { "Remove ${removed[0]}" } else { "Remove ${removed.len()} layers" }, "") }
+    if added.len() > 0 { return ("Change the layers", "") }
+    for f in now.files {
+        let i = file_at(was.files, f.id) ?? continue
+        let o = was.files[i]
+        if o.name != f.name { return ("Rename ${o.name}", "rename:${f.id}") }
+        if o.shown != f.shown { return (if f.shown { "Show ${f.name}" } else { "Hide ${f.name}" }, "") }
+        if o.look != f.look { return look_label(f.name, f.id, o.look, f.look) }
+    }
+    if was.order != now.order { return ("Reorder the layers", "") }
+    if was.crs != now.crs {
+        let to = if now.crs is .Some(c) { if c.name != "" { c.name.clone() } else if c.code != "" { c.code.clone() } else { "a PROJ string" } } else { "the layers' CRS" }
+        return ("Draw in $to", "")
+    }
+    if was.globe != now.globe { return (if now.globe { "Show the globe" } else { "Show the map flat" }, "") }
+    if was.basemap != now.basemap { return ("Basemap: ${now.basemap.name()}", "") }
+    for (a, b, what) in [(was.labels, now.labels, "labels"), (was.graticule, now.graticule, "graticule"), (was.halo, now.halo, "halo"), (was.streets, now.streets, "streets")] {
+        if a != b { return (if b { "Show the $what" } else { "Hide the $what" }, "") }
+    }
+    if was.measures != now.measures { return measures_label(was.measures, now.measures) }
+    if was.bookmarks != now.bookmarks { return bookmarks_label(was.bookmarks, now.bookmarks) }
+    ("Change the map", "")
+}
+
+/// What a step that changed how the file `id`, called `name`, is drawn, from `a` to `b`, is
+/// called, as `step_label` says.
+priv fn look_label(name: str, id: u64, a: Look, b: Look) -> (str, str) {
+    if a.by != b.by || a.swatch != b.swatch {
+        if b.by != "" { return ("Color $name by ${b.by}", "") }
+        let all = swatches()
+        return (if b.swatch < all.len() { "Color $name ${std.text.lower(all[b.swatch].name)}" } else { "Color $name" }, "")
+    }
+    if a.opacity != b.opacity { return ("Opacity of $name", "opacity:$id") }
+    if a.size != b.size { return ("Size of $name", "") }
+    if a.classes != b.classes || a.method != b.method { return ("Classes of $name", "classes:$id") }
+    if a.ramp != b.ramp { return ("Ramp of $name", "") }
+    if a.label != b.label { return (if b.label == NO_LABELS { "Hide the labels of $name" } else if b.label == "" { "Label $name" } else { "Label $name by ${b.label}" }, "") }
+    if a.filter != b.filter { return (if b.filter == "" { "Show all of $name" } else { "Filter $name" }, "") }
+    if a.size_by != b.size_by { return (if b.size_by == "" { "Stop sizing $name" } else { "Size $name by ${b.size_by}" }, "") }
+    if a.largest != b.largest { return ("Largest circle of $name", "") }
+    ("Restyle $name", "")
+}
+
+/// What a step that changed the measurements kept from `was` to `now` is called.
+priv fn measures_label(was: [Measurement], now: [Measurement]) -> (str, str) {
+    let k: u64 = 0
+    while k < was.len() && k < now.len() && was[k] == now[k] { k += 1 }
+    // Kept, and then named, it is kept as named.
+    if now.len() == was.len() + 1 { return ("Keep measurement “${now[k].name}”", "measure-name:$k") }
+    if was.len() == now.len() + 1 { return ("Delete measurement “${was[k].name}”", "") }
+    if was.len() == now.len() && k < now.len() {
+        let a = was[k]
+        let b = now[k]
+        if a.name != b.name { return ("Rename measurement “${a.name}”", "measure-name:$k") }
+        if a.shown != b.shown { return (if b.shown { "Show measurement “${b.name}”" } else { "Hide measurement “${b.name}”" }, "") }
+        return ("Change measurement “${b.name}”", "measure-points:$k")
+    }
+    ("Change the measurements", "")
+}
+
+/// What a step that changed the bookmarks from `was` to `now` is called.
+priv fn bookmarks_label(was: [Bookmark], now: [Bookmark]) -> (str, str) {
+    let k: u64 = 0
+    while k < was.len() && k < now.len() && was[k] == now[k] { k += 1 }
+    if now.len() == was.len() + 1 { return ("Bookmark the view as “${now[k].name}”", "bookmark-name:$k") }
+    if was.len() == now.len() + 1 { return ("Delete bookmark “${was[k].name}”", "") }
+    if was.len() == now.len() && k < now.len() {
+        if was[k].name != now[k].name { return ("Rename bookmark “${was[k].name}”", "bookmark-name:$k") }
+        return ("Change bookmark “${now[k].name}”", "")
+    }
+    ("Change the bookmarks", "")
+}
+
+/// Puts the map as `d` has it: its files, from those open and those banked, with their layers,
+/// named, shown and drawn as then, in its order; drawn as then, in its CRS, as the globe or flat;
+/// with the measurements and bookmarks kept then. The view stays where it is, as far as it can.
+priv fn App.restore(mut s: App, d: Doc) {
+    let active = if s.active < s.files.len() { s.files[s.active].id } else { 0 }
+    // The files open, with their layers out of the map, and those banked.
+    let pairs: Vec<Banked> = []
+    let taken = s.map.take()
+    if move taken is .Some(m) {
+        for i in 0..s.files.len() {
+            let layer = if s.src(i) is .Some(j) { std.mem.replace(mut m.sources[j].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84())) } else { gtx.table.Layer.new(s.files[i].name.clone(), gtx.crs.Crs.wgs84()) }
+            pairs.push(Banked { file: s.files[i].clone(), layer })
+        }
+        s.map = .Some(m)
+    }
+    for b in move std.mem.take(mut s.bank) { pairs.push(b) }
+    let used: Vec<bool> = []
+    for _ in pairs { used.push(false) }
+    let files: Vec<File> = []
+    for df in d.files {
+        for k in 0..pairs.len() {
+            if used[k] || pairs[k].file.id != df.id { continue }
+            let f = pairs[k].file.clone()
+            f.name = df.name.clone()
+            f.shown = df.shown
+            f.look = df.look.clone()
+            files.push(f)
+            s.spare.push((df.id, std.mem.replace(mut pairs[k].layer, gtx.table.Layer.new("", gtx.crs.Crs.wgs84()))))
+            used[k] = true
+            break
+        }
+    }
+    // The files the step does not have are banked, for the others to have them again.
+    let k: u64 = 0
+    for b in move pairs {
+        if !used[k] { s.bank.push(b) }
+        k += 1
+    }
+    let order: Vec<u64> = []
+    for id in d.order {
+        for i in 0..files.len() {
+            if files[i].id == id {
+                order.push(i)
+                break
+            }
+        }
+    }
+    for i in 0..files.len() {
+        if !order.contains(i) { order.push(i) }
+    }
+    let crs_changed = s.crs != d.crs
+    let globe_changed = s.globe != d.globe
+    s.files = files
+    s.order = order
+    s.crs = d.crs.clone()
+    s.labels = d.labels
+    s.graticule = d.graticule
+    s.halo = d.halo
+    s.streets.on = d.streets
+    s.basemap = d.basemap
+    s.flight = .None
+    if crs_changed {
+        // No view of the map in one CRS is one of it in another.
+        s.back = []
+        s.ahead = []
+    }
+    if globe_changed {
+        let chosen = s.globe_chosen
+        s.set_globe(d.globe)
+        s.globe_chosen = chosen
+    } else {
+        s.rebuild([], crs_changed && !s.globe)
+    }
+    s.active = if s.order.len() > 0 { s.order[0] } else { 0 }
+    for i in 0..s.files.len() {
+        if s.files[i].id == active { s.active = i }
+    }
+    s.sel_rows = []
+    s.sel_version += 1
+    s.pinned = .None
+    s.picking = .Nothing
+    if s.measures.kept != d.measures {
+        s.measures.kept = d.measures.clone()
+        s.measures.dirty = true
+        if s.measures.at is .Some(i) {
+            if i >= s.measures.kept.len() {
+                s.measures.at = .None
+                s.measuring = false
+            }
+        }
+        s.measures.editing = .None
+        s.measures.deleting = .None
+    }
+    if s.bookmarks.kept != d.bookmarks {
+        s.bookmarks.kept = d.bookmarks.clone()
+        s.bookmarks.dirty = true
+        s.bookmarks.renaming = .None
+        s.bookmarks.deleting = .None
+    }
+    s.draft = if s.active < s.files.len() { s.files[s.active].look.filter.clone() } else { "" }
+    s.draft_error = ""
+}
+
+/// What restoring the map said, if it said anything, after `done`.
+priv fn App.said_after(mut s: App, done: str) {
+    let said = s.note
+    s.note = if said == "" { done.clone() } else { "$done; $said" }
+}
+
+/// Undoes the last step done: the map is as the one before left it.
+pub fn App.undo(mut s: App) {
+    s.record()
+    if s.steps.at == 0 {
+        s.note = "nothing to undo"
+        return
+    }
+    let label = s.steps.list[s.steps.at - 1].label.clone()
+    s.steps.at -= 1
+    let d = s.steps.doc_at()
+    s.restore(d)
+    s.said_after("undid “$label”")
+}
+
+/// Redoes the first step undone.
+pub fn App.redo(mut s: App) {
+    s.record()
+    if s.steps.at >= s.steps.list.len() {
+        s.note = "nothing to redo"
+        return
+    }
+    let label = s.steps.list[s.steps.at].label.clone()
+    s.steps.at += 1
+    let d = s.steps.doc_at()
+    s.restore(d)
+    s.said_after("redid “$label”")
+}
+
+/// Undoes or redoes steps until the map is as step `at` left it: 0 as it began.
+pub fn App.jump(mut s: App, at: u64) {
+    s.record()
+    let to = std.num.min(at, s.steps.list.len())
+    let was = s.steps.at
+    if to == was { return }
+    s.steps.at = to
+    let d = s.steps.doc_at()
+    s.restore(d)
+    let n = if to > was { to - was } else { was - to }
+    let done = if to < was {
+        if n == 1 { "undid “${s.steps.list[to].label}”" } else { "undid $n steps" }
+    } else if n == 1 {
+        "redid “${s.steps.list[was].label}”"
+    } else {
+        "redid $n steps"
+    }
+    s.said_after(done)
+}
+
+/// The label of the step to undo, and of the one to redo; "" for none.
+pub fn App.undo_label(s: App) -> str { if s.steps.at > 0 { s.steps.list[s.steps.at - 1].label.clone() } else { "" } }
+
+pub fn App.redo_label(s: App) -> str { if s.steps.at < s.steps.list.len() { s.steps.list[s.steps.at].label.clone() } else { "" } }
+
+/// Lets go of the files banked that no step of the history has, and of what the tools made that
+/// no file, banked or not, and no operation of the history, still has.
+priv fn App.prune(mut s: App) {
+    let ids: Vec<u64> = []
+    for f in s.steps.start.files { ids.push(f.id) }
+    for st in s.steps.list {
+        for f in st.doc.files { ids.push(f.id) }
+    }
+    let bank: Vec<Banked> = []
+    for b in move std.mem.take(mut s.bank) {
+        if ids.contains(b.file.id) { bank.push(b) }
+    }
+    s.bank = bank
+    let wanted: Vec<str> = []
+    for f in s.files {
+        if f.data != "" { wanted.push(f.data.clone()) }
+    }
+    for b in s.bank {
+        if b.file.data != "" { wanted.push(b.file.data.clone()) }
+    }
+    for e in s.steps.dropped { wanted.push(e.output.clone()) }
+    for st in s.steps.list {
+        if st.entry is .Some(e) { wanted.push(e.output.clone()) }
+    }
+    let held: Vec<(str, Vec<u8>)> = []
+    for h in move std.mem.take(mut s.held) {
+        if wanted.contains(h.0) { held.push(h) }
+    }
+    s.held = held
+}
+
+/// The operations done, in the order they ran: those of the steps let go, then those of the steps
+/// done.
+pub fn App.done_entries(s: App) -> Vec<gtx.ops.Entry> {
+    let out = s.steps.dropped.clone()
+    for k in 0..s.steps.at {
+        if s.steps.list[k].entry is .Some(e) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// The operations of the map's history, as its op log keeps them: the project's, as it was
+/// opened or saved, then those done since. Its log only grows: an operation undone after it was
+/// saved stays in it.
+pub fn App.history_entries(s: App) -> Vec<gtx.ops.Entry> {
+    let out: Vec<gtx.ops.Entry> = if s.project is .Some(p) { p.log.clone() } else { [] }
+    for e in move s.done_entries() {
+        if !out.contains(e) { out.push(move e) }
+    }
+    out
+}
+
+/// The operations of the map's history as a bash script that runs them again, as `gtx log
+/// --script` writes it: in the project's folder, when one is open. "" when none ran.
+pub fn App.history_script(s: App) -> str {
+    let entries = s.history_entries()
+    if entries.len() == 0 { return "" }
+    if s.project is .Some(p) {
+        for i in 0..entries.len() {
+            if entries[i].cwd == "" { entries[i].cwd = p.dir.clone() }
+        }
+        return gtx.cli.log_script_text("${p.dir}/${gtx.project.LOG_FILE}", entries)
+    }
+    gtx.cli.log_script_text("of the untitled map", entries)
+}
+
+/// What `e`'s operation is called on the command line: its command, when `gtx` has it at the
+/// version that ran, and else its key, as `vector.clip@1`.
+pub fn entry_command(e: gtx.ops.Entry) -> str {
+    for o in gtx.ops.registry() {
+        if o.key() == e.op { return o.command.clone() }
+    }
+    e.op.clone()
+}
+
+/// `e`'s command line, as the History view shows it. An operation the app ran for the project in
+/// the folder `dir` logged no directory, for it to be run in the project's: the files it read
+/// outside it are named from there, as `../rivers.geojson`, when they are near.
+pub fn shown_command(e: gtx.ops.Entry, dir: str) -> str {
+    let out = e.clone()
+    if dir != "" && e.cwd == "" {
+        out.input = gtx.project.source_of(dir, e.input)
+        // The other layers its parameters name, as `--mask` does.
+        if (try { gtx.ops.find(e.op)? }).ok() is .Some(o) {
+            for i in 0..out.params.len() {
+                let (name, value) = out.params[i]
+                let layer = for param in o.params {
+                    if param.name == name { break param.kind == .Layer }
+                } else {
+                    false
+                }
+                if layer && value is .Str { value: path } { out.params[i] = (name.clone(), .Str { value: gtx.project.source_of(dir, path) }) }
+            }
+        }
+    }
+    "gtx ${gtx.ops.shell_line(out.args(entry_command(out)))}"
+}
+
+/// The History view: each step of the map's history, from how it began, to go back or on to with
+/// a click; the one the map is at picked, and those undone dimmed; under a step that ran an
+/// operation, the command that runs it again; and the latest operations of the op log, the
+/// project's and those run since, with the button that copies them all as a script.
+pub fn history_view(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let st = s.steps
+    let dir = if s.project is .Some(p) { p.dir.clone() } else { "" }
+    v.col("steps", ui.Box { gap: 2.0 }) { v =>
+        for i in 0..st.list.len() + 1 {
+            let on = i == st.at
+            let undone = i > st.at
+            let label = if i == 0 { st.begun.clone() } else { st.list[i - 1].label.clone() }
+            v.row_ix(i, ui.Box { style: if on { k.item_on } else { k.item }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }) { v =>
+                v.on_click(Msg.HistoryJump { at: i })
+                v.describe_click_label(if on { "The map is as “$label” left it" } else if undone { "Redo up to “$label”" } else { "Undo back to “$label”" })
+                v.col("what", ui.Box { w: .Fill, gap: 1.0 }) { v =>
+                    v.text_box("label", clipped(label, 44), .Fill, .Hug, if undone { k.dim } else { k.body })
+                    if i > 0 {
+                        if st.list[i - 1].entry is .Some(e) { v.text_box("command", shown_command(e, dir), .Fill, .Hug, if undone { k.dim } else { k.mono }) }
+                    }
+                }
+            }
+        }
+    }
+    // Under how the map began, as it is the step the map is at.
+    if st.list.len() == 0 {
+        v.text_box("none", "Nothing has been done to the map since. What changes it, as opening a layer, styling one, running a tool, measuring or bookmarking, is listed here, to undo and redo.", .Fill, .Hug, k.dim)
+    }
+    let entries = s.history_entries()
+    if entries.len() > 0 {
+        heading("ops_h", "OPERATIONS  ${entries.len()}", k, mut v)
+        v.text_box("ops", "The tools run on files, as the project's op log keeps them: `gtx project` checks the files they made, and replays them.", .Fill, .Hug, k.dim)
+        // The latest of them, the last at the foot, as the steps are.
+        let from = if entries.len() > SHOWN_OPERATIONS { entries.len() - SHOWN_OPERATIONS } else { 0 }
+        if from > 0 { v.text_box("earlier", if from == 1 { "and 1 before them" } else { "and $from before them" }, .Fill, .Hug, k.dim) }
+        v.col("ran", ui.Box { gap: 4.0 }) { v =>
+            for i in from..entries.len() {
+                let e = entries[i]
+                v.row_ix(i, ui.Box { pad: ui.Insets.xy(6.0, 0.0) }) { v =>
+                    v.text_box("command", shown_command(e, dir), .Fill, .Hug, k.mono)
+                }
+            }
+        }
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.button_styled("copy", "Copy as Script", k.button, Msg.CopyHistory)
+            v.describe_click_label("Copy the operations as a bash script that runs them again")
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed(4.0))
+    v.text_box("hint", "⌘Z undoes the last step, and ⌘⇧Z redoes it; a click goes back, or on, to any step. The last $MOST_STEPS steps are kept, until a new map is started or a project opened.", .Fill, .Hug, k.dim)
+}
