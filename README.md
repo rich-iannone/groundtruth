@@ -33,7 +33,7 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-745_passing-2ea44f" alt="745 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-787_passing-2ea44f" alt="787 tests, all passing"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/GDAL_oracle-876_checks-5a9b3e" alt="876 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
@@ -42,6 +42,9 @@
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/checked_against-PROJ_9.8.1-5a9b3e"
     alt="Projections checked against PROJ 9.8.1"></a>
+  <a href="#tested-and-validated"><img
+    src="https://img.shields.io/badge/checked_against-GEOS_3.14.1-5a9b3e"
+    alt="Geometry checked against GEOS 3.14.1"></a>
   <a href="#the-op-log"><img
     src="https://img.shields.io/badge/deterministic-82%2F82_commands-0e7490"
     alt="82 of 82 commands give the same bytes every run"></a>
@@ -52,7 +55,7 @@
     src="https://img.shields.io/badge/formats-10%2C_read_and_written-0e7490"
     alt="Ten formats, read and written"></a>
   <a href="#operations"><img
-    src="https://img.shields.io/badge/operations-17-0e7490" alt="Seventeen operations"></a>
+    src="https://img.shields.io/badge/operations-21-0e7490" alt="Twenty-one operations"></a>
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
     alt="39 named CRSs, the UTM zones and PROJ strings"></a>
@@ -70,7 +73,7 @@
   <a href="https://rich-iannone.github.io/groundtruth/"><img
     src="https://img.shields.io/badge/docs-project_website-blue.svg" alt="Documentation"></a>
   <a href="https://rich-iannone.github.io/groundtruth/user-guide/introduction.html"><img
-    src="https://img.shields.io/badge/User_Guide-14_chapters-blue" alt="User Guide"></a>
+    src="https://img.shields.io/badge/User_Guide-15_chapters-blue" alt="User Guide"></a>
   <a href="https://github.com/rich-iannone/groundtruth/commits/main"><img
     src="https://img.shields.io/github/last-commit/rich-iannone/groundtruth" alt="Last commit"></a>
 </p>
@@ -99,8 +102,8 @@
 - **It checks your data, and it is checked.** `gtx validate` tests every geometry against the
   OGC Simple Features rules and for coordinates that are suspect without being invalid, and
   `gtx doctor` works out when a layer's CRS is wrong, and how to fix it. Every format is checked
-  against GDAL, every projection against PROJ, and the checks against Pointblank's. See
-  [Tested and validated](#tested-and-validated).
+  against GDAL, every projection against PROJ, the geometry engine against GEOS, and the checks
+  against Pointblank's. See [Tested and validated](#tested-and-validated).
 - **Every step is recorded.** Set `GTX_LOG` and each operation adds a line to an op log: the
   command, who ran it, when, where, and the BLAKE3 hash of every file it read and wrote.
   `gtx replay --check` runs the log again and shows that each step still makes what it made.
@@ -248,10 +251,11 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 - **Bookmark a view.** ⌘D keeps the view by name, the globe or the flat map at its place and
   zoom, to go back to from the layers panel, the Map menu or the palette, from one run to the
   next.
-- **Every operation is a tool.** The Tools view runs `gtx`'s seventeen operations on a layer,
-  calculating a field, repairing geometry and splitting multipart features among them, with a
-  form for their parameters, and shows the `gtx` command that does the same from a shell, for a
-  script or an agent to take up.
+- **Every operation is a tool.** The Tools view runs `gtx`'s twenty-one operations on a layer,
+  buffering, clipping to or erasing another layer's shapes, dissolving, selecting by location,
+  calculating a field and repairing geometry among them. Each has a form for its parameters,
+  with the other layer picked from the files open or the Earth's own, and shows the `gtx` command
+  that does the same from a shell, for a script or an agent to take up.
 - **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
   its CRS, as `gtx validate` and `gtx doctor` do, and opens the tool that fixes what it finds,
   such as repairing the geometry or swapping x and y, ready to run.
@@ -291,6 +295,13 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-table.dark.webp">
     <img src="assets/readme/app-table.light.webp" width="100%" alt="GroundTruth with Africa's 51 countries selected by the condition CONTINENT = 'Africa' and drawn in blue on the map. The attribute table under the map lists all 177 countries, with the selected rows highlighted. The Inspector on the right says how to inspect a feature, and shows the selection, with buttons to zoom to it, show it in the table, copy, export, run a tool on it or clear it.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-tools.dark.webp">
+    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has Select by location picked among its twenty-one tools, and its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. The status bar says 17 selected.">
   </picture>
 </p>
 
@@ -354,9 +365,11 @@ options, to start the window so:
   --where COND (select the top file's features), --pin LON,LAT,
   --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
   --table, --health (check the top file), --panel inspector|measure|style|info|tools|hidden,
-  --palette TEXT, --measure LON,LAT/..., --measure-area, --measurement N (pick the
-  Nth measurement kept), --shortcuts, --toolbar icon-and-text|icon-only|text-only,
-  --large-areas skipped|found, --theme light|dark
+  --size-by FIELD, --palette TEXT, --tool COMMAND (choose a tool), --param NAME=VALUE,
+  --run (run it on the top file), --measure LON,LAT/..., --measure-area,
+  --measurement N (pick the Nth measurement kept), --bookmark N, --shortcuts,
+  --toolbar icon-and-text|icon-only|text-only, --large-areas skipped|found,
+  --theme light|dark
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
@@ -369,6 +382,9 @@ GroundTruth --screenshot app-streets.png --size 1280x800 --basemap map \
   --at -79.3862,43.6436,16.3 --pin -79.38709,43.64256
 GroundTruth --screenshot app-measure.png --size 1280x800 --basemap map \
   --at -79.3860,43.6560,13.9 --measurement 2
+GroundTruth --screenshot app-tools.png --size 1280x1120 --at 45,-1,2.0 \
+  --tool spatial-filter --param with=rivers --param "distance=100 km" --run \
+  countries.geojson rivers.geojson places.geojson
 ```
 
 For the last, `readme.py` first keeps three measurements in the home it gives the app. A
@@ -534,8 +550,9 @@ checked 4 operations of ops.jsonl: each still reads what it read, and makes what
 ### Check a dataset before you trust it
 
 `gtx validate` finds what breaks spatial operations downstream: self-intersections, rings that
-cross or do not close, holes outside their shells or inside other holes, overlapping parts, too
-few points and coordinates that are NaN or infinite. It warns of longitudes and latitudes out of
+cross or do not close, holes outside their shells or inside other holes, rings that touch so as to
+cut a polygon in pieces, overlapping parts, too few points and coordinates that are NaN or
+infinite. It warns of longitudes and latitudes out of
 range, features at (0, 0), lines that jump across the antimeridian, features stacked at the same
 place, repeated points and rings wound the wrong way. When asked, it checks the geometry types,
 the orientation, the precision of the coordinates, how many features may share a place, and that
@@ -546,9 +563,10 @@ guard a pipeline:
 gtx validate parcels.gpkg --types Polygon,MultiPolygon --crs-area --json > parcels-report.json || echo "fix the parcels first"
 ```
 
-`gtx repair` then mends what can be mended without reshaping a geometry: rings left open or
-wound the wrong way, repeated and non-finite positions, lines and rings too small to keep, and
-spikes. It mends both of Natural Earth's flaws, and says which features it could not:
+`gtx repair` then makes every geometry valid. It puts right rings left open or wound the wrong
+way, repeated and non-finite positions, lines and rings too small to keep, and spikes, and
+rebuilds what is still invalid, such as a ring that crosses itself or parts that overlap, as
+valid shapes over the same ground. Natural Earth's two flaws are spikes, and it cuts them:
 
 ```bash
 gtx repair countries.geojson fixed.geojson
@@ -638,7 +656,7 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`reproject`](https://rich-iannone.github.io/groundtruth/operations/reproject.html) | `crs.reproject@1` | Transforms coordinates to another coordinate reference system |
 | [`filter`](https://rich-iannone.github.io/groundtruth/operations/filter.html) | `table.filter@1` | Keeps the features for which a condition holds |
 | [`select`](https://rich-iannone.github.io/groundtruth/operations/select.html) | `table.select@1` | Keeps only the named fields, in the order given |
-| [`clip`](https://rich-iannone.github.io/groundtruth/operations/clip.html) | `vector.clip@1` | Keeps the parts of features inside a bounding box |
+| [`clip`](https://rich-iannone.github.io/groundtruth/operations/clip.html) | `vector.clip@1` | Keeps the parts of features inside a bounding box, or inside the polygons of another layer |
 | [`simplify`](https://rich-iannone.github.io/groundtruth/operations/simplify.html) | `vector.simplify@1` | Simplifies lines and polygons, by Douglas-Peucker or Visvalingam-Whyatt |
 | [`validate`](https://rich-iannone.github.io/groundtruth/operations/validate.html) | `vector.validate@1` | Checks every geometry against the OGC Simple Features rules and for suspect coordinates, and, when asked, their types, orientation, precision, stacking and area of use |
 | [`centroid`](https://rich-iannone.github.io/groundtruth/operations/centroid.html) | `vector.centroid@1` | Replaces each geometry with its centroid |
@@ -647,9 +665,13 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`doctor`](https://rich-iannone.github.io/groundtruth/operations/doctor.html) | `crs.doctor@1` | Checks that a layer's coordinates fit its CRS, and when they do not, finds the likely cause and the CRSs they would fit |
 | [`set-crs`](https://rich-iannone.github.io/groundtruth/operations/set-crs.html) | `layer.set_crs@1` | Says which CRS a layer's coordinates are in, without moving them |
 | [`swap-xy`](https://rich-iannone.github.io/groundtruth/operations/swap-xy.html) | `vector.swap_xy@1` | Swaps the x and y of every position, for data written latitude first |
-| [`repair`](https://rich-iannone.github.io/groundtruth/operations/repair.html) | `vector.repair@1` | Repairs what can be put right without reshaping a geometry: open rings, rings wound the wrong way, repeated positions, parts too small to keep and spikes |
+| [`repair`](https://rich-iannone.github.io/groundtruth/operations/repair.html) | `vector.repair@2` | Makes every geometry valid: closes and rewinds rings, drops repeated positions, parts too small to keep and spikes, then rebuilds what is still invalid as valid shapes over the same ground |
 | [`explode`](https://rich-iannone.github.io/groundtruth/operations/explode.html) | `vector.explode@1` | Splits each multipart feature into a feature for each part, with the same fields |
 | [`calc`](https://rich-iannone.github.io/groundtruth/operations/calc.html) | `table.calculate@1` | Sets a field to the value of an expression for each feature, adding it when the layer has none |
+| [`buffer`](https://rich-iannone.github.io/groundtruth/operations/buffer.html) | `vector.buffer@1` | Replaces each geometry with the area within a distance of it, measured on the ground, or shrinks polygons by it |
+| [`erase`](https://rich-iannone.github.io/groundtruth/operations/erase.html) | `vector.erase@1` | Takes away the parts of features inside the polygons of another layer |
+| [`dissolve`](https://rich-iannone.github.io/groundtruth/operations/dissolve.html) | `vector.dissolve@1` | Merges the features that share the values of some fields into one each, with sums, means and other statistics of their fields |
+| [`spatial-filter`](https://rich-iannone.github.io/groundtruth/operations/spatial-filter.html) | `vector.spatial_filter@1` | Keeps the features that meet, lie within or have another spatial relation to a feature of another layer, or are within a distance of one |
 
 Besides these, `render` draws maps, `log` and `replay` read and check op logs, `ops` lists the
 operations as data, `crs` lists or describes coordinate reference systems, and `help` explains any
@@ -762,7 +784,7 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 
 ## Tested and validated
 
-- **745 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+- **787 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
   render, ops and validation packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
@@ -781,6 +803,11 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
   layers in `tests/fixtures/checks`, run by `gtx validate` and by Pointblank's `col_vals_geo_*()`
   steps. They agree on every feature but 11, and the corpus explains each of those: Pointblank
   rounds differently before comparing, by the kind of column.
+- **Geometry against GEOS 3.14.1** (`tools/oracle/geos.py`, through shapely 2.2.0): 63,259 cases
+  of spatial relations, overlay, buffers, validity and making geometry valid, on Natural Earth,
+  the built-in Earth and shapes made to be awkward. All agree but 3 DE-9IM matrices, and each of
+  those is explained: two where GEOS misses a point of the boundary of lines that meet end to end,
+  and one of two stars 10⁻¹⁵ apart.
 - **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
 
 ## What's inside
@@ -788,17 +815,17 @@ The bench is `tools/bench/bench.py`; the app has its own, `tools/bench/app_bench
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 24 packages, about 45,000 lines of code and 13,000 of tests.
+GroundTruth is a Blood workspace of 25 packages, about 54,000 lines of code and 14,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
 | Package | What it holds |
 |---|---|
-| `gtx.geom` | Geometry types, measures, predicates, validity and WKT |
+| `gtx.geom` | Geometry types, measures, validity and repair, spatial relations, overlay, buffers and WKT |
 | `gtx.crs` | CRS parsing, from codes, PROJ strings, WKT and PROJJSON, the registry and the projections |
 | `gtx.table` | Layers: features, fields and their types |
 | `gtx.expr` | The expression language of `--where` |
-| `gtx.index` | The packed Hilbert R-tree that FlatGeobuf uses |
+| `gtx.index` | The packed Hilbert R-tree that FlatGeobuf, and overlay with another layer, use |
 | `gtx.vfs` | Where a layer's bytes come from: a file, memory or an https URL, read in spans |
 | `gtx.net` | The network: public data over HTTPS, by byte ranges for `gtx.vfs` and whole for tiles and catalogues, with no credentials |
 | `gtx.tiles` | Web map tiles: Mapbox Vector Tiles read into layers, PMTiles archives read and written, and the OpenMapTiles schema |
@@ -818,12 +845,13 @@ Blood code can use any of the libraries directly; the
 | `web` | The command line in a web page, as WebAssembly, for the Playground |
 | `app` | GroundTruth, the desktop app, with its street map and area downloads |
 | `gtx.app.native` | What the app takes from macOS beyond its window: pinches, dropped files, the menus and Recent Items |
+| `gtx.geomcheck` | The geometry engine's side of the GEOS oracle, in `tools/oracle/geomcheck` |
 
 </details>
 
 ## Documentation
 
-The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 14
+The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 15
 chapters, from installation and a quickstart through each kind of operation, coordinate reference
 systems, drawing maps and writing styles, scripting, the op log and the app. There is a page for
 every operation, with its parameters and examples, an API reference for every library, and the
