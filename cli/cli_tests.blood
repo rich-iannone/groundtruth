@@ -45,8 +45,8 @@ test "help, the version, and unknown commands" {
         let none: Vec<str> = []
         let top = ran(none)?
         assert top.code == 0 && top.out.starts_with("gtx is the GroundTruth command line: it reads and writes vector layers,") && top.err == ""
-        assert std.text.contains(top.out, "\n  clip            Keeps the parts of features inside a bounding box, or inside the polygons\n                  of another layer;")
-        assert std.text.contains(top.out, "\n  render          Draws layers as a map, in SVG or PNG.\n")
+        assert std.text.contains(top.out, "\n  clip                  Keeps the parts of features inside a bounding box, or inside the\n                        polygons of another layer;")
+        assert std.text.contains(top.out, "\n  render                Draws layers as a map, in SVG or PNG.\n")
         assert ran(["help"])?.out == top.out && ran(["--help"])?.out == top.out
         assert ran(["--version"])? == Ran { code: 0, out: "gtx 0.1.0\n", err: "" }
         let unknown = ran(["clp", "x.geojson"])?
@@ -329,6 +329,70 @@ test "the overlay operations read the other layers their parameters name" {
     }
 }
 
+test "the analysis toolbox overlays and joins layers, and split writes a folder of them" {
+    let files: Vec<(str, Vec<u8>)> = []
+    for name in ["countries.geojson", "lakes.geojson", "rivers.geojson", "places.csv"] {
+        files.push((name.clone(), provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/$name")? }))
+    }
+    let fgb = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/gdal/countries.fgb")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        for (name, bytes) in files { std.sys.Fs.write(name, bytes)? }
+        std.sys.Fs.write("countries.fgb", fgb)?
+        // An intersection reads only what meets the other layer's box.
+        let wet = ran(["intersect", "countries.fgb", "wet.geojson", "--with", "lakes.geojson", "--json"])?
+        assert wet.code == 0 && wet.out == "{\"op\":\"vector.intersect@1\",\"features_in\":152,\"features_out\":36,\"met\":17}\n"
+        assert wet.err.starts_with("read countries.fgb: the 152 of 177 features that meet the box, ") && std.text.contains(wet.err, "\ncut 17 of 152 features into 36 pieces where they meet `lakes`\nwrote wet.geojson (36 features)\n")
+        let cut = ran(["identity", "rivers.geojson", "cut.geojson", "--with", "countries.geojson"])?
+        assert cut == Ran { code: 0, out: "", err: "cut 13 features into 45 pieces: 41 inside `countries` and 4 outside it\nwrote cut.geojson (45 features)\n" }
+        let both = ran(["union", "countries.geojson", "both.geojson", "--with", "lakes.geojson"])?
+        assert both.err == "made 213 pieces: 36 where `countries` and `lakes` overlap, 177 of `countries` alone and 0 of `lakes` alone\nwrote both.geojson (213 features)\n"
+        assert ran(["union", "rivers.geojson", "--with", "lakes.geojson"])? == Ran { code: 1, out: "", err: "error[geometry-kind]: `union` overlays layers of polygons, and `rivers` has lines\n" }
+        // Joins add the other layer's fields, renaming those it shares.
+        assert ran(["spatial-join", "places.csv", "near.csv", "--with", "rivers.geojson", "--relation", "nearest", "--quiet"])?.code == 0
+        let header = std.text.split(text_of(std.sys.Fs.read("near.csv")?), "\n")[0]
+        assert header == "name,adm0name,featurecla,pop_max,longitude,latitude,join_count,join_distance,name_2,scalerank,featurecla_2"
+        let reach = ran(["near-table", "places.csv", "--to", "rivers.geojson", "--within", "100"])?
+        assert reach.code == 2 && reach.err.starts_with("error[param-invalid]: `near-table` `within` needs a unit, such as `500 km`: in longitude and latitude, the nearest features are found on the ground, in meters\n")
+        // Split writes a file for each layer to the directory OUTPUT, which it makes.
+        let split = ran(["split", "rivers.geojson", "by/continent", "--with", "countries.geojson", "--field", "CONTINENT", "--log", "ops.jsonl"])?
+        assert split == Ran { code: 0, out: "", err: "split 13 features by `CONTINENT` of `countries` into 5 layers: Africa, North America, Asia, South America and Europe\nwrote by/continent (5 layers, 14 features)\n" }
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("by/continent")? { names.push(e.name.clone()) }
+        names.sort()
+        assert names == ["Africa.geojson", "Asia.geojson", "Europe.geojson", "North America.geojson", "South America.geojson"]
+        let asia = gtx.io.geojson.read(std.sys.Fs.read("by/continent/Asia.geojson")?, "Asia")?.layer
+        assert asia.len() == 5 && asia.field_index("scalerank") is .Some(_)
+        let logged = text_of(std.sys.Fs.read("ops.jsonl")?)
+        assert std.text.contains(logged, "\"output\":\"by/continent\"") && std.text.contains(logged, "\"path\":\"by/continent/North America.geojson\"")
+        assert ran(["replay", "ops.jsonl", "--check"])?.code == 0
+        // A replay writes every file again.
+        let made = std.sys.Fs.read("by/continent/Asia.geojson")?
+        std.sys.Fs.write("by/continent/Asia.geojson", [])?
+        assert ran(["replay", "ops.jsonl"])?.code == 0
+        assert std.sys.Fs.read("by/continent/Asia.geojson")? == made
+        // Another format, and the report on standard output.
+        let shp = ran(["split", "rivers.geojson", "shp", "--with", "countries.geojson", "--field", "CONTINENT", "--format", "shp", "--json", "--quiet"])?
+        assert shp.code == 0 && shp.out.starts_with("{\"op\":\"vector.split@1\",\"features_in\":13,\"features_out\":14,\"field\":\"CONTINENT\",\"outside\":0,\"layers\":[{\"name\":\"Africa\",\"features\":2},")
+        assert std.sys.Fs.exists("shp/Europe.shp")? && std.sys.Fs.exists("shp/Europe.dbf")?
+        // OUTPUT is a directory, and is checked before anything is read.
+        let file = ran(["split", "rivers.geojson", "out.geojson", "--with", "nope.geojson", "--field", "CONTINENT"])?
+        assert file.code == 2 && file.err.starts_with("error[usage]: `gtx split` writes a folder of layers, a file for each, so OUTPUT is a directory, not `out.geojson`; `--format` gives the format of the files\n")
+        assert ran(["split", "rivers.geojson", "--with", "countries.geojson", "--field", "CONTINENT"])?.err.starts_with("error[usage]: `gtx split` writes a folder of layers, so it needs an OUTPUT directory; standard output can take only one layer\n")
+        assert ran(["split", "rivers.geojson", "places.csv", "--with", "countries.geojson", "--field", "CONTINENT", "--format", "csv"])?.code == 2
+        assert ran(["split", "rivers.geojson", "x", "--with", "countries.geojson", "--field", "NOPE"])? == Ran { code: 1, out: "", err: "error[split-field]: `countries` has no field `NOPE`; did you mean `NAME`?\n" }
+        assert !std.sys.Fs.exists("x")?
+        // The app runs one layer at a time, and split makes several.
+        let call = OpCall { command: "split", input: "rivers.geojson", output: "x", params: [("with", "countries.geojson"), ("field", "CONTINENT")], at: "2026-12-31T00:00:00Z" }
+        let refused = try { let _ = run_for_log(call)?; "" } catch { OpenError { message, .. } => message }
+        assert refused == "`split` makes a folder of layers, not one layer"
+        // The help says what OUTPUT is.
+        let help = ran(["help", "split"])?.out
+        assert std.text.contains(help, "\nUsage: gtx split INPUT OUTPUT --with FILE --field TEXT [OPTIONS]\n") && std.text.contains(help, "\n  OUTPUT                 The directory to write the layers to, ")
+        assert lines_fit(help)
+        assert std.text.contains(ran(["ops"])?.out, " vector.split@1, writes a folder of layers\n")
+    }
+}
+
 test "projected layers say how their CRS can be read back" {
     let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
     let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
@@ -522,7 +586,12 @@ test "every operation's examples run on Natural Earth" {
                 // Natural Earth's countries cross themselves in two places.
                 let want: u8 = if o.command == "validate" && x.input == "countries.geojson" { 1 } else { 0 }
                 assert r.code == want && r.err == ""
-                if x.output != "" { assert std.sys.Fs.read(x.output)?.len() > 0 }
+                if o.output == .Layers {
+                    // A folder of layers.
+                    assert std.sys.Fs.list(x.output)?.len() > 0
+                } else if x.output != "" {
+                    assert std.sys.Fs.read(x.output)?.len() > 0
+                }
             }
         }
         assert std.text.contains(ran(["help", "clip"])?.out, "\nExamples:\n  gtx clip countries.geojson europe.geojson --bbox -25,34,45,72\n")
@@ -534,8 +603,8 @@ test "every operation's examples run on Natural Earth" {
 test "ops and crs describe what GroundTruth can do" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let list = ran(["ops"])?
-        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info            Describes a layer")
-        assert std.text.contains(list.out, "\n                  vector.clip@1, writes a layer\n")
+        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info                  Describes a layer")
+        assert std.text.contains(list.out, "\n                        vector.clip@1, writes a layer\n")
         assert lines_fit(list.out)
         let all = std.json.Value.parse(ran(["ops", "--json"])?.out)?
         assert all.len() == gtx.ops.registry().len()
