@@ -11,8 +11,8 @@ pub struct Error {
 }
 
 /// What a parameter takes. On the command line every kind is written as text; in JSON, `Bbox`,
-/// `Fields`, `Types` and `Stats` are arrays, `Number` a number, `Flag` a boolean, and `Distance`
-/// a number or a string.
+/// `Fields`, `Types` and `Stats` are arrays, `Number` a number, `Flag` a boolean, `Distance` a
+/// number or a string, and `Distances` a string.
 @derive(Eq, Show)
 pub enum Kind {
     Text
@@ -36,6 +36,9 @@ pub enum Kind {
     /// A distance: a number and a unit, `m`, `km`, `ft` or `mi` (`25 m`, `10 km`), or a number
     /// alone, in the layer's units.
     Distance
+    /// Distances, comma-separated, with the unit after the last (`50, 100, 200 km`) or after each
+    /// (`500 m, 2 km`).
+    Distances
     /// Summaries of fields, comma-separated: `FIELD:STAT`, where STAT is `sum`, `mean`, `min`,
     /// `max`, `count`, `first` or `last`, or `count` alone for the number of features.
     Stats
@@ -55,6 +58,7 @@ pub fn Kind.metavar(k: Kind) -> str {
         .Choice(words) => std.text.join(words, "|"),
         .Layer => "FILE",
         .Distance => "DISTANCE",
+        .Distances => "DISTANCE,...",
         .Stats => "FIELD:STAT,...",
     }
 }
@@ -82,10 +86,12 @@ pub struct Example {
     pub params: Vec<(str, str)>
 }
 
-/// What an operation gives back: a new layer, or a report on the one it was given.
+/// What an operation gives back: a new layer, several, or a report on the one it was given.
 @derive(Copy, Eq, Show)
 pub enum Output {
     Layer
+    /// Layers named by what made each, written to a folder.
+    Layers
     Report
 }
 
@@ -172,7 +178,7 @@ pub fn registry() -> Vec<Op> {
         ]),
         op("vector.validate", "validate", .Report, "Checks every geometry against the OGC Simple Features rules and for suspect coordinates, and, when asked, their types, orientation, precision, stacking and area of use.", [
             param("types", .Types, false, "", "The geometry types allowed, such as `Polygon,MultiPolygon`; a feature of another type is an error."),
-            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How polygon rings should run: as RFC 7946 asks, shells counter-clockwise and holes clockwise, with a warning for those that do not; `ccw` or `cw` for shells that way and holes the other, with an error; or `any`."),
+            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How polygon rings should run: as RFC 7946 asks, shells counterclockwise and holes clockwise, with a warning for those that do not; `ccw` or `cw` for shells that way and holes the other, with an error; or `any`."),
             param("min-decimals", .Number, false, "", "The fewest decimals a feature's coordinates should have: a feature none of whose coordinates has as many is an error. 0 or less checks for whole numbers, or numbers rounded to tens, hundreds and so on."),
             param("max-stacked", .Number, false, "", "The most features that may share a place: a point, or a geometry the same but for where its rings start and which way its lines run. More is an error; without it, features that share a place are warnings."),
             param("stacked-decimals", .Number, false, "", "Round coordinates to this many decimals before comparing them, so that features at nearly the same place count as sharing it."),
@@ -218,7 +224,7 @@ pub fn registry() -> Vec<Op> {
             example("Swap the cities' x and y, which were the right way round, so swap-xy warns of the y coordinates beyond -90..90 that it makes.", "places.csv", "swapped.geojson", []),
         ])),
         version(2, op("vector.repair", "repair", .Layer, "Makes every geometry valid: puts right positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes, then rebuilds what is still invalid, such as rings that cross themselves or polygons that overlap, into valid shapes covering the same ground.", [
-            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
+            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counterclockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
             param("tolerance", .Number, false, "", "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut."),
             param("gentle", .Flag, false, "false", "Make only the repairs that reshape nothing, as version 1 did, and leave what they cannot mend as it was, with a warning."),
         ], [
@@ -274,6 +280,109 @@ pub fn registry() -> Vec<Op> {
             example("Keep the cities within 100 km of a lake.", "places.csv", "lakeside.geojson", [("with", "lakes.geojson"), ("distance", "100 km")]),
             example("Keep the cities that lie in no country, as Natural Earth draws them.", "places.csv", "at-sea.geojson", [("with", "countries.geojson"), ("relation", "disjoint")]),
         ]),
+        not_idempotent(op("vector.intersect", "intersect", .Layer, "Cuts the features into the pieces where they meet the features of another layer, each piece with the fields of both; what meets nothing is dropped.", [
+            param("with", .Layer, true, "", "The layer to cut by: each piece has the fields of the feature of it that the piece is in. A piece is of the lower dimension of the two features, so lines cut by polygons stay lines."),
+        ], [
+            example("Cut the rivers into their stretches in each country, with that country's fields.", "rivers.geojson", "rivers-by-country.geojson", [("with", "countries.geojson")]),
+            example("Cut the lakes by the countries they lie in.", "lakes.geojson", "lakes-by-country.geojson", [("with", "countries.geojson")]),
+        ])),
+        not_idempotent(op("vector.union", "union", .Layer, "Overlays two layers of polygons: the pieces where they overlap, with the fields of both, and the pieces of each that the other does not cover, with the fields of their own.", [
+            param("with", .Layer, true, "", "The layer of polygons to overlay; the pieces outside it have no values for its fields, and those outside the input none for the input's."),
+        ], [
+            example("Overlay the countries and the lakes: the pieces of countries under lakes have the fields of both.", "countries.geojson", "countries-lakes.geojson", [("with", "lakes.geojson")]),
+        ])),
+        not_idempotent(op("vector.identity", "identity", .Layer, "Cuts the features by the polygons of another layer and keeps all of them: the pieces inside a polygon have its fields too, and the rest have the feature's alone.", [
+            param("with", .Layer, true, "", "The layer of polygons to cut by."),
+        ], [
+            example("Cut the rivers by the countries, keeping the stretches that are in none.", "rivers.geojson", "rivers-identity.geojson", [("with", "countries.geojson")]),
+        ])),
+        not_idempotent(op("vector.symmetric_difference", "symmetric-difference", .Layer, "Keeps the parts of two layers of polygons that the other does not cover, each with the fields of its own.", [
+            param("with", .Layer, true, "", "The layer of polygons to compare with; the parts of its features outside the input's are kept too."),
+        ], [
+            example("Keep the land outside the lakes, and the lakes outside the land.", "countries.geojson", "land-xor-lakes.geojson", [("with", "lakes.geojson")]),
+        ])),
+        not_idempotent(op("vector.spatial_join", "spatial-join", .Layer, "Adds to each feature the fields of the features of another layer it has a spatial relation to: the first one's, each one's in a feature of its own, or summaries of them all.", [
+            param("with", .Layer, true, "", "The layer whose fields are joined."),
+            param("relation", .Choice(join_relations()), false, "intersects", "The relation each feature has to the features joined to it: `within` joins the countries each city lies within, `contains` the cities each country contains, and `nearest` the nearest feature, however far, or within `distance`."),
+            param("distance", .Distance, false, "", "A distance, such as `50 km`: the relation is then to the area within it of the other layer's features; with `nearest`, the furthest to look."),
+            param("many", .Flag, false, "false", "Make a feature for each feature joined, instead of joining the first."),
+            param("stats", .Stats, false, "", "Summaries of the fields of the features joined, such as `pop_max:sum`, instead of the first one's fields."),
+            param("matched", .Flag, false, "false", "Keep only the features that something is joined to."),
+        ], [
+            example("Add to each city the fields of the country it lies in.", "places.csv", "places-countries.geojson", [("with", "countries.geojson")]),
+            example("Add to each country the population of the largest of the cities it contains, and of them all.", "countries.geojson", "countries-cities.geojson", [("with", "places.csv"), ("relation", "contains"), ("stats", "pop_max:max,pop_max:sum")]),
+            example("Add to each city the fields of the nearest river, and how far it is.", "places.csv", "places-rivers.csv", [("with", "rivers.geojson"), ("relation", "nearest")]),
+        ])),
+        not_idempotent(op("vector.ring_buffer", "ring-buffer", .Layer, "Draws rings round each feature at several distances: the area within the first, and then the area between each distance and the next.", [
+            param("distances", .Distances, true, "", "The distances, such as `50, 100, 200 km` or `500 m, 2 km`: on the ground, for a longitude and latitude layer, or in the plane of a projected one. Numbers with no unit are in the layer's units."),
+            param("disks", .Flag, false, "false", "Draw the whole area within each distance, so that they overlap, instead of rings."),
+            param("dissolve", .Flag, false, "false", "Merge the rings at each distance into one feature, with the distance as its only field."),
+            param("field", .Text, false, "distance", "The field to add, with each ring's distance, in the unit of the last."),
+            param("segments", .Number, false, "8", "The segments in each quarter circle."),
+        ], [
+            example("Draw rings round the lakes at 50, 100 and 200 km.", "lakes.geojson", "lake-rings.geojson", [("distances", "50, 100, 200 km")]),
+            example("Draw the areas within 100 and 300 km of a city, as a feature each.", "places.csv", "city-reach.geojson", [("distances", "100, 300 km"), ("disks", "true"), ("dissolve", "true")]),
+        ])),
+        not_idempotent(op("vector.near", "near", .Layer, "Adds to each feature the row of the nearest feature of another layer, and how far it is.", [
+            param("to", .Layer, true, "", "The layer to look in."),
+            param("within", .Distance, false, "", "The furthest to look, such as `500 km`; a feature with nothing so near has no values."),
+            param("unit", .Choice(["m", "km", "ft", "mi"]), false, "m", "The unit of the distance added."),
+        ], [
+            example("Add to each city how far the nearest river is, in kilometers.", "places.csv", "near-rivers.csv", [("to", "rivers.geojson"), ("unit", "km")]),
+            example("Add the nearest lake within 500 km of each city.", "places.csv", "near-lakes.csv", [("to", "lakes.geojson"), ("within", "500 km")]),
+        ])),
+        not_idempotent(op("vector.near_table", "near-table", .Layer, "Makes a line from each feature to each of the nearest features of another layer, between the positions where they are nearest, with their rows, their rank and how far apart they are.", [
+            param("to", .Layer, true, "", "The layer to look in."),
+            param("closest", .Number, false, "1", "How many of the nearest to find for each feature."),
+            param("within", .Distance, false, "", "The furthest to look, such as `500 km`."),
+            param("unit", .Choice(["m", "km", "ft", "mi"]), false, "m", "The unit of the distances."),
+        ], [
+            example("Join each city to the three nearest lakes by a line.", "places.csv", "lakes-near.geojson", [("to", "lakes.geojson"), ("closest", "3")]),
+        ])),
+        not_idempotent(op("vector.voronoi", "voronoi", .Layer, "Draws the Voronoi (Thiessen) polygon of each point: the area nearer to it than to any other.", [
+            param("extent", .Bbox, false, "", "The box the polygons fill, which must hold the points: by default the points' box, grown on each side by the larger of its width and height, and in longitude and latitude no further than the world."),
+            param("mask", .Layer, false, "", "A layer whose polygons the Voronoi polygons are cut to, such as land."),
+        ], [
+            example("Draw the area nearest each city.", "places.csv", "cells.geojson", []),
+            example("Draw the land nearest each city.", "places.csv", "cells-on-land.geojson", [("mask", "countries.geojson")]),
+        ])),
+        not_idempotent(op("vector.delaunay", "delaunay", .Layer, "Joins the positions of the features into Delaunay triangles, whose circumcircles hold no other position.", [
+            param("edges", .Flag, false, "false", "Make the triangles' edges, each once, as lines, instead of the triangles."),
+        ], [
+            example("Join the cities into triangles.", "places.csv", "triangles.geojson", []),
+            example("Join them by the edges of the triangles.", "places.csv", "edges.geojson", [("edges", "true")]),
+        ])),
+        not_idempotent(op("vector.hull", "hull", .Layer, "Replaces each feature, each group of them, or all of them, with the convex or concave hull of their positions.", [
+            param("method", .Choice(["convex", "concave"]), false, "convex", "The smallest convex polygon that holds the positions, or a concave one that follows them more closely."),
+            param("ratio", .Number, false, "0.3", "How closely a concave hull follows the positions, from 0 to 1: its edges are no longer than that much of the way from the shortest edge between neighboring positions to the longest, so 1 gives the convex hull and 0 the tightest."),
+            param("holes", .Flag, false, "false", "Let a concave hull have holes."),
+            param("by", .Fields, false, "", "Fields whose values the features of a group share: a hull for each group, with those fields and a count of its features."),
+            param("all", .Flag, false, "false", "Make one hull of every feature."),
+        ], [
+            example("Replace each country with its convex hull.", "countries.geojson", "hulls.geojson", []),
+            example("Draw a hull round each continent's countries.", "countries.geojson", "continent-hulls.geojson", [("by", "CONTINENT")]),
+            example("Draw a concave hull round all the cities.", "places.csv", "cities-hull.geojson", [("method", "concave"), ("all", "true")]),
+        ])),
+        op("vector.split", "split", .Layers, "Splits a layer by the polygons of another: a layer for each value of a field of theirs, with the parts of the features inside the polygons with that value.", [
+            param("with", .Layer, true, "", "The layer of polygons to split by."),
+            param("field", .Text, true, "", "Their field whose values name the layers: the polygons with the same value make one."),
+        ], [
+            example("Split the rivers by continent, into a file for each in the folder `rivers-by-continent`.", "rivers.geojson", "rivers-by-continent", [("with", "countries.geojson"), ("field", "CONTINENT")]),
+        ]),
+        not_idempotent(op("vector.summarize_within", "summarize-within", .Layer, "Adds to each polygon the number of features of another layer that meet it, the length or area of the parts of them inside it, and summaries of their fields.", [
+            param("with", .Layer, true, "", "The layer to summarize: of lines, the length inside each polygon is added, and of polygons, the area."),
+            param("stats", .Stats, false, "", "Summaries of the fields of the features that meet each polygon, such as `pop_max:sum`."),
+            param("unit", .Choice(["km", "m", "mi"]), false, "km", "The unit of the lengths added, or, squared, of the areas: on the ground, for a longitude and latitude layer, or in the plane of a projected one."),
+        ], [
+            example("Add the length of the rivers in each country, in kilometers.", "countries.geojson", "river-lengths.csv", [("with", "rivers.geojson")]),
+            example("Add the number of cities in each country, and their population.", "countries.geojson", "cities.csv", [("with", "places.csv"), ("stats", "pop_max:sum")]),
+        ])),
+        not_idempotent(op("vector.boundary", "boundary", .Layer, "Replaces polygons with the lines of their rings, or makes each edge that polygons share, or that is theirs alone, a line, with the polygons on either side.", [
+            param("neighbors", .Flag, false, "false", "Make each edge once, as a line with the rows of the polygons on its left and right, instead of each polygon's rings with its fields."),
+        ], [
+            example("Draw the countries' outlines.", "countries.geojson", "outlines.geojson", []),
+            example("Draw the borders between countries, and the coasts, each once.", "countries.geojson", "borders.geojson", [("neighbors", "true")]),
+        ])),
     ]
 }
 
@@ -282,7 +391,7 @@ pub fn registry() -> Vec<Op> {
 priv fn retired() -> Vec<Op> {
     [
         op("vector.repair", "repair", .Layer, "Repairs what can be put right without reshaping a geometry: positions that are not numbers or repeat the one before, rings that are not closed or run the wrong way, lines and rings too small to keep, and spikes that make a ring cross itself.", [
-            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counter-clockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
+            param("orientation", .Choice(["rfc7946", "ccw", "cw", "any"]), false, "rfc7946", "How to wind polygon rings: as RFC 7946 asks (`rfc7946` or `ccw`), shells counterclockwise and holes clockwise; `cw`, the other way, as shapefiles store them; or `any`, to leave them as they run."),
             param("tolerance", .Number, false, "", "How close a ring must come back past itself, in the layer's units, for the place where it turns to be cut as a spike: by default 1e-6 degrees, about 10 cm, or 10 cm in a projected CRS. Only rings that cross themselves have their spikes cut."),
         ], [
             example("Repair the countries: their rings are turned to run as RFC 7946 asks, and the spikes cut that made two of them cross themselves.", "countries.geojson", "repaired.geojson", []),
@@ -294,6 +403,13 @@ priv fn retired() -> Vec<Op> {
 priv fn relation_names() -> Vec<str> {
     let out: Vec<str> = []
     for r in gtx.geom.Relation.all() { out.push(r.name()) }
+    out
+}
+
+/// The relations `spatial-join` joins by: the spatial relations, and the nearest feature.
+priv fn join_relations() -> Vec<str> {
+    let out = relation_names()
+    out.push("nearest")
     out
 }
 
@@ -382,6 +498,7 @@ priv fn push_param_schema(mut out: str, p: Param) {
         },
         .Layer => out.push(",\"type\":\"string\",\"examples\":[\"lakes.geojson\",\"countries.fgb\"]"),
         .Distance => out.push(",\"type\":[\"string\",\"number\"],\"examples\":[\"25 m\",\"10 km\",\"500 ft\",\"2 mi\"]"),
+        .Distances => out.push(",\"type\":\"string\",\"examples\":[\"50, 100, 200 km\",\"500 m, 2 km\"]"),
         .Stats => out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\",\"pattern\":\"^(count|.+:(sum|mean|min|max|count|first|last))$$\"},\"minItems\":1"),
     }
     if p.default != "" {
@@ -437,7 +554,11 @@ pub fn Op.to_json(op: Op) -> str {
     gtx.table.push_json_str(mut out, op.command)
     out.push(",\"summary\":")
     gtx.table.push_json_str(mut out, op.summary)
-    let output = if op.output == .Layer { "layer" } else { "report" }
+    let output = match op.output {
+        .Layer => "layer",
+        .Layers => "layers",
+        .Report => "report",
+    }
     out.push(",\"output\":\"$output\",\"hints\":{\"readOnly\":${op.read_only},\"destructive\":false,\"idempotent\":${op.idempotent},\"deterministic\":true}")
     out.push(",\"params\":${op.schema()},\"examples\":[")
     for i in 0..op.examples.len() {
