@@ -1,0 +1,156 @@
+/// Making geometries valid: invalid polygons rebuilt into valid ones that cover the same ground,
+/// as JTS's `GeometryFixer` rebuilds them and GEOS's make-valid does with its structure method.
+///
+/// Each ring is first made the area it winds round, either way and any number of times: a ring
+/// that crosses itself becomes its lobes, one that runs out to a point and back loses the spike,
+/// and one that winds round twice counts once. A polygon is then its shell's area less the areas
+/// of the holes that lie in it; a hole that lies wholly outside its shell is taken for another
+/// shell, which is how such holes are most often meant. The polygons of a multipolygon are merged
+/// where they overlap. Positions that are not numbers are left out, and so are lines and polygons
+/// left with no length or area. A geometry that is valid already comes back as it is.
+namespace gtx.geom
+
+/// `g` made valid, as near as can be to what it was meant to be.
+pub fn Geometry.make_valid(g: Geometry) -> Geometry {
+    if g.is_valid(PLANAR) { return g.clone() }
+    match g {
+        .Empty => .Empty,
+        .Point(c) => if c.is_finite() { .Point(c) } else { .Empty },
+        .MultiPoint(pts) => {
+            let kept: Vec<Coord> = []
+            for c in pts {
+                if c.is_finite() { kept.push(c) }
+            }
+            if kept.len() == 0 { .Empty } else { .MultiPoint(kept) }
+        },
+        .LineString(pts) => {
+            let line = clean_path(pts)
+            if line.len() < 2 { .Empty } else { .LineString(line) }
+        },
+        .MultiLineString(lines) => {
+            let kept: Vec<Vec<Coord>> = []
+            for l in lines {
+                let line = clean_path(l)
+                if line.len() >= 2 { kept.push(line) }
+            }
+            if kept.len() == 0 { .Empty } else { .MultiLineString(kept) }
+        },
+        .Polygon(rings) => assemble(fixed_polygon(rings), [], []),
+        .MultiPolygon(polys) => {
+            let fixed: Vec<Geometry> = []
+            for rings in polys {
+                for p in fixed_polygon(rings) {
+                    fixed.push(.Polygon(p.clone()))
+                }
+            }
+            if fixed.len() == 1 { fixed[0].clone() } else { union_all(fixed) }
+        },
+        .Collection(gs) => {
+            let kept: Vec<Geometry> = []
+            for x in gs {
+                let f = x.make_valid()
+                if !f.is_empty() { kept.push(f) }
+            }
+            if kept.len() == 0 { .Empty } else { .Collection(kept) }
+        },
+    }
+}
+
+/// The polygon of `rings` made valid: the shell's area less the holes in it, and with the holes
+/// outside it.
+priv fn fixed_polygon(rings: [Vec<Coord>]) -> Vec<Vec<Vec<Coord>>> {
+    if rings.len() == 0 { return [] }
+    let shell = winding_area(rings[0])
+    if shell.len() == 0 || rings.len() == 1 { return shell }
+    let body = assemble(move shell, [], [])
+    let prep = body.prepare()
+    let inside: Vec<Geometry> = []
+    let outside: Vec<Geometry> = []
+    for k in 1..rings.len() {
+        let h = winding_area(rings[k])
+        if h.len() == 0 { continue }
+        let hole = assemble(move h, [], [])
+        if prep.related(hole, .Intersects) { inside.push(hole) } else { outside.push(hole) }
+    }
+    if inside.len() > 0 { body = body.difference(union_all(inside)) }
+    if outside.len() > 0 {
+        outside.push(body)
+        body = union_all(outside)
+    }
+    parts_of(body).polys
+}
+
+/// The valid polygons covering where `ring` winds round, whichever way.
+priv fn winding_area(ring: [Coord]) -> Vec<Vec<Vec<Coord>>> {
+    let segs: Vec<Piece> = []
+    path_pieces(closed_ring(ring), 0, mut segs)
+    if segs.len() < 3 { return [] }
+    let arr = arrange(noded(segs), [Role { input: 0, ring: true }])
+    let keep: Vec<bool> = Vec.filled(arr.faces, false)
+    for f in 0..arr.faces {
+        keep[f] = arr.wa[f] != 0
+    }
+    faces_polygons(arr, keep)
+}
+
+test "a ring that crosses itself becomes its lobes, and spikes and double windings go" {
+    let bow = Geometry.Polygon([[xy(0.0, 0.0), xy(2.0, 2.0), xy(2.0, 0.0), xy(0.0, 2.0), xy(0.0, 0.0)]])
+    let lobes = bow.make_valid()
+    assert lobes.kind() == .MultiPolygon && lobes.area() == 2.0 && lobes.is_valid(PLANAR)
+    let spike = Geometry.Polygon([[xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(5.0, 10.0), xy(5.0, 15.0), xy(5.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]])
+    let cut = spike.make_valid()
+    if cut is .Polygon(rings) { assert rings.len() == 1 && rings[0].len() == 6 } else { assert false }
+    assert cut.area() == 100.0
+    let twice = Geometry.Polygon([[xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0), xy(0.0, 1.0), xy(0.0, 0.0), xy(1.0, 0.0), xy(1.0, 1.0), xy(0.0, 1.0), xy(0.0, 0.0)]])
+    let once = twice.make_valid()
+    assert once.kind() == .Polygon && once.area() == 1.0 && once.is_valid(PLANAR)
+    // A figure of eight whose loops overlap, both wound the same way: the overlap counts once.
+    let eight = Geometry.Polygon([[xy(0.0, 0.0), xy(4.0, 0.0), xy(4.0, 2.0), xy(1.0, 2.0), xy(1.0, -1.0), xy(3.0, -1.0), xy(3.0, 3.0), xy(0.0, 3.0), xy(0.0, 0.0)]])
+    let merged = eight.make_valid()
+    assert merged.is_valid(PLANAR)
+    assert merged.area() == 13.0
+}
+
+test "holes are cut from their shells, and holes outside them become shells" {
+    let shell = box_ring(0.0, 0.0, 10.0, 10.0)
+    let across = Geometry.Polygon([shell.clone(), box_ring(8.0, 4.0, 12.0, 6.0)])
+    let notched = across.make_valid()
+    assert notched.kind() == .Polygon && notched.area() == 96.0 && notched.is_valid(PLANAR)
+    let away = Geometry.Polygon([shell.clone(), box_ring(20.0, 0.0, 22.0, 2.0)])
+    let two = away.make_valid()
+    assert two.kind() == .MultiPolygon && two.area() == 104.0
+    // Holes that overlap each other are merged before they are cut.
+    let pair = Geometry.Polygon([shell.clone(), box_ring(2.0, 2.0, 5.0, 5.0), box_ring(4.0, 4.0, 7.0, 7.0)])
+    let cut = pair.make_valid()
+    assert cut.is_valid(PLANAR) && cut.area() == 100.0 - 17.0
+    // A hole as big as its shell leaves nothing.
+    assert Geometry.Polygon([shell.clone(), shell.clone()]).make_valid() == .Empty
+}
+
+test "multipolygons are merged where they overlap, and what has no area is dropped" {
+    let over = Geometry.MultiPolygon([[box_ring(0.0, 0.0, 2.0, 2.0)], [box_ring(1.0, 0.0, 3.0, 2.0)], [box_ring(10.0, 0.0, 11.0, 1.0)]])
+    let m = over.make_valid()
+    assert m.kind() == .MultiPolygon && m.area() == 7.0 && m.is_valid(PLANAR)
+    let nested = Geometry.MultiPolygon([[box_ring(0.0, 0.0, 4.0, 4.0)], [box_ring(1.0, 1.0, 2.0, 2.0)]])
+    assert nested.make_valid().kind() == .Polygon && nested.make_valid().area() == 16.0
+    let flat = Geometry.Polygon([[xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 2.0), xy(0.0, 0.0)]])
+    assert flat.make_valid() == .Empty
+    assert Geometry.LineString([xy(1.0, 1.0), xy(1.0, 1.0)]).make_valid() == .Empty
+    assert Geometry.Point(xy(std.f64.NAN, 0.0)).make_valid() == .Empty
+    let mixed = Geometry.Collection([flat, .Point(xy(1.0, 2.0)), .Polygon([[xy(0.0, 0.0), xy(2.0, 2.0), xy(2.0, 0.0), xy(0.0, 2.0), xy(0.0, 0.0)]])])
+    let fixed = mixed.make_valid()
+    if fixed is .Collection(parts) {
+        assert parts.len() == 2
+        assert parts[0] == .Point(xy(1.0, 2.0))
+        assert parts[1].area() == 2.0
+    } else {
+        assert false
+    }
+}
+
+test "what is valid already comes back as it is" {
+    let holed = Geometry.Polygon([[xy(0.0, 0.0), xy(0.0, 10.0), xy(10.0, 10.0), xy(10.0, 0.0), xy(0.0, 0.0)], box_ring(4.0, 4.0, 6.0, 6.0)])
+    assert holed.make_valid() == holed
+    let line = Geometry.LineString([xy(0.0, 0.0), xy(1.0, 1.0), xy(0.0, 1.0), xy(1.0, 0.0)])
+    assert line.make_valid() == line
+}
