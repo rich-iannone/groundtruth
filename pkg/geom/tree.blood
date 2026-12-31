@@ -65,6 +65,35 @@ priv fn box_search(t: BoxTree, b: Bbox, f: |u64| -> bool) {
     }
 }
 
+/// Calls `f` with each item in the order of `gap`, the least first, while `gap` gives no more than
+/// the bound: `bound` at first, and then what `f` returns. `gap` says how near something in a box
+/// can be, so the items left out are those that cannot be nearer than the bound.
+priv fn box_nearest(t: BoxTree, bound: f64, gap: |Bbox| -> f64, f: |u64| -> f64) {
+    if t.items.len() == 0 { return }
+    let limit = bound
+    let top = t.starts.len() - 2
+    // Each entry is a node's gap, its level and its position.
+    let heap: std.BinaryHeap<std.Reverse<(f64, u64, u64)>> = std.BinaryHeap.new()
+    for k in t.starts[top]..t.starts[top + 1] {
+        let g = gap(t.boxes[k])
+        if g <= limit { heap.push(std.Reverse.new((g, top, k))) }
+    }
+    while heap.pop() is .Some(e) {
+        let (g, level, k) = e.into_inner()
+        if g > limit { return }
+        if level == 0 {
+            limit = f(t.items[k])
+            continue
+        }
+        let first = t.starts[level - 1] + (k - t.starts[level]) * BOX_NODE
+        let stop = std.num.min(first + BOX_NODE, t.starts[level])
+        for c in first..stop {
+            let cg = gap(t.boxes[c])
+            if cg <= limit { heap.push(std.Reverse.new((cg, level - 1, c))) }
+        }
+    }
+}
+
 /// The positions of `boxes` along a Hilbert curve through their centers.
 priv fn curve_order(boxes: [Bbox]) -> Vec<u64> {
     let extent = Bbox.empty()
