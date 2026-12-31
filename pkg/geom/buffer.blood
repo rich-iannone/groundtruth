@@ -1,0 +1,1133 @@
+/// Buffers: the area within a distance of a geometry, or, for a distance below 0, the part of an
+/// area further than that inside its edge.
+///
+/// Buffers are built as JTS builds them, which GEOS shares. Each ring and line is first offset by
+/// the distance into a raw curve: runs alongside each segment, joined round the outside of each
+/// corner by an arc, a mitre or a bevel, cut short where they meet inside one, and ended with
+/// caps. Wherever the distance is wider than the shape is narrow the raw curves cross themselves
+/// and each other. They are noded together into one arrangement, and the buffer is where they
+/// wind round a place a positive number of times. Every curve runs with the buffer on its left,
+/// so one offset into a hole, or along the inside of a closed line, takes away what it winds
+/// round.
+///
+/// An arc has `quadrant_segments` segments to a quarter circle, 8 unless set, as in GEOS. Before a
+/// line is offset, vertices that bend it inwards and lie within a hundredth of the distance of the
+/// vertex before are left out, as GEOS leaves them out; they could not move the buffer by more
+/// than that.
+///
+/// `buffer_geographic` buffers a geometry in longitude and latitude by metres on the mean sphere.
+/// Each part is projected about its centre with the azimuthal equidistant projection, in which
+/// distances from the centre are true, buffered in the plane, and projected back. Segments are
+/// cut, on the way there and back, wherever following them straight in one would stray from the
+/// other by more than a thousandth of the distance. Distances across the projection grow with
+/// the distance from its centre, by 0.1% at 500 km, so lines and the rings of polygons longer than
+/// 1,000 km are buffered in pieces, each about its own centre, and the pieces merged; a polygon
+/// buffered inwards is projected whole. A buffer that crosses the antimeridian is cut there, and
+/// one that holds a pole reaches it.
+namespace gtx.geom
+
+/// How the ends of lines are buffered.
+@derive(Copy, Eq, Show)
+pub enum BufferCap {
+    /// A half circle round each end.
+    Round
+    /// Straight across each end.
+    Flat
+    /// Half a square round each end, reaching the distance past it.
+    Square
+}
+
+/// How the outside of a corner is buffered.
+@derive(Copy, Eq, Show)
+pub enum BufferJoin {
+    /// An arc round the corner.
+    Round
+    /// The offset sides carried on until they meet, and cut off at the mitre limit.
+    Mitre
+    /// A straight cut across the corner.
+    Bevel
+}
+
+/// How to build a buffer. The defaults are GEOS's.
+@derive(Copy, Show)
+pub struct BufferOptions {
+    /// The segments in a quarter circle of an arc.
+    pub quadrant_segments: u64 = 8
+    pub cap: BufferCap = .Round
+    pub join: BufferJoin = .Round
+    /// How far a mitre may reach from its corner, in distances.
+    pub mitre_limit: f64 = 5.0
+}
+
+/// The area within `distance` of `g`, or, for a `distance` below 0, the part of `g`'s polygons
+/// further than that inside their edges. Points and lines have no buffer for a distance of 0 or
+/// less. Polygons buffered by 0 come out valid, each part kept where its rings wind round it.
+pub fn Geometry.buffer(g: Geometry, distance: f64, options: BufferOptions) -> Geometry {
+    if !distance.is_finite() { return .Empty }
+    let curves: Vec<Vec<Coord>> = []
+    add_curves(parts_of(g), distance, options, options.cap, options.cap, mut curves)
+    assemble(curve_polygons(curves), [], [])
+}
+
+/// The polygons the closed raw curves `curves` wind round.
+priv fn curve_polygons(curves: [Vec<Coord>]) -> Vec<Vec<Vec<Coord>>> {
+    let segs: Vec<Piece> = []
+    let roles: Vec<Role> = []
+    for c in curves {
+        path_pieces(c, roles.len(), mut segs)
+        roles.push(Role { input: 0, ring: true })
+    }
+    if segs.len() == 0 { return [] }
+    let arr = arrange(noded(segs), roles)
+    let keep: Vec<bool> = Vec.filled(arr.faces, false)
+    for f in 0..arr.faces {
+        keep[f] = arr.wa[f] > 0
+    }
+    faces_polygons(arr, keep)
+}
+
+/// The raw curves of `p` buffered by `d`, each running with the buffer on its left. The lines'
+/// first ends are capped with `start` and their last with `end`.
+priv fn add_curves(p: Parts, d: f64, o: BufferOptions, start: BufferCap, end: BufferCap, mut out: Vec<Vec<Coord>>) {
+    let dist = d.abs()
+    if d > 0.0 {
+        for c in p.points {
+            add_point_curve(c, dist, o, mut out)
+        }
+        for line in p.lines {
+            let pts = clean_path(line)
+            if pts.len() == 0 { continue }
+            if pts.len() == 1 {
+                add_point_curve(pts[0], dist, o, mut out)
+            } else if pts.len() >= 4 && pts[0].same_xy(pts[pts.len() - 1]) {
+                // A closed line is buffered on both sides, as a ring with its inside taken away.
+                let ccw = ring_signed_area(pts) > 0.0
+                let outer = ring_curve(pts, !ccw, dist, o)
+                if !curve_inverted(pts, dist, outer) {
+                    if !ccw { outer.reverse() }
+                    out.push(outer)
+                }
+                let inner = ring_curve(pts, ccw, dist, o)
+                if !curve_inverted(pts, dist, inner) {
+                    if ccw { inner.reverse() }
+                    out.push(inner)
+                }
+            } else {
+                let curve = line_curve(pts, dist, o, start, end)
+                curve.reverse()
+                out.push(curve)
+            }
+        }
+    }
+    // Each ring is offset the way it runs, as JTS offsets it, since which bends are simplified away
+    // depends on it: a counter-clockwise shell, or a clockwise hole, to its right to grow the area
+    // and to its left to shrink it, and a ring running the other way to its other side. The curves
+    // are then turned to run with the buffer on their left.
+    let shrink = d < 0.0
+    for rings in p.polys {
+        if rings.len() == 0 { continue }
+        let shell = closed_ring(rings[0])
+        if shell.len() < 4 {
+            // Fewer than three corners: no area, but a buffer like a line's.
+            if d > 0.0 && shell.len() > 0 {
+                let pts = clean_path(shell)
+                if pts.len() == 1 {
+                    add_point_curve(pts[0], dist, o, mut out)
+                } else {
+                    let curve = line_curve(pts, dist, o, o.cap, o.cap)
+                    curve.reverse()
+                    out.push(curve)
+                }
+            }
+            continue
+        }
+        if d < 0.0 && eroded_completely(shell, d) { continue }
+        let ccw = ring_signed_area(shell) > 0.0
+        let curve = ring_curve(shell, shrink == ccw, dist, o)
+        if !curve_inverted(shell, dist, curve) {
+            if !ccw { curve.reverse() }
+            out.push(curve)
+        }
+        for k in 1..rings.len() {
+            let hole = closed_ring(rings[k])
+            if hole.len() < 4 { continue }
+            if d > 0.0 && eroded_completely(hole, -d) { continue }
+            let hole_ccw = ring_signed_area(hole) > 0.0
+            let curve = ring_curve(hole, shrink != hole_ccw, dist, o)
+            if !curve_inverted(hole, dist, curve) {
+                if hole_ccw { curve.reverse() }
+                out.push(curve)
+            }
+        }
+    }
+}
+
+/// `pts` with positions that are not numbers or repeat the one before left out.
+priv fn clean_path(pts: [Coord]) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(pts.len())
+    for c in pts {
+        if !c.is_finite() { continue }
+        if out.len() == 0 || !out[out.len() - 1].same_xy(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn add_point_curve(c: Coord, d: f64, o: BufferOptions, mut out: Vec<Vec<Coord>>) {
+    let g = offset_gen(d, o)
+    match o.cap {
+        .Round => g.circle(c),
+        .Square => g.square(c),
+        .Flat => return,
+    }
+    // Both come out clockwise.
+    let pts = g.pts
+    pts.reverse()
+    out.push(pts)
+}
+
+/// Whether ring `ring` would be buffered away entirely by `d`, as JTS judges it: a triangle by
+/// how far its incentre lies from its sides, and a longer ring by the narrower side of its box.
+priv fn eroded_completely(ring: [Coord], d: f64) -> bool {
+    if ring.len() < 4 { return d < 0.0 }
+    if ring.len() == 4 {
+        let c = in_centre(ring[0], ring[1], ring[2])
+        return point_seg_distance(c, ring[0], ring[1]) < d.abs()
+    }
+    let b = bbox_of(ring)
+    d < 0.0 && 2.0 * d.abs() > std.f64.min(b.width(), b.height())
+}
+
+priv fn in_centre(a: Coord, b: Coord, c: Coord) -> Coord {
+    let la = pt_distance(b, c)
+    let lb = pt_distance(a, c)
+    let lc = pt_distance(a, b)
+    let around = la + lb + lc
+    xy((la * a.x + lb * b.x + lc * c.x) / around, (la * a.y + lb * b.y + lc * c.y) / around)
+}
+
+/// Whether the raw curve of a ring of few corners has turned inside out, which it can when the
+/// ring is narrower than the distance: as JTS tells, when no vertex of the curve, nor the middle
+/// of any of its segments, lies as far as the distance from the ring.
+priv fn curve_inverted(ring: [Coord], d: f64, curve: [Coord]) -> bool {
+    if d == 0.0 || ring.len() <= 3 || ring.len() >= 9 || curve.len() > 4 * ring.len() { return false }
+    if curve.len() < 2 { return true }
+    let near = 0.99 * d.abs()
+    for i in 0..curve.len() - 1 {
+        let v = curve[i]
+        if path_distance(v, ring) > near { return false }
+        let w = curve[i + 1]
+        if path_distance(xy((v.x + w.x) / 2.0, (v.y + w.y) / 2.0), ring) > near { return false }
+    }
+    true
+}
+
+priv fn pt_distance(a: Coord, b: Coord) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// The distance from `p` to segment `a b`, worked as JTS works it.
+priv fn point_seg_distance(p: Coord, a: Coord, b: Coord) -> f64 {
+    if a.x == b.x && a.y == b.y { return pt_distance(p, a) }
+    let len2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+    let r = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / len2
+    if r <= 0.0 { return pt_distance(p, a) }
+    if r >= 1.0 { return pt_distance(p, b) }
+    let s = ((a.y - p.y) * (b.x - a.x) - (a.x - p.x) * (b.y - a.y)) / len2
+    s.abs() * std.f64.sqrt(len2)
+}
+
+priv fn path_distance(p: Coord, pts: [Coord]) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 1..pts.len() {
+        best = std.f64.min(best, point_seg_distance(p, pts[i - 1], pts[i]))
+    }
+    best
+}
+
+/// The way from `a` to `b`, from 1 counter-clockwise to -1 clockwise.
+priv fn turn_sign(a: Coord, b: Coord, c: Coord) -> i64 {
+    let o = orient2d(a, b, c)
+    if o > 0.0 { 1 } else if o < 0.0 { -1 } else { 0 }
+}
+
+// Simplifying before offsetting.
+
+/// `pts` with the shallow inward bends left out, as JTS's `BufferInputLineSimplifier` leaves them:
+/// a vertex that turns the way `tol`'s sign says (counter-clockwise for a positive one), lies
+/// within `|tol|` of the line between its neighbours, and passes JTS's sampled test. The ends are
+/// always kept.
+priv fn simplify_for_buffer(pts: [Coord], tol: f64) -> Vec<Coord> {
+    let n = pts.len()
+    let want: i64 = if tol < 0.0 { -1 } else { 1 }
+    let t = tol.abs()
+    let gone: Vec<bool> = Vec.filled(n, false)
+    while shallow_pass(pts, mut gone, t, want) {}
+    let out: Vec<Coord> = Vec.with_capacity(n)
+    for i in 0..n {
+        if !gone[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+priv fn shallow_pass(pts: [Coord], mut gone: Vec<bool>, tol: f64, want: i64) -> bool {
+    let at: u64 = 1
+    let mid = kept_after(gone, at)
+    let last = kept_after(gone, mid)
+    let changed = false
+    while last < pts.len() {
+        let dropped = false
+        if shallow_deletable(pts, at, mid, last, tol, want) {
+            gone[mid] = true
+            dropped = true
+            changed = true
+        }
+        at = if dropped { last } else { mid }
+        mid = kept_after(gone, at)
+        last = kept_after(gone, mid)
+    }
+    changed
+}
+
+priv fn kept_after(gone: [bool], i: u64) -> u64 {
+    let next = i + 1
+    while next < gone.len() && gone[next] {
+        next += 1
+    }
+    next
+}
+
+priv fn shallow_deletable(pts: [Coord], i0: u64, i1: u64, i2: u64, tol: f64, want: i64) -> bool {
+    let p0 = pts[i0]
+    let p1 = pts[i1]
+    let p2 = pts[i2]
+    if turn_sign(p0, p1, p2) != want { return false }
+    if !(point_seg_distance(p1, p0, p2) < tol) { return false }
+    // JTS's sampled test, kept as it is: each tenth vertex from `i0` on, taken with `p0`, must
+    // pass within `tol` of `p1`.
+    let step = std.num.max((i2 - i0) / 10, 1)
+    let i = i0
+    while i < i2 {
+        if !(point_seg_distance(p1, p0, pts[i]) < tol) { return false }
+        i += step
+    }
+    true
+}
+
+// Offsetting.
+
+/// The raw curve being offset from a ring or a line, as JTS's `OffsetSegmentGenerator` builds it.
+priv struct OffsetGen {
+    distance: f64
+    /// The angle of each segment of an arc.
+    quantum: f64
+    /// How far towards an inside corner the curve reaches round it where the offsets do not meet.
+    closing: f64
+    min_gap: f64
+    join: BufferJoin
+    mitre_limit: f64
+    pts: Vec<Coord>
+    s0: Coord
+    s1: Coord
+    s2: Coord
+    /// The offsets of `s0 s1` and `s1 s2`.
+    o0a: Coord
+    o0b: Coord
+    o1a: Coord
+    o1b: Coord
+    left: bool
+}
+
+priv fn offset_gen(d: f64, o: BufferOptions) -> OffsetGen {
+    let q = std.num.max(o.quadrant_segments, 1)
+    let z = xy(0.0, 0.0)
+    OffsetGen {
+        distance: d,
+        quantum: std.f64.PI / 2.0 / q.to_f64(),
+        closing: if o.quadrant_segments >= 8 && o.join == .Round { 80.0 } else { 1.0 },
+        min_gap: d * 1e-6,
+        join: o.join,
+        mitre_limit: o.mitre_limit,
+        pts: [],
+        s0: z,
+        s1: z,
+        s2: z,
+        o0a: z,
+        o0b: z,
+        o1a: z,
+        o1b: z,
+        left: true,
+    }
+}
+
+priv fn OffsetGen.add_pt(mut g: OffsetGen, p: Coord) {
+    let n = g.pts.len()
+    if n > 0 && pt_distance(g.pts[n - 1], p) < g.min_gap { return }
+    g.pts.push(xy(p.x, p.y))
+}
+
+priv fn OffsetGen.close_ring(mut g: OffsetGen) {
+    let n = g.pts.len()
+    if n == 0 { return }
+    let first = g.pts[0]
+    if !first.same_xy(g.pts[n - 1]) { g.pts.push(first) }
+}
+
+/// Segment `a b` moved `d` to its left, or to its right.
+priv fn offset_of(a: Coord, b: Coord, left: bool, d: f64) -> (Coord, Coord) {
+    let sign = if left { 1.0 } else { -1.0 }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    let ux = sign * d * dx / len
+    let uy = sign * d * dy / len
+    (xy(a.x - uy, a.y + ux), xy(b.x - uy, b.y + ux))
+}
+
+priv fn OffsetGen.init_side(mut g: OffsetGen, s1: Coord, s2: Coord, left: bool) {
+    g.s1 = s1
+    g.s2 = s2
+    g.left = left
+    let (a, b) = offset_of(s1, s2, left, g.distance)
+    g.o1a = a
+    g.o1b = b
+}
+
+priv fn OffsetGen.add_next(mut g: OffsetGen, p: Coord, add_start: bool) {
+    g.s0 = g.s1
+    g.s1 = g.s2
+    g.s2 = p
+    let (a0, b0) = offset_of(g.s0, g.s1, g.left, g.distance)
+    let (a1, b1) = offset_of(g.s1, g.s2, g.left, g.distance)
+    g.o0a = a0
+    g.o0b = b0
+    g.o1a = a1
+    g.o1b = b1
+    if g.s1.same_xy(g.s2) { return }
+    let turn = turn_sign(g.s0, g.s1, g.s2)
+    if turn == 0 {
+        g.add_collinear(add_start)
+    } else if (turn == -1 && g.left) || (turn == 1 && !g.left) {
+        g.add_outside_turn(turn, add_start)
+    } else {
+        g.add_inside_turn()
+    }
+}
+
+priv fn OffsetGen.add_last(mut g: OffsetGen) {
+    let p = g.o1b
+    g.add_pt(p)
+}
+
+/// Segments along one line: nothing if they run on, and a cap round the turn if they turn back.
+priv fn OffsetGen.add_collinear(mut g: OffsetGen, add_start: bool) {
+    let s0 = g.s0
+    let s1 = g.s1
+    let s2 = g.s2
+    if (s1.x - s0.x) * (s2.x - s1.x) + (s1.y - s0.y) * (s2.y - s1.y) >= 0.0 { return }
+    let a = g.o0b
+    let b = g.o1a
+    if g.join == .Round {
+        // JTS turns clockwise here, which is right for the left side it offsets lines on; the
+        // curve of a ring offset to its right turns back counter-clockwise.
+        let cw = g.left
+        g.add_corner_fillet(s1, a, b, cw, g.distance)
+    } else {
+        if add_start { g.add_pt(a) }
+        g.add_pt(b)
+    }
+}
+
+priv fn OffsetGen.add_outside_turn(mut g: OffsetGen, turn: i64, add_start: bool) {
+    let a = g.o0b
+    let b = g.o1a
+    if pt_distance(a, b) < g.distance * 1e-3 {
+        // The offsets nearly meet: take the end of the longer segment.
+        let s0 = g.s0
+        let s1 = g.s1
+        let s2 = g.s2
+        g.add_pt(if pt_distance(s0, s1) > pt_distance(s1, s2) { a } else { b })
+        return
+    }
+    match g.join {
+        .Mitre => g.add_mitre(),
+        .Bevel => {
+            g.add_pt(a)
+            g.add_pt(b)
+        },
+        .Round => {
+            if add_start { g.add_pt(a) }
+            let s1 = g.s1
+            g.add_corner_fillet(s1, a, b, turn == -1, g.distance)
+            g.add_pt(b)
+        },
+    }
+}
+
+priv fn OffsetGen.add_inside_turn(mut g: OffsetGen) {
+    let a0 = g.o0a
+    let b0 = g.o0b
+    let a1 = g.o1a
+    let b1 = g.o1b
+    match segment_crossing(a0, b0, a1, b1) {
+        .Proper(_) => {
+            g.add_pt(crossing_point(a0, b0, a1, b1))
+            return
+        },
+        .Touch(p) => {
+            g.add_pt(p)
+            return
+        },
+        .Overlap => {
+            g.add_pt(b0)
+            return
+        },
+        .Disjoint => {},
+    }
+    // The offsets do not meet: join them by a short way in towards the corner, which the
+    // buffer's edge never follows but which keeps the curve close to it.
+    g.add_pt(b0)
+    if pt_distance(b0, a1) < g.distance * 1e-3 { return }
+    let f = g.closing
+    let s1 = g.s1
+    g.add_pt(xy((f * b0.x + s1.x) / (f + 1.0), (f * b0.y + s1.y) / (f + 1.0)))
+    g.add_pt(xy((f * a1.x + s1.x) / (f + 1.0), (f * a1.y + s1.y) / (f + 1.0)))
+    g.add_pt(a1)
+}
+
+priv fn OffsetGen.add_mitre(mut g: OffsetGen) {
+    let corner = g.s1
+    let limit = g.mitre_limit * g.distance
+    let a0 = g.o0a
+    let b0 = g.o0b
+    let a1 = g.o1a
+    let b1 = g.o1b
+    let hit = line_meet(a0, b0, a1, b1)
+    if hit.is_finite() && pt_distance(hit, corner) <= limit {
+        g.add_pt(hit)
+        return
+    }
+    if point_seg_distance(corner, b0, a1) >= limit {
+        g.add_pt(b0)
+        g.add_pt(a1)
+        return
+    }
+    // A mitre cut off at the limit, square to the corner's bisector.
+    let s0 = g.s0
+    let s2 = g.s2
+    let dir0 = angle_to(corner, s0)
+    let inner = norm_angle_signed(angle_to(corner, s2) - dir0)
+    let out = norm_angle(norm_angle(dir0 + inner / 2.0) + std.f64.PI)
+    let mid = projected(corner, limit, out)
+    let across = norm_angle(out + std.f64.PI / 2.0)
+    let e0 = projected(mid, g.distance, across)
+    let e1 = projected(mid, g.distance, across + std.f64.PI)
+    let i0 = line_seg_meet(a0, b0, e0, e1)
+    let i1 = line_seg_meet(a1, b1, e0, e1)
+    if i0 is .Some(p) {
+        if i1 is .Some(q) {
+            g.add_pt(p)
+            g.add_pt(q)
+            return
+        }
+    }
+    g.add_pt(b0)
+    g.add_pt(a1)
+}
+
+priv fn angle_to(a: Coord, b: Coord) -> f64 { std.f64.atan2(b.y - a.y, b.x - a.x) }
+
+/// `a` brought into (-π, π].
+priv fn norm_angle(a: f64) -> f64 {
+    let x = a
+    while x > std.f64.PI {
+        x -= 2.0 * std.f64.PI
+    }
+    while x <= -std.f64.PI {
+        x += 2.0 * std.f64.PI
+    }
+    x
+}
+
+/// A difference of two angles, each in (-π, π], brought into (-π, π].
+priv fn norm_angle_signed(d: f64) -> f64 {
+    if d <= -std.f64.PI { return d + 2.0 * std.f64.PI }
+    if d > std.f64.PI { return d - 2.0 * std.f64.PI }
+    d
+}
+
+priv fn projected(p: Coord, d: f64, dir: f64) -> Coord { xy(p.x + d * std.f64.cos(dir), p.y + d * std.f64.sin(dir)) }
+
+/// Where the line through `l1 l2` meets segment `s1 s2`, if it does.
+priv fn line_seg_meet(l1: Coord, l2: Coord, s1: Coord, s2: Coord) -> Option<Coord> {
+    let o1 = turn_sign(l1, l2, s1)
+    if o1 == 0 { return .Some(s1) }
+    let o2 = turn_sign(l1, l2, s2)
+    if o2 == 0 { return .Some(s2) }
+    if o1 == o2 { return .None }
+    let hit = line_meet(l1, l2, s1, s2)
+    if hit.is_finite() { return .Some(hit) }
+    if line_distance(s1, l1, l2) < line_distance(s2, l1, l2) { .Some(s1) } else { .Some(s2) }
+}
+
+priv fn line_distance(p: Coord, a: Coord, b: Coord) -> f64 {
+    let len2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+    let s = ((a.y - p.y) * (b.x - a.x) - (a.x - p.x) * (b.y - a.y)) / len2
+    s.abs() * std.f64.sqrt(len2)
+}
+
+/// An arc round `p` from `p0` to `p1`, clockwise or not.
+priv fn OffsetGen.add_corner_fillet(mut g: OffsetGen, p: Coord, p0: Coord, p1: Coord, cw: bool, radius: f64) {
+    let start = angle_to(p, p0)
+    let end = angle_to(p, p1)
+    if cw {
+        if start <= end { start += 2.0 * std.f64.PI }
+    } else if start >= end {
+        start -= 2.0 * std.f64.PI
+    }
+    g.add_pt(p0)
+    g.add_fillet(p, start, end, cw, radius)
+    g.add_pt(p1)
+}
+
+/// The vertices of an arc round `p` from angle `start` towards `end`, the last left out.
+priv fn OffsetGen.add_fillet(mut g: OffsetGen, p: Coord, start: f64, end: f64, cw: bool, radius: f64) {
+    let dir = if cw { -1.0 } else { 1.0 }
+    let total = (start - end).abs()
+    let n = (total / g.quantum + 0.5).floor()
+    if n < 1.0 { return }
+    let step = total / n
+    for i in 0..n.to_u64() {
+        let a = start + dir * i.to_f64() * step
+        g.add_pt(xy(p.x + radius * std.f64.cos(a), p.y + radius * std.f64.sin(a)))
+    }
+}
+
+priv fn OffsetGen.add_cap(mut g: OffsetGen, p0: Coord, p1: Coord, cap: BufferCap) {
+    let d = g.distance
+    let (_, l1) = offset_of(p0, p1, true, d)
+    let (_, r1) = offset_of(p0, p1, false, d)
+    let angle = angle_to(p0, p1)
+    match cap {
+        .Round => {
+            g.add_pt(l1)
+            g.add_fillet(p1, angle + std.f64.PI / 2.0, angle - std.f64.PI / 2.0, true, d)
+            g.add_pt(r1)
+        },
+        .Flat => {
+            g.add_pt(l1)
+            g.add_pt(r1)
+        },
+        .Square => {
+            let sx = d * std.f64.cos(angle)
+            let sy = d * std.f64.sin(angle)
+            g.add_pt(xy(l1.x + sx, l1.y + sy))
+            g.add_pt(xy(r1.x + sx, r1.y + sy))
+        },
+    }
+}
+
+priv fn OffsetGen.circle(mut g: OffsetGen, p: Coord) {
+    let d = g.distance
+    g.add_pt(xy(p.x + d, p.y))
+    g.add_fillet(p, 0.0, 2.0 * std.f64.PI, true, d)
+    g.close_ring()
+}
+
+priv fn OffsetGen.square(mut g: OffsetGen, p: Coord) {
+    let d = g.distance
+    g.add_pt(xy(p.x + d, p.y + d))
+    g.add_pt(xy(p.x + d, p.y - d))
+    g.add_pt(xy(p.x - d, p.y - d))
+    g.add_pt(xy(p.x - d, p.y + d))
+    g.close_ring()
+}
+
+/// The raw curve of closed ring `ring` offset `d` to its left or right, running the ring's way.
+priv fn ring_curve(ring: [Coord], left: bool, d: f64, o: BufferOptions) -> Vec<Coord> {
+    if d == 0.0 { return clean_path(ring) }
+    let simp = simplify_for_buffer(ring, if left { d * 0.01 } else { -d * 0.01 })
+    let n = simp.len() - 1
+    let g = offset_gen(d, o)
+    g.init_side(simp[n - 1], simp[0], left)
+    for i in 1..n + 1 {
+        g.add_next(simp[i], i != 1)
+    }
+    g.close_ring()
+    g.pts
+}
+
+/// The raw curve round line `pts`, of two or more distinct positions, clockwise: up its left
+/// side, round its last end, back down its right side and round its first.
+priv fn line_curve(pts: [Coord], d: f64, o: BufferOptions, start: BufferCap, end: BufferCap) -> Vec<Coord> {
+    let g = offset_gen(d, o)
+    let tol = d * 0.01
+    let a = simplify_for_buffer(pts, tol)
+    let na = a.len() - 1
+    g.init_side(a[0], a[1], true)
+    for i in 2..na + 1 {
+        g.add_next(a[i], true)
+    }
+    g.add_last()
+    g.add_cap(a[na - 1], a[na], end)
+    // The way back is offset to its left too, with the other side's bends left out.
+    let b = simplify_for_buffer(pts, -tol)
+    let nb = b.len() - 1
+    g.init_side(b[nb], b[nb - 1], true)
+    let i = nb - 1
+    while i > 0 {
+        i -= 1
+        g.add_next(b[i], true)
+    }
+    g.add_last()
+    g.add_cap(b[1], b[0], start)
+    g.close_ring()
+    g.pts
+}
+
+// On the sphere.
+
+/// The longest line or ring buffered in one piece on the sphere, in metres.
+priv const SPHERE_PIECE: f64 = 1000000.0
+
+/// `g`, in degrees of longitude and latitude, buffered by `metres` on the mean sphere: the area
+/// within that distance of it, or, below 0, the part of its polygons further than that inside
+/// their edges.
+pub fn Geometry.buffer_geographic(g: Geometry, metres: f64, options: BufferOptions) -> Geometry {
+    if !metres.is_finite() { return .Empty }
+    if metres == 0.0 { return g.buffer(0.0, options) }
+    let pieces: Vec<Geometry> = []
+    let d = metres
+    let o = options
+    for part in g.clone().singles() {
+        match part {
+            .Point(c) => if d > 0.0 { pieces.push(sphere_buffer(.Point(c), d, o, o.cap, o.cap)) },
+            .LineString(pts) => if d > 0.0 { sphere_line(pts, d, o, mut pieces) },
+            .Polygon(rings) => {
+                if rings.len() == 0 { continue }
+                if d > 0.0 && sphere_span(bbox_of(rings[0])) > SPHERE_PIECE {
+                    // A polygon grown outwards is itself and its rings' buffers.
+                    pieces.push(.Polygon(rings.clone()))
+                    for r in rings {
+                        sphere_line(closed_ring(r), d, o, mut pieces)
+                    }
+                } else {
+                    pieces.push(sphere_buffer(.Polygon(rings.clone()), d, o, o.cap, o.cap))
+                }
+            },
+            _ => {},
+        }
+    }
+    if pieces.len() == 0 { return .Empty }
+    if pieces.len() == 1 { return pieces[0].clone() }
+    union_all(pieces)
+}
+
+/// The great-circle length of a box's diagonal, in metres.
+priv fn sphere_span(b: Bbox) -> f64 { haversine(xy(b.minx, b.miny), xy(b.maxx, b.maxy)) }
+
+/// The buffers of line `pts` on the sphere, in pieces of no more than `SPHERE_PIECE` each. The
+/// pieces overlap by a segment and are cut flat where they meet, so that each join is made whole
+/// by one of them.
+priv fn sphere_line(pts: [Coord], d: f64, o: BufferOptions, mut out: Vec<Geometry>) {
+    let line = sphere_densified(clean_path(pts), SPHERE_PIECE / 4.0)
+    let n = line.len()
+    if n == 0 { return }
+    let closed = n >= 4 && line[0].same_xy(line[n - 1])
+    if sphere_path_length(line) <= SPHERE_PIECE {
+        out.push(sphere_buffer(.LineString(line), d, o, o.cap, o.cap))
+        return
+    }
+    let chunks = path_chunks(line, SPHERE_PIECE)
+    for k in 0..chunks.len() {
+        let (a, b) = chunks[k]
+        let piece: Vec<Coord> = []
+        for i in a..b + 1 {
+            piece.push(line[i])
+        }
+        let start = if k == 0 && !closed { o.cap } else { BufferCap.Flat }
+        let end = if k + 1 == chunks.len() && !closed { o.cap } else { BufferCap.Flat }
+        out.push(sphere_buffer(.LineString(piece), d, o, start, end))
+    }
+    if closed {
+        // The join where a closed line starts and ends.
+        out.push(sphere_buffer(.LineString([line[n - 2], line[0], line[1]]), d, o, .Flat, .Flat))
+    }
+}
+
+/// `pts` with positions put in along segments longer than `most` metres, straight in longitude and
+/// latitude.
+priv fn sphere_densified(pts: [Coord], most: f64) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        if i > 0 {
+            let a = pts[i - 1]
+            let b = pts[i]
+            let k = (haversine(a, b) / most).ceil()
+            if k > 1.0 {
+                for j in 1..k.to_u64() {
+                    let t = j.to_f64() / k
+                    out.push(xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+        }
+        out.push(pts[i])
+    }
+    out
+}
+
+/// The runs `(first, last)` of vertices `pts` is cut into: each `limit` metres long or less but
+/// for at least two segments, and each starting at the last segment of the one before.
+priv fn path_chunks(pts: [Coord], limit: f64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = pts.len()
+    let start: u64 = 0
+    loop {
+        let end = start + 1
+        let len = haversine(pts[start], pts[end])
+        while end + 1 < n {
+            let step = haversine(pts[end], pts[end + 1])
+            if end - start >= 2 && len + step > limit { break }
+            len += step
+            end += 1
+        }
+        out.push((start, end))
+        if end + 1 >= n { break }
+        start = end - 1
+    }
+    out
+}
+
+/// The azimuthal equidistant projection about a centre, in metres on the mean sphere.
+@derive(Copy)
+priv struct Aeqd {
+    lon0: f64
+    lat0: f64
+    sin0: f64
+    cos0: f64
+}
+
+priv fn aeqd_about(lon0: f64, lat0: f64) -> Aeqd {
+    Aeqd { lon0, lat0, sin0: std.f64.sin(rad(lat0)), cos0: std.f64.cos(rad(lat0)) }
+}
+
+priv fn Aeqd.forward(p: Aeqd, c: Coord) -> Coord {
+    let lam = rad(c.x - p.lon0)
+    let phi = rad(c.y)
+    let sp = std.f64.sin(phi)
+    let cp = std.f64.cos(phi)
+    let cl = std.f64.cos(lam)
+    let ex = cp * std.f64.sin(lam)
+    let ny = p.cos0 * sp - p.sin0 * cp * cl
+    let sin_c = std.f64.sqrt(ex * ex + ny * ny)
+    let cos_c = p.sin0 * sp + p.cos0 * cp * cl
+    let c_ang = std.f64.atan2(sin_c, cos_c)
+    let k = if sin_c < 1e-15 { 1.0 } else { c_ang / sin_c }
+    xy(EARTH_RADIUS * k * ex, EARTH_RADIUS * k * ny)
+}
+
+/// The position projected at `c`, its longitude within 180° of the centre's.
+priv fn Aeqd.inverse(p: Aeqd, c: Coord) -> Coord {
+    let rho = std.f64.hypot(c.x, c.y)
+    if rho == 0.0 { return xy(p.lon0, p.lat0) }
+    let ang = rho / EARTH_RADIUS
+    let sc = std.f64.sin(ang)
+    let cc = std.f64.cos(ang)
+    let phi = std.f64.asin(std.f64.clamp(cc * p.sin0 + c.y * sc * p.cos0 / rho, -1.0, 1.0))
+    let lam = std.f64.atan2(c.x * sc, rho * p.cos0 * cc - c.y * p.sin0 * sc)
+    xy(p.lon0 + lam * 180.0 / std.f64.PI, std.f64.clamp(phi * 180.0 / std.f64.PI, -90.0, 90.0))
+}
+
+/// Part `part` buffered by `d` metres in the projection about its centre, and projected back.
+priv fn sphere_buffer(part: Geometry, d: f64, o: BufferOptions, start: BufferCap, end: BufferCap) -> Geometry {
+    let b = part.bbox()
+    let lon0 = (b.minx + b.maxx) / 2.0
+    if b.width() > 180.0 {
+        // A part across the antimeridian is centred there.
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        part.each_coord { c =>
+            let x = if c.x < 0.0 { c.x + 360.0 } else { c.x }
+            lo = std.f64.min(lo, x)
+            hi = std.f64.max(hi, x)
+        }
+        if hi - lo < b.width() {
+            lon0 = (lo + hi) / 2.0
+            if lon0 > 180.0 { lon0 -= 360.0 }
+        }
+    }
+    let p = aeqd_about(lon0, (b.miny + b.maxy) / 2.0)
+    let tol = d.abs() * 1e-3
+    let flat: Geometry = match part {
+        .Point(c) => .Point(p.forward(c)),
+        .LineString(pts) => .LineString(projected_path(p, pts, tol)),
+        .Polygon(rings) => {
+            let rs: Vec<Vec<Coord>> = []
+            for r in rings {
+                rs.push(projected_path(p, r, tol))
+            }
+            .Polygon(rs)
+        },
+        _ => .Empty,
+    }
+    let curves: Vec<Vec<Coord>> = []
+    add_curves(parts_of(flat), d, o, start, end, mut curves)
+    let back: Vec<Vec<Vec<Coord>>> = []
+    for rings in curve_polygons(curves) {
+        let rs: Vec<Vec<Coord>> = []
+        for r in rings {
+            rs.push(unprojected_ring(p, r, tol))
+        }
+        back.push(rs)
+    }
+    within_longitudes(move back)
+}
+
+/// `pts` projected, with each segment cut until its middle, projected, lies within `tol` of the
+/// middle of its projected ends.
+priv fn projected_path(p: Aeqd, pts: [Coord], tol: f64) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        let c = p.forward(pts[i])
+        if i > 0 { forward_between(p, pts[i - 1], pts[i], out[out.len() - 1], c, tol, 0, mut out) }
+        out.push(c)
+    }
+    out
+}
+
+priv fn forward_between(p: Aeqd, a: Coord, b: Coord, fa: Coord, fb: Coord, tol: f64, depth: u64, mut out: Vec<Coord>) {
+    if depth >= 16 { return }
+    let m = xy((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+    let fm = p.forward(m)
+    if pt_distance(fm, xy((fa.x + fb.x) / 2.0, (fa.y + fb.y) / 2.0)) <= tol { return }
+    forward_between(p, a, m, fa, fm, tol, depth + 1, mut out)
+    out.push(fm)
+    forward_between(p, m, b, fm, fb, tol, depth + 1, mut out)
+}
+
+/// Ring `ring` projected back, its longitudes running on without jumps, with each segment cut as
+/// `projected_path` cuts them. A ring that goes round a pole is closed through it.
+priv fn unprojected_ring(p: Aeqd, ring: [Coord], tol: f64) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(ring.len())
+    for i in 0..ring.len() {
+        let c = p.inverse(ring[i])
+        if i > 0 {
+            let last = out[out.len() - 1]
+            c = xy(nearest_turn(c.x, last.x), c.y)
+            inverse_between(p, ring[i - 1], ring[i], last, c, tol, 0, mut out)
+        }
+        out.push(c)
+    }
+    let n = out.len()
+    if n < 2 { return out }
+    let first = out[0]
+    let turn = out[n - 1].x - first.x
+    if turn.abs() > 180.0 {
+        let north = locate_in_ring(p.forward(xy(p.lon0, 90.0)), ring) != .Outside
+        let pole = if north { 90.0 } else { -90.0 }
+        let round = if turn > 0.0 { 360.0 } else { -360.0 }
+        out[n - 1] = xy(first.x + round, first.y)
+        out.push(xy(first.x + round, pole))
+        out.push(xy(first.x, pole))
+        out.push(first)
+    }
+    out
+}
+
+/// Longitude `x` moved by whole turns to within 180° of `near`.
+priv fn nearest_turn(x: f64, near: f64) -> f64 {
+    let v = x
+    while v - near > 180.0 {
+        v -= 360.0
+    }
+    while v - near < -180.0 {
+        v += 360.0
+    }
+    v
+}
+
+priv fn inverse_between(p: Aeqd, a: Coord, b: Coord, ia: Coord, ib: Coord, tol: f64, depth: u64, mut out: Vec<Coord>) {
+    if depth >= 16 { return }
+    let m = xy((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+    let im = p.inverse(m)
+    im = xy(nearest_turn(im.x, ia.x), im.y)
+    if haversine(im, xy((ia.x + ib.x) / 2.0, (ia.y + ib.y) / 2.0)) <= tol { return }
+    inverse_between(p, a, m, ia, im, tol, depth + 1, mut out)
+    out.push(im)
+    inverse_between(p, m, b, im, ib, tol, depth + 1, mut out)
+}
+
+/// Polygons whose longitudes may run past ±180°, cut at the antimeridian and brought within it.
+priv fn within_longitudes(move polys: Vec<Vec<Vec<Coord>>>) -> Geometry {
+    let g = assemble(move polys, [], [])
+    let b = g.bbox()
+    if b.is_empty() || (b.minx >= -180.0 && b.maxx <= 180.0) { return g }
+    let pieces: Vec<Geometry> = []
+    for k in -2i64..3 {
+        let shift = 360.0 * k.to_f64()
+        if b.maxx <= shift - 180.0 || b.minx >= shift + 180.0 { continue }
+        let cut = g.intersection(.Polygon([box_ring(shift - 180.0, -90.0, shift + 180.0, 90.0)]))
+        let kept = parts_of(cut)
+        // Rounded to a micrometre or so, so that where pieces meet across a cut they meet exactly.
+        pieces.push(assemble(kept.polys.clone(), [], []).map_coords { c => xy(on_grid(c.x - shift), on_grid(c.y)) })
+    }
+    union_all(pieces)
+}
+
+priv fn on_grid(v: f64) -> f64 { (v * 1e11).round() / 1e11 + 0.0 }
+
+test "points buffer into circles and squares" {
+    let p = Geometry.Point(xy(3.0, 4.0))
+    let round = p.buffer(1.0, BufferOptions {})
+    assert round.kind() == .Polygon
+    // 32 segments to the circle.
+    assert (round.area() - 16.0 * std.f64.sin(std.f64.PI / 16.0)).abs() < 1e-12
+    if round is .Polygon(rings) { assert rings[0].len() == 33 } else { assert false }
+    assert round.is_valid(PLANAR)
+    assert p.buffer(2.0, BufferOptions { cap: .Square }).area() == 16.0
+    assert p.buffer(1.0, BufferOptions { cap: .Flat }) == .Empty
+    assert p.buffer(-1.0, BufferOptions {}) == .Empty
+    // Fewer segments to the quarter.
+    let rough = p.buffer(1.0, BufferOptions { quadrant_segments: 2 })
+    assert (rough.area() - 2.0 * std.f64.sqrt(2.0)).abs() < 1e-12
+}
+
+test "lines buffer with their caps" {
+    let line = Geometry.LineString([xy(0.0, 0.0), xy(10.0, 0.0)])
+    let circle = 16.0 * std.f64.sin(std.f64.PI / 16.0)
+    assert (line.buffer(1.0, BufferOptions {}).area() - (20.0 + circle)).abs() < 1e-12
+    assert (line.buffer(1.0, BufferOptions { cap: .Flat }).area() - 20.0).abs() < 1e-12
+    assert (line.buffer(1.0, BufferOptions { cap: .Square }).area() - 24.0).abs() < 1e-12
+    assert line.buffer(0.0, BufferOptions {}) == .Empty
+    // A line that crosses itself, and one that turns back on itself, buffer into valid polygons.
+    let knot = Geometry.LineString([xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 5.0), xy(5.0, 5.0), xy(5.0, -5.0)])
+    let k = knot.buffer(1.0, BufferOptions {})
+    assert k.is_valid(PLANAR)
+    if k is .Polygon(rings) { assert rings.len() == 2 } else { assert false }
+    let back = Geometry.LineString([xy(0.0, 0.0), xy(10.0, 0.0), xy(4.0, 0.0)])
+    let bk = back.buffer(1.0, BufferOptions {})
+    assert bk.is_valid(PLANAR)
+    assert (bk.area() - (20.0 + circle)).abs() < 1e-9
+}
+
+test "polygons grow with their joins and shrink with sharp corners" {
+    let sq = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0)])
+    let circle = 16.0 * std.f64.sin(std.f64.PI / 16.0)
+    let round = sq.buffer(1.0, BufferOptions {})
+    assert (round.area() - (140.0 + circle)).abs() < 1e-9
+    assert round.is_valid(PLANAR)
+    assert (sq.buffer(1.0, BufferOptions { join: .Mitre }).area() - 144.0).abs() < 1e-9
+    assert (sq.buffer(1.0, BufferOptions { join: .Bevel }).area() - 142.0).abs() < 1e-9
+    // A mitre limit of 1 cuts each corner square to the diagonal at 1 from it.
+    let cut = sq.buffer(1.0, BufferOptions { join: .Mitre, mitre_limit: 1.0 })
+    let corner = 1.0 - (std.f64.sqrt(2.0) - 1.0) * (std.f64.sqrt(2.0) - 1.0)
+    assert (cut.area() - (140.0 + 4.0 * corner)).abs() < 1e-9
+    let shrunk = sq.buffer(-1.0, BufferOptions {})
+    assert (shrunk.area() - 64.0).abs() < 1e-9
+    assert sq.buffer(-5.0, BufferOptions {}) == .Empty
+    assert sq.buffer(-6.0, BufferOptions {}) == .Empty
+    // Rings run either way round give the same buffer.
+    let cw = Geometry.Polygon([[xy(0.0, 0.0), xy(0.0, 10.0), xy(10.0, 10.0), xy(10.0, 0.0), xy(0.0, 0.0)]])
+    assert (cw.buffer(1.0, BufferOptions {}).area() - (140.0 + circle)).abs() < 1e-9
+}
+
+test "a ring is offset the way it runs, as GEOS offsets it" {
+    // Natural Earth's Rwanda, clockwise, with a bend 3e-5 long in its south-east side. Run this
+    // way, the simplifier keeps the bend and its mitre reaches out; run the other way, the bend
+    // goes. GEOS gives 5.902728419648548 and 5.832201708272544.
+    let ring: Vec<Coord> = [xy(30.419105, -1.134659), xy(30.816135, -1.698914), xy(30.758309, -2.28725), xy(30.46967, -2.41383), xy(30.469674, -2.413855), xy(29.938359, -2.348487), xy(29.632176, -2.917858), xy(29.024926, -2.839258), xy(29.117479, -2.292211), xy(29.254835, -2.21511), xy(29.291887, -1.620056), xy(29.579466, -1.341313), xy(29.821519, -1.443322), xy(30.419105, -1.134659)]
+    let o = BufferOptions { join: .Mitre }
+    let cw = Geometry.Polygon([ring.clone()])
+    assert (cw.buffer(0.5, o).area() - 5.902728419648548).abs() < 1e-9
+    let back = ring.clone()
+    back.reverse()
+    assert (Geometry.Polygon([back]).buffer(0.5, o).area() - 5.832201708272544).abs() < 1e-9
+}
+
+test "holes shrink as polygons grow, and vanish" {
+    let holed = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0), box_ring(4.0, 4.0, 6.0, 6.0)])
+    let circle = 16.0 * std.f64.sin(std.f64.PI / 16.0)
+    let half = holed.buffer(0.5, BufferOptions {})
+    if half is .Polygon(rings) { assert rings.len() == 2 } else { assert false }
+    assert (half.area() - (100.0 + 20.0 + circle / 4.0 - 1.0)).abs() < 1e-9
+    let full = holed.buffer(1.0, BufferOptions {})
+    if full is .Polygon(rings) { assert rings.len() == 1 } else { assert false }
+    let gone = holed.buffer(2.0, BufferOptions {})
+    if gone is .Polygon(rings) { assert rings.len() == 1 } else { assert false }
+    // Shrinking widens the hole.
+    let wider = holed.buffer(-1.0, BufferOptions {})
+    assert (wider.area() - (64.0 - 4.0 - 8.0 - circle)).abs() < 1e-9
+    assert wider.is_valid(PLANAR)
+}
+
+test "closed lines buffer on both sides, and U shapes close up" {
+    let ring = Geometry.LineString(box_ring(0.0, 0.0, 10.0, 10.0))
+    let circle = 16.0 * std.f64.sin(std.f64.PI / 16.0)
+    let band = ring.buffer(1.0, BufferOptions {})
+    if band is .Polygon(rings) { assert rings.len() == 2 } else { assert false }
+    assert (band.area() - (140.0 + circle - 64.0)).abs() < 1e-9
+    let u = Geometry.Polygon([[xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(8.0, 10.0), xy(8.0, 2.0), xy(2.0, 2.0), xy(2.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)]])
+    let last = 0.0
+    for i in 1..9 {
+        let b = u.buffer(i.to_f64() * 0.5, BufferOptions {})
+        assert b.is_valid(PLANAR)
+        assert b.kind() == .Polygon
+        assert b.area() > last
+        last = b.area()
+    }
+    // Shrunk to strips 0.2 wide, rounded where they meet inside the U's corners.
+    let thin = u.buffer(-0.9, BufferOptions {})
+    assert thin.is_valid(PLANAR)
+    assert (thin.area() - (3.0 * 0.2 * 8.2 - 2.0 * 0.04 + 2.0 * 0.81 * (1.0 - circle / 4.0))).abs() < 1e-9
+}
+
+test "buffering by 0 makes polygons valid" {
+    let bow = Geometry.Polygon([[xy(0.0, 0.0), xy(2.0, 2.0), xy(2.0, 0.0), xy(0.0, 2.0), xy(0.0, 0.0)]])
+    let b = bow.buffer(0.0, BufferOptions {})
+    assert b.is_valid(PLANAR)
+    assert b.area() == 1.0
+    let overlapping = Geometry.MultiPolygon([[box_ring(0.0, 0.0, 2.0, 2.0)], [box_ring(1.0, 1.0, 3.0, 3.0)]])
+    let m = overlapping.buffer(0.0, BufferOptions {})
+    assert m.kind() == .Polygon && m.area() == 7.0
+}
+
+test "geographic buffers keep the distance on the sphere" {
+    let c = xy(10.0, 50.0)
+    let b = Geometry.Point(c).buffer_geographic(10000.0, BufferOptions {})
+    assert b.kind() == .Polygon
+    b.each_coord { v => assert (haversine(c, v) - 10000.0).abs() < 1e-6 }
+    // A circle's area on the sphere, for the 32-sided figure.
+    let cap = 2.0 * std.f64.PI * EARTH_RADIUS * EARTH_RADIUS * (1.0 - std.f64.cos(10000.0 / EARTH_RADIUS))
+    let figure = cap * 16.0 * std.f64.sin(std.f64.PI / 16.0) / std.f64.PI
+    assert (b.sphere_area() / figure - 1.0).abs() < 1e-4
+    // A line 4,400 km long is buffered in pieces, each true to the distance.
+    let long = Geometry.LineString([xy(0.0, 0.0), xy(40.0, 0.0)])
+    let lb = long.buffer_geographic(10000.0, BufferOptions {})
+    assert lb.kind() == .Polygon && lb.is_valid(PLANAR)
+    let len = haversine(xy(0.0, 0.0), xy(40.0, 0.0))
+    assert (lb.sphere_area() / (2.0 * 10000.0 * len + figure) - 1.0).abs() < 2e-3
+    // Shrinking a polygon on the sphere.
+    let sq = Geometry.Polygon([box_ring(0.0, 0.0, 1.0, 1.0)])
+    let inner = sq.buffer_geographic(-10000.0, BufferOptions {})
+    let ib = inner.bbox()
+    assert (haversine(xy(0.0, 0.5), xy(ib.minx, 0.5)) - 10000.0).abs() < 20.0
+}
+
+test "geographic buffers are cut at the antimeridian and reach the poles" {
+    let east = Geometry.Point(xy(179.95, 10.0)).buffer_geographic(10000.0, BufferOptions {})
+    assert east.kind() == .MultiPolygon
+    let eb = east.bbox()
+    assert eb.minx == -180.0 && eb.maxx == 180.0
+    assert east.is_valid(PLANAR)
+    let plain = Geometry.Point(xy(0.0, 10.0)).buffer_geographic(10000.0, BufferOptions {})
+    assert (east.sphere_area() / plain.sphere_area() - 1.0).abs() < 1e-6
+    // 5.6 km from the north pole, 10 km takes it in.
+    let polar = Geometry.Point(xy(30.0, 89.95)).buffer_geographic(10000.0, BufferOptions {})
+    assert polar.kind() == .Polygon && polar.is_valid(PLANAR)
+    let pb = polar.bbox()
+    assert pb.maxy == 90.0 && pb.minx == -180.0 && pb.maxx == 180.0
+    assert (polar.sphere_area() / plain.sphere_area() - 1.0).abs() < 3e-3
+    let south = Geometry.Point(xy(-120.0, -89.97)).buffer_geographic(5000.0, BufferOptions {})
+    assert south.kind() == .Polygon && south.is_valid(PLANAR) && south.bbox().miny == -90.0
+}
