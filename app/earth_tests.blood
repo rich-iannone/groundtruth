@@ -529,3 +529,130 @@ test "the Earth's layers are clipped and erased by its lakes, buffered, dissolve
         assert s.tool_error == "" && s.sel_file == 0 && s.sel_rows.len() == 0 && s.note == "nothing selected"
     }
 }
+
+test "the analysis tools run on the Earth's layers, each in its group, with the commands that do the same" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        // Every tool is listed once, in a group of its own kind.
+        let listed: Vec<u64> = []
+        for (title, tools) in tool_groups() {
+            assert title != "Other"
+            for t in tools {
+                assert !listed.contains(t)
+                listed.push(t)
+            }
+        }
+        assert listed.len() == gtx.ops.registry().len()
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.AddEarth { layer: "rivers", row: .None })
+        // The rivers cut by the countries, each piece with its country's fields.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("intersect") })
+        assert s.tool_command().1 == "`with` is needed"
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-countries" })
+        assert s.tool_command().0 == "gtx intersect rivers.geojson rivers-intersect.geojson --with tests/fixtures/ne/countries.geojson" && s.tool_command().1 == ""
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 2 && s.files[1].name == "rivers-intersect" && s.rows_in(1) == 41
+        assert s.tool_text == "cut 13 of 13 features into 41 pieces where they meet `countries`\n"
+        // And by identity, keeping the stretches at sea; only layers with areas cut.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("identity") })
+        let ops = gtx.ops.registry()
+        let cutters: Vec<str> = []
+        for c in s.layer_choices(ops[tool_at("identity")].params[0]) { cutters.push(c.token.clone()) }
+        assert cutters == ["gtx-earth-countries", "gtx-earth-lakes"]
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-countries" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 3 && s.rows_in(2) == 45
+        assert s.tool_text == "cut 13 features into 45 pieces: 41 inside `countries` and 4 outside it\n"
+        // Split by continent, into a layer each, the field picked among the countries'.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("split") })
+        assert s.param_fields(1) == []
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-countries" })
+        assert s.param_fields(1).contains("CONTINENT") && s.param_fields(1)[0] != "POP_EST"
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "CONTINENT" })
+        assert s.tool_command().0 == "gtx split rivers.geojson rivers-split --with tests/fixtures/ne/countries.geojson --field CONTINENT" && s.tool_command().1 == ""
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 8 && s.note == "added 5 layers"
+        assert s.tool_text == "split 13 features by `CONTINENT` of `countries` into 5 layers: Africa, North America, Asia, South America and Europe\n"
+        // The first part is on top, and chosen.
+        assert s.files[s.active].name == "rivers-Africa" && s.order[0] == s.active && s.files[s.order[4]].name == "rivers-Europe"
+        let pieces: u64 = 0
+        for i in 3..8 { pieces += s.rows_in(i) }
+        assert pieces == 14
+        // The countries overlaid with the lakes, and the land and water apart.
+        let _ = sent(mut s, Msg.AddEarth { layer: "countries", row: .None })
+        let countries = s.active
+        let _ = sent(mut s, Msg.Tool { at: tool_at("union") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-lakes" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 213
+        assert s.tool_text == "made 213 pieces: 36 where `countries` and `lakes` overlap, 177 of `countries` alone and 0 of `lakes` alone\n"
+        let _ = sent(mut s, Msg.Activate { file: countries })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("symmetric-difference") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-lakes" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 177
+        // The length of the rivers in each country.
+        let _ = sent(mut s, Msg.Activate { file: countries })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("summarize-within") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-rivers" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 177 && s.field_is_numeric(s.active, "length")
+        assert s.tool_text == "counted the features of `rivers` that meet each of 177 polygons, and the length of them inside it in km; 35 have some\n"
+        // The continents' hulls, and the borders and coasts as lines.
+        let _ = sent(mut s, Msg.Activate { file: countries })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("hull") })
+        let _ = sent(mut s, Msg.ToolArg { param: 3, value: "CONTINENT" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 8
+        assert s.tool_text == "drew the convex hulls of 8 groups of 177 features by `CONTINENT`\n"
+        let _ = sent(mut s, Msg.Activate { file: countries })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("boundary") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "true" })
+        assert s.tool_command().0 == "gtx boundary countries.geojson countries-boundary.geojson --neighbors"
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 605 && s.files[s.active].summary == "605 lines"
+        // The places: joined to their countries, to the nearest rivers, ringed, and made into
+        // Voronoi polygons and Delaunay triangles.
+        let _ = sent(mut s, Msg.AddEarth { layer: "places", row: .None })
+        let places = s.active
+        let _ = sent(mut s, Msg.Tool { at: tool_at("spatial-join") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-countries" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 243 && s.tool_text == "joined 213 of 243 features to the features of `countries` they meet\n"
+        let _ = sent(mut s, Msg.Activate { file: places })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("near") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-rivers" })
+        let _ = sent(mut s, Msg.ToolArg { param: 2, value: "km" })
+        assert s.tool_command().0 == "gtx near places.geojson places-near.geojson --to tests/fixtures/ne/rivers.geojson --unit km"
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 243 && s.field_is_numeric(s.active, "near_dist")
+        assert s.tool_text == "found the nearest feature of `rivers` to 243 of 243 features\n"
+        let _ = sent(mut s, Msg.Activate { file: places })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("near-table") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-rivers" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "3" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 729 && s.files[s.active].summary == "729 lines"
+        let _ = sent(mut s, Msg.Activate { file: places })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("ring-buffer") })
+        assert s.tool_args[0] == "50, 100, 200 km"
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "100, 300 km" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "true" })
+        let _ = sent(mut s, Msg.ToolArg { param: 2, value: "true" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 2 && s.tool_text == "drew 2 areas round all 243 features at 100 and 300 km\n"
+        let _ = sent(mut s, Msg.Activate { file: places })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("voronoi") })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "gtx-earth-countries" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 243 && s.tool_text.starts_with("drew the Voronoi polygons of 243 features, cut to `countries`\n")
+        let _ = sent(mut s, Msg.Activate { file: places })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("delaunay") })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 471 && s.files[s.active].summary == "471 areas"
+        // Each run is a step to undo.
+        let _ = sent(mut s, Msg.Undo)
+        assert s.files[s.active].name != "places-delaunay"
+    }
+}
