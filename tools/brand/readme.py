@@ -8,7 +8,7 @@
   takes it, over the Earth in assets/earth.
 - `app-health`: the window with the places' x and y swapped, by `gtx swap-xy`, and their
   health checked, which finds them so.
-- `app-sized`: the countries coloured by continent, with circles sized by population.
+- `app-sized`: the countries colored by continent, with circles sized by population.
 - `app-bookmarks`: the globe at the last of three bookmarks kept.
 - `app-tools`: the places within 100 km of a river, selected by location in the Tools view, in a
   taller window, to show the tool's form.
@@ -363,7 +363,7 @@ def hero(d: HeroData, t: Theme, sans: Outlines, bold: Outlines, mono: Outlines) 
     body.append(legend(d, t, sans, bold))
     body.append(card(d, t, bold, mono))
     title = (
-        "The world's countries, coloured by GDP per person, morphing from longitude and latitude to "
+        "The world's countries, colored by GDP per person, morphing from longitude and latitude to "
         "Equal Earth, Robinson and Mollweide as the gtx reproject command for each types in, with "
         "the world's cities of ten million people or more marked."
     )
@@ -458,13 +458,13 @@ GAP = 12
 
 
 def gallery_style(dark: bool) -> dict:
-    """The guide's world style without its labels, and in dark colours when `dark`."""
+    """The guide's world style without its labels, and in dark colors when `dark`."""
     style = json.loads((ROOT / "docs" / "user_guide" / "styles" / "world.json").read_text())
     style["layers"] = [l for l in style["layers"] if l["type"] != "symbol"]
     style["sources"]["graticule"]["step"] = 15
     if not dark:
         return style
-    colours = {
+    colors = {
         "#fbfaf7": "#0e1a24",
         "#d9e7ef": "#14293a",
         "#bfd2de": "#21394c",
@@ -484,7 +484,7 @@ def gallery_style(dark: bool) -> dict:
         "#e6e2d3": "#33342f",
     }
     text = json.dumps(style)
-    for light, deep in colours.items():
+    for light, deep in colors.items():
         text = text.replace(f'"{light}"', f'"{deep}"')
     return json.loads(text)
 
