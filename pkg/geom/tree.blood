@@ -1,0 +1,182 @@
+/// A packed R-tree over boxes, for the searches overlay, relations and buffers make. `gtx.index`
+/// has the tree files carry, but it builds on this package, so this one is kept apart: the boxes
+/// sorted along a Hilbert curve and grouped bottom-up, `BOX_NODE` to a node, as that one is.
+namespace gtx.geom
+
+priv const BOX_NODE: u64 = 16
+
+priv struct BoxTree {
+    /// The box of every node: the leaves first, in curve order, then each level up to the root.
+    boxes: Vec<Bbox>
+    /// The item each leaf stands for.
+    items: Vec<u64>
+    /// Where each level starts in `boxes`, the leaves' first; the last entry is the end.
+    starts: Vec<u64>
+}
+
+/// A tree over `boxes`, whose items are their positions.
+priv fn box_tree(boxes: [Bbox]) -> BoxTree {
+    let order = curve_order(boxes)
+    let all: Vec<Bbox> = Vec.with_capacity(boxes.len() + boxes.len() / 8 + 2)
+    for i in order {
+        all.push(boxes[i])
+    }
+    let starts: Vec<u64> = [0]
+    let start: u64 = 0
+    let end = all.len()
+    while end - start > 1 {
+        starts.push(end)
+        let pos = start
+        while pos < end {
+            let stop = std.num.min(pos + BOX_NODE, end)
+            let b = Bbox.empty()
+            while pos < stop {
+                b = b.union(all[pos])
+                pos += 1
+            }
+            all.push(b)
+        }
+        start = end
+        end = all.len()
+    }
+    starts.push(end)
+    BoxTree { boxes: all, items: order, starts }
+}
+
+/// Calls `f` with each item whose box meets `b`, until `f` returns false.
+priv fn box_search(t: BoxTree, b: Bbox, f: |u64| -> bool) {
+    if t.items.len() == 0 || b.is_empty() { return }
+    let top = t.starts.len() - 2
+    let todo: Vec<(u64, u64)> = []
+    for k in t.starts[top]..t.starts[top + 1] {
+        todo.push((top, k))
+    }
+    while todo.try_pop() is .Some((level, k)) {
+        if !t.boxes[k].intersects(b) { continue }
+        if level == 0 {
+            if !f(t.items[k]) { return }
+            continue
+        }
+        let first = t.starts[level - 1] + (k - t.starts[level]) * BOX_NODE
+        let stop = std.num.min(first + BOX_NODE, t.starts[level])
+        for c in first..stop {
+            todo.push((level - 1, c))
+        }
+    }
+}
+
+/// The positions of `boxes` along a Hilbert curve through their centres.
+priv fn curve_order(boxes: [Bbox]) -> Vec<u64> {
+    let extent = Bbox.empty()
+    for b in boxes {
+        extent = extent.union(b)
+    }
+    let w = extent.maxx - extent.minx
+    let h = extent.maxy - extent.miny
+    let keyed: Vec<(u32, u64)> = Vec.with_capacity(boxes.len())
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if b.is_empty() || extent.is_empty() {
+            keyed.push((0, i))
+            continue
+        }
+        let gx = if w > 0.0 { 65535.0 * ((b.minx + b.maxx) / 2.0 - extent.minx) / w } else { 0.0 }
+        let gy = if h > 0.0 { 65535.0 * ((b.miny + b.maxy) / 2.0 - extent.miny) / h } else { 0.0 }
+        keyed.push((curve_value(grid_cell(gx), grid_cell(gy)), i))
+    }
+    keyed.sort_by_key { k => k.0 }
+    let order: Vec<u64> = Vec.with_capacity(keyed.len())
+    for (_, i) in keyed {
+        order.push(i)
+    }
+    order
+}
+
+priv fn grid_cell(v: f64) -> u32 {
+    if !(v > 0.0) { return 0 }
+    if v >= 65535.0 { return 65535 }
+    v.floor().to_u32()
+}
+
+/// The Hilbert value of cell (`x`, `y`) of a 65536-square grid, as `gtx.index.hilbert` gives it.
+priv fn curve_value(x: u32, y: u32) -> u32 {
+    let a: u32 = x ^ y
+    let b: u32 = 0xFFFF ^ a
+    let c: u32 = 0xFFFF ^ (x | y)
+    let d: u32 = x & (y ^ 0xFFFF)
+
+    let aa = a | (b >> 1)
+    let bb = (a >> 1) ^ a
+    let cc = ((c >> 1) ^ (b & (d >> 1))) ^ c
+    let dd = ((a & (c >> 1)) ^ (d >> 1)) ^ d
+
+    a = aa
+    b = bb
+    c = cc
+    d = dd
+    aa = (a & (a >> 2)) ^ (b & (b >> 2))
+    bb = (a & (b >> 2)) ^ (b & ((a ^ b) >> 2))
+    cc = cc ^ ((a & (c >> 2)) ^ (b & (d >> 2)))
+    dd = dd ^ ((b & (c >> 2)) ^ ((a ^ b) & (d >> 2)))
+
+    a = aa
+    b = bb
+    c = cc
+    d = dd
+    aa = (a & (a >> 4)) ^ (b & (b >> 4))
+    bb = (a & (b >> 4)) ^ (b & ((a ^ b) >> 4))
+    cc = cc ^ ((a & (c >> 4)) ^ (b & (d >> 4)))
+    dd = dd ^ ((b & (c >> 4)) ^ ((a ^ b) & (d >> 4)))
+
+    a = aa
+    b = bb
+    c = cc
+    d = dd
+    cc = cc ^ ((a & (c >> 8)) ^ (b & (d >> 8)))
+    dd = dd ^ ((b & (c >> 8)) ^ ((a ^ b) & (d >> 8)))
+
+    a = cc ^ (cc >> 1)
+    b = dd ^ (dd >> 1)
+
+    let i0 = x ^ y
+    let i1 = b | (0xFFFF ^ (i0 | a))
+    (spread_bits(i1) << 1) | spread_bits(i0)
+}
+
+/// The low 16 bits of `v`, spread to the even bits.
+priv fn spread_bits(v: u32) -> u32 {
+    let x = (v | (v << 8)) & 0x00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F
+    x = (x | (x << 2)) & 0x33333333
+    (x | (x << 1)) & 0x55555555
+}
+
+test "a box tree finds what meets a box, and only that" {
+    let boxes: Vec<Bbox> = []
+    for i in 0..1000 {
+        let x = (i % 40).to_f64()
+        let y = (i / 40).to_f64()
+        boxes.push(Bbox.of(x, y, x + 0.5, y + 0.5))
+    }
+    let t = box_tree(boxes)
+    let q = Bbox.of(10.2, 3.2, 12.1, 4.7)
+    let found: Vec<u64> = []
+    box_search(t, q) { i =>
+        found.push(i)
+        true
+    }
+    found.sort()
+    let want: Vec<u64> = []
+    for i in 0..1000 {
+        if boxes[i].intersects(q) { want.push(i) }
+    }
+    assert found == want
+    assert found.len() == 6
+    let none = box_tree([])
+    let hits: u64 = 0
+    box_search(none, q) { _ =>
+        hits += 1
+        true
+    }
+    assert hits == 0
+}

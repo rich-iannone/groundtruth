@@ -1,0 +1,381 @@
+/// Noding: cutting paths wherever they meet, so that the pieces left meet only at their ends.
+///
+/// Paths are noded first as they are, in floating point. Each pair of segments whose boxes meet
+/// is tested with the exact orientation test, and cut where one crosses the other or where an end
+/// of one lies inside the other. A crossing point is rounded to the nearest number, so the pieces
+/// on either side of it can bend enough to cross something else; the pieces are tested again, and
+/// if any two meet but at their ends the paths are snap-rounded instead: every position moved to
+/// the centre of a cell of a fine grid, and every segment cut at each cell it passes through that
+/// holds a position or a crossing (Hobby's snap rounding, as JTS's SnapRoundingNoder does it). The
+/// grid keeps 14 significant digits of the largest coordinate, as JTS's safe scale does: cells of
+/// 1e-11 of a degree, or a micrometre in metres.
+namespace gtx.geom
+
+/// A piece of a path once noded, from `a` to `b` in the path's direction.
+@derive(Show)
+priv struct Piece {
+    a: Coord
+    b: Coord
+    path: u64
+}
+
+/// A cut to make in segment `seg`, at `at`, `t` of the way along it.
+@derive(Copy)
+priv struct Cut {
+    seg: u64
+    t: f64
+    at: Coord
+}
+
+/// The segments of `pts`, as pieces of path `path`, with positions that are not numbers or repeat
+/// the one before left out.
+priv fn path_pieces(pts: [Coord], path: u64, mut out: Vec<Piece>) {
+    let have = false
+    let last = xy(0.0, 0.0)
+    for c in pts {
+        if !c.is_finite() { continue }
+        if !have {
+            last = c
+            have = true
+        } else if !c.same_xy(last) {
+            out.push(Piece { a: last, b: c, path })
+            last = c
+        }
+    }
+}
+
+/// `segs` noded: in floating point if the pieces that gives meet only at their ends, and
+/// snap-rounded if not.
+priv fn noded(segs: [Piece]) -> Vec<Piece> {
+    let pieces = node_float(segs)
+    if noded_ok(pieces) { return pieces }
+    let scale = safe_scale(segs)
+    let out = pieces
+    for _ in 0..3 {
+        out = snap_round(segs, scale)
+        // Rounding the new crossings can make more; snap-round again until there are none.
+        for _ in 0..3 {
+            if noded_ok(out) { return out }
+            out = snap_round(out, scale)
+        }
+        if noded_ok(out) { return out }
+        scale = scale / 1000.0
+    }
+    out
+}
+
+/// The cells a unit of the grid snap rounding uses: 10^(14 - d) for coordinates of up to d digits
+/// before the point.
+priv fn safe_scale(segs: [Piece]) -> f64 {
+    let most = 0.0
+    for s in segs {
+        most = std.f64.max(most, std.f64.max(std.f64.max(s.a.x.abs(), s.a.y.abs()), std.f64.max(s.b.x.abs(), s.b.y.abs())))
+    }
+    if !(most > 0.0) { return 1e14 }
+    let digits = (std.f64.log10(most) + 1.0).floor()
+    std.f64.pow(10.0, 14.0 - digits)
+}
+
+priv fn piece_box(s: Piece) -> Bbox { Bbox.empty().add(s.a).add(s.b) }
+
+/// `segs` cut wherever they meet, in floating point.
+priv fn node_float(segs: [Piece]) -> Vec<Piece> {
+    let boxes: Vec<Bbox> = Vec.with_capacity(segs.len())
+    for s in segs {
+        boxes.push(piece_box(s))
+    }
+    let tree = box_tree(boxes)
+    let cuts: Vec<Cut> = []
+    for i in 0..segs.len() {
+        box_search(tree, boxes[i]) { j =>
+            if j > i { meet(segs[i], segs[j], i, j, mut cuts) }
+            true
+        }
+    }
+    cut_pieces(segs, mut cuts)
+}
+
+/// The cuts that `s` (segment `i`) and `u` (segment `j`) need where they meet: where one
+/// crosses the other, and where an end of one lies inside the other.
+priv fn meet(s: Piece, u: Piece, i: u64, j: u64, mut cuts: Vec<Cut>) {
+    let a = s.a
+    let b = s.b
+    let c = u.a
+    let d = u.b
+    let o1 = orient2d(c, d, a)
+    let o2 = orient2d(c, d, b)
+    if (o1 > 0.0 && o2 > 0.0) || (o1 < 0.0 && o2 < 0.0) { return }
+    let o3 = orient2d(a, b, c)
+    let o4 = orient2d(a, b, d)
+    if (o3 > 0.0 && o4 > 0.0) || (o3 < 0.0 && o4 < 0.0) { return }
+    if o1 == 0.0 || o2 == 0.0 || o3 == 0.0 || o4 == 0.0 {
+        // An end lies on the other's line, and so on the other segment, which is cut there if it
+        // is not an end of that one too. When all four are 0 the segments run along one line.
+        if o3 == 0.0 && strictly_inside(c, a, b) { cuts.push(cut_of(i, a, b, c)) }
+        if o4 == 0.0 && strictly_inside(d, a, b) { cuts.push(cut_of(i, a, b, d)) }
+        if o1 == 0.0 && strictly_inside(a, c, d) { cuts.push(cut_of(j, c, d, a)) }
+        if o2 == 0.0 && strictly_inside(b, c, d) { cuts.push(cut_of(j, c, d, b)) }
+        return
+    }
+    let p = crossing_point(a, b, c, d)
+    cuts.push(cut_of(i, a, b, p))
+    cuts.push(cut_of(j, c, d, p))
+}
+
+/// Whether `p`, on the line through `a` and `b`, lies between them and is neither.
+priv fn strictly_inside(p: Coord, a: Coord, b: Coord) -> bool {
+    if p.same_xy(a) || p.same_xy(b) { return false }
+    p.x >= std.f64.min(a.x, b.x) && p.x <= std.f64.max(a.x, b.x) && p.y >= std.f64.min(a.y, b.y) && p.y <= std.f64.max(a.y, b.y)
+}
+
+/// A cut of segment `seg`, from `a` to `b`, at `p`.
+priv fn cut_of(seg: u64, a: Coord, b: Coord, p: Coord) -> Cut {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t = if dx.abs() >= dy.abs() { (p.x - a.x) / dx } else { (p.y - a.y) / dy }
+    Cut { seg, t, at: p }
+}
+
+/// Where segments `p1 p2` and `q1 q2`, which cross, cross, as JTS's `Intersection.intersection`
+/// finds it: from homogeneous coordinates, taken about the middle of where the segments' boxes
+/// overlap to keep the digits that matter. A point that comes out off either segment's box, as
+/// one can for segments nearly parallel, gives way to the end nearest the other segment. Z is
+/// taken along `p1 p2`; M is dropped.
+priv fn crossing_point(p1: Coord, p2: Coord, q1: Coord, q2: Coord) -> Coord {
+    let hit = line_meet(p1, p2, q1, q2)
+    if !hit.is_finite() || !in_segment_box(hit, p1, p2) || !in_segment_box(hit, q1, q2) {
+        return nearest_end(p1, p2, q1, q2)
+    }
+    let dx = p2.x - p1.x
+    let dy = p2.y - p1.y
+    let t = if dx.abs() >= dy.abs() { (hit.x - p1.x) / dx } else { (hit.y - p1.y) / dy }
+    Coord { x: hit.x, y: hit.y, z: p1.z + (p2.z - p1.z) * t }
+}
+
+/// Where the lines through `p1 p2` and `q1 q2` meet, which is not a number when they are
+/// parallel.
+priv fn line_meet(p1: Coord, p2: Coord, q1: Coord, q2: Coord) -> Coord {
+    let minx = std.f64.max(std.f64.min(p1.x, p2.x), std.f64.min(q1.x, q2.x))
+    let maxx = std.f64.min(std.f64.max(p1.x, p2.x), std.f64.max(q1.x, q2.x))
+    let miny = std.f64.max(std.f64.min(p1.y, p2.y), std.f64.min(q1.y, q2.y))
+    let maxy = std.f64.min(std.f64.max(p1.y, p2.y), std.f64.max(q1.y, q2.y))
+    let mx = (minx + maxx) / 2.0
+    let my = (miny + maxy) / 2.0
+    let p1x = p1.x - mx
+    let p1y = p1.y - my
+    let p2x = p2.x - mx
+    let p2y = p2.y - my
+    let q1x = q1.x - mx
+    let q1y = q1.y - my
+    let q2x = q2.x - mx
+    let q2y = q2.y - my
+    let px = p1y - p2y
+    let py = p2x - p1x
+    let pw = p1x * p2y - p2x * p1y
+    let qx = q1y - q2y
+    let qy = q2x - q1x
+    let qw = q1x * q2y - q2x * q1y
+    let x = py * qw - qy * pw
+    let y = qx * pw - px * qw
+    let w = px * qy - qx * py
+    xy(x / w + mx, y / w + my)
+}
+
+priv fn in_segment_box(p: Coord, a: Coord, b: Coord) -> bool {
+    p.x >= std.f64.min(a.x, b.x) && p.x <= std.f64.max(a.x, b.x) && p.y >= std.f64.min(a.y, b.y) && p.y <= std.f64.max(a.y, b.y)
+}
+
+/// The end of either segment nearest the other.
+priv fn nearest_end(p1: Coord, p2: Coord, q1: Coord, q2: Coord) -> Coord {
+    let best = p1
+    let d = seg_dist2(p1, q1, q2)
+    let e = seg_dist2(p2, q1, q2)
+    if e < d {
+        best = p2
+        d = e
+    }
+    e = seg_dist2(q1, p1, p2)
+    if e < d {
+        best = q1
+        d = e
+    }
+    e = seg_dist2(q2, p1, p2)
+    if e < d { best = q2 }
+    best
+}
+
+/// `segs` cut at `cuts`, in order along each, with pieces of no length left out.
+priv fn cut_pieces(segs: [Piece], mut cuts: Vec<Cut>) -> Vec<Piece> {
+    cuts.sort_by { p, q => if p.seg != q.seg { p.seg.cmp(q.seg) } else { p.t.cmp(q.t) } }
+    let out: Vec<Piece> = Vec.with_capacity(segs.len() + cuts.len())
+    let k: u64 = 0
+    for i in 0..segs.len() {
+        let s = segs[i]
+        let from = s.a
+        while k < cuts.len() && cuts[k].seg == i {
+            let c = cuts[k].at
+            k += 1
+            if c.same_xy(from) || c.same_xy(s.b) { continue }
+            out.push(Piece { a: from, b: c, path: s.path })
+            from = c
+        }
+        out.push(Piece { a: from, b: s.b, path: s.path })
+    }
+    out
+}
+
+/// Whether no two of `pieces` meet but at ends of both. Pieces that are the same, either way
+/// round, may lie along each other.
+priv fn noded_ok(pieces: [Piece]) -> bool {
+    let boxes: Vec<Bbox> = Vec.with_capacity(pieces.len())
+    for s in pieces {
+        boxes.push(piece_box(s))
+    }
+    let tree = box_tree(boxes)
+    let ok = true
+    for i in 0..pieces.len() {
+        box_search(tree, boxes[i]) { j =>
+            if j > i && meets_inside(pieces[i], pieces[j]) { ok = false }
+            ok
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `s` and `u` meet anywhere but at ends of both.
+priv fn meets_inside(s: Piece, u: Piece) -> bool {
+    let a = s.a
+    let b = s.b
+    let c = u.a
+    let d = u.b
+    let o1 = orient2d(c, d, a)
+    let o2 = orient2d(c, d, b)
+    if (o1 > 0.0 && o2 > 0.0) || (o1 < 0.0 && o2 < 0.0) { return false }
+    let o3 = orient2d(a, b, c)
+    let o4 = orient2d(a, b, d)
+    if (o3 > 0.0 && o4 > 0.0) || (o3 < 0.0 && o4 < 0.0) { return false }
+    if o1 == 0.0 || o2 == 0.0 || o3 == 0.0 || o4 == 0.0 {
+        return (o3 == 0.0 && strictly_inside(c, a, b)) || (o4 == 0.0 && strictly_inside(d, a, b))
+            || (o1 == 0.0 && strictly_inside(a, c, d)) || (o2 == 0.0 && strictly_inside(b, c, d))
+    }
+    true
+}
+
+priv fn snapped(c: Coord, scale: f64) -> Coord {
+    // Adding 0 turns -0 into 0, so that the two are one node.
+    Coord { x: (c.x * scale).round() / scale + 0.0, y: (c.y * scale).round() / scale + 0.0, z: c.z, m: c.m }
+}
+
+/// `segs` snap-rounded on a grid of `scale` cells a unit.
+priv fn snap_round(segs: [Piece], scale: f64) -> Vec<Piece> {
+    let rounded: Vec<Piece> = Vec.with_capacity(segs.len())
+    for s in segs {
+        let a = snapped(s.a, scale)
+        let b = snapped(s.b, scale)
+        if !a.same_xy(b) { rounded.push(Piece { a, b, path: s.path }) }
+    }
+    // The cells that hold a position or a crossing: the hot pixels.
+    let hot: Vec<Coord> = Vec.with_capacity(2 * rounded.len())
+    let boxes: Vec<Bbox> = Vec.with_capacity(rounded.len())
+    for s in rounded {
+        hot.push(s.a)
+        hot.push(s.b)
+        boxes.push(piece_box(s))
+    }
+    let tree = box_tree(boxes)
+    for i in 0..rounded.len() {
+        box_search(tree, boxes[i]) { j =>
+            if j > i {
+                let s = rounded[i]
+                let u = rounded[j]
+                let o1 = orient2d(u.a, u.b, s.a)
+                let o2 = orient2d(u.a, u.b, s.b)
+                let o3 = orient2d(s.a, s.b, u.a)
+                let o4 = orient2d(s.a, s.b, u.b)
+                if o1 * o2 < 0.0 && o3 * o4 < 0.0 { hot.push(snapped(crossing_point(s.a, s.b, u.a, u.b), scale)) }
+            }
+            true
+        }
+    }
+    hot.sort_by { p, q => if p.x != q.x { p.x.cmp(q.x) } else { p.y.cmp(q.y) } }
+    let pixels: Vec<Coord> = []
+    for c in hot {
+        if pixels.len() == 0 || !pixels[pixels.len() - 1].same_xy(c) { pixels.push(c) }
+    }
+    let h = 0.5 / scale
+    let pixel_boxes: Vec<Bbox> = Vec.with_capacity(pixels.len())
+    for c in pixels {
+        pixel_boxes.push(Bbox.of(c.x - h, c.y - h, c.x + h, c.y + h))
+    }
+    let pixel_tree = box_tree(pixel_boxes)
+    let cuts: Vec<Cut> = []
+    for i in 0..rounded.len() {
+        let s = rounded[i]
+        box_search(pixel_tree, boxes[i].expand(h)) { k =>
+            let c = pixels[k]
+            if !c.same_xy(s.a) && !c.same_xy(s.b) && pixel_meets(pixel_boxes[k], s.a, s.b) {
+                cuts.push(cut_of(i, s.a, s.b, c))
+            }
+            true
+        }
+    }
+    cut_pieces(rounded, mut cuts)
+}
+
+/// Whether segment `a b` meets the square `px`.
+priv fn pixel_meets(px: Bbox, a: Coord, b: Coord) -> bool {
+    if std.f64.max(a.x, b.x) < px.minx || std.f64.min(a.x, b.x) > px.maxx { return false }
+    if std.f64.max(a.y, b.y) < px.miny || std.f64.min(a.y, b.y) > px.maxy { return false }
+    let o1 = orient2d(a, b, xy(px.minx, px.miny))
+    let o2 = orient2d(a, b, xy(px.maxx, px.miny))
+    let o3 = orient2d(a, b, xy(px.maxx, px.maxy))
+    let o4 = orient2d(a, b, xy(px.minx, px.maxy))
+    !((o1 > 0.0 && o2 > 0.0 && o3 > 0.0 && o4 > 0.0) || (o1 < 0.0 && o2 < 0.0 && o3 < 0.0 && o4 < 0.0))
+}
+
+priv fn pieces_of(paths: [Vec<Coord>]) -> Vec<Piece> {
+    let segs: Vec<Piece> = []
+    for i in 0..paths.len() {
+        path_pieces(paths[i], i, mut segs)
+    }
+    segs
+}
+
+test "crossing segments are cut where they cross" {
+    let segs = pieces_of([[xy(0.0, 0.0), xy(2.0, 2.0)], [xy(0.0, 2.0), xy(2.0, 0.0)]])
+    let out = noded(segs)
+    assert out.len() == 4
+    for p in out {
+        assert p.a.same_xy(xy(1.0, 1.0)) || p.b.same_xy(xy(1.0, 1.0))
+    }
+    assert noded_ok(out)
+    assert !noded_ok(segs)
+}
+
+test "an end inside another segment cuts it, and overlaps are cut to match" {
+    // A T: the stem ends on the bar.
+    let t = noded(pieces_of([[xy(0.0, 0.0), xy(4.0, 0.0)], [xy(2.0, 0.0), xy(2.0, 3.0)]]))
+    assert t.len() == 3
+    // Two runs along one line, overlapping from 1 to 3.
+    let o = noded(pieces_of([[xy(0.0, 0.0), xy(3.0, 0.0)], [xy(1.0, 0.0), xy(4.0, 0.0)]]))
+    assert o.len() == 4
+    assert noded_ok(o)
+    // Segments that only share an end are left as they are.
+    let v = noded(pieces_of([[xy(0.0, 0.0), xy(1.0, 1.0), xy(2.0, 0.0)]]))
+    assert v.len() == 2
+}
+
+test "snap rounding nodes what floating point cannot" {
+    // Many lines through nearly one point: the crossings, rounded, cross again.
+    let paths: Vec<Vec<Coord>> = []
+    for i in 0..40 {
+        let a = 0.1 * i.to_f64() + 0.013
+        paths.push([xy(-std.f64.cos(a) * 1000.0 + 0.1, -std.f64.sin(a) * 1000.0 + 0.3), xy(std.f64.cos(a) * 1000.0 + 0.2, std.f64.sin(a) * 1000.0 + 0.1)])
+    }
+    let segs = pieces_of(paths)
+    let out = noded(segs)
+    assert noded_ok(out)
+    let sr = snap_round(segs, 1e6)
+    assert noded_ok(sr)
+}
