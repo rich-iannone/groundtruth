@@ -1,7 +1,7 @@
 """Writes the docs' homepage, docs/index.qmd, from homepage.qmd.in beside this file, with its
 terminals, JSON and bench plot filled in.
 
-The terminals and JSON are gtx's own output, as it printed it, kept here and coloured. The bench
+The terminals and JSON are gtx's own output, as it printed it, kept here and colored. The bench
 plot is drawn from tools/bench/bench.py's last results, in build/bench/results.json. The pictures
 the page shows are readme.py's, in assets/readme, which docs/assets/readme links to.
 
@@ -27,7 +27,7 @@ def bar(name, note="", lights=True):
 
 
 def mark(line):
-    # What a line of output says, coloured: what was made, what holds and what's wrong
+    # What a line of output says, colored: what was made, what holds and what's wrong
     s = esc(line)
     s = re.sub(r"^(wrote )(\S+?)(:| \()", r'\1<span class="gt-hot">\2</span>\3', s)
     s = re.sub(r"^(checked \d+ operations of .*)$", r'<span class="gt-good">\1</span>', s)
@@ -58,7 +58,7 @@ TOKENS = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d[\d.e+-]*|true|false|null|
 
 
 def js(text, hashes=()):
-    # JSON, laid out by hand, coloured: keys, strings, numbers and punctuation
+    # JSON, laid out by hand, colored: keys, strings, numbers and punctuation
     rows = []
     for line in text.strip("\n").split("\n"):
         out, at = [], 0
@@ -197,7 +197,7 @@ OPS = """
     },
     "additionalProperties": false
   },
-  "examples": [{"description": "Add each country's area in square kilometres.",
+  "examples": [{"description": "Add each country's area in square kilometers.",
                 "command": "gtx area countries.geojson areas.csv --unit km2", …}]
 }
 """
