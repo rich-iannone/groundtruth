@@ -11,6 +11,13 @@
 /// - `buffer_geographic A meters`: the buffer on the sphere, with the usual options.
 /// - `make_valid A`: `A` made valid.
 /// - `valid A`: `1` if `A` is valid in the plane and `0` if not.
+/// - `boundary A`, `convex_hull A`: the boundary and the convex hull.
+/// - `concave_hull A ratio holes`: the concave hull by edge length ratio, `holes` `1` to let it
+///   have holes.
+/// - `delaunay A edges`: the Delaunay triangulation of `A`'s positions, as polygons, or with
+///   `edges` `1` as lines.
+/// - `voronoi A minx miny maxx maxy`: the Voronoi polygons of `A`'s positions within the box.
+/// - `distance A B`: the shortest line from `A` to `B` in the plane.
 ///
 /// Results are hex WKB. A case that cannot be read is answered `error`.
 namespace gtx.geomcheck
@@ -66,6 +73,25 @@ priv fn answer_fields(f: [str]) -> str fails { std.Malformed, gtx.geom.WkbError 
         return hex(a.buffer(std.num.parse_f64(f[2])?, options))
     }
     if op == "buffer_geographic" && f.len() == 3 { return hex(a.buffer_geographic(std.num.parse_f64(f[2])?, gtx.geom.BufferOptions {})) }
+    if op == "boundary" { return hex(a.boundary()) }
+    if op == "convex_hull" { return hex(a.convex_hull()) }
+    if op == "concave_hull" && f.len() == 4 { return hex(a.concave_hull(std.num.parse_f64(f[2])?, f[3] == "1")) }
+    if op == "delaunay" && f.len() == 3 {
+        let pts: Vec<gtx.geom.Coord> = []
+        a.each_coord { c => pts.push(c) }
+        if f[2] == "1" {
+            let lines: Vec<Vec<gtx.geom.Coord>> = []
+            for (p, q) in gtx.geom.delaunay_edges(pts) { lines.push([p, q]) }
+            return hex(.MultiLineString(lines))
+        }
+        let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+        for (p, q, r) in gtx.geom.delaunay(pts) { polys.push([[p, q, r, p]]) }
+        return hex(.MultiPolygon(polys))
+    }
+    if op == "voronoi" && f.len() == 6 {
+        let extent = gtx.geom.Bbox.of(std.num.parse_f64(f[2])?, std.num.parse_f64(f[3])?, std.num.parse_f64(f[4])?, std.num.parse_f64(f[5])?)
+        return hex(a.voronoi(extent))
+    }
     if f.len() < 3 { fail std.Malformed { at: 0 } }
     let b = geometry(f[2])?
     if op == "relate" { return a.relate(b).text() }
@@ -73,6 +99,12 @@ priv fn answer_fields(f: [str]) -> str fails { std.Malformed, gtx.geom.WkbError 
     if op == "union" { return hex(a.union(b)) }
     if op == "difference" { return hex(a.difference(b)) }
     if op == "symdifference" { return hex(a.sym_difference(b)) }
+    if op == "distance" {
+        return match a.closest(b, .Planar) {
+            .Some(c) => hex(.LineString([c.a, c.b])),
+            .None => "error",
+        }
+    }
     if op == "predicates" {
         let prep = b.prepare()
         let plain: str = ""
