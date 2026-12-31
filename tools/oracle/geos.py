@@ -127,7 +127,7 @@ def corpus(work):
     return c
 
 
-def neighbours(xs, ys, limit=None, same=False):
+def neighbors(xs, ys, limit=None, same=False):
     """The pairs of `xs` and `ys` whose boxes meet."""
     tree = shapely.STRtree([y["geom"] for y in ys])
     pairs = []
@@ -269,7 +269,7 @@ def invalid_shapes(c):
 
 def grid_ring(rng, lo, hi, size):
     """A ring of 3 to 5 corners in a square of `size` on the integer grid, in the order of their
-    angles round their centre, so that it does not cross itself."""
+    angles round their center, so that it does not cross itself."""
     x0, y0 = rng.randint(lo, hi - size), rng.randint(lo, hi - size)
     n = rng.randint(3, min(5, (size + 1) ** 2))
     pts = set()
@@ -470,17 +470,21 @@ def family_unary(groups):
     return cases
 
 
+# The joins as shapely names them, where its spelling differs.
+SHAPELY_JOINS = {"miter": "mitre"}
+
+
 def family_buffer(specs):
-    """`specs` are (feature, distance, quadrant segments, cap, join, mitre limit)."""
-    lines = [f"buffer\t{hexwkb(f['geom'])}\t{d!r}\t{q}\t{cap}\t{join}\t{mitre!r}" for f, d, q, cap, join, mitre in specs]
+    """`specs` are (feature, distance, quadrant segments, cap, join, miter limit)."""
+    lines = [f"buffer\t{hexwkb(f['geom'])}\t{d!r}\t{q}\t{cap}\t{join}\t{miter!r}" for f, d, q, cap, join, miter in specs]
     got = gtx_answers(lines)
     cases = []
-    for (f, d, q, cap, join, mitre), g in zip(specs, got):
+    for (f, d, q, cap, join, miter), g in zip(specs, got):
         mine = from_hex(g)
-        want = shapely.buffer(f["geom"], d, quad_segs=q, cap_style=cap, join_style=join, mitre_limit=mitre)
+        want = shapely.buffer(f["geom"], d, quad_segs=q, cap_style=cap, join_style=SHAPELY_JOINS.get(join, join), mitre_limit=miter)
         area = max(shapely.area(want), shapely.area(mine) if mine is not None else 0.0, 1e-300)
         agree, m = same_ground(mine, want, area, abs(d), BUFFER_TOL)
-        cases.append({"a": f["label"], "b": f"{d:g}, {q} a quadrant, {cap} caps, {join} joins" + (f" (mitre limit {mitre:g})" if join == "mitre" else ""),
+        cases.append({"a": f["label"], "b": f"{d:g}, {q} a quadrant, {cap} caps, {join} joins" + (f" (miter limit {miter:g})" if join == "miter" else ""),
                       "op": "buffer", "agree": agree, "measures": m, "valid": gtx_polygons_valid(mine),
                       "gtx_kind": mine.geom_type if mine is not None else "error", "geos_kind": want.geom_type,
                       "distance": d, "kind": f["geom"].geom_type})
@@ -526,12 +530,12 @@ def build_cases(c, quick):
     countries = [f for f in c["countries"] if f["geom"].is_valid]
     countries110 = [f for f in c["countries110"] if f["geom"].is_valid]
     by_name = {f["props"].get("ADM0_A3"): f for f in countries110}
-    border_pairs = neighbours(countries, countries, same=True)
+    border_pairs = neighbors(countries, countries, same=True)
     near_pairs = [(f, by_name[f["props"].get("ADM0_A3")]) for f in countries if f["props"].get("ADM0_A3") in by_name]
     moved_pairs = [(f, shifted(f, d, d / 2, f"moved {d:g}°")) for f, d in zip(countries[::6], [0.01, 1e-5, 1e-8] * 20)]
-    river_pairs = neighbours(c["rivers"], countries, limit=600)
-    lake_pairs = neighbours(c["lakes"], countries, limit=400)
-    place_pairs = neighbours(c["places"], countries, limit=3000)
+    river_pairs = neighbors(c["rivers"], countries, limit=600)
+    lake_pairs = neighbors(c["lakes"], countries, limit=400)
+    place_pairs = neighbors(c["places"], countries, limit=3000)
     awkward = awkward_pairs()
     families = {}
 
@@ -566,17 +570,17 @@ def build_cases(c, quick):
             buffers.append((f, d, q, cap, "round", 5.0))
     rivers = [f for f in c["rivers"] if not f["geom"].is_empty]
     for f in take(rivers, 120) + c["rivers110"]:
-        for d, cap, join, mitre in ((0.05, "round", "round", 5.0), (0.25, "flat", "mitre", 5.0), (0.25, "square", "bevel", 5.0), (1.0, "round", "mitre", 2.0)):
-            buffers.append((f, d, 8, cap, join, mitre))
+        for d, cap, join, miter in ((0.05, "round", "round", 5.0), (0.25, "flat", "miter", 5.0), (0.25, "square", "bevel", 5.0), (1.0, "round", "miter", 2.0)):
+            buffers.append((f, d, 8, cap, join, miter))
     for f in take(countries110, 177):
-        for d, join in ((0.25, "round"), (1.0, "round"), (-0.25, "round"), (0.5, "mitre"), (-0.5, "bevel")):
+        for d, join in ((0.25, "round"), (1.0, "round"), (-0.25, "round"), (0.5, "miter"), (-0.5, "bevel")):
             buffers.append((f, d, 8, "round", join, 5.0))
     for f in take(countries, 60) + take(c["lakes"], 60):
         for d in (0.1, -0.05):
             buffers.append((f, d, 8, "round", "round", 5.0))
     for k in range(40):
         s = {"label": f"star {k}", "geom": star(5 + k, 10, 2 + k * 0.15)}
-        for d, join in ((0.5, "round"), (-0.5, "round"), (1.5, "mitre"), (3.0, "bevel")):
+        for d, join in ((0.5, "round"), (-0.5, "round"), (1.5, "miter"), (3.0, "bevel")):
             buffers.append((s, d, 8, "round", join, 5.0))
     teeth = [(0, 0), (20, 0)]
     for i in range(10):
@@ -587,7 +591,7 @@ def build_cases(c, quick):
         buffers.append(({"label": "comb", "geom": comb}, d, 8, "round", "round", 5.0))
     spiral = LineString([(t * math.cos(t), t * math.sin(t)) for t in [i * 0.2 for i in range(200)]])
     for d in (0.3, 1.0, 3.0):
-        for cap, join in (("round", "round"), ("flat", "mitre"), ("square", "bevel")):
+        for cap, join in (("round", "round"), ("flat", "miter"), ("square", "bevel")):
             buffers.append(({"label": "spiral", "geom": spiral}, d, 8, cap, join, 5.0))
     add("buffer", "Buffers", family_buffer, buffers)
 
