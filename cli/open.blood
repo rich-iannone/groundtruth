@@ -31,6 +31,53 @@ pub fn open_layer(path: str) -> Opened needs { std.sys.Fs, std.sys.Stdio, gtx.vf
     }
 }
 
+/// Reads the layer at `url`, an https URL of public data, as `gtx` reads one, named for its file.
+/// A URL that is not https, or that carries credentials, is refused, as `gtx.vfs.place` refuses
+/// it: `net_note()` says why.
+pub fn open_url(url: str) -> Opened needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { OpenError } {
+    let place = try { gtx.vfs.place(url)? } catch { gtx.vfs.Error { code, message } => fail OpenError { code, message } }
+    if place is .Local(_) { fail OpenError { code: "vfs-url", message: "`$url` is not an https URL" } }
+    try {
+        let p = match read_line(["info", url.clone()])? {
+            .Command(p) => p,
+            .Answer(_) => fail usage("`$url` cannot be opened"),
+        }
+        let r = read_layer(url, stem_of(url), p, .All, false)?
+        Opened { layer: r.layer, warnings: r.warnings }
+    } catch {
+        Failure { code, message, usage: _ } => fail OpenError { code, message },
+    }
+}
+
+/// What is said, once, before anything is fetched over https: the TLS it is fetched with, and
+/// that only public data is, with no credentials.
+pub fn net_note() -> str { NET_NOTE.clone() }
+
+/// The files reading the layer at `path` reads: the file, and beside a shapefile, the other files
+/// of it that are there.
+pub fn source_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [path.clone()]
+    if std.text.lower(extension_of(path)) != "shp" { return out }
+    let upper = upper_extension(path)
+    for ext in ["shx", "dbf", "prj", "cpg"] {
+        for u in [upper, !upper] {
+            let part = beside(path, ext, u)
+            if (try { std.sys.Fs.exists(part)? }).ok() ?? false {
+                out.push(part)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// `l` as GeoJSON, as `gtx convert` writes it to a .geojson file.
+pub fn layer_bytes(l: gtx.table.Layer) -> Vec<u8> {
+    let text = gtx.io.geojson.write(l, gtx.io.geojson.WriteOptions { digits: .Shortest, seq: false, rewind: false })
+    let b: [u8] = text
+    b.to_vec()
+}
+
 /// Writes `l` to the file at `path` as `gtx convert` writes it, in the format its extension names,
 /// and gives what was lost writing it. `when` is the time it is written, in RFC 3339, which a
 /// GeoPackage records. Only files on this computer are written: not URLs, nor standard output.
