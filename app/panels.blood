@@ -872,12 +872,21 @@ priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
                     switch("flag", if on { "Yes" } else { "No" }, on, k, mut v) { on => Msg.ToolArg { param: p, value: if on { "true" } else { "false" } } }
                 },
                 .Choice(words) => {
-                    v.row("choices", ui.Box { gap: 4.0 }) { v =>
-                        for w in 0..words.len() {
-                            v.button_styled("w$w", words[w], if now == words[w] { k.chip_on } else { k.chip }, Msg.ToolArg { param: p, value: words[w].clone() })
+                    // A long list of words goes in rows of four.
+                    let per: u64 = if words.len() > 5 { 4 } else { words.len() }
+                    v.col("choices", ui.Box { gap: 4.0 }) { v =>
+                        let first: u64 = 0
+                        while first < words.len() {
+                            v.row_ix(first, ui.Box { gap: 4.0 }) { v =>
+                                for w in first..std.num.min(first + per, words.len()) {
+                                    v.button_styled("w$w", words[w], if now == words[w] { k.chip_on } else { k.chip }, Msg.ToolArg { param: p, value: words[w].clone() })
+                                }
+                            }
+                            first += per
                         }
                     }
                 },
+                .Layer => layer_picker(s, param, p, now, k, mut v),
                 _ => {
                     // An expression is written as code is.
                     let font: Option<ui.Font> = if param.kind == .Expr { .Some(ui.Font.sized(12.0, ui.FACE_MONO)) } else { .None }
@@ -907,6 +916,40 @@ priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
     if s.tool_text != "" {
         heading("result_h", "RESULT", k, mut v)
         v.text_box("result", s.tool_text, .Fill, .Hug, k.mono)
+    }
+}
+
+/// The layers a tool's layer parameter `param`, its `p`th, can name, two to a row: the open
+/// files, then the Earth's; and, for a file with features selected, whether to give it only them.
+priv fn layer_picker(s: App, param: gtx.ops.Param, p: u64, now: str, k: Looks, mut v: ui.View<Msg>) {
+    let choices = s.layer_choices(param)
+    let tiles: Vec<(str, str)> = []
+    if !param.required { tiles.push(("None", "")) }
+    for c in choices { tiles.push((c.title.clone(), c.token.clone())) }
+    let earth_from = for c in 0..choices.len() {
+        if choices[c].file == .None { break c + tiles.len() - choices.len() }
+    } else {
+        tiles.len()
+    }
+    v.col("layers", ui.Box { gap: 4.0 }) { v =>
+        let at: u64 = 0
+        while at < tiles.len() {
+            // The Earth's layers start a row of their own, under a heading.
+            let end = if at < earth_from { std.num.min(at + 2, earth_from) } else { std.num.min(at + 2, tiles.len()) }
+            if at == earth_from { v.text_box("earth_h$at", "Natural Earth", .Fill, .Hug, k.dim) }
+            v.row_ix(at, ui.Box { gap: 4.0 }) { v =>
+                for t in at..end {
+                    let (title, token) = tiles[t]
+                    v.button_box("t${t - at}", clipped(title, 22), .Fill, .Hug, if now == token { k.tile_on } else { k.tile }, Msg.ToolArg { param: p, value: token.clone() })
+                }
+                if end == at + 1 { v.spacer("t1", .Fill, .Fixed(0.0)) }
+            }
+            at = end
+        }
+        if tiles.len() == 0 { v.text_box("none", "No open layer has areas", .Fill, .Hug, k.dim) }
+    }
+    if s.tool_other_file(p) is .Some(_) {
+        switch("other_selected", "Only its ${grouped(s.sel_rows.len())} selected", s.tool_other, k, mut v) { on => Msg.ToolOther { on } }
     }
 }
 

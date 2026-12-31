@@ -88,8 +88,10 @@ pub struct Named {
 /// The Earth, as read.
 pub struct Earth {
     pub dir: str
-    /// Its layers, as sources of the map, named by `earth_source`.
+    /// Its layers, as sources of the map, named by `earth_source`, and the files they were read
+    /// from.
     pub layers: Vec<gtx.render.Source>
+    pub paths: Vec<str>
     /// The relief, decoded, until a map that draws it takes it.
     pub relief: Option<gtx.render.Picture>
     /// The relief as read, to decode again should a map lose the picture.
@@ -103,7 +105,8 @@ pub struct Earth {
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.exists(path)? }).ok() ?? false }
 
 /// The folder the Earth is read from: `GROUNDTRUTH_EARTH` if it is set (to "none" for no Earth),
-/// or else the one the app carries, beside it or in its bundle, or else the one built here.
+/// or else the one the app carries, beside it or in its bundle, or else the one built here, each
+/// of those resolved, so that the commands the Tools view writes name its files plainly.
 pub fn earth_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("GROUNDTRUTH_EARTH") is .Some(d) {
         if d == "" || std.text.lower(d) == "none" { return .None }
@@ -122,7 +125,7 @@ pub fn earth_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     }
     tries.push("assets/earth")
     for d in tries {
-        if exists(std.path.join(d, "countries.fgb")) { return .Some(d.clone()) }
+        if exists(std.path.join(d, "countries.fgb")) { return .Some((try { std.sys.Fs.resolve(d)? }).ok() ?? d.clone()) }
     }
     .None
 }
@@ -131,6 +134,7 @@ pub fn earth_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 /// its relief, `relief.jpg`, if it has one. `.None` when it has no layer.
 pub fn Earth.load(dir: str) -> Option<Earth> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     let layers: Vec<gtx.render.Source> = []
+    let paths: Vec<str> = []
     let notes: Vec<str> = []
     let names = earth_layers()
     let exts: Vec<str> = [".fgb", ".geojson"]
@@ -139,7 +143,10 @@ pub fn Earth.load(dir: str) -> Option<Earth> needs { std.sys.Fs, std.sys.Stdio, 
             let path = std.path.join(dir, "$name$ext")
             if !exists(path) { continue }
             let read = try { Option.Some(gtx.cli.open_layer(path)?) } catch { e => { notes.push("cannot read the Earth's $name: ${e.message}"); .None } }
-            if move read is .Some(o) { layers.push(gtx.render.Source { name: earth_source(name), layer: o.layer }) }
+            if move read is .Some(o) {
+                layers.push(gtx.render.Source { name: earth_source(name), layer: o.layer })
+                paths.push(path.clone())
+            }
             break
         }
     }
@@ -152,7 +159,7 @@ pub fn Earth.load(dir: str) -> Option<Earth> needs { std.sys.Fs, std.sys.Stdio, 
         relief = try { Option.Some(gtx.render.Picture.decode(RELIEF, jpeg.view_of())?) } catch { e => { notes.push("cannot read the Earth's relief: ${e.message}"); .None } }
     }
     let places = gazetteer(layers)
-    .Some(Earth { dir: dir.clone(), layers, relief, relief_jpeg: jpeg, places, notes })
+    .Some(Earth { dir: dir.clone(), layers, paths, relief, relief_jpeg: jpeg, places, notes })
 }
 
 /// The layer of the Earth's called `name`, as its file is.

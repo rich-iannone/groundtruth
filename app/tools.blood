@@ -10,7 +10,7 @@ priv fn titles() -> Vec<(str, str)> {
         ("reproject", "Reproject"),
         ("filter", "Filter by a condition"),
         ("select", "Keep some fields"),
-        ("clip", "Clip to a box"),
+        ("clip", "Clip to a box or shapes"),
         ("simplify", "Simplify shapes"),
         ("validate", "Check the geometry"),
         ("centroid", "Centroids"),
@@ -22,6 +22,10 @@ priv fn titles() -> Vec<(str, str)> {
         ("repair", "Repair geometry"),
         ("explode", "Split multipart features"),
         ("calc", "Calculate a field"),
+        ("buffer", "Buffer"),
+        ("erase", "Erase"),
+        ("dissolve", "Dissolve"),
+        ("spatial-filter", "Select by location"),
     ]
 }
 
@@ -52,10 +56,112 @@ pub fn App.choose_tool(mut s: App, at: u64) {
     s.tool_args = tool_defaults(at)
     let o = ops[at]
     for i in 0..o.params.len() {
-        if o.params[i].kind == .Expr && o.params[i].name == "where" { s.tool_args[i] = std.text.trim(s.draft) }
+        let param = o.params[i]
+        if param.kind == .Expr && param.name == "where" { s.tool_args[i] = std.text.trim(s.draft) }
+        // A distance to buffer by starts as one that shows at the scale of a country.
+        if param.kind == .Distance && param.required { s.tool_args[i] = "10 km" }
+        // A layer that is needed starts as another file open, if one can be; the Earth's are
+        // left to be picked.
+        if param.kind == .Layer && param.required {
+            for c in s.layer_choices(param) {
+                if c.file is .Some(f) {
+                    if f != s.active {
+                        s.tool_args[i] = c.token.clone()
+                        break
+                    }
+                }
+            }
+        }
     }
+    s.tool_other = false
     s.tool_text = ""
     s.tool_error = ""
+}
+
+// ---- other layers
+
+/// A layer that a tool's layer parameter can name: an open file, or one of the Earth's.
+@derive(Eq, Show)
+pub struct LayerChoice {
+    pub title: str
+    /// What the parameter is written as: the name of the layer's source in the map's style.
+    pub token: str
+    /// The file it is; `.None` for one of the Earth's.
+    pub file: Option<u64>
+}
+
+/// The layers `param` can name: the open files, then the Earth's; for a mask, only those with
+/// areas.
+pub fn App.layer_choices(s: App, param: gtx.ops.Param) -> Vec<LayerChoice> {
+    let areas = param.name == "mask"
+    let out: Vec<LayerChoice> = []
+    for i in 0..s.files.len() {
+        let f = s.files[i]
+        if areas && !f.kinds[0] { continue }
+        out.push(LayerChoice { title: f.name.clone(), token: f.name.clone(), file: .Some(i) })
+    }
+    if s.earth is .Some(e) {
+        for src in e.layers {
+            if areas && !kinds_of(src.layer)[0] { continue }
+            out.push(LayerChoice { title: capital_first(earth_title(earth_layer_of(src.name))), token: src.name.clone(), file: .None })
+        }
+    }
+    out
+}
+
+/// The file whose source `token` names.
+priv fn App.file_named(s: App, token: str) -> Option<u64> {
+    for i in 0..s.files.len() {
+        if s.files[i].name == token { return .Some(i) }
+    }
+    .None
+}
+
+/// The layer `token` names, as a tool is given it: an open file's, only its features selected
+/// when `selected` and some are, or the Earth's.
+pub fn App.tool_layer(s: App, token: str, selected: bool) -> Option<gtx.table.Layer> {
+    if s.file_named(token) is .Some(i) {
+        let j = s.src(i) ?? return .None
+        if s.map is .Some(m) {
+            let l = m.sources[j].layer
+            let out = if selected && s.sel_file == i && s.sel_rows.len() > 0 { l.take(s.sel_rows) } else { l.clone() }
+            out.name = token.clone()
+            return .Some(out)
+        }
+        return .None
+    }
+    if s.earth is .Some(e) {
+        for src in e.layers {
+            if src.name == token {
+                let out = src.layer.clone()
+                out.name = earth_layer_of(token)
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+/// The file the layer `token` names is, as a shell names it: an open file's path, the name it
+/// would be saved as, or the Earth's file.
+priv fn App.layer_path(s: App, token: str) -> str {
+    if s.file_named(token) is .Some(i) {
+        let f = s.files[i]
+        return if f.path != "" { f.path.clone() } else { "${f.name}.geojson" }
+    }
+    if s.earth is .Some(e) {
+        for j in 0..e.layers.len() {
+            if e.layers[j].name == token && j < e.paths.len() { return e.paths[j].clone() }
+        }
+    }
+    token.clone()
+}
+
+/// The file tool `s.tool`'s layer parameter `i` names, when it names one with features selected:
+/// so that it can be given only them.
+pub fn App.tool_other_file(s: App, i: u64) -> Option<u64> {
+    let f = s.file_named(std.text.trim(s.tool_arg(i))) ?? return .None
+    if s.sel_file == f && s.sel_rows.len() > 0 { .Some(f) } else { .None }
 }
 
 /// Tool `s.tool`'s parameter `i` as written.
@@ -87,7 +193,17 @@ pub fn App.tool_command(s: App) -> (str, str) {
     let f = s.files[s.active]
     let input = if f.path != "" { f.path.clone() } else { "${f.name}.geojson" }
     let output = if o.output == .Layer { "${f.name}-${o.command}.geojson" } else { "" }
-    let x = gtx.ops.Example { about: "", input, output, params: s.tool_params(o) }
+    // A layer is named in a shell by its file.
+    let params: Vec<(str, str)> = []
+    for (name, v) in s.tool_params(o) {
+        let layer = for p in o.params {
+            if p.name == name { break p.kind == .Layer }
+        } else {
+            false
+        }
+        params.push((name.clone(), if layer { s.layer_path(v) } else { v.clone() }))
+    }
+    let x = gtx.ops.Example { about: "", input, output, params }
     let why = try {
         let _ = o.example_args(x)?
         ""
@@ -120,8 +236,21 @@ pub fn App.run_tool(mut s: App) {
     }
     let layer = input ?? return
     let args = s.tool_params(o)
+    // The other layers the parameters name, by the names of their sources.
+    let layers: Vec<(str, gtx.table.Layer)> = []
+    for i in 0..o.params.len() {
+        let param = o.params[i]
+        let token = std.text.trim(s.tool_arg(i))
+        if param.kind != .Layer || token == "" { continue }
+        let other = s.tool_layer(token, s.tool_other && s.tool_other_file(i) != .None) ?? {
+            s.tool_error = "`${param.name}`: no open layer is called `$token`"
+            return
+        }
+        layers.push((param.name.clone(), other))
+    }
     let name = s.files[s.active].name.clone()
-    let out = try { gtx.ops.run(o.command, move layer, args)? } catch {
+    let rows_in = layer.len()
+    let out = try { gtx.ops.run_with(o.key(), move layer, args, layers)? } catch {
         gtx.ops.Error { message, .. } => {
             s.tool_error = message.clone()
             return
@@ -131,6 +260,17 @@ pub fn App.run_tool(mut s: App) {
     let said = if out.warnings.len() > 0 { "${out.text}\n${std.text.join(out.warnings, "\n")}" } else { out.text.clone() }
     if o.output == .Report {
         s.tool_text = said
+        return
+    }
+    if o.command == "spatial-filter" {
+        // Selecting by location selects, rather than making a layer.
+        let from_selection = s.tool_selected && s.sel_file == s.active && s.sel_rows.len() == rows_in
+        let rows: Vec<u64> = []
+        for r in out.kept { rows.push(if from_selection { s.sel_rows[r] } else { r }) }
+        let n = rows.len()
+        s.select(s.active, rows)
+        s.tool_text = if said.starts_with("kept ") { "selected ${said[5..]}" } else { said }
+        s.note = if n == 0 { "nothing selected" } else { "selected ${grouped(n)}" }
         return
     }
     let made = out.layer

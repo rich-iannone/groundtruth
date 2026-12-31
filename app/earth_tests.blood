@@ -467,3 +467,65 @@ test "the Earth's countries and places, once added, are sized by a field, with c
         assert s.legends[1].sized == "pop_max" && s.legends[1].bubble == "#c0392b" && s.legends[1].bubbles.len() == 3
     }
 }
+
+test "the Earth's layers are clipped and erased by its lakes, buffered, dissolved, and selected by location" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([])
+        let _ = sent(mut s, Msg.AddEarth { layer: "countries", row: .None })
+        // Clipped to the Earth's lakes, picked among the layers with areas.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("clip") })
+        assert s.tool_command().1 == "`clip` needs `bbox` or `mask`"
+        let ops = gtx.ops.registry()
+        let masks: Vec<str> = []
+        for c in s.layer_choices(ops[tool_at("clip")].params[2]) { masks.push(c.token.clone()) }
+        assert masks == ["countries", "gtx-earth-countries", "gtx-earth-lakes"]
+        let _ = sent(mut s, Msg.ToolArg { param: 2, value: "gtx-earth-lakes" })
+        assert s.tool_command().0 == "gtx clip countries.geojson countries-clip.geojson --mask tests/fixtures/ne/lakes.geojson" && s.tool_command().1 == ""
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 2 && s.rows_in(1) == 17
+        assert s.tool_text == "kept 17 of 177 features; cut 17 features at the edge of `lakes`\n"
+        // Erased by them, the countries are left with holes where the lakes were.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("erase") })
+        assert s.tool_args == ["countries-clip"]
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-lakes" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 3 && s.rows_in(2) == 177 && s.tool_text == "kept 177 of 177 features; cut 17 features at the edge of `lakes`\n"
+        // Dissolved by continent, with their people summed.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("dissolve") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "CONTINENT" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "POP_EST:sum, count" })
+        assert s.tool_command().0 == "gtx dissolve countries.geojson countries-dissolve.geojson --by CONTINENT --stats POP_EST:sum,count" && s.tool_command().1 == ""
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 4 && s.rows_in(3) == 8 && s.field_is_numeric(3, "sum_POP_EST") && s.field_is_numeric(3, "count")
+        assert s.tool_text == "merged 177 features into 8 groups by `CONTINENT`\n"
+        // The rivers, buffered by 10 km to start with.
+        let _ = sent(mut s, Msg.AddEarth { layer: "rivers", row: .None })
+        assert s.files.len() == 5 && s.files[4].name == "rivers"
+        let _ = sent(mut s, Msg.Tool { at: tool_at("buffer") })
+        assert s.tool_args[0] == "10 km" && s.tool_command().0 == "gtx buffer rivers.geojson rivers-buffer.geojson --distance \"10 km\"" && s.tool_command().1 == ""
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 6 && s.files[5].summary == "13 areas" && s.tool_text == "buffered 13 features by 10 km\n"
+        // The countries the rivers run through are selected, and no layer is made.
+        let _ = sent(mut s, Msg.Activate { file: 0 })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("spatial-filter") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "rivers" })
+        assert s.tool_command().0 == "gtx spatial-filter countries.geojson countries-spatial-filter.geojson --with rivers.geojson" && s.tool_command().1 == ""
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.files.len() == 6 && s.sel_file == 0 && s.sel_rows.len() == 35
+        assert s.tool_text == "selected 35 of 177 features, those that meet a feature of `rivers`\n" && s.note == "selected 35"
+        // Only those three rivers selected run through: those of the Brahmaputra, Mekong and Ob.
+        s.select(4, [0, 1, 2])
+        assert s.tool_other_file(0) == .Some(4)
+        let _ = sent(mut s, Msg.ToolOther { on: true })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.sel_file == 0 && s.sel_rows.len() == 11
+        // Run on those 11, now the selection, with the rivers no longer selected: none of them is
+        // clear of every river.
+        let _ = sent(mut s, Msg.ToolSelected { on: true })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "disjoint" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.sel_file == 0 && s.sel_rows.len() == 0 && s.note == "nothing selected"
+    }
+}
