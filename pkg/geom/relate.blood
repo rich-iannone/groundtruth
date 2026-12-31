@@ -130,9 +130,7 @@ pub fn Geometry.relate_pattern(a: Geometry, b: Geometry, pattern: [u8]) -> bool 
 /// Whether `a` and `b` share a point.
 pub fn Geometry.intersects(a: Geometry, b: Geometry) -> bool {
     if !a.bbox().intersects(b.bbox()) { return false }
-    let pa = parts_of(a)
-    let sa = parts_pieces(pa)
-    parts_meet(pa, sa, box_tree(pieces_boxes(sa)), parts_of(b))
+    a.prepare().related(b, .Intersects)
 }
 
 /// Whether `a` has relation `r` to `b`, `a` first: `a.relates(b, .Within)` is whether `a` lies
@@ -146,9 +144,11 @@ pub fn Geometry.relates(a: Geometry, b: Geometry, r: Relation) -> bool {
     let ba = a.bbox()
     let bb = b.bbox()
     if !ba.intersects(bb) { return false }
-    let pa = parts_of(a)
-    let pb = parts_of(b)
     if !boxes_allow(r, ba, bb) { return false }
+    // Whether one lies within the other turns only on where the inner one is, so the outer one
+    // is clipped to a window round it, as an intersection is worked.
+    let pa = if r == .Contains || r == .Covers { parts_within(a, window_of(bb)) } else { parts_of(a) }
+    let pb = if r == .Within || r == .CoveredBy { parts_within(b, window_of(ba)) } else { parts_of(b) }
     relation_in(r, relate_parts(pa, pb), parts_dim(pa), parts_dim(pb))
 }
 
@@ -225,6 +225,9 @@ pub struct Prepared {
     pieces: Vec<Piece>
     tree: BoxTree
     bounds: Bbox
+    /// The path of each polygon's shell, as `parts_pieces` numbers the paths, and one past the
+    /// last polygon's rings.
+    first: Vec<u64>
 }
 
 /// `g`, ready to be tested against many others.
@@ -232,7 +235,94 @@ pub fn Geometry.prepare(g: Geometry) -> Prepared {
     let parts = parts_of(g)
     let pieces = parts_pieces(parts)
     let tree = box_tree(pieces_boxes(pieces))
-    Prepared { shape: g.clone(), parts, pieces, tree, bounds: g.bbox() }
+    let first: Vec<u64> = [0]
+    let path: u64 = 0
+    for rings in parts.polys {
+        path += rings.len()
+        first.push(path)
+    }
+    Prepared { shape: g.clone(), parts, pieces, tree, bounds: g.bbox(), first }
+}
+
+/// Where `c` lies in the prepared geometry, as `locate_parts` finds it, but from the segments
+/// near it rather than from every ring: a ray is shot east from `c` through the tree, and each
+/// ring it crosses an odd number of times holds `c`, as `locate_in_ring` counts.
+priv fn locate_prepared(c: Coord, p: Prepared) -> Location {
+    if p.parts.lines.len() > 0 { return locate_parts(c, p.parts) }
+    if p.parts.polys.len() > 0 && p.bounds.contains(c) {
+        let at = locate_rings(c, p)
+        if at != .Outside { return at }
+    }
+    for q in p.parts.points {
+        if q.same_xy(c) { return .Inside }
+    }
+    .Outside
+}
+
+/// Marks a ring that `c` lies on, in `locate_rings`.
+priv const ON_RING: u64 = 0xFFFFFFFFFFFFFFFF
+
+priv fn locate_rings(c: Coord, p: Prepared) -> Location {
+    // The rings the ray meets, each with the times it crosses them, or `ON_RING`.
+    let paths: Vec<u64> = []
+    let counts: Vec<u64> = []
+    box_search(p.tree, Bbox.of(c.x, c.y, p.bounds.maxx, c.y)) { k =>
+        let s = p.pieces[k]
+        let i = for j in 0..paths.len() {
+            if paths[j] == s.path { break j }
+        } else {
+            paths.push(s.path)
+            counts.push(0)
+            paths.len() - 1
+        }
+        if counts[i] != ON_RING {
+            if on_segment(c, s.a, s.b) {
+                counts[i] = ON_RING
+            } else if (s.a.y > c.y) != (s.b.y > c.y) {
+                let o = orient2d(s.a, s.b, c)
+                if (s.b.y > s.a.y && o > 0.0) || (s.b.y < s.a.y && o < 0.0) { counts[i] += 1 }
+            }
+        }
+        true
+    }
+    // Each polygon with a ring the ray met, read as `locate_in_polygon` reads its rings.
+    let boundary = false
+    for i in 0..paths.len() {
+        let poly = polygon_of_path(p.first, paths[i])
+        let shell = p.first[poly]
+        if paths[i] != shell { continue }
+        if counts[i] == ON_RING {
+            boundary = true
+            continue
+        }
+        if counts[i] % 2 == 0 { continue }
+        let at = for h in shell + 1..p.first[poly + 1] {
+            let j = for j in 0..paths.len() {
+                if paths[j] == h { break j }
+            } else {
+                paths.len()
+            }
+            if j == paths.len() { continue }
+            if counts[j] == ON_RING { break Location.Boundary }
+            if counts[j] % 2 == 1 { break Location.Outside }
+        } else {
+            Location.Inside
+        }
+        if at == .Inside { return .Inside }
+        if at == .Boundary { boundary = true }
+    }
+    if boundary { .Boundary } else { .Outside }
+}
+
+/// The polygon whose rings include path `path`, from the first path of each.
+priv fn polygon_of_path(first: [u64], path: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = first.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if first[mid] <= path { lo = mid } else { hi = mid }
+    }
+    lo
 }
 
 /// The geometry `p` was prepared from.
@@ -240,13 +330,14 @@ pub fn Prepared.geometry(p: Prepared) -> Geometry { p.shape.clone() }
 
 /// Whether `g` has relation `r` to the prepared geometry, `g` first: `p.related(g, .Within)` is
 /// whether `g` lies within it. Whether they meet, and whether `g` lies within an area, are found
-/// from the prepared segments; the other relations build the matrix.
+/// from the prepared segments; the other relations build the matrix, of only the part of the
+/// outer geometry near the inner one where one is to lie within the other.
 pub fn Prepared.related(p: Prepared, g: Geometry, r: Relation) -> bool {
     let bg = g.bbox()
     let meets = bg.intersects(p.bounds)
     match r {
-        .Intersects => return meets && parts_meet(p.parts, p.pieces, p.tree, parts_of(g)),
-        .Disjoint => return !meets || !parts_meet(p.parts, p.pieces, p.tree, parts_of(g)),
+        .Intersects => return meets && parts_meet(p, parts_of(g)),
+        .Disjoint => return !meets || !parts_meet(p, parts_of(g)),
         _ => {},
     }
     if !meets || !boxes_allow(r, bg, p.bounds) { return false }
@@ -257,17 +348,26 @@ pub fn Prepared.related(p: Prepared, g: Geometry, r: Relation) -> bool {
             .None => {},
         }
     }
-    relation_in(r, relate_parts(pg, p.parts), parts_dim(pg), parts_dim(p.parts))
+    if r == .Within || r == .CoveredBy {
+        return relation_in(r, relate_parts(pg, parts_within(p.shape, window_of(bg))), parts_dim(pg), parts_dim(p.parts))
+    }
+    let near = if r == .Contains || r == .Covers { parts_within(g, window_of(p.bounds)) } else { pg }
+    relation_in(r, relate_parts(near, p.parts), parts_dim(pg), parts_dim(p.parts))
 }
 
 /// Whether `g`'s parts lie inside the prepared areas, when that can be told without the matrix:
 /// when none of `g`'s segments touches theirs, `g` lies wholly inside or wholly outside them, and
-/// one of its positions says which. `.None` when they touch.
+/// one of its positions says which; and a point of `g` outside them says it does not. `.None` when
+/// they touch, or a point is on their boundary.
 priv fn inside_area(g: Parts, p: Prepared) -> Option<bool> {
     let any = false
     for c in g.points {
         any = true
-        if locate_shapes(c, p.parts) != .Inside { return .None }
+        match locate_prepared(c, p) {
+            .Inside => {},
+            .Outside => return .Some(false),
+            .Boundary => return .None,
+        }
     }
     let gs = parts_pieces(g)
     for s in gs {
@@ -282,11 +382,11 @@ priv fn inside_area(g: Parts, p: Prepared) -> Option<bool> {
     }
     if !any { return .Some(false) }
     for line in g.lines {
-        if line.len() > 0 && locate_shapes(line[0], p.parts) != .Inside { return .Some(false) }
+        if line.len() > 0 && locate_prepared(line[0], p) != .Inside { return .Some(false) }
     }
     for rings in g.polys {
         for ring in rings {
-            if ring.len() > 0 && locate_shapes(ring[0], p.parts) != .Inside { return .Some(false) }
+            if ring.len() > 0 && locate_prepared(ring[0], p) != .Inside { return .Some(false) }
         }
     }
     // An area of `g` could still hold a hole of the prepared areas, with a ring of theirs inside it.
@@ -339,19 +439,19 @@ priv fn pieces_touch(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
         || (o4 == 0.0 && on_segment(d, a, b))
 }
 
-/// Whether geometry `b`'s parts share a point with `a`'s, whose segments are `sa`, in tree `ta`.
-priv fn parts_meet(a: Parts, sa: [Piece], ta: BoxTree, b: Parts) -> bool {
+/// Whether geometry `b`'s parts share a point with the prepared geometry's.
+priv fn parts_meet(p: Prepared, b: Parts) -> bool {
     for c in b.points {
-        if locate_parts(c, a) != .Outside { return true }
+        if locate_prepared(c, p) != .Outside { return true }
     }
-    for c in a.points {
+    for c in p.parts.points {
         if locate_parts(c, b) != .Outside { return true }
     }
     let sb = parts_pieces(b)
     for s in sb {
         let hit = false
-        box_search(ta, piece_box(s)) { k =>
-            let u = sa[k]
+        box_search(p.tree, piece_box(s)) { k =>
+            let u = p.pieces[k]
             if pieces_touch(s.a, s.b, u.a, u.b) { hit = true }
             !hit
         }
@@ -359,19 +459,19 @@ priv fn parts_meet(a: Parts, sa: [Piece], ta: BoxTree, b: Parts) -> bool {
     }
     // No segments touch, so each part lies wholly inside or wholly outside the other's areas.
     if b.polys.len() > 0 {
-        for rings in a.polys {
+        for rings in p.parts.polys {
             if rings.len() > 0 && rings[0].len() > 0 && locate_shapes(rings[0][0], b) != .Outside { return true }
         }
-        for line in a.lines {
+        for line in p.parts.lines {
             if line.len() > 0 && locate_shapes(line[0], b) != .Outside { return true }
         }
     }
-    if a.polys.len() > 0 {
+    if p.parts.polys.len() > 0 {
         for rings in b.polys {
-            if rings.len() > 0 && rings[0].len() > 0 && locate_shapes(rings[0][0], a) != .Outside { return true }
+            if rings.len() > 0 && rings[0].len() > 0 && locate_prepared(rings[0][0], p) != .Outside { return true }
         }
         for line in b.lines {
-            if line.len() > 0 && locate_shapes(line[0], a) != .Outside { return true }
+            if line.len() > 0 && locate_prepared(line[0], p) != .Outside { return true }
         }
     }
     false
@@ -627,4 +727,88 @@ test "a prepared geometry answers as the plain relations do" {
     }
     assert p.related(.Polygon([box_ring(0.5, 0.5, 1.5, 1.5)]), .Within)
     assert !p.related(.Polygon([box_ring(1.0, 1.0, 9.0, 9.0)]), .Within)
+}
+
+test "relations worked near the inner geometry agree with the matrix of the whole" {
+    let holed = comb(true)
+    let p = holed.prepare()
+    let whole = parts_of(holed)
+    // In a tooth, from a tooth into a gap, ending on a tooth's side, along it, in a hole, round
+    // a hole, in a tooth as an area, along the bar, across twenty teeth, and in a tooth and a gap.
+    let probes: Vec<Geometry> = [
+        .LineString([xy(50.6, 2.0), xy(50.9, 4.0)]), .LineString([xy(50.7, 3.0), xy(50.2, 3.0)]),
+        .LineString([xy(50.7, 3.0), xy(50.5, 3.0)]), .LineString([xy(50.5, 2.0), xy(50.5, 8.0)]),
+        .Point(xy(50.75, 5.5)), .Polygon([box_ring(50.55, 4.5, 50.95, 6.5)]),
+        .Polygon([box_ring(50.52, 2.0, 50.98, 4.0)]), .LineString([xy(10.0, 0.5), xy(90.0, 0.5)]),
+        .LineString([xy(40.75, 5.5), xy(60.2, 5.5)]), .MultiPoint([xy(50.75, 2.0), xy(50.25, 2.0)]),
+    ]
+    for g in probes {
+        let pg = parts_of(g)
+        let m = relate_parts(pg, whole)
+        for r in Relation.all() {
+            let want = relation_in(r, m, parts_dim(pg), 2)
+            assert g.relates(holed, r) == want
+            assert p.related(g, r) == want
+            assert holed.relates(g, r) == relation_in(r, m.transposed(), 2, parts_dim(pg))
+        }
+    }
+    assert Geometry.Polygon([box_ring(50.52, 2.0, 50.98, 4.0)]).within(holed)
+    assert Geometry.LineString([xy(50.7, 3.0), xy(50.5, 3.0)]).within(holed)
+    assert Geometry.LineString([xy(50.5, 2.0), xy(50.5, 8.0)]).covered_by(holed)
+    assert !Geometry.LineString([xy(50.5, 2.0), xy(50.5, 8.0)]).within(holed)
+    assert !Geometry.Polygon([box_ring(50.55, 4.5, 50.95, 6.5)]).within(holed)
+    assert !Geometry.Point(xy(50.75, 5.5)).intersects(holed)
+}
+
+test "a position on a slanted edge stays on it in the window round it" {
+    // A triangle with edges at three slopes, and the same moved 2^20 along, where a cut rounds
+    // more; each position is on an edge exactly.
+    let moves: Vec<f64> = [0.0, 1048576.0]
+    for d in moves {
+        let tri = Geometry.Polygon([[xy(d, 0.0), xy(d + 3.0, 1.0), xy(d + 1.0, 3.0), xy(d, 0.0)]])
+        let whole = parts_of(tri)
+        let prep = tri.prepare()
+        let on: Vec<Coord> = [xy(d + 1.5, 0.5), xy(d + 0.75, 0.25), xy(d + 2.0, 2.0), xy(d + 2.5, 1.5), xy(d + 0.5, 1.5), xy(d + 0.25, 0.75)]
+        for c in on {
+            let g = Geometry.Point(c)
+            let m = relate_parts(parts_of(g), whole)
+            for r in Relation.all() {
+                assert g.relates(tri, r) == relation_in(r, m, 0, 2)
+                assert prep.related(g, r) == relation_in(r, m, 0, 2)
+                assert tri.relates(g, r) == relation_in(r, m.transposed(), 2, 0)
+                assert g.prepare().related(tri, r) == relation_in(r, m.transposed(), 2, 0)
+            }
+            assert tri.covers(g) && !tri.contains(g) && g.touches(tri)
+            assert g.difference(tri).is_empty()
+        }
+        let pts = on.clone()
+        pts.push(xy(d + 5.0, 5.0))
+        assert Geometry.MultiPoint(pts.clone()).difference(tri).equals(.Point(xy(d + 5.0, 5.0)))
+        assert Geometry.MultiPoint(pts).intersection(tri).equals(.MultiPoint(on))
+    }
+}
+
+test "a point is found in a prepared geometry as in the rings themselves" {
+    // A square with two holes, an island in one of them, and a star whose points lie on the rows
+    // of the probes, so that the ray east from a probe runs through vertices, along edges and
+    // over peaks.
+    let square: Vec<Vec<Coord>> = [box_ring(0.0, 0.0, 10.0, 10.0), box_ring(2.0, 2.0, 5.0, 5.0), [xy(6.0, 6.0), xy(7.0, 9.0), xy(8.0, 6.0), xy(6.0, 6.0)]]
+    let island: Vec<Vec<Coord>> = [box_ring(3.0, 3.0, 4.0, 4.0)]
+    let star: Vec<Vec<Coord>> = [[xy(15.0, 9.0), xy(16.0, 6.0), xy(19.0, 5.0), xy(16.0, 4.0), xy(15.0, 1.0), xy(14.0, 4.0), xy(11.0, 5.0), xy(14.0, 6.0), xy(15.0, 9.0)]]
+    let g = Geometry.MultiPolygon([square, island, star])
+    let p = g.prepare()
+    for i in 0..89 {
+        for j in 0..49 {
+            let c = xy(-1.0 + 0.25 * i.to_f64(), -1.0 + 0.25 * j.to_f64())
+            assert locate_prepared(c, p) == locate_parts(c, p.parts)
+        }
+    }
+    assert locate_prepared(xy(3.5, 3.5), p) == .Inside
+    assert locate_prepared(xy(2.5, 2.5), p) == .Outside
+    assert locate_prepared(xy(5.0, 3.0), p) == .Boundary
+    assert locate_prepared(xy(7.0, 7.0), p) == .Outside
+    assert locate_prepared(xy(15.0, 5.0), p) == .Inside
+    assert locate_prepared(xy(11.0, 5.0), p) == .Boundary
+    assert locate_prepared(xy(10.5, 5.0), p) == .Outside
+    assert locate_prepared(xy(14.5, 9.0), p) == .Outside
 }
