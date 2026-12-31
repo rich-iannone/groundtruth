@@ -1,0 +1,87 @@
+/// Reads cases from standard input, one a line, and writes each one's answer on a line of its
+/// own. A case is tab-separated: what to do, then geometries as hex WKB, then any numbers.
+///
+/// - `relate A B`: the DE-9IM matrix, as GEOS writes it.
+/// - `predicates A B`: for each relation in the OGC's order, `1` or `0`, first from the matrix
+///   and then from `B` prepared, as `1101000000 1101000000`.
+/// - `intersection A B`, `union A B`, `difference A B`, `symdifference A B`: the result.
+/// - `unary A`: `A`'s parts merged.
+/// - `buffer A distance quadrant_segments cap join mitre_limit`: the buffer, with `cap` one of
+///   `round`, `flat` and `square` and `join` one of `round`, `mitre` and `bevel`.
+/// - `buffer_geographic A metres`: the buffer on the sphere, with the usual options.
+/// - `make_valid A`: `A` made valid.
+/// - `valid A`: `1` if `A` is valid in the plane and `0` if not.
+///
+/// Results are hex WKB. A case that cannot be read is answered `error`.
+namespace gtx.geomcheck
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1u64 << 30))
+    let out = std.io.StdoutWriter.new()
+    try {
+        loop {
+            let line = match reader.next_line()? {
+                .None => break,
+                .Some(l) => l,
+            }
+            out.write_str(answer(line))?
+            out.write_byte(10)?
+        }
+        out.finish()?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+        std.io.TooLong { .. } => 1,
+    }
+}
+
+priv fn answer(line: str) -> str {
+    let f = std.text.split(line, "\t")
+    try {
+        answer_fields(f)?
+    } catch {
+        std.Malformed { .. } => "error",
+        gtx.geom.WkbError { .. } => "error",
+    }
+}
+
+priv fn geometry(hex: str) -> gtx.geom.Geometry fails { std.Malformed, gtx.geom.WkbError } {
+    gtx.geom.Geometry.from_wkb(std.enc.hex_decode_vec(hex)?)?
+}
+
+priv fn hex(g: gtx.geom.Geometry) -> str { std.enc.hex_str(g.to_wkb()) }
+
+priv fn answer_fields(f: [str]) -> str fails { std.Malformed, gtx.geom.WkbError } {
+    if f.len() < 2 { fail std.Malformed { at: 0 } }
+    let a = geometry(f[1])?
+    let op = f[0].clone()
+    if op == "valid" { return if a.is_valid(gtx.geom.ValidOptions { geographic: false }) { "1" } else { "0" } }
+    if op == "unary" { return hex(a.unary_union()) }
+    if op == "make_valid" { return hex(a.make_valid()) }
+    if op == "buffer" && f.len() == 7 {
+        let cap = if f[4] == "flat" { gtx.geom.BufferCap.Flat } else if f[4] == "square" { gtx.geom.BufferCap.Square } else { gtx.geom.BufferCap.Round }
+        let join = if f[5] == "mitre" { gtx.geom.BufferJoin.Mitre } else if f[5] == "bevel" { gtx.geom.BufferJoin.Bevel } else { gtx.geom.BufferJoin.Round }
+        let options = gtx.geom.BufferOptions { quadrant_segments: std.num.parse_f64(f[3])?.to_u64(), cap, join, mitre_limit: std.num.parse_f64(f[6])? }
+        return hex(a.buffer(std.num.parse_f64(f[2])?, options))
+    }
+    if op == "buffer_geographic" && f.len() == 3 { return hex(a.buffer_geographic(std.num.parse_f64(f[2])?, gtx.geom.BufferOptions {})) }
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    let b = geometry(f[2])?
+    if op == "relate" { return a.relate(b).text() }
+    if op == "intersection" { return hex(a.intersection(b)) }
+    if op == "union" { return hex(a.union(b)) }
+    if op == "difference" { return hex(a.difference(b)) }
+    if op == "symdifference" { return hex(a.sym_difference(b)) }
+    if op == "predicates" {
+        let prep = b.prepare()
+        let plain: str = ""
+        let prepared: str = ""
+        for r in gtx.geom.Relation.all() {
+            plain.push(if a.relates(b, r) { "1" } else { "0" })
+            prepared.push(if prep.related(a, r) { "1" } else { "0" })
+        }
+        return "$plain $prepared"
+    }
+    fail std.Malformed { at: 0 }
+}
