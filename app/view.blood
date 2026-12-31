@@ -303,6 +303,8 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
         if s.crs_picker { crs_overlay(s, k, mut v) }
         if s.downloads.sheet { download_overlay(s, k, mut v) }
         if s.help { help_overlay(s, k, mut v) }
+        if s.url_sheet { url_overlay(s, k, mut v) }
+        if s.unsaved is .Some(then) { unsaved_overlay(s, then, k, mut v) }
     }
 }
 
@@ -323,6 +325,13 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch }, plain, Msg.Help { on: !s.help })
         v.key(ui.KeyIn.Char { ch }, shift, Msg.Help { on: !s.help })
     }
+    // While a measurement is drafted, undoing takes back its last point.
+    v.key(ui.KeyIn.Char { ch: 122u32 }, cmd, if s.measuring && s.measure_points().len() > 0 { Msg.MeasureUndo } else { Msg.Undo })
+    for ch in [122u32, 90u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.Redo) }
+    v.key(ui.KeyIn.Char { ch: 110u32 }, cmd, Msg.NewProject)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, cmd, Msg.SaveProject {})
+    for ch in [115u32, 83u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.SaveProject { as_new: true }) }
+    for ch in [111u32, 79u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.UrlSheet { on: true }) }
     if s.map is .None { return }
     if s.files.len() > 0 {
         v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, Msg.ExportLayer)
@@ -356,7 +365,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 109u32 }, plain, Msg.Measure { on: s.tab != .Measure })
     // The panel's views, by their places in the toolbar; and the panel shown or hidden, with ⌥
     // giving "ˆ" for the I on a Mac's keyboard.
-    for (ch, tab) in [(49u32, Tab.Inspect), (50u32, Tab.Measure), (51u32, Tab.Layer), (52u32, Tab.Tools)] { v.key(ui.KeyIn.Char { ch }, cmd, Msg.Tab { tab }) }
+    for (ch, tab) in [(49u32, Tab.Inspect), (50u32, Tab.Measure), (51u32, Tab.Layer), (52u32, Tab.Tools), (53u32, Tab.History)] { v.key(ui.KeyIn.Char { ch }, cmd, Msg.Tab { tab }) }
     for ch in [105u32, 710u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.Side { on: !s.side }) }
     v.key(ui.KeyIn.Char { ch: 108u32 }, plain, Msg.Labels { on: !s.labels })
     v.key(ui.KeyIn.Char { ch: 112u32 }, plain, Msg.CrsPicker { on: true })
@@ -378,7 +387,7 @@ priv fn map_pane(s: App, k: Looks, mut v: ui.View<Msg>) {
                 measure_lines(s, mut v)
                 measure_labels(s, k, mut v)
             }
-            if s.boxing() is .Some(_) || s.goto_pin is .Some(_) { map_marks(s, mut v) }
+            if s.boxing() is .Some(_) || s.lasso.len() > 1 || s.goto_pin is .Some(_) { map_marks(s, mut v) }
             map_chrome(s, k, mut v)
         }
         if s.dropping { drop_hint(k, mut v) }
@@ -462,13 +471,22 @@ priv fn drop_hint(k: Looks, mut v: ui.View<Msg>) {
 }
 
 /// The marks drawn over the map: the box being drawn, blue to zoom to, amber to select in and green
-/// to download, and the pin at the place gone to.
+/// to download; the lasso's loop, amber, closed back to where it began by a fainter line; and the
+/// pin at the place gone to.
 priv fn map_marks(s: App, mut v: ui.View<Msg>) {
     let boxing = s.boxing()
     let area = if s.press is .Some(p) { p.how == .AreaBox } else { false }
     let pin: Option<gtx.geom.Coord> = if s.goto_pin is .Some(c) { s.pane_of(c) } else { .None }
     let white = ink(255, 255, 255)
+    let lasso = s.lasso.clone()
     v.canvas("marks", ui.Size { w: s.pane_w.to_f32(), h: s.pane_h.to_f32() }, |mut c, _| {
+        if lasso.len() > 1 {
+            let edge = ui.canvas.StrokeStyle { width: 1.5, ink: ink(217, 119, 6) }
+            for i in 1..lasso.len() { c.line(ui.canvas.Pt.new(lasso[i - 1].x.to_f32(), lasso[i - 1].y.to_f32()), ui.canvas.Pt.new(lasso[i].x.to_f32(), lasso[i].y.to_f32()), edge) }
+            let first = lasso[0]
+            let last = lasso[lasso.len() - 1]
+            c.line(ui.canvas.Pt.new(last.x.to_f32(), last.y.to_f32()), ui.canvas.Pt.new(first.x.to_f32(), first.y.to_f32()), ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(217u8, 119u8, 6u8, 0.5) })
+        }
         if boxing is .Some((a, b, selects)) {
             let (r, g, bl) = if area { (22u8, 163u8, 74u8) } else if selects { (217u8, 119u8, 6u8) } else { (37u8, 99u8, 235u8) }
             let fill = ui.Color.srgb(r, g, bl, 0.14)
