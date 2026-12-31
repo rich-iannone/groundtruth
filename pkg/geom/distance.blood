@@ -1,0 +1,577 @@
+/// Distances between geometries: the least distance between a position of one and a position of
+/// the other, 0 when they meet, and the two positions it is between.
+///
+/// In the plane, a distance is measured as GEOS's `DistanceOp` measures it: 0 when a part of one
+/// lies inside a polygon of the other, and otherwise the least distance between their segments and
+/// points. On the sphere, positions are longitude and latitude, the segments between them are
+/// great circles, and distances are in meters on the sphere of [[EARTH_RADIUS]]; whether a part is
+/// inside a polygon is still decided in the plane, as the polygon is drawn on a map.
+namespace gtx.geom
+
+/// How a distance is measured.
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    /// In the plane, in the units of the coordinates.
+    Planar
+    /// On the sphere, in meters, between lon/lat positions joined by great circles.
+    Sphere
+}
+
+/// The least distance between two geometries, and the positions it is between: `a` on the first
+/// and `b` on the second. When they meet, both are a position they share.
+@derive(Show)
+pub struct Closest {
+    pub distance: f64
+    pub a: Coord
+    pub b: Coord
+}
+
+/// A geometry made ready to have distances measured to it many times: its segments and lone
+/// points, with a tree over them, and its polygons.
+pub struct Facets {
+    metric: Metric
+    /// The segments, then each lone point as a segment from it to itself.
+    segs: Vec<(Coord, Coord)>
+    /// The box of each segment: on the sphere, with the latitudes its great circle reaches.
+    boxes: Vec<Bbox>
+    polys: Vec<Vec<Vec<Coord>>>
+    poly_boxes: Vec<Bbox>
+    /// The first position of each part: a part that meets no boundary of a polygon is inside it
+    /// when this position is.
+    firsts: Vec<Coord>
+    tree: BoxTree
+    bbox: Bbox
+}
+
+/// `g` made ready to have distances measured to it by `metric`. Positions that are not numbers
+/// are left out.
+pub fn Geometry.facets(g: Geometry, metric: Metric) -> Facets {
+    let segs: Vec<(Coord, Coord)> = []
+    let points: Vec<Coord> = []
+    let polys: Vec<Vec<Vec<Coord>>> = []
+    let firsts: Vec<Coord> = []
+    add_facets(g, mut segs, mut points, mut polys, mut firsts)
+    for p in points {
+        segs.push((p, p))
+    }
+    let boxes: Vec<Bbox> = Vec.with_capacity(segs.len())
+    let bbox = Bbox.empty()
+    for (a, b) in segs {
+        let box = if metric == .Sphere { arc_box(a, b) } else { bbox_of([a, b]) }
+        bbox = bbox.union(box)
+        boxes.push(box)
+    }
+    let poly_boxes: Vec<Bbox> = []
+    for rings in polys {
+        poly_boxes.push(bbox_of(rings[0]))
+    }
+    let tree = box_tree(boxes)
+    Facets { metric, segs, boxes, polys, poly_boxes, firsts, tree, bbox }
+}
+
+priv fn add_facets(g: Geometry, mut segs: Vec<(Coord, Coord)>, mut points: Vec<Coord>, mut polys: Vec<Vec<Vec<Coord>>>, mut firsts: Vec<Coord>) {
+    match g {
+        .Empty => {}
+        .Point(c) => add_path([c], mut segs, mut points, mut firsts)
+        .MultiPoint(pts) => {
+            for c in pts {
+                add_path([c], mut segs, mut points, mut firsts)
+            }
+        }
+        .LineString(pts) => add_path(pts, mut segs, mut points, mut firsts)
+        .MultiLineString(lines) => {
+            for pts in lines {
+                add_path(pts, mut segs, mut points, mut firsts)
+            }
+        }
+        .Polygon(rings) => add_polygon(rings, mut segs, mut points, mut polys, mut firsts)
+        .MultiPolygon(ps) => {
+            for rings in ps {
+                add_polygon(rings, mut segs, mut points, mut polys, mut firsts)
+            }
+        }
+        .Collection(gs) => {
+            for part in gs {
+                add_facets(part, mut segs, mut points, mut polys, mut firsts)
+            }
+        }
+    }
+}
+
+/// The segments of `pts`, or the point it is when it has one position.
+priv fn add_path(pts: [Coord], mut segs: Vec<(Coord, Coord)>, mut points: Vec<Coord>, mut firsts: Vec<Coord>) {
+    let kept: Vec<Coord> = []
+    for c in pts {
+        if !c.is_finite() { continue }
+        if kept.len() > 0 && kept[kept.len() - 1].same_xy(c) { continue }
+        kept.push(c)
+    }
+    if kept.len() == 0 { return }
+    firsts.push(kept[0])
+    if kept.len() == 1 {
+        points.push(kept[0])
+        return
+    }
+    for i in 1..kept.len() {
+        segs.push((kept[i - 1], kept[i]))
+    }
+}
+
+priv fn add_polygon(rings: [Vec<Coord>], mut segs: Vec<(Coord, Coord)>, mut points: Vec<Coord>, mut polys: Vec<Vec<Vec<Coord>>>, mut firsts: Vec<Coord>) {
+    if rings.len() == 0 || rings[0].len() == 0 { return }
+    let before = firsts.len()
+    for ring in rings {
+        add_path(ring, mut segs, mut points, mut firsts)
+    }
+    // A polygon is one part: its holes' first positions say nothing of what it holds.
+    if firsts.len() > before + 1 {
+        let first = firsts[before]
+        firsts.truncate(before)
+        firsts.push(first)
+    }
+    polys.push(rings.to_vec())
+}
+
+/// Whether nothing of the geometry was kept.
+pub fn Facets.is_empty(f: Facets) -> bool { f.segs.len() == 0 }
+
+/// The box that holds every position of the geometry and, on the sphere, every great circle
+/// between them.
+pub fn Facets.bbox(f: Facets) -> Bbox { f.bbox }
+
+/// Whether `p` is inside a polygon of the geometry, or on its boundary.
+priv fn Facets.holds(f: Facets, p: Coord) -> bool {
+    for i in 0..f.polys.len() {
+        if f.poly_boxes[i].contains(p) && locate_in_polygon(p, f.polys[i]) != .Outside { return true }
+    }
+    false
+}
+
+/// The least distance between the two geometries, and where it is, when it is no more than
+/// `within`; `.None` when it is more, or when either is empty. Both must have been made ready
+/// with the same metric.
+pub fn Facets.closest(a: Facets, b: Facets, within: f64) -> Option<Closest> {
+    if a.segs.len() == 0 || b.segs.len() == 0 { return .None }
+    if a.metric.box_gap(a.bbox, b.bbox) > within { return .None }
+    for p in a.firsts {
+        if b.holds(p) { return .Some(Closest { distance: 0.0, a: p, b: p }) }
+    }
+    for p in b.firsts {
+        if a.holds(p) { return .Some(Closest { distance: 0.0, a: p, b: p }) }
+    }
+    // Each segment of the one with fewer is measured to the other's nearest segments.
+    let swap = a.segs.len() > b.segs.len()
+    let found = if swap { facet_closest(b, a, within) } else { facet_closest(a, b, within) }
+    match found {
+        .Some(c) => if swap { .Some(Closest { distance: c.distance, a: c.b, b: c.a }) } else { .Some(c) }
+        .None => .None
+    }
+}
+
+priv fn facet_closest(a: Facets, b: Facets, within: f64) -> Option<Closest> {
+    let metric = a.metric
+    let best: Option<Closest> = .None
+    let bound = within
+    for i in 0..a.segs.len() {
+        let (p, q) = a.segs[i]
+        let qb = a.boxes[i]
+        box_nearest(b.tree, bound, { box => metric.box_gap(qb, box) }) { j =>
+            let (r, s) = b.segs[j]
+            let c = segment_closest(metric, p, q, r, s)
+            if c.distance < bound || (best.is_none() && c.distance <= bound) {
+                bound = c.distance
+                best = .Some(c)
+            }
+            bound
+        }
+        if bound == 0.0 && best.is_some() { break }
+    }
+    best
+}
+
+/// The least distance between the segments `p q` and `r s`, by `metric`.
+priv fn segment_closest(metric: Metric, p: Coord, q: Coord, r: Coord, s: Coord) -> Closest {
+    if metric == .Sphere { arc_closest(p, q, r, s) } else { plane_closest(p, q, r, s) }
+}
+
+/// The least distance between two geometries in the plane; not a number when either is empty.
+pub fn Geometry.distance(a: Geometry, b: Geometry) -> f64 {
+    match a.closest(b, .Planar) {
+        .Some(c) => c.distance
+        .None => std.f64.NAN
+    }
+}
+
+/// The least distance between two lon/lat geometries on the sphere, in meters; not a number when
+/// either is empty.
+pub fn Geometry.sphere_distance(a: Geometry, b: Geometry) -> f64 {
+    match a.closest(b, .Sphere) {
+        .Some(c) => c.distance
+        .None => std.f64.NAN
+    }
+}
+
+/// The least distance between two geometries by `metric`, and where it is; `.None` when either is
+/// empty.
+pub fn Geometry.closest(a: Geometry, b: Geometry, metric: Metric) -> Option<Closest> {
+    a.facets(metric).closest(b.facets(metric), std.f64.INFINITY)
+}
+
+/// Many geometries made ready for finding the nearest of them to others, again and again: each
+/// one's facets, and a tree over their boxes.
+pub struct NearIndex {
+    metric: Metric
+    facets: Vec<Facets>
+    tree: BoxTree
+}
+
+/// `gs` made ready to have the nearest of them found by `metric`. An empty geometry is never the
+/// nearest.
+pub fn NearIndex.of(gs: [Geometry], metric: Metric) -> NearIndex {
+    let facets: Vec<Facets> = Vec.with_capacity(gs.len())
+    let boxes: Vec<Bbox> = Vec.with_capacity(gs.len())
+    for g in gs {
+        let f = g.facets(metric)
+        boxes.push(if f.is_empty() { Bbox.empty() } else { f.bbox })
+        facets.push(f)
+    }
+    NearIndex { metric, facets, tree: box_tree(boxes) }
+}
+
+/// How many geometries the index holds.
+pub fn NearIndex.len(ix: NearIndex) -> u64 { ix.facets.len() }
+
+/// The `k` geometries of the index nearest `g`, made ready with the index's metric, that are no
+/// further than `within`: each with its position in the index and where the distance to it is,
+/// the nearest first, and of those as near, the first.
+pub fn NearIndex.nearest(ix: NearIndex, g: Facets, k: u64, within: f64) -> Vec<(u64, Closest)> {
+    let found: Vec<(u64, Closest)> = []
+    if k == 0 || g.is_empty() { return found }
+    let metric = ix.metric
+    let gb = g.bbox
+    box_nearest(ix.tree, within, { box => metric.box_gap(gb, box) }) { j =>
+        let bound = if found.len() == k { found[k - 1].1.distance } else { within }
+        if ix.facets[j].closest(g, bound) is .Some(c) {
+            let d = c.distance
+            let at = found.len()
+            while at > 0 && (found[at - 1].1.distance > d || (found[at - 1].1.distance == d && found[at - 1].0 > j)) { at -= 1 }
+            // Positions as `g` sees them: its own first.
+            let _ = (try { found.insert(at, (j, Closest { distance: d, a: c.b, b: c.a }))? }).ok()
+            if found.len() > k { found.truncate(k) }
+        }
+        if found.len() == k { found[k - 1].1.distance } else { within }
+    }
+    found
+}
+
+/// The least distance there can be between something in box `a` and something in box `b`: in the
+/// plane, the gap between them; on the sphere, in meters, with boxes in lon/lat degrees.
+pub fn Metric.box_gap(m: Metric, a: Bbox, b: Bbox) -> f64 {
+    if a.is_empty() || b.is_empty() { return std.f64.INFINITY }
+    let gx = std.f64.max(0.0, std.f64.max(b.minx - a.maxx, a.minx - b.maxx))
+    let gy = std.f64.max(0.0, std.f64.max(b.miny - a.maxy, a.miny - b.maxy))
+    if m == .Planar { return std.f64.hypot(gx, gy) }
+    // Latitude changes no faster than distance does; and two positions whose longitudes are
+    // `dl` apart, with neither nearer a pole than `top`, are at least as far apart as two on the
+    // parallel at `top`.
+    let dl = gx
+    if dl > 0.0 {
+        let around = 360.0 - (std.f64.max(a.maxx, b.maxx) - std.f64.min(a.minx, b.minx))
+        dl = std.f64.max(0.0, std.f64.min(dl, around))
+    }
+    let top = std.f64.min(90.0, std.f64.max(std.f64.max(a.miny.abs(), a.maxy.abs()), std.f64.max(b.miny.abs(), b.maxy.abs())))
+    let across = 2.0 * std.f64.asin(std.f64.min(1.0, std.f64.cos(rad(top)) * std.f64.sin(rad(std.f64.min(dl, 180.0) / 2.0))))
+    EARTH_RADIUS * std.f64.max(rad(gy), across)
+}
+
+// --- In the plane ---
+
+/// The position of segment `a b` nearest `p`.
+priv fn segment_foot(p: Coord, a: Coord, b: Coord) -> Coord {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 == 0.0 { return a }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    xy(a.x + t * dx, a.y + t * dy)
+}
+
+priv fn plane_gap(a: Coord, b: Coord) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// The least distance between segments `p q` and `r s` in the plane, either of which may be a
+/// point.
+priv fn plane_closest(p: Coord, q: Coord, r: Coord, s: Coord) -> Closest {
+    match segment_crossing(p, q, r, s) {
+        .Proper(x) => return Closest { distance: 0.0, a: x, b: x }
+        .Touch(x) => return Closest { distance: 0.0, a: x, b: x }
+        .Overlap => {
+            let x = if on_segment(p, r, s) { p } else if on_segment(q, r, s) { q } else { r }
+            return Closest { distance: 0.0, a: x, b: x }
+        }
+        .Disjoint => {}
+    }
+    let f = segment_foot(p, r, s)
+    let best = Closest { distance: plane_gap(p, f), a: p, b: f }
+    if !q.same_xy(p) {
+        let g = segment_foot(q, r, s)
+        let d = plane_gap(q, g)
+        if d < best.distance { best = Closest { distance: d, a: q, b: g } }
+    }
+    let h = segment_foot(r, p, q)
+    let d = plane_gap(r, h)
+    if d < best.distance { best = Closest { distance: d, a: h, b: r } }
+    if !s.same_xy(r) {
+        let k = segment_foot(s, p, q)
+        let e = plane_gap(s, k)
+        if e < best.distance { best = Closest { distance: e, a: k, b: s } }
+    }
+    best
+}
+
+// --- On the sphere ---
+
+/// A position on the unit sphere, or a direction.
+@derive(Copy)
+priv struct V3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv fn unit_of(c: Coord) -> V3 {
+    let lon = rad(c.x)
+    let lat = rad(c.y)
+    let k = std.f64.cos(lat)
+    V3 { x: k * std.f64.cos(lon), y: k * std.f64.sin(lon), z: std.f64.sin(lat) }
+}
+
+priv fn lonlat_of(v: V3) -> Coord {
+    xy(std.f64.atan2(v.y, v.x) * 180.0 / std.f64.PI, std.f64.atan2(v.z, std.f64.hypot(v.x, v.y)) * 180.0 / std.f64.PI)
+}
+
+priv fn cross(a: V3, b: V3) -> V3 { V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+priv fn dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn norm(a: V3) -> f64 { std.f64.sqrt(dot(a, a)) }
+
+priv fn scaled(a: V3, k: f64) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+
+/// The angle between two directions, in radians, accurate however small or large.
+priv fn angle(a: V3, b: V3) -> f64 { std.f64.atan2(norm(cross(a, b)), dot(a, b)) }
+
+/// Below this, a cross product of unit vectors is taken as none: the two are one position, or
+/// opposite.
+priv const SPHERE_TINY: f64 = 1e-15
+
+/// Whether `v`, on the great circle with normal `n` through `a` and `b`, is on the shorter arc
+/// from `a` to `b`.
+priv fn on_arc(v: V3, a: V3, b: V3, n: V3) -> bool { dot(cross(a, v), n) >= 0.0 && dot(cross(v, b), n) >= 0.0 }
+
+/// The position of the great-circle arc `a b` nearest `p`, and whether it is an end (`.Some(0)`
+/// for `a`, `.Some(1)` for `b`).
+priv fn arc_foot(p: V3, a: V3, b: V3) -> (V3, Option<u64>) {
+    let n = cross(a, b)
+    let nn = norm(n)
+    let nearer_end: (V3, Option<u64>) = if angle(p, a) <= angle(p, b) { (a, .Some(0)) } else { (b, .Some(1)) }
+    if nn < SPHERE_TINY { return nearer_end }
+    let f = V3 { x: p.x - n.x * dot(p, n) / (nn * nn), y: p.y - n.y * dot(p, n) / (nn * nn), z: p.z - n.z * dot(p, n) / (nn * nn) }
+    let fl = norm(f)
+    if fl < SPHERE_TINY { return nearer_end }
+    let fu = scaled(f, 1.0 / fl)
+    if on_arc(fu, a, b, n) { (fu, .None) } else { nearer_end }
+}
+
+/// The least distance between the great-circle arcs `p q` and `r s`, in meters, either of which
+/// may be a point.
+priv fn arc_closest(p: Coord, q: Coord, r: Coord, s: Coord) -> Closest {
+    let up = unit_of(p)
+    let uq = unit_of(q)
+    let ur = unit_of(r)
+    let us = unit_of(s)
+    let n1 = cross(up, uq)
+    let n2 = cross(ur, us)
+    if norm(n1) >= SPHERE_TINY && norm(n2) >= SPHERE_TINY {
+        let l = cross(n1, n2)
+        let ll = norm(l)
+        if ll >= SPHERE_TINY {
+            for x in [scaled(l, 1.0 / ll), scaled(l, -1.0 / ll)] {
+                if on_arc(x, up, uq, n1) && on_arc(x, ur, us, n2) {
+                    let at = lonlat_of(x)
+                    return Closest { distance: 0.0, a: at, b: at }
+                }
+            }
+        }
+    }
+    let best = arc_end_closest(p, up, r, s, ur, us, false)
+    for c in [arc_end_closest(q, uq, r, s, ur, us, false), arc_end_closest(r, ur, p, q, up, uq, true), arc_end_closest(s, us, p, q, up, uq, true)] {
+        if c.distance < best.distance { best = c }
+    }
+    best
+}
+
+/// The least distance from the end `e` (at `ue`) to the arc `r s`; `flip` when `e` is an end of
+/// the second arc, so that the positions are given first-arc first.
+priv fn arc_end_closest(e: Coord, ue: V3, r: Coord, s: Coord, ur: V3, us: V3, flip: bool) -> Closest {
+    let (f, end) = arc_foot(ue, ur, us)
+    let on = match end {
+        .Some(0) => r
+        .Some(_) => s
+        .None => lonlat_of(f)
+    }
+    let d = EARTH_RADIUS * angle(ue, f)
+    if flip { Closest { distance: d, a: on, b: e } } else { Closest { distance: d, a: e, b: on } }
+}
+
+/// The lon/lat box of the great-circle arc `a b`: its ends' box, taken to the latitude the arc
+/// reaches between them, and to every longitude when it crosses the antimeridian.
+priv fn arc_box(a: Coord, b: Coord) -> Bbox {
+    let box = bbox_of([a, b])
+    if (a.x - b.x).abs() > 180.0 { box = Bbox.of(-180.0, box.miny, 180.0, box.maxy) }
+    let ua = unit_of(a)
+    let ub = unit_of(b)
+    let n = cross(ua, ub)
+    // The highest position of the great circle, where the pole projects onto its plane.
+    let top = V3 { x: -n.x * n.z, y: -n.y * n.z, z: n.x * n.x + n.y * n.y }
+    let tl = norm(top)
+    if norm(n) < SPHERE_TINY || tl < SPHERE_TINY { return box }
+    for v in [scaled(top, 1.0 / tl), scaled(top, -1.0 / tl)] {
+        if on_arc(v, ua, ub, n) {
+            let lat = std.f64.asin(std.f64.clamp(v.z, -1.0, 1.0)) * 180.0 / std.f64.PI
+            box = Bbox.of(box.minx, std.f64.min(box.miny, lat), box.maxx, std.f64.max(box.maxy, lat))
+        }
+    }
+    box
+}
+
+// --- Tests ---
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "the distance between points, lines and polygons in the plane" {
+    let a: Geometry = .Point(xy(0.0, 0.0))
+    let b: Geometry = .Point(xy(3.0, 4.0))
+    assert a.distance(b) == 5.0
+    let line: Geometry = .LineString([xy(-1.0, 2.0), xy(1.0, 2.0)])
+    assert a.distance(line) == 2.0
+    let sq: Geometry = .Polygon([[xy(1.0, 1.0), xy(3.0, 1.0), xy(3.0, 3.0), xy(1.0, 3.0), xy(1.0, 1.0)]])
+    assert close(a.distance(sq), std.f64.sqrt(2.0), 1e-15)
+    assert sq.distance(.Point(xy(2.0, 2.0))) == 0.0
+    assert sq.distance(.Point(xy(3.0, 2.0))) == 0.0
+    assert line.distance(sq) == 0.0
+    let far: Geometry = .LineString([xy(5.0, 0.0), xy(5.0, 10.0)])
+    assert sq.distance(far) == 2.0
+    assert a.distance(.Empty).is_nan()
+}
+
+test "a part inside a polygon, or inside its hole" {
+    let holed: Geometry = .Polygon([
+        [xy(0.0, 0.0), xy(10.0, 0.0), xy(10.0, 10.0), xy(0.0, 10.0), xy(0.0, 0.0)],
+        [xy(3.0, 3.0), xy(7.0, 3.0), xy(7.0, 7.0), xy(3.0, 7.0), xy(3.0, 3.0)],
+    ])
+    let inner: Geometry = .LineString([xy(1.0, 1.0), xy(2.0, 1.0)])
+    assert holed.distance(inner) == 0.0
+    let in_hole: Geometry = .Point(xy(5.0, 6.0))
+    assert holed.distance(in_hole) == 1.0
+    let c = holed.closest(in_hole, .Planar) ?? Closest { distance: -1.0, a: xy(0.0, 0.0), b: xy(0.0, 0.0) }
+    assert c.a.same_xy(xy(5.0, 7.0)) && c.b.same_xy(xy(5.0, 6.0))
+}
+
+test "nearest points come first-geometry first" {
+    let p: Geometry = .Point(xy(0.0, 5.0))
+    let line: Geometry = .LineString([xy(-10.0, 0.0), xy(10.0, 0.0)])
+    let c = p.closest(line, .Planar) ?? Closest { distance: -1.0, a: xy(0.0, 0.0), b: xy(0.0, 0.0) }
+    assert c.distance == 5.0 && c.a.same_xy(xy(0.0, 5.0)) && c.b.same_xy(xy(0.0, 0.0))
+    let d = line.closest(p, .Planar) ?? Closest { distance: -1.0, a: xy(0.0, 0.0), b: xy(0.0, 0.0) }
+    assert d.a.same_xy(xy(0.0, 0.0)) && d.b.same_xy(xy(0.0, 5.0))
+}
+
+test "a long line against many segments finds the nearest" {
+    let pts: Vec<Coord> = []
+    for i in 0..2000 {
+        let t = i.to_f64() / 1999.0 * 2.0 * std.f64.PI
+        pts.push(xy(100.0 * std.f64.cos(t), 100.0 * std.f64.sin(t)))
+    }
+    let circle: Geometry = .LineString(pts)
+    let other: Geometry = .LineString([xy(150.0, -5.0), xy(150.0, 5.0)])
+    assert close(circle.distance(other), 50.0, 1e-3)
+    let within = circle.facets(.Planar).closest(other.facets(.Planar), 10.0)
+    assert within.is_none()
+}
+
+test "distances on the sphere" {
+    let a: Geometry = .Point(xy(0.0, 0.0))
+    let b: Geometry = .Point(xy(0.0, 1.0))
+    assert close(a.sphere_distance(b), haversine(xy(0.0, 0.0), xy(0.0, 1.0)), 1e-6)
+    // A point north of the middle of an arc along the equator.
+    let eq: Geometry = .LineString([xy(-10.0, 0.0), xy(10.0, 0.0)])
+    assert close(eq.sphere_distance(.Point(xy(0.0, 2.0))), haversine(xy(0.0, 0.0), xy(0.0, 2.0)), 1e-6)
+    // An arc between two places at 60 degrees north reaches past 60 between them, so a point
+    // on the parallel between them is south of it.
+    let high: Geometry = .LineString([xy(-40.0, 60.0), xy(40.0, 60.0)])
+    let p: Geometry = .Point(xy(0.0, 60.0))
+    let d = high.sphere_distance(p)
+    assert d > 500000.0 && d < 800000.0
+    let crossing: Geometry = .LineString([xy(0.0, -5.0), xy(0.0, 5.0)])
+    assert eq.sphere_distance(crossing) == 0.0
+}
+
+test "the sphere's box gap is never more than the distance" {
+    let pairs: Vec<(Coord, Coord)> = [
+        (xy(0.0, 0.0), xy(10.0, 0.0)), (xy(170.0, 70.0), xy(-170.0, 75.0)), (xy(-30.0, -60.0), xy(30.0, -61.0)),
+        (xy(0.0, 89.0), xy(180.0, 89.0)), (xy(100.0, 10.0), xy(-80.0, -10.0)),
+    ]
+    for (a, b) in pairs {
+        let gap = Metric.Sphere.box_gap(bbox_of([a]), bbox_of([b]))
+        assert gap <= haversine(a, b) * (1.0 + 1e-12)
+    }
+    let ab = arc_box(xy(-40.0, 60.0), xy(40.0, 60.0))
+    assert ab.maxy > 66.0 && ab.miny == 60.0
+}
+
+test "a multipolygon's holes do not stand for its parts" {
+    let g: Geometry = .MultiPolygon([
+        [[xy(0.0, 0.0), xy(4.0, 0.0), xy(4.0, 4.0), xy(0.0, 4.0), xy(0.0, 0.0)], [xy(1.0, 1.0), xy(3.0, 1.0), xy(3.0, 3.0), xy(1.0, 3.0), xy(1.0, 1.0)]],
+        [[xy(10.0, 0.0), xy(11.0, 0.0), xy(11.0, 1.0), xy(10.0, 1.0), xy(10.0, 0.0)]],
+    ])
+    let f = g.facets(.Planar)
+    assert f.firsts.len() == 2
+    let big: Geometry = .Polygon([[xy(-1.0, -1.0), xy(20.0, -1.0), xy(20.0, 20.0), xy(-1.0, 20.0), xy(-1.0, -1.0)]])
+    assert big.distance(g) == 0.0
+}
+
+test "a near index finds the nearest, in order, ties to the first, and none past the bound" {
+    let gs: Vec<Geometry> = []
+    for i in 0..500 {
+        let x = (i % 25).to_f64() * 4.0
+        let y = (i / 25).to_f64() * 4.0
+        gs.push(.Point(xy(x, y)))
+    }
+    gs.push(.Empty)
+    // Another at the same place as the first: as near, so after it.
+    gs.push(.Point(xy(0.0, 0.0)))
+    let ix = NearIndex.of(gs, .Planar)
+    assert ix.len() == 502
+    let q: Geometry = .Point(xy(1.0, 0.0))
+    let found = ix.nearest(q.facets(.Planar), 3, std.f64.INFINITY)
+    assert found.len() == 3
+    assert found[0].0 == 0 && found[1].0 == 501 && found[2].0 == 1
+    assert found[0].1.distance == 1.0 && found[2].1.distance == 3.0
+    assert found[0].1.a.same_xy(xy(1.0, 0.0)) && found[0].1.b.same_xy(xy(0.0, 0.0))
+    // Checked against every one of them, for places all over.
+    for t in 0..40 {
+        let p: Geometry = .Point(xy((t * 7 % 97).to_f64() + 0.3, (t * 13 % 79).to_f64() + 0.6))
+        let near = ix.nearest(p.facets(.Planar), 1, std.f64.INFINITY)
+        let best = std.f64.INFINITY
+        for g in gs {
+            let d = p.distance(g)
+            if d < best { best = d }
+        }
+        assert near.len() == 1 && near[0].1.distance == best
+    }
+    assert ix.nearest(q.facets(.Planar), 5, 0.5).len() == 0
+    assert ix.nearest(q.facets(.Planar), 5, 1.0).len() == 2
+    assert ix.nearest(Geometry.Empty.facets(.Planar), 1, std.f64.INFINITY).len() == 0
+}
