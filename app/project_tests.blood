@@ -1,0 +1,362 @@
+namespace gtx.app
+
+// The map's history, undone, redone and gone back to; projects, saved, opened again and shared;
+// the question asked before what was done is lost; the lasso; and layers opened at URLs.
+
+test "what changes the map is a step of its history, undone, redone and gone back to" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        assert s.steps.begun == "Start" && s.steps.list.len() == 1 && s.undo_label() == "Open countries" && s.redo_label() == ""
+        // Hidden, and shown again.
+        let _ = sent(mut s, Msg.Show { file: 0, on: false })
+        assert s.undo_label() == "Hide countries" && !s.files[0].shown
+        let _ = sent(mut s, Msg.Undo)
+        assert s.files[0].shown && s.note == "undid “Hide countries”" && s.undo_label() == "Open countries" && s.redo_label() == "Hide countries"
+        let _ = sent(mut s, Msg.Redo)
+        assert !s.files[0].shown && s.note == "redid “Hide countries”" && s.redo_label() == ""
+        let _ = sent(mut s, Msg.Undo)
+        // A slider dragged is one step, which lets go of the step undone; dragged back to where
+        // it was, it is no step at all.
+        for o in [0.8f64, 0.6, 0.4] { let _ = sent(mut s, Msg.Opacity { opacity: o }) }
+        assert s.steps.list.len() == 2 && s.undo_label() == "Opacity of countries" && s.redo_label() == "" && s.files[0].look.opacity == 0.4
+        let _ = sent(mut s, Msg.Opacity { opacity: 1.0 })
+        assert s.steps.list.len() == 1 && s.undo_label() == "Open countries"
+        let _ = sent(mut s, Msg.Opacity { opacity: 0.4 })
+        let _ = sent(mut s, Msg.ColorBy { field: "POP_EST" })
+        assert s.undo_label() == "Color countries by POP_EST"
+        // The globe is a step too; the view is not.
+        let _ = sent(mut s, Msg.GlobeView { on: true })
+        assert s.globe && s.undo_label() == "Show the globe"
+        let _ = sent(mut s, Msg.Undo)
+        assert !s.globe && s.files[0].look.by == "POP_EST"
+        let _ = sent(mut s, Msg.Zoom { factor: 2.0 })
+        assert s.redo_label() == "Show the globe"
+        // A file removed comes back as it was, with all of its features.
+        let _ = sent(mut s, Msg.Remove { file: 0 })
+        assert s.files.len() == 0 && s.undo_label() == "Remove countries" && s.redo_label() == ""
+        let _ = sent(mut s, Msg.Undo)
+        assert s.files.len() == 1 && s.rows_in(0) == 177 && s.files[0].look.by == "POP_EST" && s.files[0].look.opacity == 0.4
+        assert s.note == "undid “Remove countries”"
+        // The History view goes back to any step, or on to one.
+        let _ = sent(mut s, Msg.HistoryJump { at: 0 })
+        assert s.files.len() == 0 && s.steps.at == 0 && s.note == "undid 3 steps" && s.redo_label() == "Open countries"
+        let _ = sent(mut s, Msg.HistoryJump { at: 3 })
+        assert s.files.len() == 1 && s.files[0].look.by == "POP_EST" && s.note == "redid 3 steps" && s.redo_label() == "Remove countries"
+        let _ = sent(mut s, Msg.HistoryJump { at: 2 })
+        assert s.files[0].look.by == "" && s.files[0].look.opacity == 0.4 && s.note == "undid “Color countries by POP_EST”"
+        let _ = sent(mut s, Msg.HistoryJump { at: 0 })
+        let _ = sent(mut s, Msg.Undo)
+        assert s.note == "nothing to undo"
+        for _ in 0..5 { let _ = sent(mut s, Msg.Redo) }
+        assert s.note == "nothing to redo" && s.files.len() == 0 && s.steps.at == 4
+    }
+}
+
+test "a bookmark, or a measurement, kept and then named is one step of the history" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let _ = sent(mut s, Msg.AddBookmark)
+        assert s.undo_label() == "Bookmark the view as “Bookmark 1”"
+        let _ = sent(mut s, Msg.BookmarkText { text: "World" })
+        let _ = sent(mut s, Msg.BookmarkNamed)
+        assert s.steps.list.len() == 2 && s.undo_label() == "Bookmark the view as “World”"
+        let _ = sent(mut s, Msg.Measure { on: true })
+        click_at(mut s, 0.0, 0.0)
+        click_at(mut s, 10.0, 0.0)
+        // Points drafted are not steps; the measurement kept is.
+        assert s.steps.list.len() == 2
+        let _ = sent(mut s, Msg.MeasureDone)
+        assert s.steps.list.len() == 3 && s.undo_label() == "Keep measurement “Measurement 1”"
+        for t in ["G", "Gu", "Gulf"] { let _ = sent(mut s, Msg.MeasureName { text: t.clone() }) }
+        assert s.steps.list.len() == 3 && s.undo_label() == "Keep measurement “Gulf”"
+        // Renamed later, it is a step of its own.
+        let _ = sent(mut s, Msg.MeasureKind { area: false })
+        let _ = sent(mut s, Msg.RenameBookmark { at: 0 })
+        let _ = sent(mut s, Msg.BookmarkText { text: "Earth" })
+        let _ = sent(mut s, Msg.BookmarkNamed)
+        assert s.steps.list.len() == 4 && s.undo_label() == "Rename bookmark “World”"
+        let _ = sent(mut s, Msg.Undo)
+        let _ = sent(mut s, Msg.Undo)
+        assert s.measures.kept.len() == 0 && s.bookmarks.kept.len() == 1 && s.bookmarks.kept[0].name == "World"
+        let _ = sent(mut s, Msg.Undo)
+        assert s.bookmarks.kept.len() == 0 && s.undo_label() == "Open countries"
+    }
+}
+
+test "the map is saved as a project, opened again as it was, and shared as a .gtz" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/countries.geojson", countries)?
+            let s = framed(args_of(["/work/countries.geojson"]))
+            // Untitled, how the map looks is not asked about; what a tool made is.
+            assert s.project is .None && !s.would_lose()
+            let _ = sent(mut s, Msg.ColorBy { field: "POP_EST" })
+            assert !s.would_lose()
+            let _ = sent(mut s, Msg.ToolFor { command: "centroid", params: [], run: true })
+            s.run_job()
+            assert s.tool_error == "" && s.files.len() == 2 && s.files[1].name == "countries-centroid" && s.files[1].data == "data/countries-centroid.geojson"
+            assert s.held.len() == 1 && s.held[0].0 == "data/countries-centroid.geojson" && s.undo_label() == "Centroids: countries" && s.would_lose()
+            assert s.steps.list[s.steps.at - 1].entry is .Some(e) && e.input == "/work/countries.geojson" && e.output == "data/countries-centroid.geojson"
+            let _ = sent(mut s, Msg.AddBookmark)
+            let _ = sent(mut s, Msg.BookmarkText { text: "World" })
+            let _ = sent(mut s, Msg.BookmarkNamed)
+            let _ = sent(mut s, Msg.Measure { on: true })
+            click_at(mut s, 0.0, 0.0)
+            click_at(mut s, 10.0, 0.0)
+            let _ = sent(mut s, Msg.MeasureDone)
+            // Saved: what the tool made goes in the project's `data/`, with the op log that made
+            // it; the file read is named from the project's folder.
+            assert s.save_project("/work/Atlas.gt")
+            assert s.note == "saved “Atlas”" && !s.would_lose() && s.held.len() == 0
+            assert s.project is .Some(p) && p.dir == "/work/Atlas.gt" && p.name == "Atlas" && p.log.len() == 1
+            assert gtx.project.files_in("/work/Atlas.gt")? == ["bookmarks.geojson", "data/countries-centroid.geojson", "measurements.geojson", "oplog.jsonl", "project.json"]
+            assert s.files[1].path == "/work/Atlas.gt/data/countries-centroid.geojson"
+            let kept = gtx.project.Project.parse(std.bytes.to_str(std.sys.Fs.read("/work/Atlas.gt/project.json")?) ?? "")?
+            assert kept.layers.len() == 2 && kept.active == "countries-centroid" && kept.view is .Some(_)
+            assert kept.layers[0].name == "countries-centroid" && kept.layers[0].source == "data/countries-centroid.geojson"
+            assert kept.layers[1].name == "countries" && kept.layers[1].source == "../countries.geojson" && kept.layers[1].style.color_by == "POP_EST"
+            let log = gtx.ops.read_log(std.bytes.to_str(std.sys.Fs.read("/work/Atlas.gt/oplog.jsonl")?) ?? "")?
+            assert log.len() == 1 && log[0].output == "data/countries-centroid.geojson"
+            // A change is to be saved again; undone, it is not.
+            let _ = sent(mut s, Msg.Opacity { opacity: 0.5 })
+            assert s.would_lose()
+            let _ = sent(mut s, Msg.Undo)
+            assert !s.would_lose()
+            // Closed, and opened again: as it was saved, its history begun again.
+            s.clear_map("New map")
+            assert s.files.len() == 0 && s.project is .None && s.bookmarks.kept.len() == 0 && s.measures.kept.len() == 0
+            s.open_project("/work/Atlas.gt")
+            assert s.note == "opened “Atlas”" && s.files.len() == 2
+            assert s.project is .Some(p) && p.missing.len() == 0 && p.pending.len() == 0 && p.going is .Some(_)
+            let c = file_called(s, "countries") ?? 9
+            let m = file_called(s, "countries-centroid") ?? 9
+            assert s.files[c].look.by == "POP_EST" && s.files[c].data == "" && s.files[m].data == "data/countries-centroid.geojson"
+            assert s.active == m && s.order[0] == m && s.rows_in(c) == 177 && s.rows_in(m) == 177
+            assert s.bookmarks.kept.len() == 1 && s.bookmarks.kept[0].name == "World" && s.measures.kept.len() == 1
+            assert s.steps.begun == "Open “Atlas”" && s.steps.list.len() == 0 && s.history_entries().len() == 1 && !s.would_lose()
+            let _ = sent(mut s, Msg.CopyHistory)
+            assert s.copy is .Some(t) && std.text.contains(t, "cd /work/Atlas.gt\n") && std.text.contains(t, " /work/countries.geojson data/countries-centroid.geojson")
+            // The History view names the file it read from the project's folder, where it runs.
+            assert shown_command(s.history_entries()[0], "/work/Atlas.gt") == "gtx centroid ../countries.geojson data/countries-centroid.geojson"
+            // A tool run on what the project keeps reads it from there, and its log grows.
+            let _ = sent(mut s, Msg.ToolFor { command: "buffer", params: [("distance", "1")], run: true })
+            s.run_job()
+            assert s.tool_error == "" && s.files.len() == 3 && s.files[s.active].name == "countries-centroid-buffer" && s.would_lose()
+            assert s.save_project("/work/Atlas.gt") && !s.would_lose()
+            assert s.project is .Some(p) && p.log.len() == 2 && std.sys.Fs.exists("/work/Atlas.gt/data/countries-centroid-buffer.geojson")?
+            // Shared, it holds the file it read from outside its folder; opened, it is unzipped
+            // beside itself, in a folder of its own while the first holds other files.
+            assert s.share_project("/work/Atlas.gt", "/work/Atlas.gtz", "2026-12-31T12:00:00Z")
+            assert s.note == "shared “Atlas” as `/work/Atlas.gtz`"
+            s.open_project("/work/Atlas.gtz")
+            assert s.note == "opened “Atlas 2”" && s.files.len() == 3
+            assert s.project is .Some(p) && p.dir == "/work/Atlas 2.gt"
+            let shared = file_called(s, "countries") ?? 9
+            assert gtx.project.is_data(s.files[shared].data) && s.files[shared].look.by == "POP_EST"
+            // Opened again, the folder unzipped before is opened.
+            s.open_project("/work/Atlas.gtz")
+            assert s.project is .Some(p) && p.dir == "/work/Atlas 2.gt" && !std.sys.Fs.exists("/work/Atlas 3.gt")?
+        }
+    }
+}
+
+test "what would be lost is asked about before the map is closed" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/countries.geojson", countries)?
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+            let s = App.new()
+            let pics = Pictures.new()
+            s.open(args_of(["/work/countries.geojson"]))
+            settle(mut s, mut sh, mut w, mut pics)
+            // With nothing to lose, ⌘N starts a new map at once.
+            key(mut w, mut s, .Char { ch: 110u32 }, ui.Mods { cmd: true })
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.files.len() == 0 && s.unsaved == .None && s.note == "started a new map" && s.steps.begun == "New map"
+            // A layer a tool made would be lost: the question is asked, and Cancel keeps the map.
+            s.open(args_of(["/work/countries.geojson"]))
+            let _ = sent(mut s, Msg.ToolFor { command: "centroid", params: [], run: true })
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.files.len() == 2 && s.would_lose()
+            key(mut w, mut s, .Char { ch: 110u32 }, ui.Mods { cmd: true })
+            settle(mut s, mut sh, mut w, mut pics)
+            let acts = ui.key("root").child("unsaved").child("center").child("middle").child("panel").child("acts")
+            assert s.unsaved == .Some(.New) && w.rect_of(acts.child("save")) is .Some(_)
+            assert click_on(mut w, mut s, acts.child("cancel"))
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.unsaved == .None && s.files.len() == 2 && w.rect_of(acts) == .None
+            // Saved first, where the dialog says, and then the new map is started.
+            key(mut w, mut s, .Char { ch: 110u32 }, ui.Mods { cmd: true })
+            settle(mut s, mut sh, mut w, mut pics)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/Trip"))
+            assert click_on(mut w, mut s, acts.child("save"))
+            settle(mut s, mut sh, mut w, mut pics)
+            let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert calls.len() == 1 && calls[0].default_name == .Some("Untitled.gt")
+            assert s.files.len() == 0 && s.project is .None && s.note == "started a new map" && std.sys.Fs.exists("/work/Trip.gt/project.json")?
+            // Canceling the dialog keeps the map, and starts nothing.
+            s.open_project("/work/Trip.gt")
+            assert s.files.len() == 2 && !s.would_lose() && !s.hold_quit()
+            let _ = sent(mut s, Msg.Opacity { opacity: 0.5 })
+            assert s.would_lose()
+            let _ = sent(mut s, Msg.OpenProject)
+            assert s.unsaved == .Some(.Open { path: "" })
+            let _ = sent(mut s, Msg.Unsaved { answer: .Save })
+            assert s.project_ask == .Save && s.then == .Some(.Open { path: "" })
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.then == .None && s.project_ask == .Nothing && s.files.len() == 2 && !s.would_lose()
+            // Quitting asks too; Don’t Save quits without saving.
+            let _ = sent(mut s, Msg.Opacity { opacity: 0.25 })
+            assert s.hold_quit() && s.unsaved == .Some(.Quit)
+            settle(mut s, mut sh, mut w, mut pics)
+            assert click_on(mut w, mut s, acts.child("discard"))
+            settle(mut s, mut sh, mut w, mut pics)
+            assert s.quitting && !s.hold_quit()
+            let back = gtx.project.Project.parse(std.bytes.to_str(std.sys.Fs.read("/work/Trip.gt/project.json")?) ?? "")?
+            assert back.layers.len() == 2 && back.layers[0].style.opacity == 0.5
+        }
+    }
+}
+
+/// The file named `name` on the map.
+priv fn file_called(s: App, name: str) -> Option<u64> {
+    for i in 0..s.files.len() {
+        if s.files[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Draws a loop with the pointer through the longitudes and latitudes `ring` and back to the
+/// first, as a drag that does `how`.
+priv fn lasso_through(mut s: App, ring: [(f64, f64)], how: Drag) {
+    let first = pane_point(s, ring[0].0, ring[0].1)
+    let _ = sent(mut s, Msg.Press { x: first.x, y: first.y, how })
+    for k in 0..ring.len() {
+        let a = ring[k]
+        let b = ring[if k + 1 < ring.len() { k + 1 } else { 0 }]
+        for t in 0..8 {
+            let f = t.to_f64() / 8.0
+            let p = pane_point(s, a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+            let _ = sent(mut s, Msg.Move { x: p.x, y: p.y })
+        }
+    }
+    let _ = sent(mut s, Msg.Release { x: first.x, y: first.y, add: false })
+}
+
+test "the lasso selects the features its loop meets, and with ⇧ adds them to the selection" {
+    assert drag_of(ui.Mods { cmd: true, opt: true }) == .Lasso && drag_of(ui.Mods { cmd: true, opt: true, shift: true }) == .AddLasso
+    assert drag_of(ui.Mods { cmd: true }) == .SelectBox && is_lasso(.AddLasso) && !is_lasso(.AddBox)
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let (australia, zealand) = if s.map is .Some(m) {
+            let l = m.sources[s.src(0) ?? 0].layer
+            (row_named(l, "NAME", "Australia") ?? 0, row_named(l, "NAME", "New Zealand") ?? 0)
+        } else {
+            (0u64, 0u64)
+        }
+        assert australia != zealand
+        // Asked for, a drag draws the loop, and the map stays put.
+        let view = s.view
+        let _ = sent(mut s, Msg.Lasso { on: true })
+        assert s.lassoing && s.note == "drag around the features to select; ⇧ adds them to the selection"
+        let around_australia: Vec<(f64, f64)> = [(108.0, -13.0), (156.0, -13.0), (156.0, -46.0), (108.0, -46.0)]
+        let around_zealand: Vec<(f64, f64)> = [(163.0, -33.0), (179.5, -33.0), (179.5, -48.0), (163.0, -48.0)]
+        lasso_through(mut s, around_australia, .Pan)
+        assert s.view == view && s.sel_file == 0 && s.sel_rows == [australia] && s.lasso.len() == 0 && s.press == .None
+        // With ⌥⌘⇧, what another meets is added; with ⌥⌘, it is selected in place of that.
+        lasso_through(mut s, around_zealand, .AddLasso)
+        assert s.sel_rows.len() == 2 && s.sel_rows.contains(australia) && s.sel_rows.contains(zealand)
+        lasso_through(mut s, around_zealand, .Lasso)
+        assert s.sel_rows == [zealand]
+        // One around the sea selects nothing; what is selected is no step of the history.
+        lasso_through(mut s, [(-30.0, -10.0), (-10.0, -10.0), (-10.0, -30.0), (-30.0, -30.0)], .Lasso)
+        assert s.sel_rows.len() == 0 && s.steps.list.len() == 1
+    }
+}
+
+/// The URL `a` asks to be read, if it asks for one.
+priv fn fetch_of(a: AreaAsk) -> str {
+    match a {
+        .Fetch { url } => url.clone(),
+        _ => "",
+    }
+}
+
+test "a layer is opened at a public https URL, and other URLs are refused, saying why" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    let url = "https://example.com/data/countries.geojson"
+    assert std.text.contains(url_note(), "has not been audited") && std.text.contains(url_note(), "sends no credentials")
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([LAKES]))
+        let _ = sent(mut s, Msg.UrlSheet { on: true })
+        assert s.url_sheet && s.url_error == ""
+        let _ = sent(mut s, Msg.OpenUrl)
+        assert s.url_error == "write the URL of a layer, as https://example.com/rivers.geojson"
+        let refused: Vec<(str, str)> = [
+            ("http://example.com/a.geojson", "is a plain http URL; GroundTruth reads https URLs only"),
+            ("https://me:secret@example.com/a.geojson", "`https://example.com/a.geojson` is given with a user name or password"),
+            ("https://example.com/a.geojson?token=abc", "is given with a credential, `token`"),
+            ("s3://bucket/a.parquet", "GroundTruth cannot read `s3://` URLs"),
+            ("ftp://example.com/a.geojson", "GroundTruth reads https URLs, not `ftp://` ones"),
+            ("file:///tmp/a.geojson", "is not an https URL: open a file on this computer with Open (⌘O)"),
+        ]
+        for (given, said) in refused {
+            let _ = sent(mut s, Msg.UrlText { text: given.clone() })
+            assert s.url_error == ""
+            let _ = sent(mut s, Msg.OpenUrl)
+            assert std.text.contains(s.url_error, said) && !std.text.contains(s.url_error, "secret") && s.downloads.fetching == "" && s.downloads.outbox.len() == 0
+        }
+        // Offline, nothing is read.
+        s.set_offline(true)
+        let _ = sent(mut s, Msg.UrlText { text: url.clone() })
+        let _ = sent(mut s, Msg.OpenUrl)
+        assert s.url_error == "GroundTruth is working offline, and reads nothing over the network" && s.downloads.outbox.len() == 0
+        s.set_offline(false)
+        let _ = sent(mut s, Msg.OpenUrl)
+        assert s.url_error == "" && s.downloads.fetching == url && s.downloads.outbox.len() == 1 && fetch_of(s.downloads.outbox[0]) == url
+        let _ = sent(mut s, Msg.OpenUrl)
+        assert s.url_error == "another URL is being read" && s.downloads.outbox.len() == 1
+        // The worker reads it as `gtx` would, and the window takes what it says.
+        let words = std.sync.Channel.unbounded<AreaWord>()
+        defer std.sync.Channel.release(move words)
+        let gone = "https://example.com/gone.geojson"
+        provide { std.sys.MemFs, gtx.vfs.Net.Memory([(url.clone(), countries.clone())], true) } {
+            fetch_url(gone, words)
+            fetch_url(url, words)
+        }
+        let said: Vec<AreaWord> = []
+        let _ = words.drain(mut said)
+        assert said.len() == 2
+        let k: u64 = 0
+        for word in move said {
+            s.heard_area(word)
+            if k == 0 {
+                // What cannot be read is said, and nothing is opened.
+                assert s.files.len() == 1 && s.url_sheet && std.text.contains(s.url_error, "there is nothing there") && std.text.starts_with(s.note, "cannot open `$gone`: ")
+            }
+            k += 1
+        }
+        // What can is put on the map, as a step of the history, and the sheet closes.
+        assert s.files.len() == 2 && s.files[s.active].name == "countries" && s.files[s.active].path == url && s.rows_in(s.active) == 177
+        assert s.downloads.fetching == "" && !s.url_sheet && s.url_text == "" && s.note == "opened `countries`" && s.undo_label() == "Open countries"
+        // Read from where it is, it is no layer to lose; undone, it goes.
+        assert !s.would_lose() && s.downloads.reading == 0
+        let _ = sent(mut s, Msg.Undo)
+        assert s.files.len() == 1
+        // Given on the command line, a URL is read before the window opens, as the files are, or
+        // refused so; the window's own `Net.Off` reads none.
+        provide { std.sys.MemFs, gtx.vfs.Net.Memory([(url.clone(), countries)], true) } {
+            s.open(args_of(["https://example.com/a.geojson?key=abc", url.clone()]))
+        }
+        assert std.text.contains(s.note, "is given with a credential, `key`") && s.downloads.reading == 0 && s.downloads.outbox.len() == 1
+        assert s.files.len() == 2 && s.files[s.active].path == url && s.rows_in(s.active) == 177 && s.undo_label() == "Open countries"
+        s.open(args_of([url.clone()]))
+        assert s.files.len() == 2 && s.note == "cannot read `$url`: this build of GroundTruth has no network access"
+    }
+}
