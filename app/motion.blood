@@ -170,11 +170,40 @@ pub fn App.select_box(mut s: App, x0: f64, y0: f64, x1: f64, y1: f64, add: bool)
     s.pinned = .None
 }
 
+/// The most points a lasso's loop keeps, and the least it moves, in points, to keep another.
+pub const MOST_LASSO: u64 = 2000
+pub const LASSO_STEP: f64 = 3.0
+
+/// Draws the lasso's loop on, from where it was pressed at (`x0`, `y0`), to (`x`, `y`).
+pub fn App.lasso_to(mut s: App, x0: f64, y0: f64, x: f64, y: f64) {
+    if s.lasso.len() == 0 { s.lasso.push(gtx.geom.xy(x0, y0)) }
+    let last = s.lasso[s.lasso.len() - 1]
+    if s.lasso.len() < MOST_LASSO && std.f64.hypot(x - last.x, y - last.y) >= LASSO_STEP { s.lasso.push(gtx.geom.xy(x, y)) }
+}
+
+/// Selects the features of `box_file` drawn inside the lasso's loop, closed from its last point
+/// to its first; or, with `add`, adds them to its selection.
+pub fn App.select_lasso(mut s: App, add: bool) {
+    if s.lasso.len() < 3 { return }
+    let i = s.box_file() ?? return
+    let j = s.src(i) ?? return
+    let r = s.ratio
+    let ring: Vec<gtx.geom.Coord> = []
+    for p in s.lasso { ring.push(gtx.geom.xy(p.x * r, p.y * r)) }
+    let rows: Vec<u64> = if s.map is .Some(m) { m.within_ring(s.view, j, ring) } else { [] }
+    if add && s.sel_file == i {
+        for row in s.sel_rows { rows.push(row) }
+    }
+    s.activate(i)
+    s.select(i, rows)
+    s.pinned = .None
+}
+
 /// The box being drawn, from where it was pressed to the pointer, and whether it selects rather
-/// than zooms.
+/// than zooms. A lasso's loop is drawn as itself.
 pub fn App.boxing(s: App) -> Option<(gtx.geom.Coord, gtx.geom.Coord, bool)> {
     let p = s.press ?? return .None
-    if !p.dragged || p.how == .Pan { return .None }
+    if !p.dragged || p.how == .Pan || is_lasso(p.how) { return .None }
     let at = s.pointer ?? return .None
     .Some((gtx.geom.xy(p.x, p.y), at, p.how != .ZoomBox))
 }
