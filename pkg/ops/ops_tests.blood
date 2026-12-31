@@ -175,8 +175,8 @@ test "parameters are checked against the registry" {
     let short = op_error("clip", t, [("bbox", "0,0,1")])
     assert short.code == "param-invalid"
     assert short.message == "`clip` `bbox` is four numbers, `minx,miny,maxx,maxy`, not `0,0,1`"
-    let backwards = op_error("clip", t, [("bbox", "1,0,0,1")]).message
-    assert backwards.starts_with("`clip` `bbox` runs from its minimums to its maximums") && std.text.contains(backwards, "wrong way round")
+    let backward = op_error("clip", t, [("bbox", "1,0,0,1")]).message
+    assert backward.starts_with("`clip` `bbox` runs from its minimums to its maximums") && std.text.contains(backward, "wrong way round")
     assert op_error("simplify", t, [("tolerance", "abc")]).message == "`simplify` `tolerance` must be a number, not `abc`"
     assert op_error("simplify", t, [("tolerance", "-1")]).message == "`simplify` `tolerance` cannot be negative"
     assert op_error("area", t, [("unit", "km3")]).message == "`area` `unit` is one of m2, km2, ha, not `km3`; did you mean `km2`?"
@@ -234,7 +234,7 @@ test "clip keeps what is inside the box" {
     let c = run("clip", t.clone(), [("bbox", "-1,-1,1,1")])?
     assert c.layer.len() == 3
     assert c.report == "{\"op\":\"vector.clip@1\",\"features_in\":4,\"features_out\":3,\"cut\":0}"
-    // The box can be given in another CRS: here about 1.8 degrees each way, in metres.
+    // The box can be given in another CRS: here about 1.8 degrees each way, in meters.
     let m = run("clip", t.clone(), [("bbox", "-200000,-200000,200000,200000"), ("crs", "EPSG:3857")])?
     assert m.layer.len() == 3
     let s = run("clip", shapes(), [("bbox", "0.5,-1,2,2")])?
@@ -278,7 +278,7 @@ test "reproject transforms coordinates and warns where it should" {
     let back = run("reproject", m.layer, [("to", "OGC:CRS84")])?
     let di2 = point_of(back.layer.geoms[3])
     assert near(di2.x, 40.0, 1e-9) && near(di2.y, 0.0, 1e-9)
-    // `from` says what the coordinates are when the data has it wrong: these are metres.
+    // `from` says what the coordinates are when the data has it wrong: these are meters.
     let from = run("reproject", t.clone(), [("to", "OGC:CRS84"), ("from", "EPSG:3857")])?
     assert near(point_of(from.layer.geoms[3]).x, 40.0 / 6378137.0 * 180.0 / std.f64.PI, 1e-12)
     // Europe's CRS is meant for Europe.
@@ -289,7 +289,7 @@ test "reproject transforms coordinates and warns where it should" {
         false
     }
     assert beyond
-    // A globe centred on the far side cannot show the towns.
+    // A globe centered on the far side cannot show the towns.
     let far = run("reproject", t.clone(), [("to", "+proj=ortho +lat_0=0 +lon_0=180")])?
     assert far.layer.geoms[0] == .Empty && far.layer.geoms[3] == .Empty
     assert far.warnings.len() == 1 && far.warnings[0].starts_with("4 features have positions that +proj=ortho")
@@ -367,7 +367,7 @@ test "validate checks what it is asked to" {
     b.push(.Point(gtx.geom.xy(2.35, 48.85)), .Null, [])
     let paris = run("validate", b.finish(), [("crs-area", "true")])?
     assert !paris.ok
-    assert std.text.contains(paris.text, "degrees: its coordinates are all within -180..180 and -90..90, as degrees are, where EPSG:2154 is in metres")
+    assert std.text.contains(paris.text, "degrees: its coordinates are all within -180..180 and -90..90, as degrees are, where EPSG:2154 is in meters")
     assert paris.text.ends_with("the CRS may be wrong: `gtx doctor` looks into it\n")
     assert std.text.contains(paris.report, ",\"crs_area\":\"checked\"}")
     assert op_error("validate", shapes(), [("types", "circle")]).message == "`validate` `types`: `circle` is not a geometry type; they are Point, MultiPoint, LineString, MultiLineString, Polygon, MultiPolygon, GeometryCollection"
@@ -411,7 +411,7 @@ test "the doctor, set-crs and swap-xy" {
     assert run("doctor", set.layer, [])?.ok
     // Saying something wrong is warned of.
     let degrees = run("set-crs", shapes(), [("crs", "EPSG:3857")])?
-    assert degrees.warnings == ["the coordinates may not be in EPSG:3857: they look like degrees: every x is within -180..180 and every y within -90..90, where EPSG:3857 is in metres"]
+    assert degrees.warnings == ["the coordinates may not be in EPSG:3857: they look like degrees: every x is within -180..180 and every y within -90..90, where EPSG:3857 is in meters"]
     assert op_error("set-crs", shapes(), []).code == "param-missing"
     // Latitude first.
     let b = gtx.table.Builder.new("flipped", gtx.crs.Crs.wgs84())
@@ -737,9 +737,9 @@ test "erase takes away what is inside the polygons of a mask" {
 test "distances are read with their units" {
     let p = layer_of("p", gtx.crs.Crs.parse("EPSG:3857")?, [.Point(gtx.geom.xy(0.0, 0.0))])
     let widths: Vec<(str, f64)> = [("100", 100.0), ("100 m", 100.0), ("0.1km", 100.0), ("0.1 KM", 100.0), ("1 mi", 1609.344), ("1000 ft", 304.8), (" 25 m ", 25.0)]
-    for (d, metres) in widths {
+    for (d, meters) in widths {
         let b = run("buffer", p.clone(), [("distance", d.clone())])?.layer.geoms[0].bbox()
-        assert near(b.maxx, metres, 1e-9 * metres)
+        assert near(b.maxx, meters, 1e-9 * meters)
     }
     for d in ["ten km", "10 kms", "km", "", "1e400 m", "nan"] {
         let e = op_error("buffer", p, [("distance", d.clone())])
@@ -758,8 +758,8 @@ test "buffer reaches out by a distance, on the ground or in the plane" {
     assert round.text == "buffered 1 feature by 100 m\n" && round.warnings.len() == 0
     assert std.text.contains(round.report, ",\"distance\":100,\"unit\":\"m\",\"emptied\":0")
     let bare = run("buffer", p.clone(), [("distance", "100")])?
-    assert bare.layer.geoms == round.layer.geoms && bare.text == "buffered 1 feature by 100 metres\n" && bare.warnings.len() == 0
-    let coarse = run("buffer", p.clone(), [("distance", "100"), ("segments", "1"), ("join", "mitre")])?
+    assert bare.layer.geoms == round.layer.geoms && bare.text == "buffered 1 feature by 100 meters\n" && bare.warnings.len() == 0
+    let coarse = run("buffer", p.clone(), [("distance", "100"), ("segments", "1"), ("join", "miter")])?
     assert near(coarse.layer.geoms[0].area(), 20000.0, 1e-6)
     // Lines end as asked.
     let line = layer_of("l", merc, [.LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(100.0, 0.0)])])
@@ -788,8 +788,8 @@ test "buffer reaches out by a distance, on the ground or in the plane" {
     // Mistakes.
     assert op_error("buffer", p, [("distance", "1"), ("segments", "0")]).message == "`buffer` `segments` is from 1 to 1000, not 0"
     assert op_error("buffer", p, [("distance", "1"), ("segments", "2.5")]).message == "`buffer` `segments` must be a whole number, not 2.5"
-    assert op_error("buffer", p, [("distance", "1"), ("mitre-limit", "0")]).message == "`buffer` `mitre-limit` must be above 0, not 0"
-    assert op_error("buffer", p, [("distance", "1"), ("join", "miter")]).message == "`buffer` `join` is one of round, mitre, bevel, not `miter`; did you mean `mitre`?"
+    assert op_error("buffer", p, [("distance", "1"), ("miter-limit", "0")]).message == "`buffer` `miter-limit` must be above 0, not 0"
+    assert op_error("buffer", p, [("distance", "1"), ("join", "mitre")]).message == "`buffer` `join` is one of round, miter, bevel, not `mitre`; did you mean `miter`?"
     assert !find("buffer")?.idempotent
     provide { std.sys.Host } {
         let rivers = run("buffer", ne("rivers")?, [("distance", "10 km")])?
