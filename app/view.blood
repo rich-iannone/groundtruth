@@ -27,6 +27,9 @@ pub struct Looks {
     /// A button that reads as text until pointed at.
     pub link: ui.StyleId
     pub name: ui.StyleId
+    /// A link, and a name, that can't be used now: the one as text, the other grayed out.
+    pub link_off: ui.StyleId
+    pub name_off: ui.StyleId
     pub tile: ui.StyleId
     pub tile_on: ui.StyleId
     pub shown: ui.StyleId
@@ -83,6 +86,13 @@ pub struct Looks {
     pub tool_icon: ui.StyleId
     pub tool_icon_on: ui.StyleId
     pub tool_pill: ui.StyleId
+    /// A tool that can't be used now, grayed out: its icon and name; as a button of text, the
+    /// button and its text; and as a view of the panel in text.
+    pub tool_glyph_off: ui.StyleId
+    pub tool_label_off: ui.StyleId
+    pub button_off: ui.StyleId
+    pub tool_text_off: ui.StyleId
+    pub tab_off: ui.StyleId
     /// The views of the panel at the right, in the toolbar: one over its name, and that one
     /// picked, with its name; an icon alone, picked.
     pub view: ui.StyleId
@@ -222,6 +232,8 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
         tab_on: v.style(ui.Style { pad: ui.Insets.xy(12.0, 5.0), radius: 5.0, bg: .Some(p.raised), border_w: p.edge_w, border: .Some(p.edge), color: .Some(text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
         link: v.style(ui.Style { color: .Some(faint), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), ..flat })
         name: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), ..flat })
+        link_off: v.style(ui.Style { color: .Some(faint), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), ..flat })
+        name_off: v.style(ui.Style { color: .Some(p.off), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), ..flat })
         tile: v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, bg: .Some(p.tile), ..flat })
         tile_on: v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, bg: .Some(accent), hover_bg: .Some(ink(59, 118, 245)), color: .Some(white), ..flat })
         shown: v.style(ui.Style { color: .Some(text), ..toggle })
@@ -269,6 +281,11 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
         tool_icon: v.style(well)
         tool_icon_on: v.style(well_on)
         tool_pill: v.style(ui.Style { radius: 8.0, bg: .Some(p.pill) })
+        tool_glyph_off: v.style(ui.Style { color: .Some(p.off) })
+        tool_label_off: v.style(ui.Style { color: .Some(p.off), font: ui.Font.sized(10.5, ui.FACE_REGULAR) })
+        button_off: v.style(ui.Style { radius: 5.0, bg: .Some(p.raised), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), border_w: p.edge_w, border: .Some(p.edge) })
+        tool_text_off: v.style(ui.Style { color: .Some(p.off), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        tab_off: v.style(ui.Style { pad: ui.Insets.xy(12.0, 5.0), radius: 5.0, bg: .Some(ui.Color.clear()), color: .Some(p.off), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
         view: v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) })
         view_on: v.style(ui.Style { radius: 7.0, bg: .Some(p.pressed), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.pressed) })
         view_label_on: v.style(ui.Style { inherit_hover: true, color: .Some(text), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
@@ -368,7 +385,8 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     for (ch, tab) in [(49u32, Tab.Inspect), (50u32, Tab.Measure), (51u32, Tab.Layer), (52u32, Tab.Tools), (53u32, Tab.History)] { v.key(ui.KeyIn.Char { ch }, cmd, Msg.Tab { tab }) }
     for ch in [105u32, 710u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.Side { on: !s.side }) }
     v.key(ui.KeyIn.Char { ch: 108u32 }, plain, Msg.Labels { on: !s.labels })
-    v.key(ui.KeyIn.Char { ch: 112u32 }, plain, Msg.CrsPicker { on: true })
+    // The globe has no projection to choose.
+    if !s.globe { v.key(ui.KeyIn.Char { ch: 112u32 }, plain, Msg.CrsPicker { on: true }) }
     if s.measuring {
         v.key(ui.KeyIn.Backspace, plain, Msg.MeasureUndo)
         v.key(ui.KeyIn.Delete, plain, Msg.MeasureUndo)
@@ -853,7 +871,12 @@ priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
             v.button_styled("at", "lat, lon  $place", k.link, Msg.Dms { on: !s.dms })
             v.text("zoom", "zoom ${std.text.fmt_f64_fixed(s.zoom(), 2)}", k.status)
             if s.meters_per_point() is .Some(mpp) { v.button_styled("scale", scale_text(mpp), k.link, Msg.Ask { text: "1:" }) }
-            v.button_styled("crs", clipped(if s.globe { "Globe, facing ${if s.dms { lat_lon_text(s.center, true) } else { facing_text(s.center) }}" } else { m.crs.label() }, 44), k.link, Msg.CrsPicker { on: true })
+            // Clicking the projection changes it; the globe's, which can't be changed, is text.
+            if s.globe {
+                v.text("crs", clipped("Globe, facing ${if s.dms { lat_lon_text(s.center, true) } else { facing_text(s.center) }}", 44), k.link_off)
+            } else {
+                v.button_styled("crs", clipped(m.crs.label(), 44), k.link, Msg.CrsPicker { on: true })
+            }
             if s.painting is .Some(share) {
                 v.text("drawn", "drawing… ${std.text.fmt_f64_fixed(100.0 * share, 0)}%", k.status)
             } else {
