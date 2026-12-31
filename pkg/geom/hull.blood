@@ -1,0 +1,367 @@
+/// Convex and concave hulls.
+///
+/// The convex hull is found by Andrew's monotone chain, with the exact `orient2d`, so positions on
+/// one line are never taken for a turn. The concave hull is the one GEOS and JTS make by edge
+/// length ratio: the Delaunay triangulation of the positions, with triangles on its border taken
+/// off, the longest border edge first, until each border edge is shorter than the target length,
+/// and never a triangle whose taking would split the hull in two. With holes allowed, triangles
+/// inside it with an edge as long are taken off too, so long as each hole stays apart from the
+/// border and the other holes.
+namespace gtx.geom
+
+/// The smallest convex geometry holding every position of `g`: a polygon, counterclockwise, or a
+/// line or a point when the positions are on one line or are one.
+pub fn Geometry.convex_hull(g: Geometry) -> Geometry {
+    let pts: Vec<Coord> = []
+    g.each_coord { c =>
+        if c.is_finite() { pts.push(c) }
+    }
+    let hull = convex_hull_of(pts)
+    match hull.len() {
+        0 => .Empty,
+        1 => .Point(hull[0]),
+        2 => .LineString(hull),
+        _ => {
+            hull.push(hull[0])
+            .Polygon([hull])
+        },
+    }
+}
+
+/// The corners of the convex hull of `pts`, counterclockwise and not closed, with no position on
+/// a line between two others; or the two ends of the line they are on, or the one position.
+priv fn convex_hull_of(pts: [Coord]) -> Vec<Coord> {
+    let sorted: Vec<Coord> = pts.to_vec()
+    sorted.sort_by_key { c => (c.x, c.y) }
+    let distinct: Vec<Coord> = Vec.with_capacity(sorted.len())
+    for c in sorted {
+        if distinct.len() > 0 && distinct[distinct.len() - 1].same_xy(c) { continue }
+        distinct.push(c)
+    }
+    if distinct.len() < 3 { return distinct }
+    let hull: Vec<Coord> = []
+    for c in distinct {
+        while hull.len() >= 2 && orient2d(hull[hull.len() - 2], hull[hull.len() - 1], c) <= 0.0 {
+            hull.truncate(hull.len() - 1)
+        }
+        hull.push(c)
+    }
+    let lower = hull.len() + 1
+    let k = distinct.len() - 1
+    while k > 0 {
+        k -= 1
+        let c = distinct[k]
+        while hull.len() >= lower && orient2d(hull[hull.len() - 2], hull[hull.len() - 1], c) <= 0.0 {
+            hull.truncate(hull.len() - 1)
+        }
+        hull.push(c)
+    }
+    hull.truncate(hull.len() - 1)
+    if hull.len() < 3 { return [distinct[0], distinct[distinct.len() - 1]] }
+    hull
+}
+
+/// The concave hull of the positions of `g`, by edge length ratio: `ratio` 1 gives the convex
+/// hull, and 0 the most concave one; between them, the target length is that much of the way
+/// from the shortest edge of the triangulation to the longest. `holes` lets the hull have holes.
+/// When the positions are fewer than three, or on one line, the hull is the convex one.
+pub fn Geometry.concave_hull(g: Geometry, ratio: f64, holes: bool) -> Geometry {
+    let pts: Vec<Coord> = []
+    g.each_coord { c => pts.push(c) }
+    let s = sites_of(pts)
+    let mesh = triangulate(s.pts)
+    let h = HullMesh.of(mesh)
+    if h.count == 0 { return g.convex_hull() }
+    let target = h.target_length(ratio)
+    h.take_border(target)
+    if holes { h.take_holes(target) }
+    h.polygon()
+}
+
+/// A triangulation as the concave hull works on it: the triangles of a `Mesh` without the ghosts,
+/// and with no triangle across a border edge.
+priv struct HullMesh {
+    pts: Vec<Coord>
+    v: Vec<u64>
+    n: Vec<u64>
+    gone: Vec<bool>
+    /// The length a triangle is ordered by: its longest edge, and once it is on the border, its
+    /// border edge.
+    size: Vec<f64>
+    area: Vec<f64>
+    count: u64
+}
+
+priv fn HullMesh.of(m: Mesh) -> HullMesh {
+    let real = real_triangles(m)
+    let index: Vec<u64> = Vec.filled(m.alive.len(), NIL)
+    for k in 0..real.len() {
+        index[real[k]] = k
+    }
+    let h = HullMesh { pts: m.pts.clone(), v: [], n: [], gone: Vec.filled(real.len(), false), size: [], area: [], count: real.len() }
+    for t in real {
+        for i in 0..3 {
+            h.v.push(m.v[3 * t + i])
+            h.n.push(index[m.n[3 * t + i]])
+        }
+    }
+    for t in 0..h.count {
+        let a = h.corner(t, 0)
+        let b = h.corner(t, 1)
+        let c = h.corner(t, 2)
+        h.size.push(std.f64.max(std.f64.max(a.distance(b), b.distance(c)), c.distance(a)))
+        h.area.push(orient2d(a, b, c).abs() / 2.0)
+    }
+    h
+}
+
+priv fn Coord.distance(a: Coord, b: Coord) -> f64 { (a.x - b.x).hypot(a.y - b.y) }
+
+priv fn HullMesh.corner(h: HullMesh, t: u64, i: u64) -> Coord { h.pts[h.v[3 * t + i % 3]] }
+
+priv fn HullMesh.adjacent(h: HullMesh, t: u64) -> u64 {
+    let k: u64 = 0
+    for i in 0..3 {
+        if h.n[3 * t + i] != NIL { k += 1 }
+    }
+    k
+}
+
+/// The length a border triangle is ordered by: that of its edges on the border.
+priv fn HullMesh.border_length(h: HullMesh, t: u64) -> f64 {
+    let len = 0.0
+    for i in 0..3 {
+        if h.n[3 * t + i] == NIL { len += h.corner(t, i).distance(h.corner(t, i + 1)) }
+    }
+    len
+}
+
+/// The length no border edge may be: that much of the way from the shortest edge to the longest,
+/// and for a ratio of 1, past the longest.
+priv fn HullMesh.target_length(h: HullMesh, ratio: f64) -> f64 {
+    if ratio == 0.0 { return 0.0 }
+    let longest: f64 = -1.0
+    let shortest: f64 = -1.0
+    for t in 0..h.count {
+        for i in 0..3 {
+            let len = h.corner(t, i).distance(h.corner(t, i + 1))
+            if len > longest { longest = len }
+            if shortest < 0.0 || len < shortest { shortest = len }
+        }
+    }
+    if ratio == 1.0 { return 2.0 * longest }
+    ratio * (longest - shortest) + shortest
+}
+
+/// Whether the corner `i` of `t` is inside the triangulation, with triangles all round it.
+priv fn HullMesh.inner_corner(h: HullMesh, t: u64, i: u64) -> bool {
+    let cur = t
+    let at = i
+    loop {
+        let o = h.n[3 * cur + at]
+        if o == NIL { return false }
+        let back = NIL
+        for j in 0..3 {
+            if h.n[3 * o + j] == cur { back = j }
+        }
+        if back == NIL { return false }
+        cur = o
+        at = (back + 1) % 3
+        if cur == t { return true }
+    }
+}
+
+/// Whether a corner of `t` that is not on one of its border edges is on the border all the same,
+/// so that the hull would touch itself there were `t` taken off.
+priv fn HullMesh.touches_border(h: HullMesh, t: u64) -> bool {
+    for i in 0..3 {
+        if h.n[3 * t + i] == NIL || h.n[3 * t + (i + 2) % 3] == NIL { continue }
+        if !h.inner_corner(t, i) { return true }
+    }
+    false
+}
+
+priv fn HullMesh.is_border(h: HullMesh, t: u64) -> bool {
+    h.n[3 * t] == NIL || h.n[3 * t + 1] == NIL || h.n[3 * t + 2] == NIL
+}
+
+/// Takes `t` off, and puts those beside it that are then on the border, with two triangles
+/// beside them, in `queue`.
+priv fn HullMesh.take(mut h: HullMesh, t: u64, mut queue: std.BinaryHeap<(f64, f64, u64)>) {
+    let beside: Vec<u64> = []
+    for i in 0..3 {
+        let o = h.n[3 * t + i]
+        if o == NIL { continue }
+        for j in 0..3 {
+            if h.n[3 * o + j] == t { h.n[3 * o + j] = NIL }
+        }
+        h.n[3 * t + i] = NIL
+        beside.push(o)
+    }
+    h.gone[t] = true
+    for o in beside {
+        h.queue_border(o, mut queue)
+    }
+}
+
+/// Puts `t` in `queue` if it has two triangles beside it, ordered by its border edge: the longest
+/// first, then the largest, then the first.
+priv fn HullMesh.queue_border(mut h: HullMesh, t: u64, mut queue: std.BinaryHeap<(f64, f64, u64)>) {
+    if h.adjacent(t) != 2 { return }
+    h.size[t] = h.border_length(t)
+    queue.push((h.size[t], h.area[t], NIL - t))
+}
+
+/// Takes triangles off the border, the longest border edge first, until every border edge is
+/// shorter than `target`.
+priv fn HullMesh.take_border(mut h: HullMesh, target: f64) {
+    let queue: std.BinaryHeap<(f64, f64, u64)> = std.BinaryHeap.new()
+    for t in 0..h.count {
+        h.queue_border(t, mut queue)
+    }
+    while queue.pop() is .Some(e) {
+        let t = NIL - e.2
+        if h.size[t] < target { break }
+        if h.adjacent(t) != 2 { continue }
+        // Taking it off would split the hull in two where its third corner is on the border.
+        let third = if h.n[3 * t] != NIL && h.n[3 * t + 1] != NIL { 1u64 } else if h.n[3 * t + 1] != NIL && h.n[3 * t + 2] != NIL { 2u64 } else { 0u64 }
+        if !h.inner_corner(t, third) { continue }
+        h.take(t, mut queue)
+    }
+}
+
+/// Takes holes out of the hull: from each triangle inside it with an edge at least `target` long
+/// that keeps apart from the border, the smallest first as GEOS takes them, the triangles round
+/// it that are as long.
+priv fn HullMesh.take_holes(mut h: HullMesh, target: f64) {
+    let starts: Vec<u64> = []
+    for t in 0..h.count {
+        if h.gone[t] || h.size[t] < target { continue }
+        if !h.is_border(t) && !h.touches_border(t) { starts.push(t) }
+    }
+    starts.sort_by_key { t => (h.size[t], h.area[t], t) }
+    for start in starts {
+        if h.gone[start] || h.is_border(start) || h.touches_border(start) { continue }
+        let queue: std.BinaryHeap<(f64, f64, u64)> = std.BinaryHeap.new()
+        queue.push((h.size[start], h.area[start], NIL - start))
+        while queue.pop() is .Some(e) {
+            let t = NIL - e.2
+            if h.gone[t] { continue }
+            if t != start {
+                if h.size[t] < target { continue }
+                if h.adjacent(t) != 2 || h.touches_border(t) { continue }
+            }
+            h.take(t, mut queue)
+        }
+    }
+}
+
+/// The triangles left, as one polygon: the border edges chained into rings, the counterclockwise
+/// one its shell and the others its holes.
+priv fn HullMesh.polygon(h: HullMesh) -> Geometry {
+    let next: std.Map<u64, u64> = std.Map.new()
+    let starts: Vec<u64> = []
+    for t in 0..h.count {
+        if h.gone[t] { continue }
+        for i in 0..3 {
+            if h.n[3 * t + i] != NIL { continue }
+            let a = h.v[3 * t + i]
+            next.insert(a, h.v[3 * t + (i + 1) % 3])
+            starts.push(a)
+        }
+    }
+    let done: std.Map<u64, bool> = std.Map.new()
+    let shell: Vec<Coord> = []
+    let inner: Vec<Vec<Coord>> = []
+    starts.sort()
+    for first in starts {
+        if done.contains(first) { continue }
+        let ring: Vec<Coord> = []
+        let at = first
+        loop {
+            done.insert(at, true)
+            ring.push(h.pts[at])
+            at = next.get(at) ?? first
+            if at == first || done.contains(at) { break }
+        }
+        ring.push(ring[0])
+        if ring_is_ccw(ring) && shell.len() == 0 { shell = ring } else { inner.push(ring) }
+    }
+    let rings: Vec<Vec<Coord>> = [shell]
+    for r in inner {
+        rings.push(r.clone())
+    }
+    .Polygon(rings)
+}
+
+// --- Tests ---
+
+priv fn wkt(text: str) -> Geometry { (try { Geometry.from_wkt(text)? }).ok() ?? .Empty }
+
+test "the convex hull of points, a line and one point" {
+    let g = wkt("MULTIPOINT ((0 0), (4 0), (2 1), (4 4), (0 4), (2 4), (1 2))")
+    let h = g.convex_hull()
+    assert h.area() == 16.0
+    assert h.num_coords() == 5
+    let shell: Vec<Coord> = match h {
+        .Polygon(r) => r[0].clone(),
+        _ => [],
+    }
+    assert ring_is_ccw(shell)
+    assert wkt("MULTIPOINT ((0 0), (1 1), (3 3), (2 2))").convex_hull() == wkt("LINESTRING (0 0, 3 3)")
+    assert wkt("MULTIPOINT ((1 1), (1 1))").convex_hull() == wkt("POINT (1 1)")
+    assert Geometry.Empty.convex_hull().is_empty()
+}
+
+test "a concave hull follows a notch, and ratio 1 gives the convex hull" {
+    // A C shape of points: the notch is open on the right.
+    let pts: Vec<Coord> = []
+    for i in 0..11 {
+        let t = i.to_f64()
+        pts.push(xy(t, 0.0))
+        pts.push(xy(t, 10.0))
+        pts.push(xy(0.0, t))
+        if i <= 3 || i >= 7 { pts.push(xy(10.0, t)) }
+        if i >= 3 && i <= 7 { pts.push(xy(4.0, t)) }
+    }
+    for i in 4..10 {
+        pts.push(xy(i.to_f64(), 3.0))
+        pts.push(xy(i.to_f64(), 7.0))
+    }
+    let g = Geometry.MultiPoint(pts)
+    let convex = g.convex_hull()
+    let full = g.concave_hull(1.0, false)
+    assert (full.area() - convex.area()).abs() < 1e-9
+    let tight = g.concave_hull(0.0, false)
+    assert tight.area() < 100.0 - 20.0 + 1e-9
+    assert tight.area() > 50.0
+    assert tight.is_valid(PLANAR)
+    assert !tight.covers_point(xy(7.0, 5.0))
+    assert tight.covers_point(xy(2.0, 5.0))
+}
+
+test "a concave hull can have a hole only when holes are allowed" {
+    // A ring of points round an empty middle.
+    let pts: Vec<Coord> = []
+    for i in 0..21 {
+        let t = i.to_f64()
+        for j in 0..21 {
+            let u = j.to_f64()
+            if i < 4 || i > 16 || j < 4 || j > 16 { pts.push(xy(t, u)) }
+        }
+    }
+    let g = Geometry.MultiPoint(pts)
+    let solid = g.concave_hull(0.1, false)
+    let ring = g.concave_hull(0.1, true)
+    assert solid.area() == 400.0
+    assert ring.area() < 400.0 - 100.0
+    assert ring.is_valid(PLANAR)
+    assert match ring { .Polygon(r) => r.len() == 2, _ => false }
+    assert !ring.covers_point(xy(10.0, 10.0))
+}
+
+test "a concave hull of too few positions is the convex hull" {
+    assert wkt("MULTIPOINT ((0 0), (1 1))").concave_hull(0.0, false) == wkt("LINESTRING (0 0, 1 1)")
+    let tri = wkt("MULTIPOINT ((0 0), (2 0), (0 2))").concave_hull(0.0, true)
+    assert tri.area() == 2.0
+}
