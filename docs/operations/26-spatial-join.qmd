@@ -1,0 +1,157 @@
+---
+title: "vector.spatial_join"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Adds to each feature the fields of the features of another layer it has a spatial relation to: the first one's, each one's in a feature of its own, or summaries of them all.
+
+```text
+gtx spatial-join INPUT [OUTPUT] --with FILE [--relation RELATION] [--distance DISTANCE] [--many] [--stats FIELD:STAT,...] [--matched] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `vector.spatial_join@1` | `gtx spatial-join` | a new layer | no | no | no | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `with` | `--with FILE` | string, such as `lakes.geojson` or `countries.fgb` | required | The layer whose fields are joined. |
+| `relation` | `--relation` | one of `intersects`, `disjoint`, `contains`, `within`, `covers`, `covered-by`, `touches`, `crosses`, `overlaps`, `equals` or `nearest` | `intersects` | The relation each feature has to the features joined to it: `within` joins the countries each city lies within, `contains` the cities each country contains, and `nearest` the nearest feature, however far, or within `distance`. |
+| `distance` | `--distance DISTANCE` | string or number, such as `25 m`, `10 km`, `500 ft` or `2 mi` |  | A distance, such as `50 km`: the relation is then to the area within it of the other layer's features; with `nearest`, the furthest to look. |
+| `many` | `--many` | boolean | `false` | Make a feature for each feature joined, instead of joining the first. |
+| `stats` | `--stats FIELD:STAT,...` | strings |  | Summaries of the fields of the features joined, such as `pop_max:sum`, instead of the first one's fields. |
+| `matched` | `--matched` | boolean | `false` | Keep only the features that something is joined to. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx spatial-join`](../reference/cli/spatial_join.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+The `with` layer is put into the layer's CRS first, and the relations are found in the plane of the layer's coordinates. `distance` is measured as `buffer` measures it, so it can be given in a unit in any CRS. The `nearest` relation is found on the ground in longitude and latitude, on the sphere that `area` and `length` use, so a `distance` with it needs a unit there, and in a projected CRS in its plane; `join_distance` is in meters either way. The features keep their geometry as it was.
+
+## Examples
+
+Add to each city the fields of the country it lies in.
+
+```{.bash filename="Terminal"}
+gtx spatial-join places.csv places-countries.geojson --with countries.geojson
+```
+
+```text
+joined 210 of 243 features to the features of `countries` they meet
+wrote places-countries.geojson (243 features)
+```
+
+Its parameters, as JSON: `{"with":"countries.geojson"}`
+
+Add to each country the population of the largest of the cities it contains, and of them all.
+
+```{.bash filename="Terminal"}
+gtx spatial-join countries.geojson countries-cities.geojson --with places.csv --relation contains --stats pop_max:max,pop_max:sum
+```
+
+```text
+joined 161 of 177 features to the features of `places` they contain
+wrote countries-cities.geojson (177 features)
+```
+
+Its parameters, as JSON: `{"with":"places.csv","relation":"contains","stats":["pop_max:max","pop_max:sum"]}`
+
+Add to each city the fields of the nearest river, and how far it is.
+
+```{.bash filename="Terminal"}
+gtx spatial-join places.csv places-rivers.csv --with rivers.geojson --relation nearest
+```
+
+```text
+joined 243 of 243 features to the nearest feature of `rivers`
+wrote places-rivers.csv (243 features)
+```
+
+Its parameters, as JSON: `{"with":"rivers.geojson","relation":"nearest"}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops spatial-join` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vector.spatial_join@1",
+  "description": "Adds to each feature the fields of the features of another layer it has a spatial relation to: the first one's, each one's in a feature of its own, or summaries of them all.",
+  "type": "object",
+  "properties": {
+    "with": {
+      "description": "The layer whose fields are joined.",
+      "type": "string",
+      "examples": [
+        "lakes.geojson",
+        "countries.fgb"
+      ]
+    },
+    "relation": {
+      "description": "The relation each feature has to the features joined to it: `within` joins the countries each city lies within, `contains` the cities each country contains, and `nearest` the nearest feature, however far, or within `distance`.",
+      "type": "string",
+      "enum": [
+        "intersects",
+        "disjoint",
+        "contains",
+        "within",
+        "covers",
+        "covered-by",
+        "touches",
+        "crosses",
+        "overlaps",
+        "equals",
+        "nearest"
+      ],
+      "default": "intersects"
+    },
+    "distance": {
+      "description": "A distance, such as `50 km`: the relation is then to the area within it of the other layer's features; with `nearest`, the furthest to look.",
+      "type": [
+        "string",
+        "number"
+      ],
+      "examples": [
+        "25 m",
+        "10 km",
+        "500 ft",
+        "2 mi"
+      ]
+    },
+    "many": {
+      "description": "Make a feature for each feature joined, instead of joining the first.",
+      "type": "boolean",
+      "default": false
+    },
+    "stats": {
+      "description": "Summaries of the fields of the features joined, such as `pop_max:sum`, instead of the first one's fields.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(count|.+:(sum|mean|min|max|count|first|last))$"
+      },
+      "minItems": 1
+    },
+    "matched": {
+      "description": "Keep only the features that something is joined to.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "with"
+  ],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [Joining by Location](../user-guide/analysis.qmd#joining-by-location), in the user guide
+- [`gtx spatial-join`](../reference/cli/spatial_join.qmd), in the CLI reference
