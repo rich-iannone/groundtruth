@@ -80,7 +80,7 @@ DEFINITIONS = [
     "+proj=longlat +datum=NAD27",
 ]
 
-# Registry definitions whose ESRI WKT PROJ names after the code it recognises in them, which
+# Registry definitions whose ESRI WKT PROJ names after the code it recognizes in them, which
 # GroundTruth cannot do for a CRS that has lost its code.
 NAMED_BY_PROJ = {"EPSG:3857", "ESRI:102100"}
 
