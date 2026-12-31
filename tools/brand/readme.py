@@ -10,6 +10,8 @@
   health checked, which finds them so.
 - `app-sized`: the countries coloured by continent, with circles sized by population.
 - `app-bookmarks`: the globe at the last of three bookmarks kept.
+- `app-tools`: the places within 100 km of a river, selected by location in the Tools view, in a
+  taller window, to show the tool's form.
 - `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
   OpenStreetMap's streets fetched from OpenFreeMap (so these need the network): a feature
   picked, measurements kept, and the sheet that downloads an area.
@@ -559,6 +561,8 @@ SHOTS = {
     "app-health": ["--health", "swapped.geojson"],
     "app-sized": ["--crs", "EPSG:8857", "--color-by", "CONTINENT", "--size-by", "POP_EST", "--panel", "style", "countries.geojson"],
     "app-bookmarks": ["--bookmark", "3"],
+    # The last `--size` given is the one the window takes.
+    "app-tools": ["--size", "1280x1120", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
     "app-download": ["--at", "-79.38,43.66,12", "--panel", "hidden", "--download"],
