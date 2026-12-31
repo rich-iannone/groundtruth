@@ -1,0 +1,393 @@
+/// Overlay: the intersection, union, difference and symmetric difference of two geometries, and
+/// the union of many.
+///
+/// The rings and lines of both geometries are noded together into one arrangement, in which every
+/// face, edge and node lies inside, on or outside each geometry. The result is the faces, edges and
+/// nodes the operation keeps, built back into polygons, lines and points. As GEOS's overlay does
+/// by default, a result can mix dimensions: two squares that share only an edge intersect in a
+/// line, and two that share only a corner in a point. Points are placed directly, with the exact
+/// point-in-polygon test, rather than through the arrangement.
+///
+/// The polygons in a result are always valid, whatever the inputs. An area is where the rings
+/// bounding it wind round a place a positive number of times, so a part where a ring crosses
+/// itself, or where polygons overlap, still counts once.
+namespace gtx.geom
+
+@derive(Copy, Eq, Show)
+priv enum OverlayOp {
+    Intersection
+    Union
+    Difference
+    SymDifference
+}
+
+/// A geometry taken apart: its points, lines and polygons, whatever collections held them.
+priv struct Parts {
+    points: Vec<Coord>
+    lines: Vec<Vec<Coord>>
+    polys: Vec<Vec<Vec<Coord>>>
+}
+
+priv fn parts_of(g: Geometry) -> Parts {
+    let p = Parts { points: [], lines: [], polys: [] }
+    add_parts(g, mut p)
+    p
+}
+
+priv fn add_parts(g: Geometry, mut p: Parts) {
+    match g {
+        .Empty => {},
+        .Point(c) => if c.is_finite() { p.points.push(c) },
+        .MultiPoint(pts) => for c in pts { if c.is_finite() { p.points.push(c) } },
+        .LineString(pts) => if pts.len() > 0 { p.lines.push(pts.clone()) },
+        .MultiLineString(lines) => for l in lines { if l.len() > 0 { p.lines.push(l.clone()) } },
+        .Polygon(rings) => if rings.len() > 0 { p.polys.push(rings.clone()) },
+        .MultiPolygon(polys) => for r in polys { if r.len() > 0 { p.polys.push(r.clone()) } },
+        .Collection(gs) => for x in gs { add_parts(x, mut p) },
+    }
+}
+
+priv fn keeps(op: OverlayOp, a: bool, b: bool) -> bool {
+    match op {
+        .Intersection => a && b,
+        .Union => a || b,
+        .Difference => a && !b,
+        .SymDifference => a != b,
+    }
+}
+
+/// Where both `a` and `b` are.
+pub fn Geometry.intersection(a: Geometry, b: Geometry) -> Geometry {
+    if !a.bbox().intersects(b.bbox()) { return .Empty }
+    overlay_parts(parts_of(a), parts_of(b), .Intersection)
+}
+
+/// Where either `a` or `b` is.
+pub fn Geometry.union(a: Geometry, b: Geometry) -> Geometry { overlay_parts(parts_of(a), parts_of(b), .Union) }
+
+/// Where `a` is and `b` is not.
+pub fn Geometry.difference(a: Geometry, b: Geometry) -> Geometry { overlay_parts(parts_of(a), parts_of(b), .Difference) }
+
+/// Where one of `a` and `b` is but not both.
+pub fn Geometry.sym_difference(a: Geometry, b: Geometry) -> Geometry {
+    overlay_parts(parts_of(a), parts_of(b), .SymDifference)
+}
+
+/// Where any of `gs` is, as one geometry: overlapping polygons merged, lines noded and joined end
+/// to end, and points dropped where something else covers them.
+pub fn union_all(gs: [Geometry]) -> Geometry {
+    let p = Parts { points: [], lines: [], polys: [] }
+    for g in gs {
+        add_parts(g, mut p)
+    }
+    overlay_parts(p, Parts { points: [], lines: [], polys: [] }, .Union)
+}
+
+/// `g`'s parts merged into one geometry, as `union_all` merges many.
+pub fn Geometry.unary_union(g: Geometry) -> Geometry {
+    overlay_parts(parts_of(g), Parts { points: [], lines: [], polys: [] }, .Union)
+}
+
+priv fn overlay_parts(pa: Parts, pb: Parts, op: OverlayOp) -> Geometry {
+    let segs: Vec<Piece> = []
+    let roles: Vec<Role> = []
+    add_paths(pa.polys, pa.lines, 0, mut segs, mut roles)
+    add_paths(pb.polys, pb.lines, 1, mut segs, mut roles)
+    let polys: Vec<Vec<Vec<Coord>>> = []
+    let lines: Vec<Vec<Coord>> = []
+    let points: Vec<Coord> = []
+    if segs.len() > 0 {
+        let arr = arrange(noded(segs), roles)
+        let keep: Vec<bool> = Vec.filled(arr.faces, false)
+        for f in 0..arr.faces {
+            keep[f] = keeps(op, arr.wa[f] > 0, arr.wb[f] > 0)
+        }
+        polys = faces_polygons(arr, keep)
+        let on = result_edges(arr, keep, op)
+        lines = edges_lines(arr, on)
+        if op == .Intersection { meeting_points(arr, keep, on, mut points) }
+    }
+    let candidates: Vec<Coord> = []
+    for p in pa.points {
+        let at = if pb.points.len() + pb.lines.len() + pb.polys.len() == 0 { Location.Outside } else { locate_parts(p, pb) }
+        if op == .Union || (op == .Intersection && at != .Outside) || (op != .Intersection && at == .Outside) { candidates.push(p) }
+    }
+    if op != .Difference {
+        for q in pb.points {
+            let at = locate_parts(q, pa)
+            if op == .Union || (op == .Intersection && at != .Outside) || (op == .SymDifference && at == .Outside) { candidates.push(q) }
+        }
+    }
+    if candidates.len() > 0 {
+        let result = Parts { points: [], lines: lines.clone(), polys: polys.clone() }
+        for c in candidates {
+            if locate_parts(c, result) == .Outside { points.push(c) }
+        }
+    }
+    assemble(move polys, move lines, distinct_points(points))
+}
+
+/// The edges an overlay keeps as lines: those not beside a face it keeps that lines run along,
+/// or, for an intersection, where the boundaries of both areas meet, kept where the operation
+/// keeps what lies along them.
+priv fn result_edges(arr: Arrangement, keep: [bool], op: OverlayOp) -> Vec<bool> {
+    let on: Vec<bool> = Vec.filled(arr.edges.len(), false)
+    for e in 0..arr.edges.len() {
+        let l = arr.face[2 * e]
+        let r = arr.face[2 * e + 1]
+        if keep[l] || keep[r] { continue }
+        let ed = arr.edges[e]
+        let al = arr.wa[l] > 0
+        let ar = arr.wa[r] > 0
+        let bl = arr.wb[l] > 0
+        let br = arr.wb[r] > 0
+        let touch = op == .Intersection && al != ar && bl != br
+        if ed.la + ed.lb == 0 && !touch { continue }
+        on[e] = keeps(op, al || ar || ed.la > 0, bl || br || ed.lb > 0)
+    }
+    on
+}
+
+/// The nodes where the edges of both geometries meet and nothing else an intersection keeps
+/// does: where lines cross, or the boundaries of areas only touch.
+priv fn meeting_points(arr: Arrangement, keep: [bool], on: [bool], mut out: Vec<Coord>) {
+    for v in 0..arr.nodes.len() {
+        let of_a = false
+        let of_b = false
+        let taken = for i in arr.first[v]..arr.first[v + 1] {
+            let e = arr.around[i] / 2
+            let l = arr.face[2 * e]
+            let r = arr.face[2 * e + 1]
+            if on[e] || keep[l] || keep[r] { break true }
+            let ed = arr.edges[e]
+            if ed.la > 0 || (arr.wa[l] > 0) != (arr.wa[r] > 0) { of_a = true }
+            if ed.lb > 0 || (arr.wb[l] > 0) != (arr.wb[r] > 0) { of_b = true }
+        } else {
+            false
+        }
+        if !taken && of_a && of_b { out.push(arr.nodes[v]) }
+    }
+}
+
+/// Where `p` lies in the geometry `parts` came from. A point on a line is on its boundary where
+/// an odd number of the ends of lines that are not closed meet, as the OGC's rule has it.
+priv fn locate_parts(p: Coord, parts: Parts) -> Location {
+    let at = locate_shapes(p, parts)
+    if at != .Outside { return at }
+    for q in parts.points {
+        if q.same_xy(p) { return .Inside }
+    }
+    .Outside
+}
+
+/// Where `p` lies in the polygons and lines of `parts`, leaving its points out.
+priv fn locate_shapes(p: Coord, parts: Parts) -> Location {
+    let boundary = false
+    for rings in parts.polys {
+        if rings.len() == 0 || !bbox_of(rings[0]).contains(p) { continue }
+        match locate_in_polygon(p, rings) {
+            .Inside => return .Inside,
+            .Boundary => boundary = true,
+            .Outside => {},
+        }
+    }
+    if boundary { return .Boundary }
+    let ends: u64 = 0
+    let on = false
+    for line in parts.lines {
+        let n = line.len()
+        if n == 0 { continue }
+        if !line[0].same_xy(line[n - 1]) {
+            if p.same_xy(line[0]) { ends += 1 }
+            if p.same_xy(line[n - 1]) { ends += 1 }
+        }
+        if on { continue }
+        if n == 1 && p.same_xy(line[0]) { on = true }
+        for i in 1..n {
+            if on_segment(p, line[i - 1], line[i]) {
+                on = true
+                break
+            }
+        }
+    }
+    if ends % 2 == 1 { return .Boundary }
+    if on { return .Inside }
+    .Outside
+}
+
+/// `pts` with each place once, in the order they first come.
+priv fn distinct_points(pts: [Coord]) -> Vec<Coord> {
+    let seen: Map<(f64, f64), bool> = Map.new()
+    let out: Vec<Coord> = []
+    for c in pts {
+        let key = (c.x + 0.0, c.y + 0.0)
+        if seen.lookup(key) == .None {
+            seen.insert(key, true)
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// The parts of `g` of the dimensions `of` has parts of: of the intersection of a polygon with
+/// another, the polygons, without the lines and points where their boundaries only touch.
+pub fn Geometry.parts_like(g: Geometry, of: Geometry) -> Geometry {
+    let p = parts_of(g)
+    let like = parts_of(of)
+    let polys: Vec<Vec<Vec<Coord>>> = if like.polys.len() > 0 { p.polys } else { [] }
+    let lines: Vec<Vec<Coord>> = if like.lines.len() > 0 { p.lines } else { [] }
+    let points: Vec<Coord> = if like.points.len() > 0 { p.points } else { [] }
+    assemble(move polys, move lines, move points)
+}
+
+/// One geometry of polygons, lines and points: a single one or a multi when there is one kind,
+/// and a collection of the parts, polygons first, when there are more.
+priv fn assemble(move polys: Vec<Vec<Vec<Coord>>>, move lines: Vec<Vec<Coord>>, move points: Vec<Coord>) -> Geometry {
+    let kinds: u64 = 0
+    if polys.len() > 0 { kinds += 1 }
+    if lines.len() > 0 { kinds += 1 }
+    if points.len() > 0 { kinds += 1 }
+    if kinds == 0 { return .Empty }
+    if kinds == 1 {
+        if polys.len() == 1 { return .Polygon(polys[0].clone()) }
+        if polys.len() > 1 { return .MultiPolygon(polys) }
+        if lines.len() == 1 { return .LineString(lines[0].clone()) }
+        if lines.len() > 1 { return .MultiLineString(lines) }
+        if points.len() == 1 { return .Point(points[0]) }
+        return .MultiPoint(points)
+    }
+    let parts: Vec<Geometry> = []
+    for p in polys {
+        parts.push(.Polygon(p.clone()))
+    }
+    for l in lines {
+        parts.push(.LineString(l.clone()))
+    }
+    for c in points {
+        parts.push(.Point(c))
+    }
+    .Collection(parts)
+}
+
+priv const PLANAR: ValidOptions = ValidOptions { geographic: false }
+
+priv fn box_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Coord> {
+    [xy(x0, y0), xy(x1, y0), xy(x1, y1), xy(x0, y1), xy(x0, y0)]
+}
+
+test "squares that overlap: intersection, union, difference and symmetric difference" {
+    let a = Geometry.Polygon([box_ring(0.0, 0.0, 2.0, 2.0)])
+    let b = Geometry.Polygon([box_ring(1.0, 1.0, 3.0, 3.0)])
+    let i = a.intersection(b)
+    assert i.kind() == .Polygon
+    assert i.area() == 1.0
+    let u = a.union(b)
+    assert u.kind() == .Polygon
+    assert u.area() == 7.0
+    let d = a.difference(b)
+    assert d.area() == 3.0
+    let s = a.sym_difference(b)
+    assert s.kind() == .MultiPolygon
+    assert s.area() == 6.0
+    assert i.is_valid(PLANAR) && u.is_valid(PLANAR) && d.is_valid(PLANAR) && s.is_valid(PLANAR)
+}
+
+test "a square with a hole cut by another keeps the hole where it should" {
+    let a = Geometry.Polygon([box_ring(0.0, 0.0, 10.0, 10.0), [xy(4.0, 4.0), xy(4.0, 6.0), xy(6.0, 6.0), xy(6.0, 4.0), xy(4.0, 4.0)]])
+    let b = Geometry.Polygon([box_ring(3.0, 3.0, 12.0, 7.0)])
+    let i = a.intersection(b)
+    assert i.area() == 7.0 * 4.0 - 4.0
+    let d = a.difference(b)
+    assert d.area() == 96.0 - 24.0
+    assert d.kind() == .Polygon
+    // The other square fills the hole and reaches out 2 past the side.
+    let u = a.union(b)
+    assert u.area() == 96.0 + 4.0 + 2.0 * 4.0
+    // A hole inside the other square is filled by the union.
+    let fill = Geometry.Polygon([box_ring(3.0, 3.0, 7.0, 7.0)])
+    let whole = a.union(fill)
+    if whole is .Polygon(rings) { assert rings.len() == 1 } else { assert false }
+    assert whole.area() == 100.0
+}
+
+test "shapes that touch meet in lines and points" {
+    let a = Geometry.Polygon([box_ring(0.0, 0.0, 1.0, 1.0)])
+    let side = Geometry.Polygon([box_ring(1.0, 0.0, 2.0, 1.0)])
+    let corner = Geometry.Polygon([box_ring(1.0, 1.0, 2.0, 2.0)])
+    assert a.intersection(side) == .LineString([xy(1.0, 0.0), xy(1.0, 1.0)]) || a.intersection(side) == .LineString([xy(1.0, 1.0), xy(1.0, 0.0)])
+    assert a.intersection(corner) == .Point(xy(1.0, 1.0))
+    assert a.intersection(side).parts_like(a) == .Empty
+    let half = Geometry.Polygon([box_ring(0.5, 0.0, 2.0, 2.0)])
+    assert a.intersection(Geometry.Collection([half, corner.clone()])).parts_like(a).kind() == .Polygon
+    let u = a.union(side)
+    assert u.kind() == .Polygon && u.area() == 2.0
+    // Squares that touch at a corner stay apart.
+    let v = a.union(corner)
+    assert v.kind() == .MultiPolygon && v.is_valid(PLANAR)
+}
+
+test "lines and points overlay areas and each other" {
+    let sq = Geometry.Polygon([box_ring(0.0, 0.0, 2.0, 2.0)])
+    let line = Geometry.LineString([xy(-1.0, 1.0), xy(3.0, 1.0)])
+    let inside = line.intersection(sq)
+    assert inside == .LineString([xy(0.0, 1.0), xy(2.0, 1.0)])
+    let outside = line.difference(sq)
+    assert outside.kind() == .MultiLineString
+    assert outside.length() == 2.0
+    let cross = line.intersection(Geometry.LineString([xy(1.0, -1.0), xy(1.0, 3.0)]))
+    assert cross == .Point(xy(1.0, 1.0))
+    let pts = Geometry.MultiPoint([xy(1.0, 1.0), xy(5.0, 5.0), xy(2.0, 1.0)])
+    assert pts.intersection(sq) == .MultiPoint([xy(1.0, 1.0), xy(2.0, 1.0)])
+    assert pts.difference(sq) == .Point(xy(5.0, 5.0))
+    let u = sq.union(pts)
+    assert u.kind() == .GeometryCollection
+    // A line that runs along a boundary is in the intersection, and nothing of it is left over.
+    let edge = Geometry.LineString([xy(0.0, 0.0), xy(2.0, 0.0)])
+    assert edge.intersection(sq).length() == 2.0
+    assert edge.difference(sq) == .Empty
+}
+
+test "union_all merges overlapping polygons into valid ones" {
+    let gs: Vec<Geometry> = []
+    for i in 0..10 {
+        let x = i.to_f64()
+        gs.push(.Polygon([box_ring(x, 0.0, x + 1.5, 1.0)]))
+    }
+    let u = union_all(gs)
+    assert u.kind() == .Polygon
+    assert (u.area() - 10.5).abs() < 1e-12
+    // A bow tie, which crosses itself, comes out as its two triangles.
+    let bow = Geometry.Polygon([[xy(0.0, 0.0), xy(2.0, 2.0), xy(2.0, 0.0), xy(0.0, 2.0), xy(0.0, 0.0)]])
+    let fixed = bow.unary_union()
+    assert fixed.is_valid(PLANAR)
+    // A shell that touches itself at a point, closing off a triangle: the triangle becomes a hole
+    // that touches the shell there.
+    let pinched = Geometry.Polygon([[xy(0.0, 0.0), xy(4.0, 0.0), xy(4.0, 4.0), xy(2.0, 4.0), xy(3.0, 2.0), xy(1.0, 2.0), xy(2.0, 4.0), xy(0.0, 4.0), xy(0.0, 0.0)]])
+    let opened = pinched.unary_union()
+    if opened is .Polygon(rings) { assert rings.len() == 2 } else { assert false }
+    assert opened.area() == 14.0
+    assert opened.is_valid(PLANAR)
+}
+
+test "overlay keeps the area identity on irregular shapes" {
+    // Two stars, turned against each other.
+    let star_a: Vec<Coord> = []
+    let star_b: Vec<Coord> = []
+    for i in 0..41 {
+        let t = i.to_f64() * std.f64.PI / 20.0
+        let r = if i % 2 == 0 { 10.0 } else { 4.0 }
+        star_a.push(xy(r * std.f64.cos(t), r * std.f64.sin(t)))
+        star_b.push(xy(r * std.f64.cos(t + 0.1) + 1.3, r * std.f64.sin(t + 0.1) + 0.7))
+    }
+    let a = Geometry.Polygon([star_a])
+    let b = Geometry.Polygon([star_b])
+    let i = a.intersection(b)
+    let u = a.union(b)
+    let d = a.difference(b)
+    let s = a.sym_difference(b)
+    assert i.is_valid(PLANAR) && u.is_valid(PLANAR) && d.is_valid(PLANAR) && s.is_valid(PLANAR)
+    let tol = 1e-9 * a.area()
+    assert (u.area() - (a.area() + b.area() - i.area())).abs() < tol
+    assert (d.area() - (a.area() - i.area())).abs() < tol
+    assert (s.area() - (u.area() - i.area())).abs() < tol
+}
