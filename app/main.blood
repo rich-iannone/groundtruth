@@ -25,7 +25,7 @@ options, to start the window so:
   --download              open the sheet to download an area
   --table                 show the table
   --health                check the top file's health, and show it in the Layer view's info
-  --panel inspector|measure|style|info|tools|hidden
+  --panel inspector|measure|style|info|tools|history|hidden
                           show this view in the panel at the right, or hide the panel
   --palette TEXT          open the command palette, searching for TEXT
   --tool COMMAND          choose this tool, by its `gtx` command, in the Tools view
@@ -41,7 +41,10 @@ options, to start the window so:
   --large-areas skipped|found
                           pass over the countries, seas and lakes much larger than the view,
                           or find them, without keeping the choice
-  --theme light|dark      show the window in this theme; on a Mac, it starts as the system's"
+  --theme light|dark      show the window in this theme; on a Mac, it starts as the system's
+
+A FILE is a layer's file; a project, a .gt folder or the .gtz it is shared as, which is opened
+alone; or the public https URL of a layer, read with no credentials, as Open URL reads it."
 
 /// How the app is to run, from its arguments.
 priv struct Options {
@@ -162,13 +165,13 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             } else if a == "--basemap" {
                 o.basemap = .Some(basemap_named(value) ?? fail Usage { message: "`--basemap` is imagery, map or none, not `$value`" })
             } else if a == "--panel" {
-                let known: Vec<str> = ["inspector", "measure", "style", "info", "tools", "hidden"]
+                let known: Vec<str> = ["inspector", "measure", "style", "info", "tools", "history", "hidden"]
                 let ok = for w in known {
                     if w == value { break true }
                 } else {
                     false
                 }
-                if !ok { fail Usage { message: "`--panel` is inspector, measure, style, info, tools or hidden, not `$value`" } }
+                if !ok { fail Usage { message: "`--panel` is inspector, measure, style, info, tools, history or hidden, not `$value`" } }
                 o.panel = .Some(value.clone())
             } else if a == "--measure" {
                 for part in std.text.split(value, "/") {
@@ -249,10 +252,12 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
     o
 }
 
-/// Runs the app with the command line's arguments. It reads files on this computer only: its
-/// `gtx.vfs.Net` is `Net.Off`. Its `http.Client` fetches public data with no credentials, each
-/// request tried again after a moment if it failed: the streets' tiles, and the areas downloaded,
-/// whose worker reads Overture's files over `gtx.net.Net.Https` from the addresses it checks.
+/// Runs the app with the command line's arguments. Its `gtx.vfs.Net` is `Net.Off`, for the files
+/// opened to be read on this computer only. Its `http.Client` fetches public data with no
+/// credentials, each request tried again after a moment if it failed: the streets' tiles, and the
+/// areas downloaded, whose worker reads Overture's files over `gtx.net.Net.Https` from the
+/// addresses it checks, as it reads the layers at the URLs opened; those on the command line are
+/// read over it too, before the window opens.
 pub fn main() -> u8 {
     provide {
         http.Client.Host,
@@ -348,16 +353,45 @@ pub fn write_recent(path: str, recent: [str]) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Reads the files at `paths` and adds them to the map, and to those opened lately; those that
-/// cannot be read are named in `note`, and on standard error.
+/// Reads the files at `paths` and adds them to the map, and to those opened lately, as a step of
+/// the history; those that cannot be read are named in `note`, and on standard error. A project
+/// among them, a `.gt` folder or a `.gtz`, is opened alone, in place of the map, which is closed.
+/// A public https URL among them is read here, over the `gtx.vfs.Net` given, with what Open URL
+/// refuses refused: the command line's are, before the window opens, over https.
 pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     let read: Vec<(str, gtx.table.Layer)> = []
     let failed: Vec<str> = []
+    let noticed = false
     for p in paths {
+        if gtx.project.is_project(p) || p.ends_with(gtx.project.ZIP_EXTENSION) {
+            s.close_map(.Open { path: p.clone() })
+            return
+        }
+    }
+    for given in paths {
+        let p = given.clone()
+        let remote = false
+        if gtx.vfs.is_url(given) {
+            let place = (try { gtx.vfs.place(given)? }).ok()
+            if place is .Some(.Local(path)) {
+                p = path
+            } else {
+                let why = s.why_not_fetched(given)
+                if why != "" {
+                    std.sys.Stdio.eprintln("error[open-url]: $why")
+                    failed.push(why)
+                    continue
+                }
+                remote = true
+                // As `gtx` says it, before the first is fetched.
+                if !noticed { std.sys.Stdio.eprintln(gtx.cli.net_note()) }
+                noticed = true
+            }
+        }
         try {
-            let r = gtx.cli.open_layer(p)?
+            let r = if remote { gtx.cli.open_url(p)? } else { gtx.cli.open_layer(p)? }
             read.push((p.clone(), r.layer))
-            s.note_opened(p)
+            if !remote { s.note_opened(p) }
         } catch {
             gtx.cli.OpenError { code, message } => {
                 std.sys.Stdio.eprintln("error[$code]: $message")
@@ -365,7 +399,10 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
             },
         }
     }
+    let n = read.len()
+    let first = if n > 0 { read[0].1.name.clone() } else { "" }
     s.add(move read)
+    if n > 0 { s.record_as(if n == 1 { "Open $first" } else { "Open $n layers" }, .None) }
     if failed.len() > 0 { s.note = std.text.join(failed, "; ") }
 }
 
@@ -642,7 +679,7 @@ priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.s
         }
     }
     // A layer made here is now in a file.
-    if whole && said.starts_with("exported") && s.files[i].path == "" { s.files[i].path = path.clone() }
+    if whole && said.starts_with("exported") && s.files[i].path == "" && s.files[i].data == "" { s.files[i].path = path.clone() }
     s.note = said
 }
 
@@ -663,7 +700,7 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
     let changed = false
     if s.asking {
         s.asking = false
-        let picked = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open files"), prompt: .Some("Open"), allows_multiple: true })? } catch {
+        let picked = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open files"), prompt: .Some("Open"), can_choose_directories: true, allows_multiple: true })? } catch {
             e => {
                 s.note = "cannot ask which files to open: ${dialog_failure(e)}"
                 .None
@@ -730,6 +767,8 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
             changed = true
         }
     }
+    // The view a project opened was saved at.
+    if s.go_to_kept_view() { changed = true }
     if s.step_flight(std.perf.now_ns()) { changed = true }
     // The globe turned: its sources projected to face where it now does, roughly and drawn so at
     // once as it is dragged, or else in full.
@@ -760,6 +799,25 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         s.saving = .Nothing
         save(mut s, what, pics)
         changed = true
+    }
+    // The tool asked to run, as the op log records it; and what was asked of projects: saving,
+    // and then what closing the map goes on to, which may ask which project to open.
+    if s.tool_job is .Some(_) {
+        s.run_job()
+        changed = true
+    }
+    for _ in 0..2 {
+        if s.project_ask != .Nothing {
+            let ask = s.project_ask
+            s.project_ask = .Nothing
+            if !s.ask_project(ask) { s.then = .None }
+            changed = true
+        }
+        let then = s.then.take()
+        if move then is .Some(t) {
+            s.go_on_to(t)
+            changed = true
+        }
     }
     if s.light != pics.light {
         pics.light = s.light
@@ -839,7 +897,7 @@ priv fn reveal(mut s: App) needs { std.sys.Fs, ui.desktop.Host } {
 /// Whether (`x`, `y`) in the window is over the map pane, and where it is in the pane, when
 /// nothing is open over the map.
 priv fn in_pane(s: App, w: ui.Scene<Msg>, x: f64, y: f64) -> Option<gtx.geom.Coord> {
-    if s.help || s.palette || s.crs_picker || s.downloads.sheet { return .None }
+    if s.help || s.palette || s.crs_picker || s.downloads.sheet || s.url_sheet || s.unsaved is .Some(_) { return .None }
     let r = w.rect_of(pane_id()) ?? return .None
     let px = x - r.x.to_f64()
     let py = y - r.y.to_f64()
@@ -905,7 +963,7 @@ priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
 }
 
 /// Starts the window as the options ask, or says what is wrong with them.
-priv fn start(mut s: App, o: Options) -> str {
+priv fn start(mut s: App, o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gtx.vfs.Net } {
     if o.crs is .Some(code) {
         s.pick_crs(code)
         if s.crs_error != "" { return "`--crs`: ${s.crs_error}" }
@@ -957,6 +1015,7 @@ priv fn start(mut s: App, o: Options) -> str {
             }
         }
         let _ = on(mut s, Msg.ToolFor { command: command.clone(), params: o.params.clone(), run: o.run }, ui.Cmds.new())
+        s.run_job()
         s.settings_dirty = false
         if s.tool_error != "" { return "`--tool $command`: ${s.tool_error}" }
     }
@@ -964,7 +1023,7 @@ priv fn start(mut s: App, o: Options) -> str {
     // choice is not kept.
     if o.panel is .Some(name) {
         if !open && (name == "style" || name == "info" || name == "tools") { return "`--panel $name` needs a file" }
-        let msg = if name == "inspector" { Msg.Tab { tab: .Inspect } } else if name == "measure" { Msg.Tab { tab: .Measure } } else if name == "style" { Msg.LayerPart { part: .Style } } else if name == "info" { Msg.LayerPart { part: .Info } } else if name == "tools" { Msg.Tab { tab: .Tools } } else { Msg.Side { on: false } }
+        let msg = if name == "inspector" { Msg.Tab { tab: .Inspect } } else if name == "measure" { Msg.Tab { tab: .Measure } } else if name == "style" { Msg.LayerPart { part: .Style } } else if name == "info" { Msg.LayerPart { part: .Info } } else if name == "tools" { Msg.Tab { tab: .Tools } } else if name == "history" { Msg.Tab { tab: .History } } else { Msg.Side { on: false } }
         let _ = on(mut s, move msg, ui.Cmds.new())
         s.settings_dirty = false
     }
@@ -1057,8 +1116,10 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
     if bookmarks != "" { app.bookmarks.kept = read_bookmarks(bookmarks) }
     if !offscreen {
         app.recent_path = kept
-        app.measures.path = measures
-        app.bookmarks.path = bookmarks
+        app.measures.path = measures.clone()
+        app.bookmarks.path = bookmarks.clone()
+        app.own_measures = measures
+        app.own_bookmarks = bookmarks
         app.settings_path = settings_file(app.home)
         app.read_settings(app.settings_path)
         let _ = gtx.app.native.attach()
@@ -1083,9 +1144,17 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         app.basemap_chosen = true
     }
     // The streets, unless asked not to draw them, or to draw only those kept.
-    if std.sys.Env.var("GROUNDTRUTH_STREETS") == .Some("off") { app.streets.on = false }
+    if std.sys.Env.var("GROUNDTRUTH_STREETS") == .Some("off") {
+        app.streets.on = false
+        app.streets_barred = true
+    }
     if o.offline { app.set_offline(true) }
-    app.open(o.files)
+    // The layers at public https URLs given are read now, as the files are, for the options to
+    // go on with them.
+    provide { gtx.net.Net.Https } { app.open(o.files) }
+    // A project, opened at once, for the options to go on with its layers.
+    let then = app.then.take()
+    if move then is .Some(t) { app.go_on_to(t) }
     if app.map is .None && app.earth is .Some(_) { app.rebuild([], true) }
     let wrong = start(mut app, o)
     if wrong != "" {
@@ -1093,6 +1162,9 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         sh.close()
         return 2
     }
+    // The map as it starts, with what the options did to it, is where its history begins.
+    let begun = app.steps.begun.clone()
+    app.reset_steps(begun)
     let pics = Pictures.new()
     pics.light = light
     // The streets' worker, reading their tiles as the window asks, and the downloads', fetching
@@ -1129,13 +1201,16 @@ priv fn shoot(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut pics: P
     let started = std.perf.now_ns()
     let round: u64 = 0
     let pinned: Option<u64> = .None
+    let placed: Option<u64> = .None
     loop {
-        // Once the pane is laid out and the map framed in it.
-        if round == 2 {
-            if o.at is .Some((c, z)) { app.go_to_zoom(c.x, c.y, z, false) }
-        }
         let late = std.perf.now_ns() - started > SHOT_WAIT_NS
-        if pinned == .None && round >= 4 && (!app.streets_busy() || late) {
+        // Once the pane is laid out, and the map framed in it with the layers at URLs on it.
+        if placed == .None && round >= 2 && (app.downloads.reading == 0 || late) {
+            if o.at is .Some((c, z)) { app.go_to_zoom(c.x, c.y, z, false) }
+            placed = .Some(round)
+        }
+        // Once the streets' tiles have come.
+        if pinned == .None && placed is .Some(r) && round >= r + 2 && (!app.streets_busy() || late) {
             if o.pin is .Some(c) { pin_at(mut app, c) }
             pinned = .Some(round)
         }
@@ -1144,6 +1219,11 @@ priv fn shoot(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut pics: P
         }
         let _ = streets_step(mut app, talk.asks, talk.words, if app.streets_busy() && !late { 50000000 } else { 0 }, false)
         let _ = downloads_step(mut app, talk.area_asks, talk.area_words)
+        // While a layer at a URL is read, and nothing else, what the worker says is waited for.
+        if app.downloads.reading > 0 && !app.streets_busy() && !late {
+            let first = talk.area_words.recv_timeout(50000000)
+            if move first is .Ok(word) { app.heard_area(move word) }
+        }
         let _ = turn(mut app, mut sh, w, mut pics, true)
         w.invalidate()
         let kind = w.step_host_with(app, mut sh, draw)
@@ -1180,7 +1260,16 @@ priv fn window_loop(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut p
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
             sh.poll_inputs_with(wait, mut into, mut w, mut app, text, draw, on)
         }
-        if !open { break }
+        if !open {
+            // Asked to close, the window stays open to ask first whether to save what would be
+            // lost.
+            if app.hold_quit() {
+                open = true
+                w.invalidate()
+                continue
+            }
+            break
+        }
         // A right click asks for its menu; the menu holds the pointer until it closes.
         let asked = app.context
         app.context = .None
@@ -1208,6 +1297,7 @@ priv fn window_loop(mut app: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut p
         if streets_step(mut app, talk.asks, talk.words, 0, pics.map.under_way() != .None) { w.invalidate() }
         if downloads_step(mut app, talk.area_asks, talk.area_words) { w.invalidate() }
         if turn(mut app, mut sh, w, mut pics, false) { w.invalidate() }
+        if app.quitting { break }
         for p in app.to_note { gtx.app.native.note_recent(p) }
         app.to_note = []
         let menus = menu_bar(app)
