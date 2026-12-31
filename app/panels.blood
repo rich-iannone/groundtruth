@@ -853,14 +853,32 @@ priv fn field_picker(s: App, k: Looks, picking: Picking, mut v: ui.View<Msg>) {
 priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
     let ops = gtx.ops.registry()
     v.text_box("about", "Run one of gtx's operations on the layer: a new layer goes on the map, or a report shows here.", .Fill, .Hug, k.dim)
-    v.col("list", ui.Box { gap: 4.0 }) { v =>
-        let at: u64 = 0
-        while at < ops.len() {
-            v.row_ix(at, ui.Box { gap: 4.0 }) { v =>
-                for t in at..std.num.min(at + 2, ops.len()) {
-                    v.button_box("t${t - at}", tool_title(ops[t]), .Fill, .Hug, if s.tool == t { k.tile_on } else { k.tile }, Msg.Tool { at: t })
+    // The groups, four to a row, and the tools of the one shown, two to a row, so that the form
+    // of the tool picked is in view under them.
+    let groups = tool_groups()
+    let open = std.num.min(s.tool_group, groups.len() - 1)
+    v.col("groups", ui.Box { gap: 4.0 }) { v =>
+        let first: u64 = 0
+        while first < groups.len() {
+            v.row_ix(first, ui.Box { gap: 4.0 }) { v =>
+                for g in first..std.num.min(first + 4, groups.len()) {
+                    let (title, _) = groups[g]
+                    v.button_styled("g${g - first}", title, if g == open { k.chip_on } else { k.chip }, Msg.ToolGroup { at: g })
                 }
-                if at + 1 >= ops.len() { v.spacer("t1", .Fill, .Fixed(0.0)) }
+            }
+            first += 4
+        }
+    }
+    let (_, tools) = groups[open]
+    v.col("list", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        let at: u64 = 0
+        while at < tools.len() {
+            v.row_ix(at, ui.Box { gap: 4.0 }) { v =>
+                for i in at..std.num.min(at + 2, tools.len()) {
+                    let t = tools[i]
+                    v.button_box("t${i - at}", tool_title(ops[t]), .Fill, .Hug, if s.tool == t { k.tile_on } else { k.tile }, Msg.Tool { at: t })
+                }
+                if at + 1 >= tools.len() { v.spacer("t1", .Fill, .Fixed(0.0)) }
             }
             at += 2
         }
@@ -901,6 +919,21 @@ priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
                     v.field("value", param.name, now, ui.FieldSpec { h: .Fixed(28.0), style: k.field, font }, |move t| Msg.ToolArg { param: p, value: t })
                     v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RunTool)
                     if param.kind == .Bbox { v.button_styled("view", "Use the view", k.chip, Msg.UseView { param: p }) }
+                    // A field of another layer is picked among its fields, in rows of three.
+                    let fields = s.param_fields(p)
+                    if fields.len() > 0 {
+                        v.col("fields", ui.Box { gap: 4.0 }) { v =>
+                            let first: u64 = 0
+                            while first < std.num.min(fields.len(), 12) {
+                                v.row_ix(first, ui.Box { gap: 4.0 }) { v =>
+                                    for f in first..std.num.min(first + 3, std.num.min(fields.len(), 12)) {
+                                        v.button_styled("f${f - first}", clipped(fields[f], 14), if now == fields[f] { k.chip_on } else { k.chip }, Msg.ToolArg { param: p, value: fields[f].clone() })
+                                    }
+                                }
+                                first += 3
+                            }
+                        }
+                    }
                 },
             }
             v.text_box("doc", param.doc, .Fill, .Hug, k.dim)
