@@ -1,0 +1,232 @@
+namespace gtx.project
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+priv fn atlas() -> Project {
+    let rivers = Style.default()
+    rivers.color = "water"
+    rivers.size = "bold"
+    let countries = Style.default()
+    countries.color = "sand"
+    countries.opacity = 0.8
+    countries.color_by = "pop_est"
+    countries.classes = 7
+    countries.ramp = "cool-warm"
+    countries.labels = false
+    countries.filter = "continent = 'Europe'"
+    Project {
+        writer: "GroundTruth 0.1.0"
+        layers: [
+            Layer { name: "rivers", source: "data/rivers.geojson", shown: true, style: rivers },
+            Layer { name: "countries", source: "../countries.fgb", shown: false, style: countries },
+        ]
+        active: "countries"
+        map: Settings { crs: "EPSG:3035", globe: false, basemap: "map", labels: true, graticule: false, halo: true, streets: true }
+        view: .Some(View { lon: 10.4512345678, lat: 51.1, zoom: 4.256 })
+    }
+}
+
+priv fn parse_error(text: str) -> Error {
+    let r = try { Project.parse(text)? }
+    if r is .Err(e) { e } else { Error { code: "none", message: "" } }
+}
+
+test "a project is written as text, with what is as a layer starts left out" {
+    let text = atlas().to_json()
+    let want = "{
+  \"format\": \"groundtruth-project\",
+  \"version\": 1,
+  \"writer\": \"GroundTruth 0.1.0\",
+  \"layers\": [
+    {
+      \"name\": \"rivers\",
+      \"source\": \"data/rivers.geojson\",
+      \"style\": {
+        \"color\": \"water\",
+        \"size\": \"bold\"
+      }
+    },
+    {
+      \"name\": \"countries\",
+      \"source\": \"../countries.fgb\",
+      \"shown\": false,
+      \"style\": {
+        \"color\": \"sand\",
+        \"opacity\": 0.8,
+        \"color_by\": \"pop_est\",
+        \"classes\": 7,
+        \"ramp\": \"cool-warm\",
+        \"labels\": false,
+        \"filter\": \"continent = 'Europe'\"
+      }
+    }
+  ],
+  \"active\": \"countries\",
+  \"map\": {
+    \"crs\": \"EPSG:3035\",
+    \"globe\": false,
+    \"basemap\": \"map\",
+    \"labels\": true,
+    \"graticule\": false,
+    \"halo\": true,
+    \"streets\": true
+  },
+  \"view\": {
+    \"center\": [10.451235, 51.1],
+    \"zoom\": 4.26
+  }
+}
+"
+    assert text == want
+    // Read back, it is the project, to the places the view is kept to.
+    let back = Project.parse(text)?
+    let p = atlas()
+    p.view = .Some(View { lon: 10.451235, lat: 51.1, zoom: 4.26 })
+    assert back == p
+    assert back.to_json() == text
+}
+
+test "a project with nothing in it, and one with what it does not know, are read" {
+    let empty = Project.new("")
+    let text = empty.to_json()
+    assert std.text.contains(text, "\"layers\": []")
+    assert Project.parse(text)? == empty
+    let p = Project.parse("{\"format\":\"groundtruth-project\",\"version\":1,\"later\":[1,2],\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\",\"tags\":{}}]}")?
+    assert p.layers.len() == 1 && p.layers[0].style == Style.default() && p.layers[0].shown
+    assert p.map == Settings.default() && p.view == .None && p.active == ""
+}
+
+test "what is not a project, or not one this reads, is refused, saying why" {
+    assert parse_error("{\"format\":").code == "project-invalid"
+    assert std.text.contains(parse_error("{\"format\":").message, "not JSON")
+    assert std.text.contains(parse_error("[]").message, "not a JSON object")
+    assert std.text.contains(parse_error("{\"version\":1}").message, "not a GroundTruth project")
+    let newer = parse_error("{\"format\":\"groundtruth-project\",\"version\":2}")
+    assert newer.code == "project-version" && std.text.contains(newer.message, "version 2") && std.text.contains(newer.message, "reads version 1")
+    let head = "{\"format\":\"groundtruth-project\",\"version\":1,"
+    assert parse_error("$head\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\",\"style\":{\"color\":\"colour\"}}]}").message == "layer `a`: style's `color` is sand, water, red, orange, gold, green, teal, blue, purple, gray or ink, not `colour`"
+    assert std.text.contains(parse_error("$head\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\",\"style\":{\"opacity\":2}}]}").message, "`opacity` is from 0 to 1")
+    assert std.text.contains(parse_error("$head\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\",\"style\":{\"classes\":9}}]}").message, "`classes` is from 2 to 7")
+    assert std.text.contains(parse_error("$head\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\",\"style\":{\"ramp\":\"rainbow\"}}]}").message, "cool-warm, not `rainbow`")
+    assert parse_error("$head\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\"},{\"name\":\"a\",\"source\":\"b.csv\"}]}").message == "two layers are called `a`"
+    assert parse_error("$head\"layers\":[{\"source\":\"a.csv\"}]}").message == "layer 1: `name` is missing"
+    assert parse_error("$head\"layers\":[{\"name\":\"a\"}]}").message == "layer `a`: `source` is missing"
+    assert parse_error("$head\"layers\":[{\"name\":\"a\",\"source\":\"a.csv\",\"shown\":\"yes\"}]}").message == "layer `a`: `shown` must be true or false"
+    assert std.text.contains(parse_error("$head\"layers\":[],\"active\":\"b\"}").message, "no layer is called")
+    assert std.text.contains(parse_error("$head\"map\":{\"basemap\":\"satellite\"}}").message, "map's `basemap` is imagery, map or none")
+    assert std.text.contains(parse_error("$head\"view\":{\"center\":[200,0],\"zoom\":3}}").message, "longitude from -180 to 180")
+    assert std.text.contains(parse_error("$head\"view\":{\"center\":[0],\"zoom\":3}}").message, "[longitude, latitude]")
+    assert std.text.contains(parse_error("$head\"view\":{\"center\":[0,0],\"zoom\":30}}").message, "`zoom` is from 0 to 22")
+}
+
+test "a layer's source is kept relative to the project when it is beside it" {
+    assert source_of("/home/ana/atlas/Atlas.gt", "/home/ana/atlas/Atlas.gt/data/rivers.geojson") == "data/rivers.geojson"
+    assert source_of("/home/ana/atlas/Atlas.gt", "/home/ana/atlas/countries.fgb") == "../countries.fgb"
+    assert source_of("/home/ana/atlas/Atlas.gt", "/home/ana/atlas/in/roads.gpkg") == "../in/roads.gpkg"
+    assert source_of("/home/ana/atlas/Atlas.gt", "/data/shared/coast.shp") == "/data/shared/coast.shp"
+    assert source_of("/home/ana/atlas/Atlas.gt", "https://example.com/a.fgb") == "https://example.com/a.fgb"
+    // A project at the top of the disk keeps what is beside it as it is.
+    assert source_of("/Atlas.gt", "/countries.fgb") == "/countries.fgb"
+    assert source_path("/home/ana/atlas/Atlas.gt", "data/rivers.geojson") == "/home/ana/atlas/Atlas.gt/data/rivers.geojson"
+    assert source_path("/home/ana/atlas/Atlas.gt", "../countries.fgb") == "/home/ana/atlas/countries.fgb"
+    assert source_path("/home/ana/atlas/Atlas.gt", "/data/shared/coast.shp") == "/data/shared/coast.shp"
+    assert source_path("/home/ana/atlas/Atlas.gt", "https://example.com/a.fgb") == "https://example.com/a.fgb"
+    assert is_data("data/rivers.geojson") && !is_data("../data/x.geojson") && !is_data("data/../x.geojson") && !is_data("rivers.geojson")
+}
+
+test "a project is named for its folder, and its folder found from what names it" {
+    assert name_of("/home/ana/Atlas.gt") == "Atlas" && name_of("/home/ana/Atlas.gt/") == "Atlas" && name_of("/home/ana/notes") == "notes"
+    assert is_project("/home/ana/Atlas.gt") && is_project("/home/ana/Atlas.gt/") && is_project("/home/ana/Atlas.gt/project.json")
+    assert !is_project("/home/ana/project.json") && !is_project("/home/ana/Atlas.gtz") && !is_project("/home/ana/a.geojson")
+    assert folder_of("/home/ana/Atlas.gt/project.json") == "/home/ana/Atlas.gt" && folder_of("/home/ana/Atlas.gt/") == "/home/ana/Atlas.gt"
+    assert file_stem("rivers") == "rivers" && file_stem("Lakes of Ontario (2024)") == "Lakes-of-Ontario-2024" && file_stem("../x") == "x"
+    assert file_stem("Québec") == "Québec" && file_stem("///") == "layer" && file_stem("a/b") == "a-b"
+}
+
+priv fn some_members() -> Vec<Member> {
+    let long: str = ""
+    for _ in 0..200 { long.push("the same words again and again; ") }
+    [
+        Member { path: "Atlas.gt/project.json", bytes: bytes_of(long) },
+        Member { path: "Atlas.gt/data/a b.geojson", bytes: bytes_of("{}") },
+        Member { path: "Atlas.gt/empty", bytes: [] },
+    ]
+}
+
+priv fn unzip_error(zip: [u8]) -> Error {
+    let r = try { unzip(zip, 1000000)? }
+    if r is .Err(e) { e } else { Error { code: "none", message: "" } }
+}
+
+/// A zip of one file called `path`.
+priv fn zip_of(path: str) -> Vec<u8> {
+    (try { zip([Member { path: path.clone(), bytes: bytes_of("x") }], "")? }).ok() ?? []
+}
+
+test "a zip holds its files, deflated when that makes them smaller, the same each time" {
+    let ms = some_members()
+    let z = zip(ms, "2026-12-31T14:05:09.5Z")?
+    assert z == zip(ms, "2026-12-31T14:05:09.5Z")?
+    assert z.len() < ms[0].bytes.len()
+    assert unzip(z, 1000000)? == ms
+    // The members' date and time, as MS-DOS keeps them.
+    assert dos_time("2026-12-31T14:05:09.5Z") == ((46 << 9) | (12 << 5) | 31, (14 << 11) | (5 << 5) | 4)
+    assert dos_time("") == (33, 0) && dos_time("1970-01-01T00:00:00Z") == (33, 0)
+    let (top, files) = project_in(ms)?
+    assert top == "Atlas.gt" && files.len() == 3 && files[0].path == "project.json" && files[1].path == "data/a b.geojson"
+}
+
+test "a zip that could write outside its folder, or is damaged or too big, is refused" {
+    assert unsafe_path("data/a.geojson") == ""
+    assert unzip_error(zip_of("../evil")).code == "zip-unsafe"
+    assert unzip_error(zip_of("Atlas.gt/../../evil")).code == "zip-unsafe"
+    assert unzip_error(zip_of("/etc/passwd")).code == "zip-unsafe"
+    assert unzip_error(zip_of("C:/x")).code == "zip-unsafe"
+    assert unzip_error(zip_of("a\\b")).code == "zip-unsafe"
+    assert unzip_error(zip_of("a//b")).code == "zip-unsafe"
+    let twice = zip([Member { path: "a", bytes: [] }, Member { path: "a", bytes: [] }], "")?
+    assert unzip_error(twice).message == "it holds `a` twice"
+    assert unzip_error(bytes_of("not a zip at all, but long enough")).code == "zip-invalid"
+    assert unzip_error([]).code == "zip-invalid"
+    // A byte changed in a file's data fails its CRC-32.
+    let z = zip_of("a.txt")
+    let bad = z.clone()
+    bad[35] = 0x79u8
+    assert std.text.contains(unzip_error(bad).message, "CRC-32")
+    // An encrypted file.
+    let locked = z.clone()
+    let central = z.len() - 22 - 51
+    locked[central + 8] = 0x01u8
+    assert unzip_error(locked).code == "zip-unsupported"
+    // Cut short.
+    assert unzip_error(z[0..z.len() - 3].to_vec()).code == "zip-invalid"
+    let packed = zip(some_members(), "")?
+    let big = try { unzip(packed, 100)? }
+    if big is .Err(e) { assert e.code == "zip-large" } else { assert false }
+    let loose = try { project_in([Member { path: "project.json", bytes: [] }])? }
+    if loose is .Err(e) { assert e.code == "zip-project" } else { assert false }
+    let two = try { project_in([Member { path: "A.gt/project.json", bytes: [] }, Member { path: "B.gt/project.json", bytes: [] }])? }
+    if two is .Err(e) { assert std.text.contains(e.message, "more than one folder") } else { assert false }
+    let none = try { project_in([Member { path: "A.gt/data/x", bytes: [] }])? }
+    if none is .Err(e) { assert std.text.contains(e.message, "no `project.json`") } else { assert false }
+}
+
+test "a project folder's files are listed and zipped, but not hidden ones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/Atlas.gt/data")?
+        std.sys.Fs.write("/w/Atlas.gt/project.json", bytes_of("{}"))?
+        std.sys.Fs.write("/w/Atlas.gt/oplog.jsonl", bytes_of(""))?
+        std.sys.Fs.write("/w/Atlas.gt/.DS_Store", bytes_of("x"))?
+        std.sys.Fs.write("/w/Atlas.gt/data/b.geojson", bytes_of("b"))?
+        std.sys.Fs.write("/w/Atlas.gt/data/a.geojson", bytes_of("a"))?
+        let files = files_in("/w/Atlas.gt")?
+        assert files == ["data/a.geojson", "data/b.geojson", "oplog.jsonl", "project.json"]
+        let ms = members_of("/w/Atlas.gt")?
+        assert ms.len() == 4 && ms[0].path == "Atlas.gt/data/a.geojson" && ms[0].bytes == bytes_of("a")
+        let (top, back) = project_in(unzip(zip(ms, "")?, 1000)?)?
+        assert top == "Atlas.gt" && back[3].path == "project.json"
+    }
+}
