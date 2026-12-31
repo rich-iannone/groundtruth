@@ -28,6 +28,9 @@ options, to start the window so:
   --panel inspector|measure|style|info|tools|hidden
                           show this view in the panel at the right, or hide the panel
   --palette TEXT          open the command palette, searching for TEXT
+  --tool COMMAND          choose this tool, by its `gtx` command, in the Tools view
+  --param NAME=VALUE      write this value in that tool's parameter NAME, once for each
+  --run                   run that tool on the top file
   --measure LON,LAT/...   measure along these points
   --measure-area          measure the area those points close
   --measurement N         pick the Nth of the measurements kept, to show in the Measure view
@@ -66,6 +69,11 @@ priv struct Options {
     /// The view the panel at the right shows, by its name in `USAGE`.
     panel: Option<str>
     palette: Option<str>
+    /// The tool chosen in the Tools view, by its command, what its parameters are given, by
+    /// their names, and whether it is run.
+    tool: Option<str>
+    params: Vec<(str, str)>
+    run: bool
     measure: Vec<gtx.geom.Coord>
     measure_area: bool
     /// The measurement kept to pick, from 1; 0 for none.
@@ -108,8 +116,8 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
-    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--size-by", "--where", "--panel", "--palette", "--measure", "--measurement", "--bookmark", "--theme", "--basemap", "--toolbar", "--large-areas"]
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, tool: .None, params: [], run: false, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--size-by", "--where", "--panel", "--palette", "--tool", "--param", "--measure", "--measurement", "--bookmark", "--theme", "--basemap", "--toolbar", "--large-areas"]
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -133,6 +141,18 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
                 o.condition = .Some(value.clone())
             } else if a == "--palette" {
                 o.palette = .Some(value.clone())
+            } else if a == "--tool" {
+                let known = for op in gtx.ops.registry() {
+                    if op.command == value { break true }
+                } else {
+                    false
+                }
+                if !known { fail Usage { message: "`--tool` is a `gtx` command, such as clip or buffer, not `$value`" } }
+                o.tool = .Some(value.clone())
+            } else if a == "--param" {
+                let kv = std.text.split_once(value, "=") ?? fail Usage { message: "`--param` is NAME=VALUE, not `$value`" }
+                if kv.before == "" { fail Usage { message: "`--param` is NAME=VALUE, not `$value`" } }
+                o.params.push((kv.before.clone(), kv.after.clone()))
             } else if a == "--theme" {
                 o.light = .Some(if value == "light" { true } else if value == "dark" { false } else { fail Usage { message: "`--theme` is light or dark, not `$value`" } })
             } else if a == "--toolbar" {
@@ -193,6 +213,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.table = true
         } else if a == "--health" {
             o.health = true
+        } else if a == "--run" {
+            o.run = true
         } else if a == "--globe" {
             o.globe = .Some(true)
         } else if a == "--flat" {
@@ -219,6 +241,10 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.files.push(a.clone())
         }
         i += 1
+    }
+    if o.tool == .None {
+        if o.params.len() > 0 { fail Usage { message: "`--param` needs `--tool`" } }
+        if o.run { fail Usage { message: "`--run` needs `--tool`" } }
     }
     o
 }
@@ -914,6 +940,25 @@ priv fn start(mut s: App, o: Options) -> str {
         if !open { return "`--health` needs a file" }
         let _ = on(mut s, Msg.CheckHealth, ui.Cmds.new())
         s.settings_dirty = false
+    }
+    // The tool, with its parameters as they start, run on the top file if asked; under the
+    // panel's view asked for.
+    if o.tool is .Some(command) {
+        if !open { return "`--tool` needs a file" }
+        for op in gtx.ops.registry() {
+            if op.command != command { continue }
+            for (name, _) in o.params {
+                let has = for p in op.params {
+                    if p.name == name { break true }
+                } else {
+                    false
+                }
+                if !has { return "`--param`: `$command` has no parameter `$name`" }
+            }
+        }
+        let _ = on(mut s, Msg.ToolFor { command: command.clone(), params: o.params.clone(), run: o.run }, ui.Cmds.new())
+        s.settings_dirty = false
+        if s.tool_error != "" { return "`--tool $command`: ${s.tool_error}" }
     }
     // The panel's view, before measuring, which shows the Measure view; as with `--toolbar`, the
     // choice is not kept.

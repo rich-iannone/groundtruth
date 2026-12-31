@@ -1277,6 +1277,18 @@ test "the new options are read, and mistakes in them said" {
     assert legs == "`--measure` takes two numbers, as `1,2`, not `10`"
     let (_, crs) = parsed(args_of(["--crs"]))
     assert crs == "`--crs` needs a value"
+    let (t, chosen) = parsed(args_of(["--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=10 km=?", "--run"]))
+    assert chosen == "" && t is .Some(t) && t.tool == .Some("spatial-filter") && t.run && t.params == [("with", "rivers"), ("distance", "10 km=?")]
+    let (_, tool) = parsed(args_of(["--tool", "Clip"]))
+    assert tool == "`--tool` is a `gtx` command, such as clip or buffer, not `Clip`"
+    let (_, unnamed) = parsed(args_of(["--tool", "clip", "--param", "=lakes"]))
+    assert unnamed == "`--param` is NAME=VALUE, not `=lakes`"
+    let (_, bare) = parsed(args_of(["--tool", "clip", "--param", "lakes"]))
+    assert bare == "`--param` is NAME=VALUE, not `lakes`"
+    let (_, param) = parsed(args_of(["--param", "mask=lakes"]))
+    assert param == "`--param` needs `--tool`"
+    let (_, run) = parsed(args_of(["--run"]))
+    assert run == "`--run` needs `--tool`"
 }
 
 /// The window started with `args`, framed, and what starting it said.
@@ -1309,6 +1321,17 @@ test "the options start the window so, or say what is wrong with them" {
         assert checked.tab == .Layer && checked.layer_part == .Info && checked.side && checked.files[0].health.len() > 0 && !checked.settings_dirty
         let (_, unchecked) = started(args_of(["--health"]))
         assert unchecked == "`--health` needs a file"
+        // A tool chosen, with its parameters as given, and run when asked.
+        let (clipping, chose) = started(args_of([LAKES, COUNTRIES, "--tool", "clip", "--param", "mask=gtx-earth-lakes"]))
+        assert chose == "" && clipping.tab == .Tools && clipping.side && clipping.tool_args[2] == "gtx-earth-lakes" && clipping.files.len() == 2 && !clipping.settings_dirty
+        let (clipped, ran) = started(args_of([LAKES, COUNTRIES, "--tool", "clip", "--param", "mask=lakes", "--run"]))
+        assert ran == "" && clipped.files.len() == 3 && clipped.tool_text == "kept 17 of 177 features; cut 17 features at the edge of `lakes`\n"
+        let (_, unmasked) = started(args_of([COUNTRIES, "--tool", "clip", "--run"]))
+        assert unmasked == "`--tool clip`: `clip` needs `bbox` or `mask`"
+        let (_, unknown) = started(args_of([COUNTRIES, "--tool", "clip", "--param", "mask=lakes", "--param", "with=lakes"]))
+        assert unknown == "`--param`: `clip` has no parameter `with`"
+        let (_, toolless) = started(args_of(["--tool", "buffer"]))
+        assert toolless == "`--tool` needs a file"
         let (_, field) = started(args_of([COUNTRIES, "--color-by", "NOPE"]))
         assert field == "`--color-by`: `countries` has no field `NOPE`"
         let (_, cond) = started(args_of([COUNTRIES, "--where", "POP_EST >"]))
