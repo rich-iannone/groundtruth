@@ -160,12 +160,12 @@ pub enum Location {
 }
 
 priv fn on_segment(p: Coord, a: Coord, b: Coord) -> bool {
-    orient2d(a, b, p) == 0.0
-        && p.x >= std.f64.min(a.x, b.x) && p.x <= std.f64.max(a.x, b.x)
+    p.x >= std.f64.min(a.x, b.x) && p.x <= std.f64.max(a.x, b.x)
         && p.y >= std.f64.min(a.y, b.y) && p.y <= std.f64.max(a.y, b.y)
+        && orient2d(a, b, p) == 0.0
 }
 
-/// The location of `p` relative to a closed ring, by crossing number.
+/// The location of `p` relative to a closed ring, by crossing number, decided exactly.
 pub fn locate_in_ring(p: Coord, ring: [Coord]) -> Location {
     let inside = false
     for i in 1..ring.len() {
@@ -173,8 +173,10 @@ pub fn locate_in_ring(p: Coord, ring: [Coord]) -> Location {
         let b = ring[i]
         if on_segment(p, a, b) { return .Boundary }
         if (a.y > p.y) != (b.y > p.y) {
-            let x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
-            if p.x < x { inside = !inside }
+            // The edge crosses the level of `p`; it does so to the right of `p` when `p` is on the
+            // left of the edge taken upwards, which the exact orientation test decides.
+            let o = orient2d(a, b, p)
+            if (b.y > a.y && o > 0.0) || (b.y < a.y && o < 0.0) { inside = !inside }
         }
     }
     if inside { .Inside } else { .Outside }
