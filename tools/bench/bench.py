@@ -225,7 +225,7 @@ def same_output(ogrinfo, g, o, crs):
             # extents differs.
             compared = [0, 2, 3]
             note = f"Antarctica reaches the pole: ogr2ogr writes it at y = {eb[1]:,.0f}, and gtx leaves it empty"
-        # In metres, a projected extent can be a little off and still be the same; in degrees
+        # In meters, a projected extent can be a little off and still be the same; in degrees
         # it must be within a millionth.
         tol = 0.01 if crs else 1e-6
         for i in compared:
