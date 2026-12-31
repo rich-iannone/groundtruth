@@ -1,0 +1,624 @@
+/// Delaunay triangulations and Voronoi diagrams.
+///
+/// A triangulation is built as Bowyer and Watson build one: the points are added one at a time,
+/// in the order of a Hilbert curve through them, and each takes out the triangles whose
+/// circumcircles hold it, filling the hole they leave with triangles to itself. Each edge of the
+/// hull has a ghost triangle beyond it, to a vertex at infinity, so that a point outside the hull
+/// is added as one inside it is. Whether a point is inside a circle is decided exactly, with
+/// Shewchuk's incircle predicate, so the triangulation is a Delaunay one however near four points
+/// are to a circle; of four on one circle, either diagonal may be kept.
+///
+/// A Voronoi cell is the part of a box nearer its site than any other: the box cut by the line
+/// halfway between the site and each of its neighbors in the triangulation.
+namespace gtx.geom
+
+/// How far `d` is inside the circle through `a`, `b` and `c`, which go counterclockwise: positive
+/// inside, negative outside, and 0 only when the four are on one circle.
+///
+/// The sign is always right: the plain determinant is used when it is far enough from 0 to be
+/// sure of, and otherwise the sign is worked out exactly.
+pub fn incircle(a: Coord, b: Coord, c: Coord, d: Coord) -> f64 {
+    let adx = a.x - d.x
+    let bdx = b.x - d.x
+    let cdx = c.x - d.x
+    let ady = a.y - d.y
+    let bdy = b.y - d.y
+    let cdy = c.y - d.y
+    let bdxcdy = bdx * cdy
+    let cdxbdy = cdx * bdy
+    let alift = adx * adx + ady * ady
+    let cdxady = cdx * ady
+    let adxcdy = adx * cdy
+    let blift = bdx * bdx + bdy * bdy
+    let adxbdy = adx * bdy
+    let bdxady = bdx * ady
+    let clift = cdx * cdx + cdy * cdy
+    let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady)
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift + (adxbdy.abs() + bdxady.abs()) * clift
+    if !permanent.is_finite() { return det }
+    let bound = ICC_BOUND_A * permanent
+    if det > bound || -det > bound { return det }
+    incircle_exact(a, b, c, d)
+}
+
+priv const ICC_BOUND_A: f64 = (10.0 + 96.0 * HALF_EPSILON) * HALF_EPSILON
+
+/// The incircle determinant of `a`, `b`, `c` and `d`, exactly, as its largest component.
+priv fn incircle_exact(a: Coord, b: Coord, c: Coord, d: Coord) -> f64 {
+    let adx = diff_expansion(a.x, d.x)
+    let bdx = diff_expansion(b.x, d.x)
+    let cdx = diff_expansion(c.x, d.x)
+    let ady = diff_expansion(a.y, d.y)
+    let bdy = diff_expansion(b.y, d.y)
+    let cdy = diff_expansion(c.y, d.y)
+    let alift = expansion_sum(expansion_product(adx, adx), expansion_product(ady, ady))
+    let blift = expansion_sum(expansion_product(bdx, bdx), expansion_product(bdy, bdy))
+    let clift = expansion_sum(expansion_product(cdx, cdx), expansion_product(cdy, cdy))
+    let bc = expansion_sum(expansion_product(bdx, cdy), negated(expansion_product(cdx, bdy)))
+    let ca = expansion_sum(expansion_product(cdx, ady), negated(expansion_product(adx, cdy)))
+    let ab = expansion_sum(expansion_product(adx, bdy), negated(expansion_product(bdx, ady)))
+    let det = expansion_sum(expansion_sum(expansion_product(alift, bc), expansion_product(blift, ca)), expansion_product(clift, ab))
+    det[det.len() - 1]
+}
+
+/// `a - b`, exactly, as an expansion.
+priv fn diff_expansion(a: f64, b: f64) -> Vec<f64> {
+    let (x, err) = two_diff(a, b)
+    if err == 0.0 { [x] } else { [err, x] }
+}
+
+priv fn negated(e: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(e.len())
+    for x in e {
+        out.push(-x)
+    }
+    out
+}
+
+/// The expansion `e` times `b`, exactly, without its zeros: Shewchuk's `scale_expansion_zeroelim`.
+priv fn scale_expansion(e: [f64], b: f64) -> Vec<f64> {
+    let h: Vec<f64> = []
+    if e.len() == 0 { return [0.0] }
+    let (q, hh) = two_product(e[0], b)
+    if hh != 0.0 { h.push(hh) }
+    for i in 1..e.len() {
+        let (p1, p0) = two_product(e[i], b)
+        let (sum, low) = two_sum(q, p0)
+        if low != 0.0 { h.push(low) }
+        let (next, high) = two_sum(p1, sum)
+        q = next
+        if high != 0.0 { h.push(high) }
+    }
+    if q != 0.0 || h.len() == 0 { h.push(q) }
+    h
+}
+
+/// The product of two expansions, exactly.
+priv fn expansion_product(e: [f64], f: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    for x in f {
+        out = expansion_sum(out, scale_expansion(e, x))
+    }
+    out
+}
+
+/// A triangulation: triangles of three vertices, counterclockwise, each with the triangle across
+/// each of its edges. Edge `i` of a triangle runs from its vertex `i` to the next. A ghost
+/// triangle has `NIL` as its third vertex, and its first edge is an edge of the hull, with the
+/// hull on its right.
+priv struct Mesh {
+    pts: Vec<Coord>
+    v: Vec<u64>
+    n: Vec<u64>
+    alive: Vec<bool>
+    free: Vec<u64>
+    /// The insertion that last found each triangle's circumcircle to hold its point.
+    bad: Vec<u64>
+    /// The insertion that last found it not to.
+    good: Vec<u64>
+    stamp: u64
+    /// A triangle made by the last insertion, where the next one's walk starts.
+    last: u64
+}
+
+priv fn Mesh.make(mut m: Mesh, a: u64, b: u64, c: u64) -> u64 {
+    if m.free.try_pop() is .Some(t) {
+        m.v[3 * t] = a
+        m.v[3 * t + 1] = b
+        m.v[3 * t + 2] = c
+        m.n[3 * t] = NIL
+        m.n[3 * t + 1] = NIL
+        m.n[3 * t + 2] = NIL
+        m.alive[t] = true
+        m.bad[t] = 0
+        m.good[t] = 0
+        return t
+    }
+    let t = m.alive.len()
+    m.v.push(a)
+    m.v.push(b)
+    m.v.push(c)
+    for _ in 0..3 {
+        m.n.push(NIL)
+    }
+    m.alive.push(true)
+    m.bad.push(0)
+    m.good.push(0)
+    t
+}
+
+priv fn Mesh.is_ghost(m: Mesh, t: u64) -> bool { m.v[3 * t + 2] == NIL }
+
+/// Whether adding `p` takes out triangle `t`: its circumcircle holds `p`, or, for a ghost, `p` is
+/// beyond its edge of the hull, or on that edge between its ends.
+priv fn Mesh.conflicts(m: Mesh, t: u64, p: Coord) -> bool {
+    let a = m.pts[m.v[3 * t]]
+    let b = m.pts[m.v[3 * t + 1]]
+    let c = m.v[3 * t + 2]
+    if c == NIL {
+        let o = orient2d(a, b, p)
+        if o != 0.0 { return o > 0.0 }
+        return if a.x != b.x {
+            p.x > std.f64.min(a.x, b.x) && p.x < std.f64.max(a.x, b.x)
+        } else {
+            p.y > std.f64.min(a.y, b.y) && p.y < std.f64.max(a.y, b.y)
+        }
+    }
+    incircle(a, b, m.pts[c], p) > 0.0
+}
+
+/// A triangle that adding `p` takes out, found by walking from the last one made toward `p`.
+priv fn Mesh.locate(m: Mesh, p: Coord) -> u64 {
+    let t = m.last
+    let limit = 3 * m.alive.len() + 64
+    for step in 0..limit {
+        if m.is_ghost(t) {
+            if m.conflicts(t, p) { return t }
+            t = m.n[3 * t]
+            continue
+        }
+        let next = NIL
+        for k in 0..3 {
+            let i = (step + k) % 3
+            if orient2d(m.pts[m.v[3 * t + i]], m.pts[m.v[3 * t + (i + 1) % 3]], p) < 0.0 {
+                next = m.n[3 * t + i]
+                break
+            }
+        }
+        if next == NIL { return t }
+        t = next
+    }
+    // A walk that goes round in circles is given up for a look at every triangle.
+    for u in 0..m.alive.len() {
+        if m.alive[u] && m.conflicts(u, p) { return u }
+    }
+    m.last
+}
+
+/// Adds point `pi` to the triangulation.
+priv fn Mesh.insert(mut m: Mesh, pi: u64) {
+    let p = m.pts[pi]
+    m.stamp += 1
+    let s = m.stamp
+    let first = m.locate(p)
+    let cavity: Vec<u64> = [first]
+    m.bad[first] = s
+    // The edges round the hole: their ends, as the triangles taken out have them, and the
+    // triangle on the other side.
+    let rim: Vec<(u64, u64, u64)> = []
+    let k: u64 = 0
+    while k < cavity.len() {
+        let t = cavity[k]
+        k += 1
+        for i in 0..3 {
+            let o = m.n[3 * t + i]
+            if m.bad[o] == s { continue }
+            if m.good[o] != s {
+                if m.conflicts(o, p) {
+                    m.bad[o] = s
+                    cavity.push(o)
+                    continue
+                }
+                m.good[o] = s
+            }
+            rim.push((m.v[3 * t + i], m.v[3 * t + (i + 1) % 3], o))
+        }
+    }
+    for t in cavity {
+        m.alive[t] = false
+        m.free.push(t)
+    }
+    // Each new triangle, by the rim edge it is made on: the edge's ends, the triangle, and which
+    // of its edges run from the second end to `p` and from `p` to the first.
+    let made: Vec<(u64, u64, u64, u64, u64)> = Vec.with_capacity(rim.len())
+    for (a, b, o) in rim {
+        let (t, on_rim, to_p, from_p) = if a == NIL {
+            (m.make(b, pi, NIL), 2u64, 0u64, 1u64)
+        } else if b == NIL {
+            (m.make(pi, a, NIL), 1u64, 2u64, 0u64)
+        } else {
+            (m.make(a, b, pi), 0u64, 1u64, 2u64)
+        }
+        m.n[3 * t + on_rim] = o
+        for j in 0..3 {
+            if m.v[3 * o + j] == b && m.v[3 * o + (j + 1) % 3] == a { m.n[3 * o + j] = t }
+        }
+        made.push((a, b, t, to_p, from_p))
+    }
+    for r in made {
+        for q in made {
+            if q.0 == r.1 {
+                m.n[3 * r.2 + r.3] = q.2
+                m.n[3 * q.2 + q.4] = r.2
+                break
+            }
+        }
+    }
+    m.last = made[0].2
+}
+
+/// The Delaunay triangulation of `pts`, which are distinct and numbers. It has no triangles when
+/// there are fewer than three, or they are all on one line.
+priv fn triangulate(move pts: Vec<Coord>) -> Mesh {
+    let m = Mesh { pts, v: [], n: [], alive: [], free: [], bad: [], good: [], stamp: 0, last: 0 }
+    let count = m.pts.len()
+    if count < 3 { return m }
+    let boxes: Vec<Bbox> = Vec.with_capacity(count)
+    for c in m.pts {
+        boxes.push(Bbox.of(c.x, c.y, c.x, c.y))
+    }
+    let order = curve_order(boxes)
+    let a = order[0]
+    let b = order[1]
+    let c = NIL
+    let at: u64 = 0
+    for k in 2..count {
+        if orient2d(m.pts[a], m.pts[b], m.pts[order[k]]) != 0.0 {
+            c = order[k]
+            at = k
+            break
+        }
+    }
+    if c == NIL { return m }
+    if orient2d(m.pts[a], m.pts[b], m.pts[c]) < 0.0 {
+        let t = a
+        a = b
+        b = t
+    }
+    let t0 = m.make(a, b, c)
+    let gab = m.make(b, a, NIL)
+    let gbc = m.make(c, b, NIL)
+    let gca = m.make(a, c, NIL)
+    m.n[3 * t0] = gab
+    m.n[3 * t0 + 1] = gbc
+    m.n[3 * t0 + 2] = gca
+    m.n[3 * gab] = t0
+    m.n[3 * gab + 1] = gca
+    m.n[3 * gab + 2] = gbc
+    m.n[3 * gbc] = t0
+    m.n[3 * gbc + 1] = gab
+    m.n[3 * gbc + 2] = gca
+    m.n[3 * gca] = t0
+    m.n[3 * gca + 1] = gbc
+    m.n[3 * gca + 2] = gab
+    m.last = t0
+    for k in 2..count {
+        if k != at { m.insert(order[k]) }
+    }
+    m
+}
+
+/// The triangles of `m` that are not ghosts.
+priv fn real_triangles(m: Mesh) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in 0..m.alive.len() {
+        if m.alive[t] && !m.is_ghost(t) { out.push(t) }
+    }
+    out
+}
+
+/// The distinct positions of a list, in the order they first come, and which of them each
+/// position is: `NIL` for one that is not a number.
+priv struct Sites {
+    pts: Vec<Coord>
+    of: Vec<u64>
+    /// Whether each position repeats one before it.
+    repeat: Vec<bool>
+}
+
+priv fn sites_of(pts: [Coord]) -> Sites {
+    let order: Vec<u64> = []
+    for i in 0..pts.len() {
+        if pts[i].is_finite() { order.push(i) }
+    }
+    order.sort_by_key { i => (pts[i].x, pts[i].y, i) }
+    let of: Vec<u64> = Vec.filled(pts.len(), NIL)
+    let repeat: Vec<bool> = Vec.filled(pts.len(), false)
+    // The first of each run of equal positions stands for the rest.
+    let lead: Vec<u64> = Vec.filled(pts.len(), NIL)
+    for k in 0..order.len() {
+        let i = order[k]
+        if k > 0 && pts[order[k - 1]].same_xy(pts[i]) {
+            lead[i] = lead[order[k - 1]]
+            repeat[i] = true
+        } else {
+            lead[i] = i
+        }
+    }
+    let unique: Vec<Coord> = []
+    for i in 0..pts.len() {
+        if lead[i] == NIL { continue }
+        if lead[i] == i {
+            of[i] = unique.len()
+            unique.push(xy(pts[i].x, pts[i].y))
+        } else {
+            of[i] = of[lead[i]]
+        }
+    }
+    Sites { pts: unique, of, repeat }
+}
+
+/// The Delaunay triangulation of the distinct positions of `pts`, as triangles, each
+/// counterclockwise. Positions that repeat one before them, or are not numbers, are left out.
+/// There are none when fewer than three are left, or they are all on one line.
+pub fn delaunay(pts: [Coord]) -> Vec<(Coord, Coord, Coord)> {
+    let s = sites_of(pts)
+    let m = triangulate(s.pts)
+    let out: Vec<(Coord, Coord, Coord)> = []
+    for t in real_triangles(m) {
+        out.push((m.pts[m.v[3 * t]], m.pts[m.v[3 * t + 1]], m.pts[m.v[3 * t + 2]]))
+    }
+    out
+}
+
+/// The edges of the Delaunay triangulation of the distinct positions of `pts`, each once. When
+/// the positions are all on one line, the edges are between each and the next along it.
+pub fn delaunay_edges(pts: [Coord]) -> Vec<(Coord, Coord)> {
+    let s = sites_of(pts)
+    let out: Vec<(Coord, Coord)> = []
+    for (a, b) in site_links(s.pts) {
+        out.push((s.pts[a], s.pts[b]))
+    }
+    out
+}
+
+/// The pairs of distinct sites that are neighbors in their Delaunay triangulation, each once, the
+/// lower first.
+priv fn site_links(sites: [Coord]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if sites.len() < 2 { return out }
+    let m = triangulate(sites.to_vec())
+    let real = real_triangles(m)
+    if real.len() == 0 {
+        // On one line: each and the next along it.
+        let order: Vec<u64> = []
+        for i in 0..sites.len() {
+            order.push(i)
+        }
+        order.sort_by_key { i => (sites[i].x, sites[i].y) }
+        for k in 1..order.len() {
+            out.push((std.num.min(order[k - 1], order[k]), std.num.max(order[k - 1], order[k])))
+        }
+        return out
+    }
+    for t in real {
+        for i in 0..3 {
+            let a = m.v[3 * t + i]
+            let b = m.v[3 * t + (i + 1) % 3]
+            // An inner edge is in two triangles; it is taken from the one where it runs upward.
+            if a < b || m.is_ghost(m.n[3 * t + i]) { out.push((std.num.min(a, b), std.num.max(a, b))) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The Voronoi cell of each position of `pts`, within `extent`: the part of it nearer that
+/// position than any other. A position that repeats one before it, or is not a number, has an
+/// empty cell, as does one whose cell is outside `extent`.
+pub fn voronoi_cells(pts: [Coord], extent: Bbox) -> Vec<Geometry> {
+    let s = sites_of(pts)
+    let near: Vec<Vec<u64>> = Vec.filled(s.pts.len(), [])
+    for (a, b) in site_links(s.pts) {
+        near[a].push(b)
+        near[b].push(a)
+    }
+    let cells: Vec<Geometry> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        let k = s.of[i]
+        if k == NIL || s.repeat[i] || extent.is_empty() {
+            cells.push(.Empty)
+            continue
+        }
+        let others: Vec<Coord> = []
+        for j in near[k] {
+            others.push(s.pts[j])
+        }
+        let ring = voronoi_ring(s.pts[k], others, extent)
+        cells.push(if ring.len() < 4 { .Empty } else { .Polygon([ring]) })
+    }
+    cells
+}
+
+/// The cells of `voronoi_cells`, left out where empty, as one collection of polygons.
+pub fn Geometry.voronoi(g: Geometry, extent: Bbox) -> Geometry {
+    let pts: Vec<Coord> = []
+    g.each_coord { c => pts.push(c) }
+    let parts: Vec<Geometry> = []
+    let cells = voronoi_cells(pts, extent)
+    for cell in cells {
+        if !cell.is_empty() { parts.push(cell.clone()) }
+    }
+    .Collection(parts)
+}
+
+/// The cell of `p` among `others`, as a closed counterclockwise ring: `extent` cut, for each
+/// other site, by the line halfway between them, keeping the side nearer `p`.
+priv fn voronoi_ring(p: Coord, others: [Coord], extent: Bbox) -> Vec<Coord> {
+    let poly: Vec<Coord> = [xy(extent.minx, extent.miny), xy(extent.maxx, extent.miny), xy(extent.maxx, extent.maxy), xy(extent.minx, extent.maxy)]
+    for q in others {
+        let nx = q.x - p.x
+        let ny = q.y - p.y
+        let c = (nx * (p.x + q.x) + ny * (p.y + q.y)) / 2.0
+        poly = half_plane(poly, nx, ny, c)
+        if poly.len() < 3 { return [] }
+    }
+    // Cuts through a corner can leave a position twice, and where several cells meet at a corner,
+    // the cuts' rounding can leave positions a hair apart that turn back on each other: the cell
+    // is convex, so its corners are those of its convex hull.
+    let ring = convex_hull_of(poly)
+    if ring.len() < 3 { return [] }
+    ring.push(ring[0])
+    ring
+}
+
+/// The convex polygon `poly`, unclosed, cut to where `nx * x + ny * y <= c`.
+priv fn half_plane(poly: [Coord], nx: f64, ny: f64, c: f64) -> Vec<Coord> {
+    let out: Vec<Coord> = Vec.with_capacity(poly.len() + 1)
+    let count = poly.len()
+    for i in 0..count {
+        let cur = poly[i]
+        let prev = poly[(i + count - 1) % count]
+        let dc = nx * cur.x + ny * cur.y - c
+        let dp = nx * prev.x + ny * prev.y - c
+        if dc <= 0.0 {
+            if dp > 0.0 { out.push(prev.lerp(cur, dp / (dp - dc))) }
+            out.push(cur)
+        } else if dp < 0.0 {
+            out.push(prev.lerp(cur, dp / (dp - dc)))
+        }
+    }
+    out
+}
+
+// --- Tests ---
+
+priv fn lcg(mut state: u64) -> f64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn scattered(n: u64, seed: u64) -> Vec<Coord> {
+    let state = seed
+    let out: Vec<Coord> = []
+    for _ in 0..n {
+        let x = lcg(mut state) * 100.0
+        let y = lcg(mut state) * 100.0
+        out.push(xy(x, y))
+    }
+    out
+}
+
+/// Whether no position of `pts` is strictly inside the circumcircle of any of `tris`.
+priv fn empty_circles(tris: [(Coord, Coord, Coord)], pts: [Coord]) -> bool {
+    for (a, b, c) in tris {
+        for p in pts {
+            if incircle(a, b, c, p) > 0.0 { return false }
+        }
+    }
+    true
+}
+
+test "incircle is exact on and near a circle" {
+    let a = xy(0.0, 0.0)
+    let b = xy(1.0, 0.0)
+    let c = xy(1.0, 1.0)
+    assert incircle(a, b, c, xy(0.0, 1.0)) == 0.0
+    assert incircle(a, b, c, xy(0.5, 0.5)) > 0.0
+    assert incircle(a, b, c, xy(2.0, 2.0)) < 0.0
+    // Just inside and just outside, by the least step there is.
+    let up = xy(0.0, 1.0 + 2.220446049250313e-16)
+    let down = xy(0.0, 1.0 - 1.1102230246251565e-16)
+    assert incircle(a, b, c, up) < 0.0
+    assert incircle(a, b, c, down) > 0.0
+    let big = 1e8
+    assert incircle(xy(big, big), xy(big + 1.0, big), xy(big + 1.0, big + 1.0), xy(big, big + 1.0)) == 0.0
+}
+
+test "a triangulation of scattered points is a Delaunay one" {
+    let pts = scattered(300, 7)
+    let tris = delaunay(pts)
+    // Euler: 2n - 2 - h triangles, for h points on the hull.
+    let hull = convex_hull_of(pts)
+    assert tris.len() == 2 * 300 - 2 - hull.len()
+    for (a, b, c) in tris {
+        assert orient2d(a, b, c) > 0.0
+    }
+    assert empty_circles(tris, pts)
+}
+
+test "a grid has every point in its triangulation, and cocircular points are settled" {
+    let pts: Vec<Coord> = []
+    for i in 0..12 {
+        for j in 0..9 {
+            pts.push(xy(i.to_f64(), j.to_f64()))
+        }
+    }
+    let tris = delaunay(pts)
+    assert tris.len() == 2 * 11 * 8
+    assert empty_circles(tris, pts)
+    let area = 0.0
+    for (a, b, c) in tris {
+        area += orient2d(a, b, c) / 2.0
+    }
+    assert area == 88.0
+}
+
+test "repeats, too few and points on a line have no triangles" {
+    let same: Vec<Coord> = [xy(1.0, 1.0), xy(1.0, 1.0), xy(2.0, 2.0)]
+    assert delaunay(same).len() == 0
+    let line: Vec<Coord> = [xy(0.0, 0.0), xy(3.0, 3.0), xy(1.0, 1.0), xy(2.0, 2.0)]
+    assert delaunay(line).len() == 0
+    let edges = delaunay_edges(line)
+    assert edges.len() == 3
+    let four: Vec<Coord> = [xy(0.0, 0.0), xy(1.0, 0.0), xy(0.0, 1.0), xy(0.0, 0.0)]
+    assert delaunay(four).len() == 1
+    assert delaunay_edges(four).len() == 3
+}
+
+test "points first on a line and then off it" {
+    let pts: Vec<Coord> = [xy(0.0, 0.0), xy(1.0, 0.0), xy(2.0, 0.0), xy(3.0, 0.0), xy(1.5, 2.0), xy(1.5, -2.0)]
+    let tris = delaunay(pts)
+    assert tris.len() == 6
+    assert empty_circles(tris, pts)
+}
+
+test "the Voronoi cells of scattered points tile the box" {
+    let pts = scattered(200, 11)
+    let extent = Bbox.of(-100.0, -100.0, 200.0, 200.0)
+    let cells = voronoi_cells(pts, extent)
+    assert cells.len() == 200
+    let total = 0.0
+    for i in 0..200 {
+        let cell = cells[i]
+        assert cell.covers_point(pts[i])
+        total += cell.area()
+    }
+    assert (total - 300.0 * 300.0).abs() < 1e-6
+}
+
+test "the Voronoi cells of a grid are valid where four of them meet at a corner" {
+    let pts: Vec<Coord> = []
+    for i in 0..10 {
+        for j in 0..10 { pts.push(xy(i.to_f64(), j.to_f64())) }
+    }
+    let cells = voronoi_cells(pts, Bbox.of(-9.0, -9.0, 18.0, 18.0))
+    let total = 0.0
+    for cell in cells {
+        assert cell.is_valid(ValidOptions { geographic: false })
+        total += cell.area()
+    }
+    assert (total - 27.0 * 27.0).abs() < 1e-9
+    // The cell of (6, 0), which the cuts at (5.5, 0.5) once left turning back on itself.
+    assert (cells[60].area() - 9.5).abs() < 1e-12 && cells[60].num_coords() == 5
+}
+
+test "a repeated site has an empty cell, and one site has the box" {
+    let pts: Vec<Coord> = [xy(0.0, 0.0), xy(10.0, 0.0), xy(0.0, 0.0)]
+    let cells = voronoi_cells(pts, Bbox.of(-10.0, -10.0, 20.0, 10.0))
+    assert cells[0].area() == 300.0
+    assert cells[1].area() == 300.0
+    assert cells[2].is_empty()
+    let one: Vec<Coord> = [xy(5.0, 5.0)]
+    assert voronoi_cells(one, Bbox.of(0.0, 0.0, 10.0, 10.0))[0].area() == 100.0
+}
