@@ -1,0 +1,491 @@
+/// `gtx project`: checks a GroundTruth project, the folder the app keeps a map in, and its op
+/// log; replays the log; and zips the project, with the files it reads, to share.
+namespace gtx.cli
+
+/// The most a project's zip holds once inflated: 4 GB.
+priv const MOST_UNZIPPED: u64 = 4000000000
+
+priv fn project_spec(mut s: cli.Spec) {
+    let cmd = command(mut s, "project", "Checks a GroundTruth project: its layers, and the op log of what made them.")
+    operands_arg(mut s, cmd, "PROJECT", .Files)
+    flag_arg(mut s, cmd, "replay", "Run the project's op log again, checking that it makes the project's layers.")
+    value_arg(mut s, cmd, "zip", "FILE", "Write the project, with the files it reads, to the zip FILE.", .Files)
+    flag_arg(mut s, cmd, "json", "Print what was found as JSON.")
+    flag_arg(mut s, cmd, "quiet", "Print nothing on standard error but errors.")
+}
+
+priv fn project_help() -> str {
+    let out: str = "Checks a GroundTruth project: its layers, and the op log of what made them.\n\nUsage: gtx project PROJECT [--replay] [--zip FILE] [--json] [--quiet]\n"
+    let operands: Vec<(str, str)> = [("PROJECT", "A project: its folder, which ends in .gt, the project.json in it, or a .gtz, the zip a project is shared as, which is checked without being opened.")]
+    let flags: Vec<(str, str)> = [
+        ("--replay", "Run the project's op log again, as `gtx replay --check` does, without writing anything, and check that what it makes is what the project's data folder holds."),
+        ("--zip FILE", "Write the project to FILE, a .gtz, to share: its folder, with each file it reads from outside it put in its data folder, and its layers and op log made to read them there. URLs are left as they are. Nothing is written when the check finds an error."),
+        ("--json", "Print what was found as JSON."),
+        ("--quiet", "Print nothing on standard error but errors."),
+    ]
+    let w = wider(name_width(operands), name_width(flags))
+    out.push("\nArguments:\n")
+    out.push(rows_at(operands, w))
+    out.push("\nOptions:\n")
+    out.push(rows_at(flags, w))
+    out.push("\n${wrapped("A project is a folder that keeps a map as text: project.json lists its layers, from the top, with how each is drawn, the map's settings and the view; bookmarks.geojson and measurements.geojson hold the views kept and the measurements; oplog.jsonl is the op log of the operations that made its layers; and the data folder holds the layers it made. Each layer is read, as `gtx` reads it, and its style is checked against its fields. A layer an operation made must be what the op log says it made, by its BLAKE3 hash. Layers at https URLs are not fetched.", 0, COLUMNS)}\n")
+    out.push("\n${wrapped("The exit status is 1 when the check finds an error, such as a layer that is not there; warnings, such as a file in the data folder that nothing reads, leave it 0.", 0, COLUMNS)}\n")
+    out.push("\nExamples:\n")
+    out.push("  gtx project Atlas.gt\n")
+    out.push("  gtx project Atlas.gt --replay\n")
+    out.push("  gtx project Atlas.gt --zip Atlas.gtz\n")
+    out.push("  gtx project Atlas.gtz --json\n")
+    out
+}
+
+/// A layer of a project, as checking it found it.
+priv struct LayerFound {
+    name: str
+    source: str
+    shown: bool
+    /// Its features, when it was read.
+    features: Option<u64>
+    /// What it holds, as "177 areas", or why it was not read.
+    summary: str
+}
+
+/// What checking a project found.
+priv struct Checked {
+    /// The project, as messages name it.
+    shown: str
+    writer: str
+    layers: Vec<LayerFound>
+    /// The bookmarks and measurements it keeps, when it keeps them.
+    bookmarks: Option<u64> = .None
+    measurements: Option<u64> = .None
+    operations: u64 = 0
+    /// Whether its op log was run again, and found to make what it made.
+    replayed: bool = false
+    warnings: Vec<str> = []
+    errors: Vec<str> = []
+}
+
+/// What a layer holds, by kind: "177 areas", "3 points, 2 lines", "no features".
+priv fn kinds_text(l: gtx.table.Layer) -> str {
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    for g in l.geoms {
+        let d = g.dimension()
+        counts[if d < 0 { 3 } else { d.to_u64() }] += 1
+    }
+    let names: Vec<(str, str)> = [("point", "points"), ("line", "lines"), ("area", "areas"), ("empty geometry", "empty geometries")]
+    let parts: Vec<str> = []
+    for i in 0..4 {
+        if counts[i] > 0 { parts.push(plural(counts[i], names[i].0, names[i].1)) }
+    }
+    if parts.len() == 0 { "no features" } else { std.text.join(parts, ", ") }
+}
+
+/// Whether there is a file or folder at `path`.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.exists(path)? }).ok() ?? false }
+
+/// `path`, an absolute path, as a path in the folder `dir`, when it is in it.
+priv fn inside(dir: str, path: str) -> Option<str> {
+    let f = std.path.host_flavor()
+    if !std.path.is_abs_in(f, path) || !std.path.is_under_in(f, path, dir) { return .None }
+    let r = std.path.relative_in(f, dir, path)
+    if r == "" { .None } else { .Some(r) }
+}
+
+/// The text of the file at `path`, or `.None` when it is not there.
+priv fn text_at(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if !is_there(path) { return .None }
+    let bytes = read_bytes(path)?
+    .Some((try { std.text.from_utf8(bytes)? }).ok() ?? fail failure("project-invalid", "`$path` is not UTF-8 text"))
+}
+
+/// Checks the project in the folder `dir`, an absolute path, which messages call `shown`: as
+/// `gtx project` does, and with `replay`, running its op log again.
+priv fn check_project(p: Parsed, dir: str, shown: str, replay: bool) -> Checked needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let f = std.path.host_flavor()
+    let text = text_at(std.path.join_in(f, dir, gtx.project.PROJECT_FILE))? ?? fail failure("project-read", "$shown has no `${gtx.project.PROJECT_FILE}`, so it is not a GroundTruth project")
+    let project = try { gtx.project.Project.parse(text)? } catch { gtx.project.Error { code, message } => fail failure(code, "$shown: $message") }
+    let c = Checked { shown: shown.clone(), writer: project.writer.clone(), layers: [] }
+    // The project's own files that something reads or makes, by their paths in it.
+    let used: Vec<str> = [gtx.project.PROJECT_FILE, gtx.project.LOG_FILE, gtx.project.BOOKMARKS_FILE, gtx.project.MEASUREMENTS_FILE]
+    // Its layers' files that are not there, which are said once.
+    let missing: Vec<str> = []
+    for l in project.layers {
+        let found = LayerFound { name: l.name.clone(), source: l.source.clone(), shown: l.shown, features: .None, summary: "" }
+        let what = "layer `${l.name}`"
+        if gtx.project.is_url(l.source) {
+            found.summary = "at an https URL, not fetched"
+            if (try { gtx.vfs.place(l.source)? }).err() is .Some(e) {
+                found.summary = "at a URL that cannot be read"
+                c.errors.push("$what: ${e.message}")
+            }
+            c.layers.push(found)
+            continue
+        }
+        let path = gtx.project.source_path(dir, l.source)
+        if !is_there(path) {
+            found.summary = "not there"
+            if inside(dir, path) is .Some(rel) { missing.push(rel) }
+            c.errors.push("$what: `${l.source}` is not there")
+            c.layers.push(found)
+            continue
+        }
+        for file in source_files(path) {
+            if inside(dir, file) is .Some(rel) { used.push(rel) }
+        }
+        let read = try { Option.Some(read_layer(path, stem_of(path), plain_line(path)?, .All, false)?) } catch {
+            Failure { message, .. } => {
+                c.errors.push("$what: $message")
+                .None
+            },
+        }
+        if move read is .Some(r) {
+            found.features = .Some(r.layer.len())
+            found.summary = kinds_text(r.layer)
+            for w in r.warnings { c.warnings.push("$what: $w") }
+            let fields: Vec<(str, str)> = [("color_by", l.style.color_by.clone()), ("size_by", l.style.size_by.clone()), ("label_by", l.style.label_by.clone())]
+            for (key, field) in fields {
+                if field != "" && r.layer.field_index(field) == .None { c.warnings.push("$what: its style's `$key` is the field `$field`, which it does not have") }
+            }
+            if l.style.filter != "" {
+                if (try { gtx.expr.Expr.condition(l.style.filter, r.layer)? }).err() is .Some(e) { c.warnings.push("$what: its style's `filter` cannot be used: ${e.message}") }
+            }
+        } else {
+            found.summary = "cannot be read"
+        }
+        c.layers.push(found)
+    }
+    // The views kept, and the measurements.
+    for (file, bookmarks) in [(gtx.project.BOOKMARKS_FILE, true), (gtx.project.MEASUREMENTS_FILE, false)] {
+        let path = std.path.join_in(f, dir, file)
+        if !is_there(path) { continue }
+        let n = try { Option.Some(read_layer(path, stem_of(path), plain_line(path)?, .All, false)?.layer.len()) } catch {
+            Failure { message, .. } => {
+                c.errors.push(message.clone())
+                .None
+            },
+        }
+        if bookmarks { c.bookmarks = n } else { c.measurements = n }
+    }
+    // The op log.
+    let log_path = std.path.join_in(f, dir, gtx.project.LOG_FILE)
+    let entries: Vec<gtx.ops.Entry> = []
+    if text_at(log_path)? is .Some(log) {
+        entries = try { gtx.ops.read_log(log)? } catch {
+            gtx.ops.Error { message, .. } => {
+                c.errors.push("${gtx.project.LOG_FILE}: $message")
+                []
+            },
+        }
+    }
+    c.operations = entries.len()
+    // What the log made must be what the project holds: the last that each file was made.
+    for e in entries {
+        let base = base_of(e, dir)
+        for r in e.read {
+            if r.path == "-" || gtx.vfs.is_url(r.path) { continue }
+            if inside(dir, gtx.project.source_path(base, r.path)) is .Some(rel) { used.push(rel) }
+        }
+    }
+    let last: Vec<(str, gtx.ops.FileDigest)> = []
+    for n in 0..entries.len() {
+        let e = entries[n]
+        let base = base_of(e, dir)
+        for w in e.wrote {
+            if w.path == "-" { continue }
+            let full = gtx.project.source_path(base, w.path)
+            let rel = inside(dir, full) ?? {
+                c.warnings.push("operation ${n + 1} of the op log wrote `$full`, which is outside the project")
+                continue
+            }
+            used.push(rel.clone())
+            let at: Option<u64> = .None
+            for i in 0..last.len() {
+                if last[i].0 == rel { at = .Some(i) }
+            }
+            if at is .Some(i) { last[i] = (rel, w.clone()) } else { last.push((rel, w.clone())) }
+        }
+    }
+    for (rel, w) in last {
+        let path = std.path.join_in(f, dir, rel)
+        if !is_there(path) {
+            if !missing.contains(rel) { c.errors.push("`$rel` is not there, and the op log made it") }
+            continue
+        }
+        let now = gtx.ops.FileDigest.of(rel, read_bytes(path)?)
+        if now.blake3 != w.blake3 || now.size != w.size { c.errors.push("`$rel` has changed since the op log made it: its BLAKE3 hash was ${short_hash(w.blake3)}, and is ${short_hash(now.blake3)}") }
+    }
+    if replay && entries.len() > 0 {
+        let before = c.errors.len()
+        let made = try { replay_entries(p, entries, dir, true)? } catch {
+            Failure { message, .. } => {
+                c.errors.push("${gtx.project.LOG_FILE}: $message")
+                []
+            },
+        }
+        let here = working_dir()?
+        for (path, bytes) in made {
+            let full = std.path.normalize_in(f, std.path.join_in(f, here, path))
+            let rel = inside(dir, full) ?? continue
+            if !is_there(full) {
+                c.errors.push("`$rel` is not there, and the op log makes it")
+            } else if read_bytes(full)? != bytes {
+                c.errors.push("`$rel` is not what the op log makes it")
+            }
+        }
+        c.replayed = c.errors.len() == before
+    }
+    // What is in the data folder that nothing reads.
+    let files = try { gtx.project.files_in(dir)? } catch { gtx.project.Error { code, message } => fail failure(code, message) }
+    for rel in files {
+        if rel.starts_with("${gtx.project.DATA_DIR}/") && !used.contains(rel) { c.warnings.push("`$rel` is in the data folder, and no layer or operation reads it") }
+    }
+    c
+}
+
+/// What `gtx project` prints for `c`.
+priv fn checked_text(c: Checked) -> str {
+    let by = if c.writer == "" { "" } else { ", written by ${c.writer}" }
+    let out: str = "${c.shown}: a GroundTruth project of ${plural(c.layers.len(), "layer", "layers")}$by\n"
+    if c.layers.len() > 0 {
+        let items: Vec<(str, str)> = []
+        for l in c.layers {
+            let hidden = if l.shown { "" } else { ", hidden" }
+            items.push((l.name.clone(), "${l.source}: ${l.summary}$hidden"))
+        }
+        out.push("\nLayers, from the top:\n")
+        out.push(rows(items))
+    }
+    out.push("\n")
+    if c.bookmarks is .Some(n) { out.push("Bookmarks: $n\n") }
+    if c.measurements is .Some(n) { out.push("Measurements: $n\n") }
+    let replayed = if c.replayed { "; run again, each still reads what it read, and makes what it made" } else { "" }
+    out.push("Op log: ${plural(c.operations, "operation", "operations")}$replayed\n")
+    if c.warnings.len() + c.errors.len() > 0 { out.push("\n") }
+    for w in c.warnings { out.push("warning: $w\n") }
+    for e in c.errors { out.push("error: $e\n") }
+    let errors = if c.errors.len() == 0 { "no errors" } else { plural(c.errors.len(), "error", "errors") }
+    let warnings = if c.warnings.len() == 0 { "" } else { ", ${plural(c.warnings.len(), "warning", "warnings")}" }
+    out.push("\nchecked ${c.shown}: $errors$warnings\n")
+    out
+}
+
+priv fn texts_json(items: [str]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for t in items { b.push(.Str { value: t.clone() }) }
+    .List { items: move b }
+}
+
+priv fn count_json(n: Option<u64>) -> std.json.Value { if n is .Some(k) { std.json.Value.from_u64(k) } else { .Null } }
+
+/// What `gtx project --json` prints for `c`.
+priv fn checked_json(c: Checked) -> str {
+    let o = std.json.object()
+    o.push("project", .Str { value: c.shown.clone() })
+    o.push("writer", .Str { value: c.writer.clone() })
+    let layers = std.buf.new<std.json.Value>()
+    for l in c.layers {
+        let j = std.json.object()
+        j.push("name", .Str { value: l.name.clone() })
+        j.push("source", .Str { value: l.source.clone() })
+        j.push("shown", .Bool { value: l.shown })
+        j.push("features", count_json(l.features))
+        j.push("summary", .Str { value: l.summary.clone() })
+        layers.push(j.finish())
+    }
+    o.push("layers", .List { items: move layers })
+    o.push("bookmarks", count_json(c.bookmarks))
+    o.push("measurements", count_json(c.measurements))
+    o.push("operations", std.json.Value.from_u64(c.operations))
+    o.push("replayed", .Bool { value: c.replayed })
+    o.push("warnings", texts_json(c.warnings))
+    o.push("errors", texts_json(c.errors))
+    "${o.finish().encode()}\n"
+}
+
+/// `gtx project PROJECT [--replay] [--zip FILE] [--json]`.
+priv fn project_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net, std.sys.Env, std.sys.Clock } fails { Failure } {
+    if p.positionals.len() != 1 {
+        if p.positionals.len() == 0 { fail usage("`gtx project` needs a PROJECT: a .gt folder, or a .gtz") }
+        fail usage("`gtx project` takes one PROJECT, not ${std.text.join(p.positionals, " ")}")
+    }
+    let given = p.positionals[0]
+    let replay = has_flag(p, "replay")
+    let zip_to = option(p, "zip") ?? ""
+    let f = std.path.host_flavor()
+    let c = if given.ends_with(gtx.project.ZIP_EXTENSION) {
+        if zip_to != "" { fail usage("`--zip` zips a project's folder, and `$given` is zipped already") }
+        let bytes = read_bytes(given)?
+        let members = try { gtx.project.unzip(bytes, MOST_UNZIPPED)? } catch { gtx.project.Error { code, message } => fail failure(code, "$given: $message") }
+        let (top, files) = try { gtx.project.project_in(members)? } catch { gtx.project.Error { code, message } => fail failure(code, "$given: $message") }
+        // Checked in memory, as the folder it would be opened into.
+        provide { std.sys.MemFs } {
+            let planted: Vec<(str, Vec<u8>)> = []
+            for m in files { planted.push(("/$top/${m.path}", m.bytes.clone())) }
+            plant(planted)?
+            check_project(p, "/$top", given, replay)?
+        }
+    } else {
+        let folder = gtx.project.folder_of(given)
+        if !is_there(folder) { fail failure("project-read", "`$folder` is not there") }
+        let dir = try { std.sys.Fs.resolve(folder)? } catch { std.sys.IoError { kind, .. } => fail failure("io", "cannot find `$folder`: ${kind.message()}") }
+        let shown = std.path.trim_dir_in(f, given)
+        let c = check_project(p, dir, if shown.ends_with("/${gtx.project.PROJECT_FILE}") { folder } else { shown }, replay)?
+        if zip_to != "" {
+            if c.errors.len() > 0 { tell(p, "not zipped: the project has errors") } else {
+                let at = start_time(deterministic()?)?
+                let zipped = try { share_zip(dir, at)? } catch { OpenError { code, message } => fail failure(code, message) }
+                let n = zipped.len()
+                write_bytes(zip_to, move zipped)?
+                tell(p, "wrote $zip_to (${bytes_text(n)})")
+            }
+        }
+        c
+    }
+    say(if has_flag(p, "json") { checked_json(c) } else { checked_text(c) })?
+    if c.errors.len() > 0 { 1 } else { 0 }
+}
+
+// ---- Sharing
+
+/// A file put in a project's zip from outside its folder: where it was, by its path without its
+/// extension, and where it goes in the zip, the same, so that a shapefile's files stay together.
+priv struct Brought {
+    from: str
+    to: str
+}
+
+/// The zip of a project being shared, as it is put together: the project's folder, `dir`; the
+/// folder at the top of the zip, `top`; the files the zip holds, under `top`; and those brought
+/// in from outside the folder, by where they were and by each file read.
+priv struct Bundle {
+    dir: str
+    top: str
+    members: Vec<gtx.project.Member>
+    brought: Vec<Brought>
+    copied: Vec<str>
+}
+
+/// Where the file at `path`, outside the project, goes in its zip: `data/NAME.EXT`, or when that
+/// is taken, `data/2/NAME.EXT` and on, so that it keeps its name, which is its layer's, and an
+/// operation that reads it makes the same file; putting it in the zip, with the other files of a
+/// shapefile, when it is not there yet.
+priv fn bring(path: str, mut z: Bundle) -> str needs { std.sys.Fs } fails { OpenError } {
+    let stem = without_extension(path)
+    let ext = extension_of(path)
+    let top = z.top.clone()
+    let to = for b in z.brought {
+        if b.from == stem { break b.to.clone() }
+    } else {
+        let name = stem_of(path)
+        let base = if name == "" || gtx.project.unsafe_path(name) != "" { gtx.project.file_stem(name) } else { name }
+        let taken = false
+        let pick = "${gtx.project.DATA_DIR}/$base"
+        let k: u64 = 2
+        loop {
+            taken = false
+            for m in z.members {
+                if without_extension(m.path) == "$top/$pick" { taken = true }
+            }
+            if !taken { break }
+            pick = "${gtx.project.DATA_DIR}/$k/$base"
+            k += 1
+        }
+        z.brought.push(Brought { from: stem.clone(), to: pick.clone() })
+        pick
+    }
+    for file in source_files(path) {
+        if z.copied.contains(file) { continue }
+        let bytes = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { kind, .. } => fail OpenError { code: "io", message: "cannot read `$file`: ${kind.message()}" } }
+        let e = extension_of(file)
+        z.members.push(gtx.project.Member { path: "$top/$to.$e", bytes })
+        z.copied.push(file.clone())
+    }
+    if ext == "" { to } else { "$to.$ext" }
+}
+
+/// The project in the folder `dir`, an absolute path, as a zip to share, its files stamped with
+/// `at`: its folder, with each file of this computer outside it that a layer or the op log reads
+/// put in its data folder, and the layers and the log made to read them there. Their bytes, and
+/// so their hashes, are the same. What is outside the folder and only written is left out.
+pub fn share_zip(dir: str, at: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenError } {
+    let f = std.path.host_flavor()
+    let read_text = try {
+        let pj = std.sys.Fs.read(std.path.join_in(f, dir, gtx.project.PROJECT_FILE))?
+        std.text.from_utf8_lossy(pj)
+    } catch {
+        std.sys.IoError { kind, .. } => fail OpenError { code: "project-read", message: "cannot read the project in `$dir`: ${kind.message()}" },
+    }
+    let project = try { gtx.project.Project.parse(read_text)? } catch { gtx.project.Error { code, message } => fail OpenError { code, message } }
+    let log_path = std.path.join_in(f, dir, gtx.project.LOG_FILE)
+    let log_text = if is_there(log_path) { std.text.from_utf8_lossy((try { std.sys.Fs.read(log_path)? }).ok() ?? []) } else { "" }
+    let entries = try { gtx.ops.read_log(log_text)? } catch { gtx.ops.Error { code, message } => fail OpenError { code, message: "${gtx.project.LOG_FILE}: $message" } }
+    let top = "${gtx.project.name_of(dir)}${gtx.project.EXTENSION}"
+    let z = Bundle { dir: dir.clone(), top: top.clone(), members: [], brought: [], copied: [] }
+    let own = try { gtx.project.files_in(dir)? } catch { gtx.project.Error { code, message } => fail OpenError { code, message } }
+    for rel in own {
+        if rel == gtx.project.PROJECT_FILE || rel == gtx.project.LOG_FILE { continue }
+        let path = std.path.join_in(f, dir, rel)
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail OpenError { code: "project-read", message: "cannot read `$path`: ${kind.message()}" } }
+        z.members.push(gtx.project.Member { path: "$top/$rel", bytes })
+    }
+    let changed = false
+    for i in 0..project.layers.len() {
+        let source = project.layers[i].source
+        if gtx.project.is_url(source) { continue }
+        let path = gtx.project.source_path(dir, source)
+        if inside(dir, path) != .None { continue }
+        project.layers[i].source = bring(path, mut z)?
+        changed = true
+    }
+    // The log's paths, each from the folder, with what it reads from outside brought in.
+    let log_changed = false
+    let moved: Vec<gtx.ops.Entry> = []
+    for e in entries {
+        let base = base_of(e, dir)
+        let out = e.clone()
+        out.cwd = ""
+        out.input = shared_path(e.input, base, mut z)?
+        out.output = if e.output == "" || e.output == "-" { e.output.clone() } else { gtx.project.source_of(dir, gtx.project.source_path(base, e.output)) }
+        for i in 0..out.read.len() { out.read[i].path = shared_path(e.read[i].path, base, mut z)? }
+        for i in 0..out.wrote.len() {
+            let w = e.wrote[i].path
+            if w != "-" { out.wrote[i].path = inside(dir, gtx.project.source_path(base, w)) ?? gtx.project.source_path(base, w) }
+        }
+        if (try { gtx.ops.find(e.op)? }).ok() is .Some(o) {
+            for i in 0..out.params.len() {
+                let (name, value) = out.params[i]
+                let layer = for param in o.params {
+                    if param.name == name { break param.kind == .Layer }
+                } else {
+                    false
+                }
+                if layer && value is .Str { value: path } { out.params[i] = (name.clone(), .Str { value: shared_path(path, base, mut z)? }) }
+            }
+        }
+        if out != e { log_changed = true }
+        moved.push(out)
+    }
+    let head: Vec<gtx.project.Member> = []
+    let pj: [u8] = if changed { project.to_json() } else { read_text }
+    head.push(gtx.project.Member { path: "$top/${gtx.project.PROJECT_FILE}", bytes: pj.to_vec() })
+    if is_there(log_path) {
+        let lines: str = ""
+        for e in moved { lines.push("${e.to_json()}\n") }
+        let lb: [u8] = if log_changed { lines } else { log_text }
+        head.push(gtx.project.Member { path: "$top/${gtx.project.LOG_FILE}", bytes: lb.to_vec() })
+    }
+    for m in move z.members { head.push(m) }
+    try { gtx.project.zip(head, at)? } catch { gtx.project.Error { code, message } => fail OpenError { code, message } }
+}
+
+/// `path`, which an entry that ran in `base` read, as the shared project reads it: from its
+/// folder, and brought into it when it is outside.
+priv fn shared_path(path: str, base: str, mut z: Bundle) -> str needs { std.sys.Fs } fails { OpenError } {
+    if path == "" || path == "-" || gtx.vfs.is_url(path) { return path.clone() }
+    let full = gtx.project.source_path(base, path)
+    if inside(z.dir, full) is .Some(rel) { return rel }
+    bring(full, mut z)?
+}
+
+/// The directory `e` ran in: the project's folder, `dir`, when it does not say.
+priv fn base_of(e: gtx.ops.Entry, dir: str) -> str { if e.cwd == "" { dir.clone() } else { e.cwd.clone() } }
