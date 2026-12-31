@@ -30,7 +30,7 @@ priv const OUTLINES: u32 = 16
 priv const STEP: f64 = 0.25
 
 /// How far off the canvas, in pixels, a feature may reach before its runs are clipped: the
-/// rasteriser holds positions as `f32`, which place a pixel exactly only so far out.
+/// rasterizer holds positions as `f32`, which place a pixel exactly only so far out.
 priv const REACH: f64 = 16384.0
 
 /// The most features of a symbol layer in view whose labels are placed.
@@ -605,7 +605,7 @@ pub struct Viewport {
     /// The size of the picture, in pixels.
     pub width: u64
     pub height: u64
-    /// The projected position at the picture's centre.
+    /// The projected position at the picture's center.
     pub x: f64
     pub y: f64
     /// Pixels to a projected unit.
@@ -641,7 +641,7 @@ pub fn Viewport.zoomed(v: Viewport, factor: f64, px: f64, py: f64) -> Viewport {
 /// The view moved so that what was at pixel (x, y) is at (x + `dx`, y + `dy`).
 pub fn Viewport.panned(v: Viewport, dx: f64, dy: f64) -> Viewport { Viewport { x: v.x - dx / v.scale, y: v.y + dy / v.scale, ..v } }
 
-/// The view at another size and ratio, with the same centre and points to a projected unit.
+/// The view at another size and ratio, with the same center and points to a projected unit.
 pub fn Viewport.resized(v: Viewport, width: u64, height: u64, ratio: f64) -> Viewport {
     Viewport { width, height, scale: v.scale * ratio / v.ratio, ratio, ..v }
 }
@@ -653,11 +653,11 @@ pub fn Viewport.bounds(v: Viewport, margin: f64) -> gtx.geom.Bbox {
     gtx.geom.Bbox.of(v.x - hw, v.y - hh, v.x + hw, v.y + hh)
 }
 
-/// How a feature is painted: colours packed premultiplied (0 when not drawn), sizes in pixels.
+/// How a feature is painted: colors packed premultiplied (0 when not drawn), sizes in pixels.
 @derive(Copy)
 priv struct Paint {
     fill: u32
-    /// A fill's outline colour.
+    /// A fill's outline color.
     outline: u32
     /// A line's width, a circle's stroke width, or a fill outline's.
     width: f64
@@ -717,10 +717,10 @@ priv fn reach_of(kind: LayerKind, pa: Paint, ratio: f64) -> f64 {
 /// A circle drawn once at each quarter-pixel offset, to copy wherever it is drawn.
 priv struct Stamp {
     paint: Paint
-    /// The side of each drawing, and where the circle's centre is in it before the offset, in
+    /// The side of each drawing, and where the circle's center is in it before the offset, in
     /// pixels.
     side: u64
-    centre: u64
+    center: u64
     /// The 16 drawings, by quarters across then down, as packed premultiplied pixels.
     px: Vec<u32>
     /// For each row of each drawing: its first pixel that is not clear, and the one after its
@@ -736,8 +736,8 @@ priv fn Stamp.paints(st: Stamp, pa: Paint) -> bool {
 priv fn make_stamp(pa: Paint) -> Option<Stamp> {
     let outer = pa.radius + pa.width
     if !(outer * 2.0 + 3.0 <= MAX_STAMP) { return .None }
-    let centre = std.f64.ceil(outer).to_u64() + 1
-    let side = 2 * centre + 1
+    let center = std.f64.ceil(outer).to_u64() + 1
+    let side = 2 * center + 1
     let c = (try { svg.canvas_try_new(side, side)? }).ok() ?? return .None
     let sc = svg.raster_scratch_new(side, side)
     let stroker = svg.stroke_scratch_new()
@@ -749,7 +749,7 @@ priv fn make_stamp(pa: Paint) -> Option<Stamp> {
     for qy in 0..4 {
         for qx in 0..4 {
             svg.canvas_clear(mut c, 0)
-            svg.build_ellipse_path(mut path, centre.to_f64() + qx.to_f64() / 4.0, centre.to_f64() + qy.to_f64() / 4.0, rr, rr)
+            svg.build_ellipse_path(mut path, center.to_f64() + qx.to_f64() / 4.0, center.to_f64() + qy.to_f64() / 4.0, rr, rr)
             if pa.fill != 0 { svg.raster_fill_solid(mut c, path, svg.tf_identity(), .NonZero, pa.fill, mut sc) }
             if pa.width > 0.0 && pa.stroke != 0 {
                 svg.expand_stroke(path, svg.StrokeStyle { width: pa.width, cap: .Butt, join: .Miter, miter_limit: 4.0 }, 0.08, mut stroker, mut outline)
@@ -772,7 +772,7 @@ priv fn make_stamp(pa: Paint) -> Option<Stamp> {
             }
         }
     }
-    .Some(Stamp { paint: pa, side, centre, px, spans })
+    .Some(Stamp { paint: pa, side, center, px, spans })
 }
 
 /// `s` over `d`, both packed premultiplied.
@@ -786,7 +786,7 @@ priv fn over(d: u32, s: u32) -> u32 {
     s + (rb | ag)
 }
 
-/// Copies the circle in `st` onto `c` with its centre at pixel position (`x`, `y`), to the
+/// Copies the circle in `st` onto `c` with its center at pixel position (`x`, `y`), to the
 /// nearest quarter pixel.
 priv fn stamp_at(mut c: svg.Canvas, st: Stamp, x: f64, y: f64) {
     let fx = std.f64.floor(x)
@@ -801,8 +801,8 @@ priv fn stamp_at(mut c: svg.Canvas, st: Stamp, x: f64, y: f64) {
         fy += 1.0
         qy = 0.0
     }
-    let ox = fx.to_i64() - st.centre.to_i64()
-    let oy = fy.to_i64() - st.centre.to_i64()
+    let ox = fx.to_i64() - st.center.to_i64()
+    let oy = fy.to_i64() - st.center.to_i64()
     let first = (qy.to_u64() * 4 + qx.to_u64()) * st.side
     let w = c.width.to_i64()
     let h = c.height.to_i64()
@@ -867,7 +867,7 @@ priv fn Under.reset(mut u: Under) {
     u.bottom = 0
 }
 
-/// Copies the circle in `st` under those copied already, with its centre at pixel position
+/// Copies the circle in `st` under those copied already, with its center at pixel position
 /// (`x`, `y`) to the nearest quarter pixel, as `stamp_at` copies it over the canvas. One wholly
 /// under opaque blocks is passed over.
 priv fn stamp_under(mut u: Under, st: Stamp, x: f64, y: f64) {
@@ -883,8 +883,8 @@ priv fn stamp_under(mut u: Under, st: Stamp, x: f64, y: f64) {
         fy += 1.0
         qy = 0.0
     }
-    let ox = fx.to_i64() - st.centre.to_i64()
-    let oy = fy.to_i64() - st.centre.to_i64()
+    let ox = fx.to_i64() - st.center.to_i64()
+    let oy = fy.to_i64() - st.center.to_i64()
     let w = u.width.to_i64()
     let h = u.height.to_i64()
     let side = st.side.to_i64()
@@ -948,7 +948,7 @@ priv fn Under.onto(mut u: Under, mut c: svg.Canvas) {
 }
 
 /// What drawing needs, kept from one picture to the next so that drawing allocates little: the
-/// canvas, the rasteriser's and stroker's scratch space, and circles and glyphs made once.
+/// canvas, the rasterizer's and stroker's scratch space, and circles and glyphs made once.
 pub struct Painter {
     /// The picture last drawn, as straight (not premultiplied) RGBA, 4 bytes a pixel, row by
     /// row from the top.
@@ -1323,8 +1323,8 @@ priv fn Painter.load_glyph(mut p: Painter, slot: u64) {
 /// `halo` is given, as the SVG halo has.
 priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dx: f64, dy: f64, color: u32, halo: Option<svg.StrokeStyle>) {
     let k = lb.size / 1000.0
-    // Turned about the label's centre: the glyph's point at (`u`, `w`) from it, in points, goes
-    // to the centre plus that turned.
+    // Turned about the label's center: the glyph's point at (`u`, `w`) from it, in points, goes
+    // to the center plus that turned.
     let cos = std.f64.cos(lb.angle)
     let sin = std.f64.sin(lb.angle)
     for i in 0..lb.lines.len() {
@@ -1347,18 +1347,18 @@ priv fn Painter.glyph_lines(mut p: Painter, lb: Label, ratio: f64, dx: f64, dy: 
     }
 }
 
-/// Draws the icon of label `lb`, Maki's `i`, on its disc, edged in the label's halo; placed in
+/// Draws the icon of label `lb`, Maki's `i`, on its disk, edged in the label's halo; placed in
 /// points, as `labels` draws.
 priv fn Painter.icon(mut p: Painter, lb: Label, i: u64, ratio: f64, dx: f64, dy: f64) {
     let cx = lb.icon_x * ratio - dx
     let cy = lb.icon_y * ratio - dy
-    let reach = std.f64.max(lb.disc, lb.icon_size) * ratio / 2.0 + ratio
+    let reach = std.f64.max(lb.disk, lb.icon_size) * ratio / 2.0 + ratio
     if cx + reach < 0.0 || cy + reach < 0.0 || cx - reach > p.canvas.width.to_f64() || cy - reach > p.canvas.height.to_f64() { return }
-    let disc = packed(lb.disc_color)
-    if lb.disc > lb.icon_size && disc != 0 {
+    let disk = packed(lb.disk_color)
+    if lb.disk > lb.icon_size && disk != 0 {
         p.path.clear()
-        svg.build_ellipse_path(mut p.path, cx, cy, lb.disc * ratio / 2.0, lb.disc * ratio / 2.0)
-        svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), .NonZero, disc, mut p.raster)
+        svg.build_ellipse_path(mut p.path, cx, cy, lb.disk * ratio / 2.0, lb.disk * ratio / 2.0)
+        svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), .NonZero, disk, mut p.raster)
         let edge = packed(lb.halo)
         if lb.halo_width > 0.0 && edge != 0 {
             svg.expand_stroke(p.path, svg.StrokeStyle { width: ratio, cap: .Butt, join: .Round, miter_limit: 4.0 }, 0.08, mut p.stroker, mut p.outline)
@@ -2950,7 +2950,7 @@ priv const CREDIT_SIZE: f64 = 10.0
 priv const CREDIT_PAD: f64 = 4.0
 
 /// The picture last drawn, as PNG, with `credit` written at its bottom right corner on a pale
-/// band, at `ratio` pixels to a point: whom what it shows is from, as their licences ask. Without
+/// band, at `ratio` pixels to a point: whom what it shows is from, as their licenses ask. Without
 /// a credit, as `png` makes it.
 pub fn Strips.credited_png(st: Strips, credit: str, ratio: f64) -> Vec<u8> fails { Error } {
     if credit == "" || st.width == 0 || st.height == 0 || !(ratio > 0.0) { return st.png()? }
