@@ -8,8 +8,10 @@
 /// smear across it, and a polygon running over the far side of an orthographic globe is closed
 /// along the horizon.
 ///
-/// Edges are straight in longitude/latitude: geometries are densified to a degree before they
-/// are cut and projected, so long edges curve as the projection curves them.
+/// Edges are straight in the CRS of their layer: geometries are densified to a degree before they
+/// are cut and projected, so long edges curve as the projection curves them, and the edges of a
+/// layer in a projected CRS are densified in its plane first, so that drawn in that CRS they stay
+/// straight.
 namespace gtx.render
 
 /// Mercator's latitude limit, where the map is square.
@@ -569,12 +571,88 @@ pub fn Projector.geometry(pr: Projector, g: gtx.geom.Geometry) -> gtx.geom.Geome
     }
 }
 
+/// The positions of `pts`, with more along each edge whose step in x or y is longer than `most`,
+/// so that none is.
+priv fn path_densified(pts: [gtx.geom.Coord], most: f64) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        if i > 0 {
+            let a = pts[i - 1]
+            let b = pts[i]
+            let n = std.f64.ceil(std.f64.max((b.x - a.x).abs(), (b.y - a.y).abs()) / most)
+            if n > 1.0 && n.is_finite() {
+                let steps = n.to_u64()
+                for k in 1..steps {
+                    let f = k.to_f64() / steps.to_f64()
+                    out.push(gtx.geom.xy(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f))
+                }
+            }
+        }
+        out.push(pts[i])
+    }
+    out
+}
+
+priv fn paths_densified(paths: [Vec<gtx.geom.Coord>], most: f64) -> Vec<Vec<gtx.geom.Coord>> {
+    let out: Vec<Vec<gtx.geom.Coord>> = Vec.with_capacity(paths.len())
+    for p in paths { out.push(path_densified(p, most)) }
+    out
+}
+
+/// `g` with positions added along its edges, none of whose steps is then longer than `most`.
+priv fn geometry_densified(g: gtx.geom.Geometry, most: f64) -> gtx.geom.Geometry {
+    match g {
+        .LineString(pts) => .LineString(path_densified(pts, most)),
+        .MultiLineString(lines) => .MultiLineString(paths_densified(lines, most)),
+        .Polygon(rings) => .Polygon(paths_densified(rings, most)),
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<gtx.geom.Coord>>> = Vec.with_capacity(polys.len())
+            for p in polys { out.push(paths_densified(p, most)) }
+            .MultiPolygon(out)
+        },
+        .Collection(parts) => {
+            let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(parts.len())
+            for p in parts { out.push(geometry_densified(p, most)) }
+            .Collection(out)
+        },
+        _ => g.clone(),
+    }
+}
+
+/// `g` brought by `t` to the map's longitude/latitude. An edge of a layer in a projected CRS is
+/// straight in that CRS's plane, so positions are added along a long one first, about `DENSIFY`
+/// degrees apart, for it to be drawn as straight there, and as the curve it is in longitude and
+/// latitude.
+priv fn in_map_lonlat(t: gtx.crs.Transformer, g: gtx.geom.Geometry) -> gtx.geom.Geometry {
+    let most = densify_units(t.source)
+    if most == 0.0 || g is .Point(_) || g is .MultiPoint(_) || g is .Empty { return t.apply_geometry(g) }
+    t.apply_geometry(geometry_densified(g, most))
+}
+
+/// A line of a layer brought by `t` to the map's longitude/latitude, as `in_map_lonlat` brings
+/// geometries.
+priv fn path_in_map_lonlat(t: gtx.crs.Transformer, pts: [gtx.geom.Coord]) -> Vec<gtx.geom.Coord> {
+    let most = densify_units(t.source)
+    let dense = if most == 0.0 { pts.to_vec() } else { path_densified(pts, most) }
+    let out: Vec<gtx.geom.Coord> = Vec.with_capacity(dense.len())
+    for c in dense { out.push(t.apply(c)) }
+    out
+}
+
+/// About how many of the units of `c`, a projected CRS, `DENSIFY` degrees of a great circle span;
+/// 0 for longitude/latitude.
+priv fn densify_units(c: gtx.crs.Crs) -> f64 {
+    if c.is_geographic() { return 0.0 }
+    let most = DENSIFY * std.f64.PI * c.ellipsoid.a / 180.0 / c.params.to_meter
+    if most > 0.0 && most.is_finite() { most } else { 0.0 }
+}
+
 /// A layer's geometries, projected: converted to the target's longitude/latitude first.
 /// Returns the geometries, one per feature, and the conversion's warnings.
 pub fn Projector.project_layer(pr: Projector, l: gtx.table.Layer) -> (Vec<gtx.geom.Geometry>, Vec<str>) fails { Error } {
     let t = try { gtx.crs.Transformer.new(l.crs, pr.geographic)? } catch { e => fail crs_error(e) }
     let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
-    for g in l.geoms { out.push(pr.geometry(t.apply_geometry(g))) }
+    for g in l.geoms { out.push(pr.geometry(in_map_lonlat(t, g))) }
     (out, t.warnings.clone())
 }
 
@@ -670,8 +748,7 @@ priv fn cut_outline_lines(pr: Projector, t: gtx.crs.Transformer, g: gtx.geom.Geo
     let pieces: Vec<Vec<gtx.geom.Coord>> = []
     cut_lines_into(g, cut, mut pieces)
     for piece in pieces {
-        let line: Vec<gtx.geom.Coord> = Vec.with_capacity(piece.len())
-        for c in piece { line.push(t.apply(c)) }
+        let line = path_in_map_lonlat(t, piece)
         if step > 0.0 { pr.line(thinned_path(line, step, 2), mut out) } else { pr.line(line, mut out) }
     }
 }
@@ -684,7 +761,7 @@ pub fn Projector.project_outlines(pr: Projector, l: gtx.table.Layer) -> Vec<gtx.
     let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
     for g in l.geoms {
         let lines: Vec<Vec<gtx.geom.Coord>> = []
-        pr.outline_into(t.apply_geometry(g), mut lines)
+        pr.outline_into(in_map_lonlat(t, g), mut lines)
         out.push(if lines.len() == 0 { .Empty } else { .MultiLineString(lines) })
     }
     out
