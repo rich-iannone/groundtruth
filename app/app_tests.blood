@@ -343,7 +343,7 @@ test "the toolbar has Open before a map, and the tools for it after" {
         assert toolbar_window_group(s).tools[0].msg == Msg.Theme { light: !s.light }
         // A tooltip for each tool, the window's and the views' too.
         let tips = toolbar_tips(s)
-        assert tips.len() == 15
+        assert tips.len() == 16
         let (first, says) = tips[0]
         assert first == toolbar_id().child("file").child("open") && says == "Open files (⌘O)"
         // The menu a right click shows picks how they are shown, and the choice is to be kept.
@@ -395,8 +395,9 @@ test "the toolbar is laid out in each mode, under the title bar's height, its to
                     x = r.x + r.w
                 }
             }
-            assert laid == 15
-            assert w.rect_of(bar) is .Some(b) && b.h == TITLEBAR_H && w.rect_of(bar.child("name")) is .Some(_)
+            assert laid == 16
+            // As text alone, the tools leave no room for the title in a window this wide.
+            assert w.rect_of(bar) is .Some(b) && b.h == TITLEBAR_H && (mode == .TextOnly || w.rect_of(bar.child("name")) is .Some(_))
             // Clicking a tool does what it says: the Measure view, here.
             if w.rect_of(bar.child("views").child("measure")) is .Some(r) {
                 let cx = r.x + r.w / 2.0
@@ -543,12 +544,13 @@ test "files that cannot be read, and addresses, are named in the note" {
             let s = App.new()
             s.open(args_of(["tests/fixtures/ne/none.geojson"]))
             assert s.files.len() == 0 && !(s.map is .Some(_)) && std.text.contains(s.note, "none.geojson")
-            // Only files on this computer: no addresses, nor standard input.
+            // Not standard input; and an https URL is read over the network given, which here is
+            // none, while other addresses are refused.
             s.open(args_of(["https://example.com/a.geojson", "-"]))
-            assert s.note == "only files on this computer can be opened, not `https://example.com/a.geojson`; only files on this computer can be opened, not `-`"
+            assert s.note == "cannot read `https://example.com/a.geojson`: this build of GroundTruth has no network access; only files on this computer can be opened, not `-`"
             // Those that can be read are opened beside those that cannot.
             s.open(args_of([LAKES, "s3://bucket/a.fgb"]))
-            assert s.files.len() == 1 && s.map is .Some(_) && s.note == "only files on this computer can be opened, not `s3://bucket/a.fgb`"
+            assert s.files.len() == 1 && s.map is .Some(_) && std.text.starts_with(s.note, "GroundTruth cannot read `s3://` URLs")
             // The same file twice is two sources.
             s.open(args_of([LAKES]))
             assert s.files.len() == 2 && s.files[1].name == "lakes_2" && s.note == ""
@@ -798,6 +800,7 @@ test "a tool runs on the layer, or its selection, and says the command that does
         assert s.tool_command() == ("gtx filter tests/fixtures/ne/countries.geojson countries-filter.geojson --where \"CONTINENT = 'Asia'\"", "")
         let _ = sent(mut s, Msg.ToolSelected { on: false })
         let _ = sent(mut s, Msg.RunTool)
+        s.run_job()
         assert s.files.len() == 3 && s.rows_in(2) == 47
         // A parameter that cannot be read says so; one left as its default is not given.
         let _ = sent(mut s, Msg.Activate { file: 0 })
@@ -844,6 +847,7 @@ test "the Layer view checks a file's health when asked, and opens the tools that
             assert s.tab == .Tools && s.tool == tool_at("validate") && s.tool_text.starts_with("countries: 177 features, 2 with errors")
             // Repairing is offered for the errors, and mends them.
             let _ = sent(mut s, Msg.ToolFor { command: "repair", params: [], run: true })
+            s.run_job()
             assert s.tool == tool_at("repair") && s.files.len() == 3 && s.files[2].name == "countries-repair" && s.tool_text.starts_with("changed 177 of 177 features")
             let _ = sent(mut s, Msg.CheckHealth)
             assert s.files[2].health[0].found == "All 177 valid" && s.files[2].health[0].fix == .None && s.files[2].health[1].about == "CRS"
@@ -865,6 +869,7 @@ test "the Layer view checks a file's health when asked, and opens the tools that
             }
             assert s.tab == .Tools && s.tool == tool_at("swap-xy") && s.tool_text == "" && s.files.len() == 2
             let _ = sent(mut s, Msg.RunTool)
+            s.run_job()
             assert s.files.len() == 3 && s.files[2].name == "japan-swap-xy" && s.active == 2
             let _ = sent(mut s, Msg.CheckHealth)
             let k = s.files[2].health
@@ -1132,13 +1137,13 @@ test "the toolbar's views pick what the panel shows, and picking the one shown h
         let views = toolbar_views_group(s)
         let keys: Vec<str> = []
         for t in views.tools { keys.push(t.key.clone()) }
-        assert keys == ["inspector", "measure", "layer", "tools"] && views.views && views.joined
+        assert keys == ["inspector", "measure", "layer", "tools", "history"] && views.views && views.joined
         assert views.tools[0].on && !views.tools[1].on && views.tools[2].msg == Msg.Panel { tab: .Layer }
         // The view shown, picked again, hides the panel, and that is kept.
         assert s.side && s.tab == .Inspect && !s.settings_dirty
         let _ = sent(mut s, Msg.Panel { tab: .Inspect })
         assert !s.side && s.settings_dirty && !toolbar_views_group(s).tools[0].on
-        assert labels_in(menu_bar(s), "Panel")[4] == "Show Panel"
+        assert labels_in(menu_bar(s), "Panel")[5] == "Show Panel"
         s.settings_dirty = false
         let _ = sent(mut s, Msg.Panel { tab: .Layer })
         assert s.side && s.tab == .Layer && s.settings_dirty && toolbar_views_group(s).tools[2].on
@@ -1158,13 +1163,14 @@ test "the toolbar's views pick what the panel shows, and picking the one shown h
         assert s.side && s.measures.at == .Some(0)
         let _ = sent(mut s, Msg.Panel { tab: .Measure })
         assert !s.side && s.tab == .Inspect && s.measures.at == .None
-        // ⌘1 to ⌘4 show the views, in the Map menu too; without a file, only the first two.
-        assert labels_in(menu_bar(s), "Panel") == ["Inspector", "Measure", "Layer", "Tools", "Show Panel"]
+        // ⌘1 to ⌘5 show the views, in the Map menu too; without a file, only the first two and
+        // the History.
+        assert labels_in(menu_bar(s), "Panel") == ["Inspector", "Measure", "Layer", "Tools", "History", "Show Panel"]
         let bar = menu_bar(s)
         let pick = sends(mut bar, "Layer") ?? Msg.Quit
         assert pick == Msg.Tab { tab: .Layer }
         let e = over_earth([])
-        assert toolbar_views_group(e).tools.len() == 2 && !enabled_in(menu_bar(e), "Layer")
+        assert toolbar_views_group(e).tools.len() == 3 && !enabled_in(menu_bar(e), "Layer") && enabled_in(menu_bar(e), "History")
         let _ = sent(mut e, Msg.Tab { tab: .Tools })
         assert e.tab == .Inspect && e.side
     }
@@ -1268,8 +1274,8 @@ test "the new options are read, and mistakes in them said" {
         assert false
     }
     let (_, panel) = parsed(args_of(["--panel", "map"]))
-    assert panel == "`--panel` is inspector, measure, style, info, tools or hidden, not `map`"
-    for name in ["inspector", "measure", "style", "info", "tools", "hidden"] {
+    assert panel == "`--panel` is inspector, measure, style, info, tools, history or hidden, not `map`"
+    for name in ["inspector", "measure", "style", "info", "tools", "history", "hidden"] {
         let (p, ok) = parsed(args_of(["--panel", name.clone()]))
         assert ok == "" && p is .Some(p) && p.panel == .Some(name.clone())
     }
@@ -1292,7 +1298,7 @@ test "the new options are read, and mistakes in them said" {
 }
 
 /// The window started with `args`, framed, and what starting it said.
-priv fn started(args: [str]) -> (App, str) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+priv fn started(args: [str]) -> (App, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gtx.vfs.Net } {
     let (o, why) = parsed(args)
     if o is .Some(o) {
         let s = framed(o.files)
