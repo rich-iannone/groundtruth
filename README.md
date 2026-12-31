@@ -81,7 +81,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero.dark.svg">
-    <img src="assets/readme/hero.light.svg" width="100%" alt="The world's countries, coloured by GDP per person in six classes, morphing from one coordinate reference system to the next as the command that makes each one types in: gtx reproject world.geojson world.gpkg --to OGC:CRS84 (longitude and latitude, as the data came), then EPSG:8857 (Equal Earth, equal-area), ESRI:54030 (Robinson, a compromise) and ESRI:54009 (Mollweide, equal-area). The graticule and the edge of the world bend with the countries, and the world's cities of ten million people or more are marked in amber. Under each map, gtx reports: wrote world.gpkg (177 features).">
+    <img src="assets/readme/hero.light.svg" width="100%" alt="The world's countries, colored by GDP per person in six classes, morphing from one coordinate reference system to the next as the command that makes each one types in: gtx reproject world.geojson world.gpkg --to OGC:CRS84 (longitude and latitude, as the data came), then EPSG:8857 (Equal Earth, equal-area), ESRI:54030 (Robinson, a compromise) and ESRI:54009 (Mollweide, equal-area). The graticule and the edge of the world bend with the countries, and the world's cities of ten million people or more are marked in amber. Under each map, gtx reports: wrote world.gpkg (177 features).">
   </picture>
 </p>
 
@@ -200,7 +200,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-map.dark.webp">
-    <img src="assets/readme/app-map.light.webp" width="100%" alt="GroundTruth's window. The layers panel on the left lists countries, lakes, rivers and places, with the countries' legend of five population classes under their name. The map in the middle shows the world in Equal Earth, the countries coloured by population estimate in Viridis, with the places marked and labelled. The Layer view on the right, picked at the toolbar's far right and showing its Style, holds the colour swatches, the field to colour by, the number of classes, quantile, equal or natural breaks, six colour ramps, the legend, the opacity, the labels and a filter. The status bar says how many features were drawn, and how fast.">
+    <img src="assets/readme/app-map.light.webp" width="100%" alt="GroundTruth's window. The layers panel on the left lists countries, lakes, rivers and places, with the countries' legend of five population classes under their name. The map in the middle shows the world in Equal Earth, the countries colored by population estimate in Viridis, with the places marked and labeled. The Layer view on the right, picked at the toolbar's far right and showing its Style, holds the color swatches, the field to color by, the number of classes, quantile, equal or natural breaks, six color ramps, the legend, the opacity, the labels and a filter. The status bar says how many features were drawn, and how fast.">
   </picture>
 </p>
 
@@ -229,10 +229,10 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   through the views moved to.
 - **Go anywhere.** ⌘L takes a place's name, such as `Nairobi`, `Lake Victoria` or `LHR`, and
   goes there; or a latitude and longitude as people write them, `48.8566, 2.3522` or
-  `48°51′24″N 2°21′08″E`, and centres the map there with a pin; or a scale, such as `1:50,000`.
+  `48°51′24″N 2°21′08″E`, and centers the map there with a pin; or a scale, such as `1:50,000`.
 - **Open files your way.** Pick them, drop them on the window, paste them with ⌘V, open them
   from the Finder, or pick one from **Open Recent** or the list the window starts with.
-- **Style by any field.** Colour a layer by a field, in three to seven classes by quantile,
+- **Style by any field.** Color a layer by a field, in three to seven classes by quantile,
   equal or natural breaks, from six ramps, with the legend drawn for it; size circles at the
   middles of its features by a field of numbers, their areas in proportion; set its opacity and
   its labels.
@@ -287,7 +287,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-measure.dark.webp">
-    <img src="assets/readme/app-measure.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labelled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The Measure view on the right, picked at the toolbar's far right, shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
+    <img src="assets/readme/app-measure.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labeled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The Measure view on the right, picked at the toolbar's far right, shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
   </picture>
 </p>
 
@@ -463,7 +463,7 @@ warnings
 ```
 
 Keep Africa's countries, as a GeoPackage. Measure their areas on the globe, into GeoParquet.
-Then reproject them to a Lambert azimuthal equal-area projection centred on Africa, as
+Then reproject them to a Lambert azimuthal equal-area projection centered on Africa, as
 FlatGeobuf. Each command reads the last one's file:
 
 ```bash
@@ -493,7 +493,7 @@ wrote africa.svg: 600 × 644 px, in +proj=laea +lat_0=5 +lon_0=20 +x_0=0 +y_0=0 
 ```
 
 <p align="center">
-  <img src="assets/readme/africa.svg" width="600" alt="A map of Africa's 51 countries in a Lambert azimuthal equal-area projection centred at 5° N, 20° E, each country labelled, with the Nile, the Congo and the great lakes (Victoria, Tanganyika, Malawi and Tana) drawn in blue, as gtx render drew it.">
+  <img src="assets/readme/africa.svg" width="600" alt="A map of Africa's 51 countries in a Lambert azimuthal equal-area projection centered at 5° N, 20° E, each country labeled, with the Nile, the Congo and the great lakes (Victoria, Tanganyika, Malawi and Tana) drawn in blue, as gtx render drew it.">
 </p>
 
 The op log has recorded every operation, with a BLAKE3 hash of each file it read and wrote.
@@ -743,7 +743,7 @@ world style:
 gtx render --style world.json -o world.png --crs EPSG:8857 --width 2000
 ```
 
-Without a style, `gtx render` picks quiet colours for each layer and labels what has a name. The
+Without a style, `gtx render` picks quiet colors for each layer and labels what has a name. The
 [map styles guide](https://rich-iannone.github.io/groundtruth/user-guide/map-styles.html) covers
 the rest.
 
@@ -827,7 +827,7 @@ Blood code can use any of the libraries directly; the
 | `gtx.expr` | The expression language of `--where` |
 | `gtx.index` | The packed Hilbert R-tree that FlatGeobuf, and overlay with another layer, use |
 | `gtx.vfs` | Where a layer's bytes come from: a file, memory or an https URL, read in spans |
-| `gtx.net` | The network: public data over HTTPS, by byte ranges for `gtx.vfs` and whole for tiles and catalogues, with no credentials |
+| `gtx.net` | The network: public data over HTTPS, by byte ranges for `gtx.vfs` and whole for tiles and catalogs, with no credentials |
 | `gtx.tiles` | Web map tiles: Mapbox Vector Tiles read into layers, PMTiles archives read and written, and the OpenMapTiles schema |
 | `gtx.parquet` | Apache Parquet, read in every encoding and codec that writers use, and written |
 | `gtx.io.geojson` | GeoJSON and GeoJSON sequences |
