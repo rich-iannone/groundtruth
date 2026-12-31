@@ -170,6 +170,10 @@ priv fn log_script(path: str, entries: [gtx.ops.Entry]) -> str {
     out
 }
 
+/// The entries `entries`, of the op log called `name`, as a bash script that runs them again, as
+/// `gtx log --script` prints it: GroundTruth's app copies its history so.
+pub fn log_script_text(name: str, entries: [gtx.ops.Entry]) -> str { log_script(name, entries) }
+
 /// `gtx log LOG [--script]`.
 priv fn log_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
     let (path, entries) = log_entries(p)?
@@ -418,9 +422,28 @@ priv fn replay_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.v
         tell(p, "$path has no operations to replay")
         return 0
     }
+    let _ = replay_entries(p, logged, "", check)?
+    let each = if logged.len() == 1 { "it" } else { "each" }
+    let n = plural(logged.len(), "operation", "operations")
+    if check {
+        tell(p, "checked $n of $path: $each still reads what it read, and makes what it made")
+    } else {
+        tell(p, "replayed $n of $path: $each read what it read, and made what it made")
+    }
+    0
+}
+
+/// Runs `logged` again, as `gtx replay` does, saying what it ran as `p` asks, with `base` the
+/// directory of the entries that logged none, as an app's project does, or else here. With
+/// `check`, nothing is written, and what would have been is given, by path from here.
+priv fn replay_entries(p: Parsed, logged: [gtx.ops.Entry], base: str, check: bool) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let here = working_dir()?
     let entries: Vec<gtx.ops.Entry> = []
-    for e in logged { entries.push(located(e, here)) }
+    for e in logged {
+        let from = e.clone()
+        if from.cwd == "" && base != "" { from.cwd = base.clone() }
+        entries.push(located(from, here))
+    }
     let runs: Vec<(gtx.ops.Op, Parsed)> = []
     for i in 0..entries.len() {
         let e = entries[i]
@@ -472,12 +495,5 @@ priv fn replay_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.v
         }
         tell(p, "$verb $n: gtx ${gtx.ops.shell_line(e.args(entry_name(e)))}")
     }
-    let each = if entries.len() == 1 { "it" } else { "each" }
-    let n = plural(entries.len(), "operation", "operations")
-    if check {
-        tell(p, "checked $n of $path: $each still reads what it read, and makes what it made")
-    } else {
-        tell(p, "replayed $n of $path: $each read what it read, and made what it made")
-    }
-    0
+    made
 }
