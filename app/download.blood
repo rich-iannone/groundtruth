@@ -153,6 +153,8 @@ pub enum AreaAsk {
     List
     /// To delete the area in directory `name`.
     Delete { name: str }
+    /// To read the layer at `url`, a public https URL, as `gtx` reads one.
+    Fetch { url: str }
 }
 
 /// What the worker that downloads areas tells the window.
@@ -166,6 +168,8 @@ pub enum AreaWord {
     Areas { list: Vec<Area> }
     /// Area `title` was deleted, or why not.
     Deleted { title: str, error: str }
+    /// The layer at `url` was read, with what reading it warned of; or why it could not be.
+    Fetched { url: str, layer: Option<gtx.table.Layer>, error: str, warnings: Vec<str> }
 }
 
 /// What the window knows of the areas downloaded, and of the one being.
@@ -199,6 +203,10 @@ pub struct Downloads {
     pub reveal: str
     /// What to ask of the worker.
     pub outbox: Vec<AreaAsk>
+    /// The URL whose layer is being read for the sheet; "" for none. And how many layers at URLs
+    /// are being read, for the sheet, a project or the command line.
+    pub fetching: str = ""
+    pub reading: u64 = 0
 }
 
 pub fn Downloads.new() -> Downloads {
@@ -518,6 +526,7 @@ pub fn App.heard_area(mut s: App, move w: AreaWord) {
             s.note = if error == "" { "deleted “$title”" } else { "cannot delete “$title”: $error" }
             s.streets.outbox.push(StreetAsk.Areas)
         },
+        .Fetched { url, layer, error, warnings } => s.fetched(url, move layer, error, warnings),
     }
 }
 
@@ -830,13 +839,14 @@ priv fn Job.tell(j: Job, step: str, within: f64, work: f64, words: std.sync.Chan
 
 /// Whether the window asked for the download to stop, or is gone; what else it asked meanwhile is
 /// done at once.
-priv fn stopped(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>, dir: str) -> bool needs { std.sys.Fs } {
+priv fn stopped(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>, dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     loop {
         match asks.try_recv() {
             .Ok(a) => match move a {
                 .Cancel => return true,
                 .List => { let _ = words.send(AreaWord.Areas { list: list_areas(dir) }) },
                 .Delete { name } => take_delete(name, dir, words),
+                .Fetch { url } => fetch_url(url, words),
                 .Get { .. } => {},
             },
             .Err(e) => return e is .Closed,
@@ -854,7 +864,7 @@ priv fn take_delete(name: str, dir: str, words: std.sync.Channel<AreaWord>) need
 /// Downloads the areas the window asks for in `asks` into `dir`, one at a time, telling it how far
 /// each got in `words`: the street map's tiles read from those kept in `cache` before they are
 /// fetched. It stops once `asks` is closed.
-pub fn download_areas(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>, dir: str, cache: str) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn download_areas(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>, dir: str, cache: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
     provide { gtx.net.Net.Https } {
         loop {
             let a = (try { asks.recv()? }).ok() ?? return
@@ -868,9 +878,21 @@ pub fn download_areas(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<A
                 .Cancel => {},
                 .List => { let _ = words.send(AreaWord.Areas { list: list_areas(dir) }) },
                 .Delete { name } => take_delete(name, dir, words),
+                .Fetch { url } => fetch_url(url, words),
             }
         }
     }
+}
+
+/// Reads the layer at `url`, a public https URL, as `gtx` reads one, and tells the window.
+priv fn fetch_url(url: str, words: std.sync.Channel<AreaWord>) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let word = try {
+        let r = gtx.cli.open_url(url)?
+        AreaWord.Fetched { url: url.clone(), layer: .Some(r.layer), error: "", warnings: r.warnings }
+    } catch {
+        gtx.cli.OpenError { message, .. } => AreaWord.Fetched { url: url.clone(), layer: .None, error: message.clone(), warnings: [] },
+    }
+    let _ = words.send(word)
 }
 
 /// Downloads `kinds` of box `b` as an area titled `title`, on `date`, into a new directory of
@@ -878,7 +900,7 @@ pub fn download_areas(asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<A
 /// fetched; then the street map, then Overture's data. It is written beside, then put in its
 /// place, so that no area is kept half downloaded. What to tell the window once it is done, or
 /// stopped, or could not be.
-pub fn download_area(title: str, b: gtx.geom.Bbox, kinds: [AreaKind], date: str, dir: str, cache: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> AreaWord needs { std.sys.Fs, http.Client, gtx.vfs.Net } {
+pub fn download_area(title: str, b: gtx.geom.Bbox, kinds: [AreaKind], date: str, dir: str, cache: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> AreaWord needs { std.sys.Fs, std.sys.Stdio, http.Client, gtx.vfs.Net } {
     let why = area_estimate(b, kinds).why
     if why == "" && dir == "" { why = "there is no home directory to keep areas in" }
     if why != "" { return AreaWord.Done { title: title.clone(), error: why, notes: [] } }
@@ -913,7 +935,7 @@ pub fn download_area(title: str, b: gtx.geom.Bbox, kinds: [AreaKind], date: str,
 
 /// Downloads the job's street map, if `streets`, and Overture's `overture` kinds. Why it could
 /// not, or "": what of it could be is kept, and what could not is noted.
-priv fn Job.run(mut j: Job, streets: bool, overture: [AreaKind], cache: str, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, http.Client, gtx.vfs.Net } {
+priv fn Job.run(mut j: Job, streets: bool, overture: [AreaKind], cache: str, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, std.sys.Stdio, http.Client, gtx.vfs.Net } {
     let found: Vec<OvertureFile> = []
     let failures: Vec<str> = []
     if overture.len() > 0 {
@@ -954,7 +976,7 @@ priv fn Job.run(mut j: Job, streets: bool, overture: [AreaKind], cache: str, dir
 
 /// Overture's files of `kinds` that meet the job's box, each opened, with what of it would be
 /// read; or why they could not be found, or are too much to read (saying "too much").
-priv fn Job.find_overture(mut j: Job, kinds: [AreaKind], dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> (Vec<OvertureFile>, str) needs { std.sys.Fs, gtx.vfs.Net } {
+priv fn Job.find_overture(mut j: Job, kinds: [AreaKind], dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> (Vec<OvertureFile>, str) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     let out: Vec<OvertureFile> = []
     j.tell("Reading Overture's catalog", 0.0, CATALOG_WORK, words)
     let release = try { overture_release()? } catch {
@@ -1033,7 +1055,7 @@ priv fn fetch_tiles(template: str, tiles: [gtx.tiles.TileId], mut got: Vec<(gtx.
 
 /// Fetches the street map of the job's box, to zoom 14, into its `streets.pmtiles`: each tile
 /// from those kept in `cache` if it is there, else from OpenFreeMap. Why it could not be, or "".
-priv fn Job.get_streets(mut j: Job, cache: str, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, http.Client } {
+priv fn Job.get_streets(mut j: Job, cache: str, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, std.sys.Stdio, http.Client, gtx.vfs.Net } {
     let title = AreaKind.Streets.title()
     j.tell("$title: finding OpenFreeMap's tiles", 0.0, STREETS_WORK, words)
     let (template, version, problem) = find_tiles(cache)
@@ -1110,7 +1132,7 @@ priv fn Job.get_streets(mut j: Job, cache: str, dir: str, asks: std.sync.Channel
 
 /// Reads Overture's `files` of kind `k` into the job's directory: their features in its box, in
 /// one GeoParquet file, each named. Why they could not be, or "".
-priv fn Job.get_overture(mut j: Job, k: AreaKind, move files: Vec<OvertureFile>, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, gtx.vfs.Net } {
+priv fn Job.get_overture(mut j: Job, k: AreaKind, move files: Vec<OvertureFile>, dir: str, asks: std.sync.Channel<AreaAsk>, words: std.sync.Channel<AreaWord>) -> str needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     let what = std.text.lower(k.title())
     if files.len() == 0 {
         j.notes.push("Overture has no $what in the area")
