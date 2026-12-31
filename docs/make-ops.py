@@ -47,7 +47,29 @@ GUIDE = {
     "erase": ("overlay-and-buffers#erasing", "Erasing"),
     "dissolve": ("overlay-and-buffers#dissolving", "Dissolving"),
     "spatial-filter": ("overlay-and-buffers#selecting-by-location", "Selecting by Location"),
+    "intersect": ("analysis#overlaying-two-layers", "Overlaying Two Layers"),
+    "union": ("analysis#overlaying-two-layers", "Overlaying Two Layers"),
+    "identity": ("analysis#overlaying-two-layers", "Overlaying Two Layers"),
+    "symmetric-difference": ("analysis#overlaying-two-layers", "Overlaying Two Layers"),
+    "spatial-join": ("analysis#joining-by-location", "Joining by Location"),
+    "ring-buffer": ("analysis#rings-at-several-distances", "Rings at Several Distances"),
+    "near": ("analysis#the-nearest-features", "The Nearest Features"),
+    "near-table": ("analysis#the-nearest-features", "The Nearest Features"),
+    "voronoi": ("analysis#voronoi-and-delaunay", "Voronoi and Delaunay"),
+    "delaunay": ("analysis#voronoi-and-delaunay", "Voronoi and Delaunay"),
+    "hull": ("analysis#hulls", "Hulls"),
+    "split": ("analysis#splitting-by-polygons", "Splitting by Polygons"),
+    "summarize-within": ("analysis#summarizing-within-polygons", "Summarizing Within Polygons"),
+    "boundary": ("analysis#boundaries-and-borders", "Boundaries and Borders"),
 }
+
+# The note on coordinates that the overlay operations share.
+OVERLAY_NOTE = (
+    "The `with` layer is put into the layer's CRS first, and the pieces are cut in the plane of the "
+    "layer's coordinates, so in longitude and latitude an edge is a straight line in degrees. The pieces "
+    "have no Z or M values. [How Overlay Works](../user-guide/overlay-and-buffers.qmd#how-overlay-works) "
+    "has more."
+)
 
 # How each operation treats coordinates, their units and their CRS.
 NOTES = {
@@ -140,6 +162,49 @@ NOTES = {
     "spatial-filter": "The `with` layer is put into the layer's CRS first, and the relations are found in "
     "the plane of the layer's coordinates. `distance` is measured as `buffer` measures it, so it can be "
     "given in a unit in any CRS. The features kept are as they were, Z and M values included.",
+    "intersect": OVERLAY_NOTE,
+    "union": OVERLAY_NOTE,
+    "identity": OVERLAY_NOTE,
+    "symmetric-difference": OVERLAY_NOTE,
+    "spatial-join": "The `with` layer is put into the layer's CRS first, and the relations are found in the "
+    "plane of the layer's coordinates. `distance` is measured as `buffer` measures it, so it can be given "
+    "in a unit in any CRS. The `nearest` relation is found on the ground in longitude and latitude, on the "
+    "sphere that `area` and `length` use, so a `distance` with it needs a unit there, and in a projected CRS in its plane; `join_distance` "
+    "is in meters either way. The features keep their geometry as it was.",
+    "ring-buffer": "The distances are measured as `buffer` measures them: on the ground in longitude and "
+    "latitude, each part projected about its own center and buffered there, and in the plane in a "
+    "projected CRS, in its units converted from the unit given. A distance with no unit is in the layer's "
+    "own units, which in longitude and latitude are degrees, with a warning. The field holds each "
+    "distance in the unit of the last one given. The rings have no Z or M values.",
+    "near": "In longitude and latitude, the nearest features are found on the ground, along great circles "
+    "on the sphere that `area` and `length` use, so `within` needs a unit; in a projected CRS, they are "
+    "found in the plane. The `to` layer is put into the layer's CRS first. The features keep their "
+    "geometry as it was.",
+    "near-table": "In longitude and latitude, the nearest features are found on the ground, along great "
+    "circles on the sphere that `area` and `length` use, so `within` needs a unit; in a projected CRS, "
+    "they are found in the plane. The `to` layer is put into the layer's CRS first. Each line runs "
+    "straight between the two nearest positions, in the plane of the layer's coordinates.",
+    "voronoi": "The polygons are drawn in the plane of the layer's coordinates, so in longitude and "
+    "latitude they are stretched east and west away from the equator, with a warning; projecting the "
+    "layer first draws them true to distance. A `mask` in another CRS is put into the layer's first. "
+    "The polygons have no Z or M values.",
+    "delaunay": "The triangles are drawn in the plane of the layer's coordinates, so in longitude and "
+    "latitude, with a warning, the circles they are judged by are circles in degrees. Z and M values are "
+    "dropped, with a warning.",
+    "hull": "Hulls are found in the plane of the layer's coordinates, and the layer keeps its CRS. A "
+    "concave hull's edge lengths are in the layer's units, which in longitude and latitude are degrees. "
+    "The hulls have no Z or M values.",
+    "split": "The `with` layer is put into the layer's CRS first, and the features are cut in the plane of "
+    "the layer's coordinates, as `clip` cuts them with a `mask`. Each layer written keeps the input's CRS. "
+    "OUTPUT is a folder, made when it is missing, with a file for each value of `field`, in the format of "
+    "`--format`, GeoJSON by default.",
+    "summarize-within": "The `with` layer is put into the layer's CRS first, and cut in the plane of the "
+    "layer's coordinates. In longitude and latitude, the lengths and areas of the pieces are measured on "
+    "the ground, on the sphere that `area` and `length` use; in a projected CRS, in its plane. The "
+    "polygons keep their geometry as they were.",
+    "boundary": "The outlines are the features' own coordinates, Z and M values included, in the layer's "
+    "CRS. With `neighbors`, edges are found in the plane of the layer's coordinates, and Z and M values "
+    "are dropped, with a warning.",
 }
 
 HEADER = "<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->\n"
