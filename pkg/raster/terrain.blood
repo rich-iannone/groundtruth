@@ -1,0 +1,280 @@
+/// Terrain: hillshade, slope and aspect from a raster of heights, worked out from each cell's 3 by
+/// 3 neighborhood as GDAL's `gdaldem` works them out, so that the two give the same cells.
+///
+/// Heights and the grid are taken in the same unit. A grid in degrees is scaled to meters the way
+/// `gdaldem` scales one: by the meters in a degree along the ellipsoid's equator, north and south,
+/// and by that times the cosine of the raster's middle latitude, east and west.
+namespace gtx.raster
+
+/// How the gradient of a cell is estimated.
+@derive(Copy, Eq, Show)
+pub enum Gradient {
+    /// Horn's weighted 3 by 3 differences: smoother, and what `gdaldem` uses by default.
+    Horn
+    /// Zevenbergen and Thorne's differences of the four nearest neighbors, sharper on smooth
+    /// ground.
+    ZevenbergenThorne
+}
+
+pub fn Gradient.parse(text: str) -> Option<Gradient> {
+    let t = std.text.ascii_lower_str(std.text.trim(text))
+    if t == "horn" { return .Some(.Horn) }
+    if t == "zevenbergen-thorne" || t == "zevenbergenthorne" || t == "zt" { return .Some(.ZevenbergenThorne) }
+    .None
+}
+
+pub fn Gradient.name(g: Gradient) -> str {
+    match g {
+        .Horn => "horn",
+        .ZevenbergenThorne => "zevenbergen-thorne",
+    }
+}
+
+/// What to work out from the heights.
+@derive(Copy, Eq, Show)
+pub enum Measure {
+    /// How lit each cell is by a sun at `azimuth` and `altitude`, from 1 (in shadow) to 255, as
+    /// bytes; 0 is no value.
+    Hillshade
+    /// How steep each cell is, in degrees or as a percent, as `float32`; -9999 is no value.
+    Slope
+    /// Which way each cell faces, in degrees clockwise from north, as `float32`; -9999 is no
+    /// value, and flat cells have none.
+    Aspect
+}
+
+pub fn Measure.name(m: Measure) -> str {
+    match m {
+        .Hillshade => "hillshade",
+        .Slope => "slope",
+        .Aspect => "aspect",
+    }
+}
+
+/// How terrain is worked out.
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub gradient: Gradient = .Horn
+    /// Units of height per unit of the grid. `None` takes a grid in degrees as meters (see the
+    /// module) and any other grid as in the heights' unit.
+    pub scale: Option<f64> = .None
+    /// Whether to work out the cells on the raster's edges and beside missing ones too, by
+    /// carrying the heights on past the edge and taking a missing neighbor's height as the
+    /// cell's own.
+    pub edges: bool = false
+    /// How much to stretch the heights, for hillshade.
+    pub z: f64 = 1.0
+    /// Where the sun is, in degrees: clockwise from north, and above the horizon.
+    pub azimuth: f64 = 315.0
+    pub altitude: f64 = 45.0
+    /// Slope as a percent (rise over run, times 100) rather than in degrees.
+    pub percent: bool = false
+    /// Aspect counterclockwise from east, as mathematics measures angles, rather than clockwise
+    /// from north.
+    pub trigonometric: bool = false
+    /// Aspect 0 for flat cells rather than no value.
+    pub zero_for_flat: bool = false
+}
+
+pub fn Surface.defaults() -> Surface { Surface {} }
+
+/// The nodata value of slope and aspect, as `gdaldem` gives it.
+pub const TERRAIN_NODATA: f64 = -9999.0
+
+/// The meters in a degree of `crs`'s ellipsoid along the equator.
+priv fn meters_per_degree(crs: gtx.crs.Crs) -> f64 { crs.ellipsoid.a * std.f64.PI / 180.0 }
+
+/// The ground size of a unit of the grid, east and west and north and south.
+priv fn scales(r: Raster, s: Surface) -> (f64, f64) {
+    if s.scale is .Some(k) { return (k, k) }
+    if r.located && r.crs.is_geographic() {
+        let y = meters_per_degree(r.crs)
+        let mid = r.grid.at(r.width.to_f64() / 2.0, r.height.to_f64() / 2.0)
+        return (y * std.f64.cos(mid.y * std.f64.PI / 180.0), y)
+    }
+    (1.0, 1.0)
+}
+
+/// Band `band` of `r` worked out as `m`.
+pub fn terrain(r: Raster, band: u64, m: Measure, s: Surface) -> Raster fails { Error } {
+    if band >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${band + 1}") }
+    if !r.grid.is_north_up() { fail Error { code: "raster-grid", message: "${m.name()} needs a raster with north up; warp it first" } }
+    if s.altitude < 0.0 || s.altitude > 90.0 { fail bad_param("the sun's altitude must be from 0 to 90 degrees, not ${number_text(s.altitude)}") }
+    if s.scale is .Some(k) && !(k > 0.0) { fail bad_param("the scale must be above 0") }
+    let (xscale, yscale) = scales(r, s)
+    let w = r.width
+    let h = r.height
+    let kind: Kind = if m == .Hillshade { .U8 } else { .F32 }
+    let nodata = if m == .Hillshade { 0.0 } else { TERRAIN_NODATA }
+    let out = r.like(1, kind)
+    out.nodata = .Some(nodata)
+    out.names = [m.name()]
+    out.colors = ["gray"]
+    let work = Work.new(r.grid, xscale, yscale, m, s)
+    let above: Vec<f64> = []
+    let here: Vec<f64> = []
+    let below: Vec<f64> = []
+    let row: Vec<f64> = Vec.filled(w, 0.0)
+    let win: Vec<f64> = Vec.filled(9, 0.0)
+    r.row(band, 0, mut here)
+    if h > 1 { r.row(band, 1, mut below) }
+    let edges = s.edges && w >= 2 && h >= 2
+    for y in 0..h {
+        if y > 0 {
+            let t = above
+            above = here
+            here = below
+            below = t
+            if y + 1 < h { r.row(band, y + 1, mut below) }
+        }
+        for x in 0..w {
+            row[x] = nodata
+            let c = here[x]
+            if c.is_nan() { continue }
+            let border = x == 0 || y == 0 || x + 1 == w || y + 1 == h
+            if border && !edges { continue }
+            if border {
+                fill_edge(mut win, above, here, below, x, y, w, h)
+            } else {
+                win[0] = above[x - 1]
+                win[1] = above[x]
+                win[2] = above[x + 1]
+                win[3] = here[x - 1]
+                win[4] = c
+                win[5] = here[x + 1]
+                win[6] = below[x - 1]
+                win[7] = below[x]
+                win[8] = below[x + 1]
+            }
+            let missing = for k in 0..9 {
+                if win[k].is_nan() {
+                    if !edges { break true }
+                    win[k] = c
+                }
+            } else { false }
+            if missing { continue }
+            row[x] = work.at(win, nodata)
+        }
+        out.put_row(0, y, row)
+    }
+    out
+}
+
+/// The neighborhood of a cell on the raster's edge, as `gdaldem` makes it: a row past the edge
+/// carries the heights on, `2 * edge - next`, and so does a column past the edge, except on the
+/// first and last rows, where the edge column stands in for the one past it. Any value worked out
+/// from a missing cell is missing.
+priv fn fill_edge(mut win: Vec<f64>, above: [f64], here: [f64], below: [f64], x: u64, y: u64, w: u64, h: u64) {
+    let first = y == 0
+    let last = y + 1 == h
+    let stand_in = first || last
+    for k in 0..3 {
+        for j in 0..3 {
+            let v = if k == 0 {
+                if first { carry(column(here, x, j, w, stand_in), column(below, x, j, w, stand_in)) } else { column(above, x, j, w, stand_in) }
+            } else if k == 1 {
+                column(here, x, j, w, stand_in)
+            } else {
+                if last { carry(column(here, x, j, w, stand_in), column(above, x, j, w, stand_in)) } else { column(below, x, j, w, stand_in) }
+            }
+            win[3 * k + j] = v
+        }
+    }
+}
+
+/// `2 * a - b`, in single precision as `gdaldem` works it out.
+priv fn carry(a: f64, b: f64) -> f64 { (2.0f32 * a.to_f32() - b.to_f32()).to_f64() }
+
+/// The value of `row` at column `x - 1 + j`, carried on past either end, or with `stand_in` the
+/// end itself.
+priv fn column(row: [f64], x: u64, j: u64, w: u64, stand_in: bool) -> f64 {
+    if j == 0 && x == 0 { return if stand_in { row[0] } else { carry(row[0], row[1]) } }
+    if j == 2 && x + 1 == w { return if stand_in { row[w - 1] } else { carry(row[w - 1], row[w - 2]) } }
+    row[x + j - 1]
+}
+
+/// Degrees in a radian, in single precision, as `gdaldem` has them.
+priv const RAD_TO_DEG32: f32 = 57.29578f32
+
+/// What a cell's value is worked out with.
+priv struct Work {
+    measure: Measure
+    gradient: Gradient
+    /// The reciprocals of a cell's ground size, east and north (negative going down), and in
+    /// single precision, as `gdaldem` takes them for slope.
+    inv_ew: f64
+    inv_ns: f64
+    inv_ew32: f32
+    inv_ns32: f32
+    sin_alt: f64
+    cos_az_cos_alt_z: f64
+    sin_az_cos_alt_z: f64
+    z: f64
+    surface: Surface
+}
+
+priv fn Work.new(g: Grid, xscale: f64, yscale: f64, m: Measure, s: Surface) -> Work {
+    let d = std.f64.PI / 180.0
+    let zf = if s.gradient == .Horn { s.z / 8.0 } else { s.z / 2.0 }
+    let alt = s.altitude * d
+    let az = s.azimuth * d
+    Work {
+        measure: m
+        gradient: s.gradient
+        inv_ew: 1.0 / (g.dx * xscale)
+        inv_ns: 1.0 / (g.dy * yscale)
+        inv_ew32: 1.0f32 / (g.dx * xscale).to_f32()
+        inv_ns32: 1.0f32 / (g.dy * yscale).to_f32()
+        sin_alt: std.f64.sin(alt)
+        cos_az_cos_alt_z: std.f64.cos(az) * std.f64.cos(alt) * zf
+        sin_az_cos_alt_z: std.f64.sin(az) * std.f64.cos(alt) * zf
+        z: zf
+        surface: s
+    }
+}
+
+/// The value of the cell whose neighborhood is `win`, row by row from the northwest.
+priv fn Work.at(w: Work, win: [f64], nodata: f64) -> f64 {
+    // The heights' fall to the east and to the south, unscaled, in single precision as `gdaldem`
+    // adds them up.
+    let a: Vec<f32> = Vec.with_capacity(9)
+    for v in win { a.push(v.to_f32()) }
+    let (gx, gy) = if w.gradient == .Horn {
+        ((a[0] + a[3] + a[3] + a[6]) - (a[2] + a[5] + a[5] + a[8]), (a[6] + a[7] + a[7] + a[8]) - (a[0] + a[1] + a[1] + a[2]))
+    } else {
+        (a[3] - a[5], a[7] - a[1])
+    }
+    let fx = gx.to_f64()
+    let fy = gy.to_f64()
+    let per: f64 = if w.gradient == .Horn { 8.0 } else { 2.0 }
+    match w.measure {
+        .Hillshade => {
+            let x = fx * w.inv_ew
+            let y = fy * w.inv_ns
+            let cang = (w.sin_alt - (y * w.cos_az_cos_alt_z - x * w.sin_az_cos_alt_z)) / (1.0 + w.z * w.z * (x * x + y * y)).sqrt()
+            if cang <= 0.0 { 1.0 } else { 1.0 + 254.0 * cang }
+        },
+        .Slope => {
+            // In single precision, as `gdaldem` works it out, with the first square and the sum
+            // rounded once, as its build fuses them; the arctangent is the nearest float.
+            let dx = gx * w.inv_ew32
+            let dy = gy * w.inv_ns32
+            let key = (dx.to_f64() * dx.to_f64() + (dy * dy).to_f64()).to_f32()
+            let root = std.f32.sqrt(key)
+            if w.surface.percent { return ((100.0f32 / per.to_f32()) * root).to_f64() }
+            (std.f64.atan((root * (1.0f32 / per.to_f32())).to_f64()).to_f32() * RAD_TO_DEG32).to_f64()
+        },
+        .Aspect => {
+            let dx = -fx
+            let dy = fy
+            if dx == 0.0 && dy == 0.0 { return if w.surface.zero_for_flat { 0.0 } else { nodata } }
+            let t = std.f64.atan2(dy, -dx).to_f32() * RAD_TO_DEG32
+            if w.surface.trigonometric {
+                if t < 0.0f32 { t += 360.0f32 }
+            } else {
+                t = if t > 90.0f32 { 450.0f32 - t } else { 90.0f32 - t }
+            }
+            if t == 360.0f32 { 0.0 } else { t.to_f64() }
+        },
+    }
+}
