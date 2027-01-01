@@ -1,0 +1,930 @@
+/// Rasters and features together: the cells a geometry covers (burned as GDAL's `gdal_rasterize`
+/// burns them), statistics of the cells under each polygon, the values at points, features
+/// burned into a raster, and a raster's runs of equal cells as polygons.
+namespace gtx.raster
+
+/// The cells of a grid that a geometry covers, within the window of its box.
+pub struct Cover {
+    pub col: u64
+    pub row: u64
+    pub width: u64
+    pub height: u64
+    /// Whether each cell of the window is covered, row by row.
+    pub cells: Vec<bool>
+}
+
+/// How many cells are covered.
+pub fn Cover.count(c: Cover) -> u64 {
+    let n: u64 = 0
+    for v in c.cells {
+        if v { n += 1 }
+    }
+    n
+}
+
+/// The cells of the `width` by `height` grid `g` that `geom` covers, burned as GDAL's rasterizer
+/// burns them into the window of cells the geometry's box touches, as GDAL's zonal statistics do.
+/// A polygon covers the cells whose centers are inside it, a line the cells Bresenham's steps take
+/// from one end to the other, and a point the cell it is in. With `all_touched`, a polygon covers
+/// every cell its outline touches as well, and a line every cell it touches.
+pub fn cover(geom: gtx.geom.Geometry, g: Grid, width: u64, height: u64, all_touched: bool) -> Cover {
+    let empty = Cover { col: 0, row: 0, width: 0, height: 0, cells: [] }
+    if geom.is_empty() { return empty }
+    let b = geom.bbox()
+    let w = box_window(g, width, height, b) ?? {
+        // A point or line on cells' sides has a box no cell is inside: look one cell out.
+        let (rx, ry) = g.resolution()
+        box_window(g, width, height, gtx.geom.Bbox.of(b.minx - rx, b.miny - ry, b.maxx + rx, b.maxy + ry)) ?? (return empty)
+    }
+    // The window's grid, its corner found as GDAL finds it.
+    let wg = Grid { x0: fused(w.col.to_f64(), g.dx, fused(w.row.to_f64(), g.rx, g.x0)), y0: fused(w.col.to_f64(), g.ry, fused(w.row.to_f64(), g.dy, g.y0)), ..g }
+    let burner = Burner.new(wg, w.width, w.height)
+    burner.geometry(geom, all_touched)
+    Cover { col: w.col, row: w.row, width: w.width, height: w.height, cells: burner.cells }
+}
+
+/// The window of cells a box touches, as GDAL finds it: the box cut to the grid's, and its
+/// corners' columns and rows taken out to whole cells, but for 1e-5 of a cell.
+priv fn box_window(g: Grid, width: u64, height: u64, b: gtx.geom.Bbox) -> Option<Window> {
+    let e = g.bbox(width, height)
+    if !(b.minx <= e.maxx && b.maxx >= e.minx && b.miny <= e.maxy && b.maxy >= e.miny) { return .None }
+    let c = intersection(b, e)
+    let inv = Inverse.of(g)
+    let (x0, y0) = inv.apply(c.minx, c.miny)
+    let (x1, y1) = inv.apply(c.maxx, c.maxy)
+    let left = std.f64.floor(std.num.min(x0, x1) + 1e-5)
+    let right = std.f64.ceil(std.num.max(x0, x1) - 1e-5)
+    let top = std.f64.floor(std.num.min(y0, y1) + 1e-5)
+    let bottom = std.f64.ceil(std.num.max(y0, y1) - 1e-5)
+    let col = std.num.max(left, 0.0)
+    let row = std.num.max(top, 0.0)
+    let w = std.num.min(right - left, width.to_f64() - col)
+    let h = std.num.min(bottom - top, height.to_f64() - row)
+    if !(w >= 1.0 && h >= 1.0) { return .None }
+    .Some(Window { col: col.to_u64(), row: row.to_u64(), width: w.to_u64(), height: h.to_u64() })
+}
+
+/// A grid undone: from the ground to fractional columns and rows, by the inverse GDAL takes of a
+/// geotransform.
+@derive(Copy)
+priv struct Inverse {
+    x0: f64
+    xx: f64
+    xy: f64
+    y0: f64
+    yx: f64
+    yy: f64
+}
+
+priv fn Inverse.of(g: Grid) -> Inverse {
+    if g.rx == 0.0 && g.ry == 0.0 && g.dx != 0.0 && g.dy != 0.0 {
+        return Inverse { x0: -g.x0 / g.dx, xx: 1.0 / g.dx, xy: 0.0, y0: -g.y0 / g.dy, yx: 0.0, yy: 1.0 / g.dy }
+    }
+    let inv = 1.0 / (g.dx * g.dy - g.rx * g.ry)
+    Inverse { x0: (g.rx * g.y0 - g.x0 * g.dy) * inv, xx: g.dy * inv, xy: -g.rx * inv, y0: (-g.dx * g.y0 + g.x0 * g.ry) * inv, yx: -g.ry * inv, yy: g.dx * inv }
+}
+
+priv fn Inverse.apply(i: Inverse, x: f64, y: f64) -> (f64, f64) { (fused(y, i.xy, fused(x, i.xx, i.x0)), fused(y, i.yy, fused(x, i.yx, i.y0))) }
+
+/// `a * b + c` rounded once, as a fused multiply-add gives it. GDAL's rasterizer computes its
+/// columns and rows so where its compiler fuses the two (as it does on arm64), and a point on a
+/// cell's side in decimal is put in the cell its double is in.
+priv fn fused(a: f64, b: f64, c: f64) -> f64 {
+    let p = a * b
+    if !p.is_finite() || p == 0.0 || !c.is_finite() { return p + c }
+    // The product's rounding error, by Dekker's split, then the sum's, by Knuth's.
+    let (ah, al) = halves(a)
+    let (bh, bl) = halves(b)
+    let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    let s = p + c
+    let v = s - p
+    let t = (p - (s - v)) + (c - v)
+    s + (t + e)
+}
+
+priv fn halves(a: f64) -> (f64, f64) {
+    let t = 134217729.0 * a
+    let hi = t - (t - a)
+    (hi, a - hi)
+}
+
+/// Burns geometries into a grid's cells as GDAL's rasterizer does, keeping the cells each one
+/// marks anew.
+priv struct Burner {
+    inverse: Inverse
+    width: u64
+    height: u64
+    cells: Vec<bool>
+    hits: Vec<u64>
+}
+
+priv fn Burner.new(g: Grid, width: u64, height: u64) -> Burner {
+    Burner { inverse: Inverse.of(g), width, height, cells: Vec.filled(width * height, false), hits: [] }
+}
+
+priv fn Burner.mark(mut b: Burner, x: i64, y: i64) {
+    if x < 0 || y < 0 || x >= b.width.to_i64() || y >= b.height.to_i64() { return }
+    let i = y.to_u64() * b.width + x.to_u64()
+    if b.cells[i] { return }
+    b.cells[i] = true
+    b.hits.push(i)
+}
+
+/// Each part of a multipart geometry is burned by itself, as GDAL burns them when each value
+/// replaces the one before.
+priv fn Burner.geometry(mut b: Burner, g: gtx.geom.Geometry, all_touched: bool) {
+    match g {
+        .Point(p) => b.point(p),
+        .MultiPoint(ps) => {
+            for p in ps { b.point(p) }
+        },
+        .LineString(pts) => b.line(pts, all_touched),
+        .MultiLineString(lines) => {
+            for l in lines { b.line(l, all_touched) }
+        },
+        .Polygon(rings) => b.polygon(rings, all_touched),
+        .MultiPolygon(polys) => {
+            for p in polys { b.polygon(p, all_touched) }
+        },
+        .Collection(gs) => {
+            for x in gs { b.geometry(x, all_touched) }
+        },
+        .Empty => {},
+    }
+}
+
+priv fn Burner.point(mut b: Burner, p: gtx.geom.Coord) {
+    let (x, y) = b.inverse.apply(p.x, p.y)
+    if 0.0 <= x && x < b.width.to_f64() && 0.0 <= y && y < b.height.to_f64() { b.mark(std.f64.trunc(x).to_i64(), std.f64.trunc(y).to_i64()) }
+}
+
+priv fn Burner.line(mut b: Burner, pts: [gtx.geom.Coord], all_touched: bool) {
+    // GDAL takes a line's points from its end back to its start.
+    let px: Vec<(f64, f64)> = []
+    let i = pts.len()
+    while i > 0 {
+        i -= 1
+        px.push(b.inverse.apply(pts[i].x, pts[i].y))
+    }
+    if all_touched { b.touch(px, false) } else { b.steps(px) }
+}
+
+/// Whether a column or row is within a 32-bit int, as GDAL's rasterizer needs.
+priv fn in_int(v: f64) -> bool { v >= -2147483648.0 && v <= 2147483647.0 }
+
+/// Whether a segment is off the grid: both ends beyond the same side.
+priv fn Burner.off(b: Burner, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    let w = b.width.to_f64()
+    let h = b.height.to_f64()
+    (y0 < 0.0 && y1 < 0.0) || (y0 > h && y1 > h) || (x0 < 0.0 && x1 < 0.0) || (x0 > w && x1 > w) || !(in_int(x0) && in_int(y0) && in_int(x1) && in_int(y1))
+}
+
+/// The cells of a line by Bresenham's steps, as GDAL burns one: each segment from its start to
+/// just short of its end, and the last to its end.
+priv fn Burner.steps(mut b: Burner, px: [(f64, f64)]) {
+    for j in 1..px.len() {
+        let (x0, y0) = px[j - 1]
+        let (x1, y1) = px[j]
+        if b.off(x0, y0, x1, y1) { continue }
+        let ix = std.f64.floor(x0).to_i64()
+        let iy = std.f64.floor(y0).to_i64()
+        let ex = std.f64.floor(x1).to_i64()
+        let ey = std.f64.floor(y1).to_i64()
+        let dx = (ex - ix).abs()
+        let dy = (ey - iy).abs()
+        let sx: i64 = if ix > ex { -1 } else { 1 }
+        let sy: i64 = if iy > ey { -1 } else { 1 }
+        let short: i64 = if j + 1 == px.len() { 0 } else { 1 }
+        if dx >= dy {
+            let ex2 = dy * 2
+            let ey2 = ex2 - dx * 2
+            let err = ex2 - dx
+            let n = dx - short
+            while n >= 0 {
+                b.mark(ix, iy)
+                ix += sx
+                if err > 0 {
+                    iy += sy
+                    err += ey2
+                } else {
+                    err += ex2
+                }
+                n -= 1
+            }
+        } else {
+            let ex2 = dx * 2
+            let ey2 = ex2 - dy * 2
+            let err = ex2 - dy
+            let n = dy - short
+            while n >= 0 {
+                b.mark(ix, iy)
+                iy += sy
+                if err > 0 {
+                    ix += sx
+                    err += ey2
+                } else {
+                    err += ex2
+                }
+                n -= 1
+            }
+        }
+    }
+}
+
+/// Every cell a line passes through, as GDAL burns a line with every cell touched: a segment
+/// within 0.01 of a column or a row is run straight along it, and the rest stepped from cell to
+/// cell, west to east. With `outline` the line is a polygon's, and a straight side that lies
+/// along cells' sides (within 1e-4) touches none of them.
+priv fn Burner.touch(mut b: Burner, px: [(f64, f64)], outline: bool) {
+    let eps = 1e-4
+    let wf = b.width.to_f64()
+    let hf = b.height.to_f64()
+    let wi = b.width.to_i64()
+    let hi = b.height.to_i64()
+    for j in 1..px.len() {
+        let (x, y) = px[j - 1]
+        let (xe, ye) = px[j]
+        if b.off(x, y, xe, ye) { continue }
+        if x > xe {
+            let (sx, sy) = (x, y)
+            x = xe
+            y = ye
+            xe = sx
+            ye = sy
+        }
+        if (x - xe).abs() < 0.01 {
+            if outline && (x - std.f64.round(x)).abs() < eps && (xe - std.f64.round(xe)).abs() < eps { continue }
+            if ye < y {
+                let s = y
+                y = ye
+                ye = s
+            }
+            let ix = std.f64.floor(xe).to_i64()
+            let iy = std.f64.floor(y).to_i64()
+            let last = std.f64.floor(ye - eps).to_i64()
+            if ix < 0 || ix >= wi { continue }
+            if iy < 0 { iy = 0 }
+            if last >= hi { last = hi - 1 }
+            while iy <= last {
+                b.mark(ix, iy)
+                iy += 1
+            }
+            continue
+        }
+        if (y - ye).abs() < 0.01 {
+            if outline && (y - std.f64.round(y)).abs() < eps && (ye - std.f64.round(ye)).abs() < eps { continue }
+            let ix = std.f64.floor(x).to_i64()
+            let iy = std.f64.floor(y).to_i64()
+            let last = std.f64.floor(xe - eps).to_i64()
+            if iy < 0 || iy >= hi { continue }
+            if ix < 0 { ix = 0 }
+            if last >= wi { last = wi - 1 }
+            while ix <= last {
+                b.mark(ix, iy)
+                ix += 1
+            }
+            continue
+        }
+        let slope = (ye - y) / (xe - x)
+        // Cut to the grid: west and east, then north and south (as GDAL has it, the far end of a
+        // segment leaving through the south goes on east, up to the grid's edge).
+        if xe > wf {
+            ye = fused(-(xe - wf), slope, ye)
+            xe = wf
+        }
+        if x < 0.0 {
+            y = fused(0.0 - x, slope, y)
+            x = 0.0
+        }
+        if ye > y {
+            if y < 0.0 {
+                x += (0.0 - y) / slope
+                y = 0.0
+            }
+            if ye >= hf {
+                xe += (ye - hf) / slope
+                if xe > wf { xe = wf }
+            }
+        } else {
+            if y >= hf {
+                x += (hf - y) / slope
+                y = hf
+            }
+            if ye < 0.0 { xe -= (ye - 0.0) / slope }
+        }
+        while x >= 0.0 && x < xe {
+            let ix = std.f64.floor(x).to_i64()
+            let iy = std.f64.floor(y).to_i64()
+            if iy >= 0 && iy < hi { b.mark(ix, iy) }
+            let step_x = std.f64.floor(x + 1.0) - x
+            let step_y = step_x * slope
+            if std.f64.floor(y + step_y).to_i64() == iy {
+                x += step_x
+                y += step_y
+            } else if slope < 0.0 {
+                let dy = std.num.min(iy.to_f64() - y, -0.000000001)
+                x += dy / slope
+                y += dy
+            } else {
+                let dy = std.num.max((iy + 1).to_f64() - y, 0.000000001)
+                x += dy / slope
+                y += dy
+            }
+        }
+    }
+}
+
+/// A polygon's cells; with `all_touched`, the cells its rings touch as well.
+priv fn Burner.polygon(mut b: Burner, rings: [Vec<gtx.geom.Coord>], all_touched: bool) {
+    let parts: Vec<Vec<(f64, f64)>> = []
+    for r in rings {
+        let ring: Vec<(f64, f64)> = []
+        for c in r { ring.push(b.inverse.apply(c.x, c.y)) }
+        parts.push(ring)
+    }
+    if all_touched {
+        for ring in parts { b.touch(ring, true) }
+    }
+    b.fill(parts)
+}
+
+/// The cells whose centers are inside the rings by the even-odd rule, as GDAL fills a polygon a
+/// row at a time: a side counts from its lower end up to but not including its upper end, cells
+/// are taken from where the row's center line crosses in, rounded, to where it crosses out, and
+/// a level side running west on the center line is taken by itself.
+priv fn Burner.fill(mut b: Burner, parts: [Vec<(f64, f64)>]) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for ring in parts {
+        for (_, y) in ring {
+            lo = std.num.min(lo, y)
+            hi = std.num.max(hi, y)
+        }
+    }
+    if !(lo <= hi) { return }
+    let first = std.f64.trunc(std.num.max(0.0, lo)).to_i64()
+    let last = std.f64.trunc(std.num.min(hi, b.height.to_f64() - 1.0)).to_i64()
+    let max_x = b.width.to_i64() - 1
+    let xs: Vec<i64> = []
+    let y = first
+    while y <= last {
+        let cy = y.to_f64() + 0.5
+        xs.clear()
+        for ring in parts {
+            let n = ring.len()
+            for i in 0..n {
+                let (ax, ay) = ring[if i == 0 { n - 1 } else { i - 1 }]
+                let (bx, by) = ring[i]
+                if (ay < cy && by < cy) || (ay > cy && by > cy) { continue }
+                if ay == by {
+                    if ax > bx {
+                        let from = std.f64.floor(bx + 0.5)
+                        let to = std.f64.floor(ax + 0.5)
+                        if from > max_x.to_f64() || to <= 0.0 { continue }
+                        b.scanline(y, std.num.max(from, 0.0).to_i64(), std.num.min(to, b.width.to_f64()).to_i64() - 1)
+                    }
+                    continue
+                }
+                let (x1, y1, x2, y2) = if ay < by { (ax, ay, bx, by) } else { (bx, by, ax, ay) }
+                if cy < y2 && cy >= y1 {
+                    let at = std.f64.clamp((cy - y1) * (x2 - x1) / (y2 - y1) + x1, -2147483648.0, 2147483647.0)
+                    xs.push(std.f64.floor(at + 0.5).to_i64())
+                }
+            }
+        }
+        xs.sort_by { p, q => p.cmp(q) }
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            if xs[k] <= max_x && xs[k + 1] > 0 { b.scanline(y, xs[k], xs[k + 1] - 1) }
+            k += 2
+        }
+        y += 1
+    }
+}
+
+priv fn Burner.scanline(mut b: Burner, y: i64, from: i64, to: i64) {
+    let x = std.num.max(from, 0)
+    let end = std.num.min(to, b.width.to_i64() - 1)
+    while x <= end {
+        b.mark(x, y)
+        x += 1
+    }
+}
+
+/// A statistic of the cells under a polygon.
+@derive(Copy, Eq, Show)
+pub enum Stat {
+    Count
+    Sum
+    Mean
+    Min
+    Max
+    /// The standard deviation of the population.
+    Stdev
+    Median
+    /// The highest value less the lowest.
+    Range
+    /// The value most cells have; the highest of those tied, as GDAL has it.
+    Mode
+}
+
+pub fn Stat.all() -> Vec<Stat> { [.Count, .Sum, .Mean, .Min, .Max, .Stdev, .Median, .Range, .Mode] }
+
+pub fn Stat.name(s: Stat) -> str {
+    match s {
+        .Count => "count",
+        .Sum => "sum",
+        .Mean => "mean",
+        .Min => "min",
+        .Max => "max",
+        .Stdev => "stdev",
+        .Median => "median",
+        .Range => "range",
+        .Mode => "mode",
+    }
+}
+
+pub fn Stat.parse(text: str) -> Option<Stat> {
+    let t = std.text.ascii_lower_str(std.text.trim(text))
+    if t == "std" || t == "stddev" { return .Some(.Stdev) }
+    if t == "majority" { return .Some(.Mode) }
+    for s in Stat.all() {
+        if s.name() == t { return .Some(s) }
+    }
+    .None
+}
+
+/// The statistics zonal statistics give when none are named.
+pub fn Stat.defaults() -> Vec<Stat> { [.Count, .Sum, .Mean, .Min, .Max] }
+
+/// The values of `geom`'s cells of band `band` that have one.
+pub fn values_under(r: Raster, band: u64, geom: gtx.geom.Geometry, all_touched: bool) -> Vec<f64> {
+    let c = cover(geom, r.grid, r.width, r.height, all_touched)
+    let out: Vec<f64> = []
+    for y in 0..c.height {
+        for x in 0..c.width {
+            if !c.cells[y * c.width + x] { continue }
+            let v = r.get(band, (c.row + y) * r.width + c.col + x)
+            if !r.is_nodata(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Statistic `s` of `values`; NaN when there are none (but a count of 0).
+pub fn stat_of(s: Stat, values: [f64]) -> f64 {
+    let n = values.len()
+    if s == .Count { return n.to_f64() }
+    if n == 0 { return std.f64.NAN }
+    let sum = 0.0
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for v in values {
+        sum += v
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    let mean = sum / n.to_f64()
+    match s {
+        .Sum => sum,
+        .Mean => mean,
+        .Min => lo,
+        .Max => hi,
+        .Range => hi - lo,
+        .Stdev => {
+            let ss = 0.0
+            for v in values { ss += (v - mean) * (v - mean) }
+            (ss / n.to_f64()).sqrt()
+        },
+        .Median => {
+            let sorted = values.to_vec()
+            sorted.sort_by_key { v => v }
+            if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
+        },
+        .Mode => {
+            let sorted = values.to_vec()
+            sorted.sort_by_key { v => v }
+            let best = sorted[0]
+            let best_n: u64 = 0
+            let i: u64 = 0
+            while i < n {
+                let j = i
+                while j < n && sorted[j] == sorted[i] { j += 1 }
+                if j - i >= best_n {
+                    best_n = j - i
+                    best = sorted[i]
+                }
+                i = j
+            }
+            best
+        },
+        .Count => n.to_f64(),
+    }
+}
+
+/// The layer with a field for each statistic of the cells of band `band` under each feature, named
+/// `prefix` and the statistic's name; `l` must be in the raster's CRS. A count is an int, and a
+/// feature with no cells has nulls for the rest.
+pub fn zonal_stats(r: Raster, band: u64, l: gtx.table.Layer, stats: [Stat], prefix: str, all_touched: bool) -> gtx.table.Layer fails { Error } {
+    if band >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${band + 1}") }
+    if stats.len() == 0 { fail bad_param("name at least one statistic") }
+    let out = l.clone()
+    let columns: Vec<Vec<gtx.table.Value>> = []
+    for _ in stats { columns.push(Vec.with_capacity(l.len())) }
+    for i in 0..l.len() {
+        let values = values_under(r, band, l.geoms[i], all_touched)
+        for k in 0..stats.len() {
+            let s = stats[k]
+            let v = stat_of(s, values)
+            columns[k].push(if s == .Count { gtx.table.Value.Int(v.to_i64()) } else if v.is_nan() { gtx.table.Value.Null } else { gtx.table.Value.Float(v) })
+        }
+    }
+    let k: u64 = 0
+    for c in move columns {
+        let name = "${prefix}${stats[k].name()}"
+        try { out.add_column(name, c)? } catch { e => fail Error { code: e.code.clone(), message: "${e.message}; give the statistics a prefix" } }
+        k += 1
+    }
+    out
+}
+
+/// The name of the field a band's values are written to: the band's name, or `value` for a
+/// raster of one band, or `band_N`.
+pub fn band_field(r: Raster, band: u64) -> str {
+    if band < r.names.len() && r.names[band] != "" { return r.names[band].clone() }
+    if r.bands.len() == 1 { "value" } else { "band_${band + 1}" }
+}
+
+/// The layer with each band's value at each point, from the cell the point is in, or with
+/// `bilinear` from the four nearest cells' centers; `l` must be in the raster's CRS. Points off
+/// the raster, on a cell with no value or, bilinear, beside one get null; a multipoint is sampled
+/// at its first point.
+pub fn sample(r: Raster, l: gtx.table.Layer, bands: [u64], bilinear: bool) -> gtx.table.Layer fails { Error } {
+    for b in bands {
+        if b >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${b + 1}") }
+    }
+    let out = l.clone()
+    let float = r.kind.is_float() || bilinear
+    for b in bands {
+        let col: Vec<gtx.table.Value> = Vec.with_capacity(l.len())
+        for g in l.geoms {
+            let p: Option<gtx.geom.Coord> = match g {
+                .Point(c) => .Some(c),
+                .MultiPoint(cs) => if cs.len() > 0 { .Some(cs[0]) } else { .None },
+                _ => .None,
+            }
+            let v = if p is .Some(c) { value_at(r, b, c, bilinear) } else { std.f64.NAN }
+            col.push(if v.is_nan() { gtx.table.Value.Null } else if float { gtx.table.Value.Float(v) } else { gtx.table.Value.Int(v.to_i64()) })
+        }
+        try { out.add_column(band_field(r, b), col)? } catch { e => fail Error { code: e.code.clone(), message: e.message.clone() } }
+    }
+    out
+}
+
+/// The value of band `b` at point `p` in the raster's CRS, NaN where there is none. Bilinear, it
+/// blends the four cells whose centers are around the point, as GDAL's `InterpolateAtPoint` does:
+/// on the raster's right and bottom edges too, with the edge's cells taken again past them, and
+/// with no value where one of the four has none.
+pub fn value_at(r: Raster, b: u64, p: gtx.geom.Coord, bilinear: bool) -> f64 {
+    let (fx, fy) = r.grid.cell(p.x, p.y)
+    let w = r.width.to_f64()
+    let h = r.height.to_f64()
+    if !bilinear || r.width < 2 || r.height < 2 {
+        if !(fx >= 0.0 && fy >= 0.0 && fx < w && fy < h) { return std.f64.NAN }
+        let v = r.get(b, std.f64.floor(fy).to_u64() * r.width + std.f64.floor(fx).to_u64())
+        return if r.is_nodata(v) { std.f64.NAN } else { v }
+    }
+    if !(fx >= 0.0 && fy >= 0.0 && fx <= w && fy <= h) { return std.f64.NAN }
+    let cx = fx - 0.5
+    let cy = fy - 0.5
+    let x0 = std.f64.floor(cx)
+    let y0 = std.f64.floor(cy)
+    let tx = cx - x0
+    let ty = cy - y0
+    let v: Vec<f64> = Vec.with_capacity(4)
+    for j in 0..2 {
+        for i in 0..2 {
+            let x = std.num.min(std.num.max(x0 + i.to_f64(), 0.0), w - 1.0)
+            let y = std.num.min(std.num.max(y0 + j.to_f64(), 0.0), h - 1.0)
+            let c = r.get(b, y.to_u64() * r.width + x.to_u64())
+            if r.is_nodata(c) { return std.f64.NAN }
+            v.push(c)
+        }
+    }
+    let top = v[0] * (1.0 - tx) + v[1] * tx
+    let bottom = v[2] * (1.0 - tx) + v[3] * tx
+    top * (1.0 - ty) + bottom * ty
+}
+
+/// The grid for a box at a resolution, as `gdal_rasterize` lays one out: from the box's west and
+/// north edges, with as many cells as fit to the nearest whole cell; with `align`, the box is
+/// first widened to whole multiples of the resolution, as `-tap` does.
+pub fn grid_for(b: gtx.geom.Bbox, xres: f64, yres: f64, align: bool) -> (Grid, u64, u64) fails { Error } {
+    if !(xres > 0.0) || !(yres > 0.0) { fail bad_param("the resolution must be above 0") }
+    if b.is_empty() { fail bad_param("there is nothing to make a grid over") }
+    let bb = b
+    if align {
+        bb = gtx.geom.Bbox.of(std.f64.floor(b.minx / xres) * xres, std.f64.floor(b.miny / yres) * yres, std.f64.ceil(b.maxx / xres) * xres, std.f64.ceil(b.maxy / yres) * yres)
+    }
+    let w = std.num.max(std.f64.floor(0.5 + (bb.maxx - bb.minx) / xres), 1.0)
+    let h = std.num.max(std.f64.floor(0.5 + (bb.maxy - bb.miny) / yres), 1.0)
+    if w * h > MAX_CELLS.to_f64() { fail Error { code: "raster-limit", message: "a grid of ${number_text(w)} by ${number_text(h)} cells is too large; give a coarser resolution" } }
+    (Grid.north_up(bb.minx, bb.maxy, xres, yres), w.to_u64(), h.to_u64())
+}
+
+/// How features are burned into a raster.
+@derive(Eq, Show)
+pub struct Burn {
+    /// The field whose value each feature burns; "" burns `value`.
+    pub field: str = ""
+    pub value: f64 = 1.0
+    pub kind: Kind = .F64
+    /// The value of cells no feature covers.
+    pub init: f64 = 0.0
+    pub nodata: Option<f64> = .None
+    pub all_touched: bool = false
+}
+
+pub fn Burn.defaults() -> Burn { Burn {} }
+
+/// The features of `l` burned into a `width` by `height` raster on grid `g`, in the layer's CRS:
+/// each feature sets the cells it covers (see `cover`, here burned on the whole grid as GDAL
+/// burns them), later features over earlier ones. A feature whose field is null or not a number
+/// burns nothing.
+pub fn rasterize(l: gtx.table.Layer, g: Grid, width: u64, height: u64, o: Burn) -> Raster fails { Error } {
+    if width * height > MAX_CELLS { fail Error { code: "raster-limit", message: "a raster of $width by $height cells is too large" } }
+    let col: Option<u64> = if o.field == "" { .None } else {
+        .Some(try { l.require_field(o.field)? } catch { e => fail Error { code: e.code.clone(), message: e.message.clone() } })
+    }
+    let out = Raster.new(l.name.clone(), width, height, 1, o.kind, g, l.crs.clone())
+    out.nodata = o.nodata.map { move n => o.kind.fit(n) }
+    out.names = [if o.field == "" { "burned" } else { o.field.clone() }]
+    let init = o.kind.fit(o.init)
+    if init != 0.0 {
+        for i in 0..out.cells() { out.set(0, i, init) }
+    }
+    let burner = Burner.new(g, width, height)
+    for i in 0..l.len() {
+        let v = if col is .Some(c) { l.get(i, c).as_f64() ?? std.f64.NAN } else { o.value }
+        if v.is_nan() { continue }
+        burner.geometry(l.geoms[i], o.all_touched)
+        for c in burner.hits {
+            out.set(0, c, v)
+            burner.cells[c] = false
+        }
+        burner.hits.clear()
+    }
+    out
+}
+
+/// The runs of equal cells of band `band` as polygons, with each one's value in field `field`, as
+/// GDAL's `gdal_polygonize` makes them: cells side by side, or with `eight` corner to corner too,
+/// are one run, and two cells of a run that meet only at a corner are joined through it. Cells
+/// with no value are left out. Rings follow the cells' sides, shells counterclockwise from their
+/// top left corner and holes clockwise from theirs, holes row by row; the polygons come out in
+/// GDAL's order, by the row they end on.
+pub fn polygonize(r: Raster, band: u64, field: str, eight: bool) -> gtx.table.Layer fails { Error } {
+    if band >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${band + 1}") }
+    if field == "" { fail bad_param("the field for the values needs a name") }
+    let w = r.width
+    let h = r.height
+    let values = r.values(band)
+    let (comp, count) = components(values, w, h, eight)
+    // Each run's value, from its first cell, and the last row it is in.
+    let run_value: Vec<f64> = Vec.filled(count, std.f64.NAN)
+    let last_row: Vec<u64> = Vec.filled(count, 0)
+    for i in 0..comp.len() {
+        let c = comp[i]
+        if c == NO_RUN { continue }
+        let k = c.to_u64()
+        if run_value[k].is_nan() { run_value[k] = values[i] }
+        last_row[k] = i / w
+    }
+    let rings = trace_runs(comp, w, h)
+    // Holes row by row: by the corner each starts at.
+    rings.sort_by_key { ring => ring.1[0] }
+    let builder = gtx.table.Builder.new(r.name.clone(), r.crs.clone())
+    builder.declare(field, if r.kind.is_float() { .Float } else { .Int })
+    let g = r.grid
+    // A grid with rows going up turns rings over.
+    let flip = g.dx * g.dy - g.rx * g.ry > 0.0
+    let shells: Vec<Vec<gtx.geom.Coord>> = Vec.filled(count, [])
+    let holes: Vec<Vec<Vec<gtx.geom.Coord>>> = Vec.filled(count, [])
+    for (run, ring, area) in move rings {
+        let pts: Vec<gtx.geom.Coord> = []
+        for v in ring {
+            let c = (v % (w + 1)).to_f64()
+            let row = (v / (w + 1)).to_f64()
+            // GDAL's `x0 + dx * c + rx * row`, fused as clang fuses it, and the same for y.
+            pts.push(gtx.geom.xy(fused(row, g.rx, fused(c, g.dx, g.x0)), fused(row, g.dy, fused(c, g.ry, g.y0))))
+        }
+        if flip { pts.reverse() }
+        if area > 0.0 { shells[run] = pts } else { holes[run].push(pts) }
+    }
+    // GDAL writes a polygon once its last row is done, those ending on a row by their ids.
+    let ending: Vec<Vec<u64>> = Vec.filled(h, [])
+    for c in 0..count {
+        if shells[c].len() > 0 { ending[last_row[c]].push(c) }
+    }
+    for row in ending {
+        for c in row {
+            let poly: Vec<Vec<gtx.geom.Coord>> = [shells[c].clone()]
+            for hole in holes[c] { poly.push(hole.clone()) }
+            let v = run_value[c]
+            let value = if r.kind.is_float() { gtx.table.Value.Float(v) } else { gtx.table.Value.Int(v.to_i64()) }
+            builder.push(.Polygon(poly), .Null, [gtx.table.Prop { key: field.clone(), value }])
+        }
+    }
+    builder.finish()
+}
+
+/// A cell in no run: it has no value.
+priv const NO_RUN: u32 = 0xffff_ffff
+
+/// Each cell's run, numbered as GDAL's polygon enumerator numbers it, and how many numbers it
+/// gave: row by row, a cell takes the number of the cell left of it, above it, or (with `eight`)
+/// above it to the left or right, the first of those equal to it, or a new one; numbers found to
+/// be one run are merged into the number of the cell doing the finding.
+priv fn components(values: [f64], w: u64, h: u64, eight: bool) -> (Vec<u32>, u64) {
+    let ids: Vec<u32> = Vec.filled(w * h, NO_RUN)
+    let map: Vec<u32> = []
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let v = values[i]
+            if v.is_nan() { continue }
+            if x > 0 && values[i - 1] == v {
+                ids[i] = ids[i - 1]
+                if y > 0 {
+                    if values[i - w] == v { merge_if(mut map, ids[i - w], ids[i]) }
+                    if eight && values[i - w - 1] == v { merge_if(mut map, ids[i - w - 1], ids[i]) }
+                    if eight && x + 1 < w && values[i - w + 1] == v { merge_if(mut map, ids[i - w + 1], ids[i]) }
+                }
+            } else if y > 0 && values[i - w] == v {
+                ids[i] = ids[i - w]
+            } else if y > 0 && eight && x > 0 && values[i - w - 1] == v {
+                ids[i] = ids[i - w - 1]
+                if x + 1 < w && values[i - w + 1] == v { merge_if(mut map, ids[i - w + 1], ids[i]) }
+            } else if y > 0 && eight && x + 1 < w && values[i - w + 1] == v {
+                ids[i] = ids[i - w + 1]
+            } else {
+                ids[i] = map.len().to_u32()
+                map.push(ids[i])
+            }
+        }
+    }
+    // Every number to the one it was last merged into.
+    let n = map.len()
+    for k in 0..n { map[k] = root(map, map[k]) }
+    for i in 0..ids.len() {
+        if ids[i] != NO_RUN { ids[i] = map[ids[i].to_u64()] }
+    }
+    (ids, n)
+}
+
+priv fn root(map: [u32], id: u32) -> u32 {
+    let at = id
+    while map[at.to_u64()] != at { at = map[at.to_u64()] }
+    at
+}
+
+/// GDAL's merge of run `src` into run `dst`, done when their numbers differ.
+priv fn merge_if(mut map: Vec<u32>, src: u32, dst: u32) {
+    if map[src.to_u64()] == map[dst.to_u64()] { return }
+    let last = root(map, dst)
+    let at = dst
+    while map[at.to_u64()] != at {
+        let up = map[at.to_u64()]
+        map[at.to_u64()] = last
+        at = up
+    }
+    let s = src
+    while map[s.to_u64()] != s {
+        let up = map[s.to_u64()]
+        map[s.to_u64()] = last
+        s = up
+    }
+    map[s.to_u64()] = last
+}
+
+/// The rings of every run: each as its corners (vertex `j * (w + 1) + i` is the corner at column
+/// `i`, row `j`) from its top left one, closed, with its run and its area, positive for a shell.
+priv fn trace_runs(comp: [u32], w: u64, h: u64) -> Vec<(u64, Vec<u64>, f64)> {
+    let vw = w + 1
+    // The sides between a run's cell and a cell not in it, each going around the run with the run
+    // on its left as the map is drawn: east along a cell's south side, north along its east
+    // side, west along its north side, south along its west side.
+    let e_from: Vec<u64> = []
+    let e_dir: Vec<u8> = []
+    let e_run: Vec<u32> = []
+    for y in 0..h {
+        for x in 0..w {
+            let c = comp[y * w + x]
+            if c == NO_RUN { continue }
+            let south = y + 1 == h || comp[(y + 1) * w + x] != c
+            let east = x + 1 == w || comp[y * w + x + 1] != c
+            let north = y == 0 || comp[(y - 1) * w + x] != c
+            let west = x == 0 || comp[y * w + x - 1] != c
+            if south {
+                e_from.push((y + 1) * vw + x)
+                e_dir.push(0u8)
+                e_run.push(c)
+            }
+            if east {
+                e_from.push((y + 1) * vw + x + 1)
+                e_dir.push(1u8)
+                e_run.push(c)
+            }
+            if north {
+                e_from.push(y * vw + x + 1)
+                e_dir.push(2u8)
+                e_run.push(c)
+            }
+            if west {
+                e_from.push(y * vw + x)
+                e_dir.push(3u8)
+                e_run.push(c)
+            }
+        }
+    }
+    // The sides leaving each corner: at most four.
+    let ne = e_from.len()
+    let starts: Vec<u32> = Vec.filled(vw * (h + 1) * 4, NO_RUN)
+    for e in 0..ne {
+        let base = e_from[e] * 4
+        let k: u64 = 0
+        while starts[base + k] != NO_RUN { k += 1 }
+        starts[base + k] = e.to_u32()
+    }
+    let used: Vec<bool> = Vec.filled(ne, false)
+    let out: Vec<(u64, Vec<u64>, f64)> = []
+    for e0 in 0..ne {
+        if used[e0] { continue }
+        let run = e_run[e0]
+        let ring: Vec<u64> = []
+        let e = e0
+        let area = 0.0
+        loop {
+            used[e] = true
+            let from = e_from[e]
+            let d = e_dir[e]
+            let to = step(from, d, vw)
+            // Twice the area, by the shoelace formula, with y going up.
+            let (fx, fy) = ((from % vw).to_f64(), -(from / vw).to_f64())
+            let (tx, ty) = ((to % vw).to_f64(), -(to / vw).to_f64())
+            area += fx * ty - tx * fy
+            ring.push(from)
+            let next = next_side(starts, e_dir, e_run, to, d, run)
+            if next == NO_RUN || used[next.to_u64()] { break }
+            e = next.to_u64()
+        }
+        // Keep the corners where the direction changes, from the top left one.
+        let corners: Vec<u64> = []
+        let n = ring.len()
+        let first: u64 = 0
+        for i in 0..n {
+            let prev = ring[(i + n - 1) % n]
+            let here = ring[i]
+            let after = ring[(i + 1) % n]
+            if !collinear(prev, here, after, vw) {
+                if corners.len() == 0 || here < corners[first] { first = corners.len() }
+                corners.push(here)
+            }
+        }
+        if corners.len() < 3 { continue }
+        let turned: Vec<u64> = []
+        for k in 0..corners.len() + 1 { turned.push(corners[(first + k) % corners.len()]) }
+        out.push((run.to_u64(), turned, area / 2.0))
+    }
+    out
+}
+
+priv fn step(v: u64, d: u8, vw: u64) -> u64 {
+    if d == 0u8 { v + 1 } else if d == 1u8 { v - vw } else if d == 2u8 { v - 1 } else { v + vw }
+}
+
+priv fn collinear(a: u64, b: u64, c: u64, vw: u64) -> bool {
+    let (ax, ay) = ((a % vw).to_i64(), (a / vw).to_i64())
+    let (bx, by) = ((b % vw).to_i64(), (b / vw).to_i64())
+    let (cx, cy) = ((c % vw).to_i64(), (c / vw).to_i64())
+    (bx - ax) * (cy - by) - (by - ay) * (cx - bx) == 0
+}
+
+/// The run's side from corner `at` that follows the one coming in going `d`. Where two cells of a
+/// run meet only at a corner, the ring turns right, so each side there goes on to the side of the
+/// other cell along the same neighbor, as GDAL joins them: a ring is never cut in two at a corner,
+/// and a hole touching its shell at one is a hole.
+priv fn next_side(starts: [u32], e_dir: [u8], e_run: [u32], at: u64, d: u8, run: u32) -> u32 {
+    let left = (d + 1u8) % 4u8
+    let right = (d + 3u8) % 4u8
+    let order: Vec<u8> = [right, d, left]
+    for want in order {
+        for k in 0..4 {
+            let e = starts[at * 4 + k]
+            if e == NO_RUN { break }
+            let eu = e.to_u64()
+            if e_run[eu] == run && e_dir[eu] == want { return e }
+        }
+    }
+    NO_RUN
+}
