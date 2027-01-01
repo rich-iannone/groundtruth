@@ -1,0 +1,110 @@
+# Builds the documentation site with Great Docs, with gtx built for WebAssembly for the
+# playground, and publishes it to GitHub Pages (https://rich-iannone.github.io/groundtruth/) on
+# each push to main. A pull request builds it without publishing it. Pages' source, under
+# Settings, then Pages, must be "GitHub Actions".
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build the site
+    # Skipped while the repository is private, where a macOS minute counts as ten and Pages
+    # needs a paid plan
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the whole history, for the pages' dates
+
+      - name: Install Blood
+        # The version workspace.blood pins. The installer checks the download against the
+        # release's SHA-256 sums before it unpacks anything.
+        run: |
+          version=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' workspace.blood)
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch the packages
+        run: blood pkg fetch
+
+      - name: Install wasi-sdk
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-arm64-macos.tar.gz
+          echo "257b6c4cf1fa06006418c59e7c53a5ccf7d7020a8f18698ddef5550c17db3109  $RUNNER_TEMP/wasi-sdk.tar.gz" \
+            | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP"
+
+      - name: Build the playground
+        # wasi-sdk's clang builds only for WebAssembly, so this step alone is given it
+        env:
+          BLOOD_CC: ${{ runner.temp }}/wasi-sdk-35.0-arm64-macos/bin/clang
+          BLOOD_WASM_LD: ${{ runner.temp }}/wasi-sdk-35.0-arm64-macos/bin/wasm-ld
+        run: web/build.sh
+
+      - uses: quarto-dev/quarto-actions/setup@v2
+        with:
+          version: 1.9.37
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install Great Docs
+        run: pip install "great-docs @ git+https://github.com/posit-dev/great-docs@ae431013398b115cef593c37ec4d109a02784461"
+
+      # Great Docs builds gtx itself, with `blood build`, for the command reference
+      - name: Build the site
+        working-directory: docs
+        env:
+          # Read-only, for Great Docs' calls to GitHub's API (the repository and its releases)
+          GITHUB_TOKEN: ${{ github.token }}
+        run: great-docs build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: docs/_site
+          include-hidden-files: true
+
+  publish:
+    name: Publish to GitHub Pages
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Only this job, which builds nothing, can write to Pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: site
+          path: site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
