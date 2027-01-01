@@ -122,6 +122,24 @@ test "what is not a project, or not one this reads, is refused, saying why" {
     assert std.text.contains(parse_error("$head\"view\":{\"center\":[0,0],\"zoom\":30}}").message, "`zoom` is from 0 to 22")
 }
 
+test "how the map is laid out on a page is written, and read back as it was" {
+    let p = atlas()
+    p.page = .Some(PageSetup { size: "Letter", landscape: false, title: "Rivers of Europe", inset: true, north_arrow: false, dpi: 300 })
+    let text = p.to_json()
+    assert std.text.contains(text, "  \"page\": {\n    \"size\": \"Letter\",\n    \"orientation\": \"portrait\",\n    \"title\": \"Rivers of Europe\",\n    \"legend\": true,\n    \"scale_bar\": true,\n    \"north_arrow\": false,\n    \"inset\": true,\n    \"dpi\": 300\n  }\n}\n")
+    let back = Project.parse(text)?
+    assert back.page == p.page
+    // A page that says little is as a page starts, but for what it says.
+    let head = "{\"format\":\"groundtruth-project\",\"version\":1,"
+    let short = Project.parse("$head\"page\":{\"credit\":\"Natural Earth\"}}")?
+    assert short.page == .Some(PageSetup { credit: "Natural Earth" })
+    assert atlas().to_json() == Project.parse(atlas().to_json())?.to_json() && !std.text.contains(atlas().to_json(), "\"page\"")
+    assert parse_error("$head\"page\":{\"orientation\":\"sideways\"}}").message == "page's `orientation` is landscape or portrait, not `sideways`"
+    assert parse_error("$head\"page\":{\"dpi\":0}}").message == "page's `dpi` is from 1 to 2400, not 0"
+    assert parse_error("$head\"page\":{\"size\":\" \"}}").message == "page's `size` must not be empty"
+    assert parse_error("$head\"page\":[]}").message == "`page` must be an object"
+}
+
 test "a raster's style is written with what its way of coloring uses, and read back as it was" {
     let heights = Style.default()
     heights.opacity = 0.75
