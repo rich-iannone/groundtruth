@@ -2,8 +2,8 @@
 # Draws the maps in docs/user_guide/images with the gtx in build/ (built first when it is
 # missing). Each map is drawn by the commands the guide shows for it, run in a scratch
 # directory set up as the guide asks its readers to set theirs up: the Natural Earth layers
-# of tests/fixtures/ne, with the guide's styles beside them. One map is of a file on the web, so
-# the script needs a network.
+# of tests/fixtures/ne and the Earth's elevation, with the guide's styles beside them. One
+# map is of a file on the web, so the script needs a network.
 #
 # Usage: docs/make-images.sh [--open]
 set -euo pipefail
@@ -20,7 +20,7 @@ export PATH="$root/build:$PATH"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp "$root"/tests/fixtures/ne/*.geojson "$root/tests/fixtures/ne/places.csv" \
-  "$root"/docs/user_guide/styles/*.json "$work/"
+  "$root/assets/earth/elevation.tif" "$root"/docs/user_guide/styles/*.json "$work/"
 mkdir -p "$images"
 cd "$work"
 
@@ -93,6 +93,13 @@ map voronoi.svg \
 map borders.svg \
   "gtx boundary countries.geojson borders.geojson --neighbors" \
   "gtx render --style borders.json -o borders.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --width 600"
+
+# Rasters and terrain
+map heights.png \
+  "gtx reclassify elevation.tif classes.tif --mapping \"[-inf,0)=0;[0,500)=1;[500,2000)=2;[2000,inf]=3\" --type uint8" \
+  "gtx polygonize classes.tif class-areas.geojson --field class" \
+  "gtx contour elevation.tif coasts.geojson --levels -200,0" \
+  "gtx render --style heights.json -o heights.png --width 800"
 
 # Reading and writing layers: this one is fetched from flatgeobuf.org, about 2 MB of it
 map counties.svg \
