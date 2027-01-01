@@ -27,3 +27,13 @@ relief.jpg: Blue Marble Next Generation, July 2004, with topography and bathymet
 5400 × 2700 pixels. NASA Earth Observatory, Reto Stöckli. NASA's imagery is in the public domain.
 
 - relief.jpg: world.topo.bathy.200407.3x5400x2700.jpg, 4f4240673a3a1b173d61b92ca4b07bac5fd17059ea5f725ba6da5a9c5386b7ba
+
+## NOAA ETOPO 2022
+
+elevation.tif: the heights of the land and the depths of the sea, in meters, from the ETOPO 2022
+Global Relief Model's surface heights at 60 seconds of arc, averaged into cells of 10 minutes of
+arc (2160 × 1080 cells) by `gtx warp --resampling average`, and kept as whole meters. NOAA National
+Centers for Environmental Information, 2022: ETOPO 2022 15 Arc-Second Global Relief Model,
+https://doi.org/10.25921/fd45-gt74. A work of the U.S. government, in the public domain.
+
+- elevation.tif: ETOPO_2022_v1_60s_N90W180_surface.tif, 9d27d4b8ea8e76977e2988bca667d7c8fa68b927355feffcddd6b4875a7fd08e
