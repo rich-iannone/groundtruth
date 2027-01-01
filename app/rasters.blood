@@ -1,0 +1,559 @@
+/// Rasters on the map: each is drawn as a picture of its cells, colored as its look asks, over the
+/// longitudes and latitudes it covers, with its outline as its layer, to find it by and to frame
+/// it; and its cells' values are read where it is pointed at.
+namespace gtx.app
+
+/// The most cells of a raster read to draw it: past them, it is read from its largest overview
+/// that has no more, or, without one, drawn halved until it has no more than twice as many.
+pub const MOST_RASTER_CELLS: u64 = 4_194_304
+
+/// What the Tools view calls the Earth's elevation, as a raster to run a tool on.
+pub const EARTH_ELEVATION: str = "gtx-earth-elevation"
+
+/// What the Earth's elevation, opened as a raster of its own, is called.
+pub const ELEVATION_NAME: str = "elevation"
+
+/// A raster on the map: its cells as read, and as drawn.
+pub struct ShownRaster {
+    /// Its file's id.
+    pub id: u64 = 0
+    /// Its cells as read: the largest overview with no more than `MOST_RASTER_CELLS`, when the file has
+    /// overviews and more cells of its own.
+    pub raster: gtx.raster.Raster
+    /// The overview it was read from, from 1; 0 for the file's own cells.
+    pub level: u64 = 0
+    /// How many cells the file has across and down, its overviews aside.
+    pub full_width: u64
+    pub full_height: u64
+    /// What the file is, as `gtx raster-info` says, "a COG, DEFLATE, 128 × 128 tiles, 2 overviews;
+    /// 94.8 kB"; "" for a raster made here.
+    pub file: str = ""
+    /// Its cells in longitude and latitude, north up, to draw: `.None` when `raster` is already.
+    pub drawn: Option<gtx.raster.Raster> = .None
+    /// The longitudes and latitudes its picture covers.
+    pub cover: gtx.geom.Bbox
+    /// The style its picture was last colored in, and that picture's legend; `.None` until it is.
+    pub painted: Option<gtx.raster.Style> = .None
+    pub legend: Legend
+    /// The values its band was spread over its ramp from and to, as it was last colored.
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    /// What reading and drawing it said.
+    pub warnings: Vec<str> = []
+    /// What the values of each of its first `MOST_BANDS_LISTED` bands are, as read.
+    pub stats: Vec<gtx.raster.Stats> = []
+    /// Whether its first band is heights, in meters: as its name says, unless a tool made it of
+    /// something else, as a hillshade or classes of a raster of heights.
+    pub heights: bool = false
+}
+
+/// The most bands of a raster whose values the Inspector and the Layer view list.
+pub const MOST_BANDS_LISTED: u64 = 12
+
+/// The statistics of `r`'s first `MOST_BANDS_LISTED` bands.
+priv fn band_stats(r: gtx.raster.Raster) -> Vec<gtx.raster.Stats> {
+    let out: Vec<gtx.raster.Stats> = []
+    for b in 0..std.num.min(r.bands.len(), MOST_BANDS_LISTED) { out.push(r.stats(b)) }
+    out
+}
+
+/// The name of the picture, and of the map's source, that draws the raster of file `id`.
+pub fn raster_source(id: u64) -> str { "gtx-raster-$id" }
+
+/// Whether the map's source `name` draws a raster's cells.
+pub fn is_raster_source(name: str) -> bool { name.starts_with("gtx-raster-") }
+
+/// Whether `c` is longitude and latitude on WGS 84, as the map's pictures are.
+priv fn is_lonlat(c: gtx.crs.Crs) -> bool {
+    if !c.is_geographic() { return false }
+    (try {
+        let t = gtx.crs.Transformer.new(c, gtx.crs.Crs.wgs84())?
+        t.is_identity()
+    }).ok() ?? false
+}
+
+/// `b` within the latitudes there are.
+priv fn on_earth(b: gtx.geom.Bbox) -> gtx.geom.Bbox { gtx.geom.Bbox.of(b.minx, std.num.max(b.miny, -90.0), b.maxx, std.num.min(b.maxy, 90.0)) }
+
+/// `r`, read from overview `level` of a file of `full_width` by `full_height` cells that `file`
+/// describes, as the map shows it: its cells as they are, when they are in longitude and latitude,
+/// north up, within the Earth's; or else warped to them, by nearest neighbor for a palette and
+/// bilinearly otherwise; either way at no more than twice `MOST_RASTER_CELLS` cells.
+pub fn shown_raster(move r: gtx.raster.Raster, level: u64, full_width: u64, full_height: u64, file: str) -> ShownRaster fails { gtx.raster.Error } {
+    if !r.located { fail gtx.raster.Error { code: "raster-grid", message: "`${r.name}` does not say where it is, so it cannot be put on the map" } }
+    let warnings: Vec<str> = []
+    let b = r.bbox()
+    let slack = 1e-6
+    let nearest = r.palette.len() > 0
+    if is_lonlat(r.crs) && r.grid.is_north_up() && b.miny >= -90.0 - slack && b.maxy <= 90.0 + slack && b.width() <= 360.0 + slack {
+        let drawn: Option<gtx.raster.Raster> = .None
+        if r.cells() > 2 * MOST_RASTER_CELLS {
+            let h = gtx.raster.halved(r, nearest)
+            while h.cells() > 2 * MOST_RASTER_CELLS { h = gtx.raster.halved(h, nearest) }
+            drawn = .Some(h)
+        }
+        let stats = band_stats(r)
+        let heights = gtx.raster.is_elevation(r)
+        return ShownRaster { raster: r, level, full_width, full_height, file: file.clone(), drawn, cover: on_earth(b), legend: no_legend(), warnings, stats, heights }
+    }
+    // Warped, the cells outside the raster are left without a value: an integer raster without a
+    // nodata value has one only as floats.
+    let wgs = gtx.crs.Crs.wgs84()
+    let src = if !r.kind.is_float() && r.nodata is .None { r.converted(.F32) } else { r.clone() }
+    let o = gtx.raster.WarpOptions { crs: .Some(wgs.clone()), resampling: if nearest { .Nearest } else { .Bilinear } }
+    if src.kind.is_float() && src.nodata is .None { o.nodata = .Some(std.f64.NAN) }
+    let t = gtx.raster.warp_target(src, wgs, o)?
+    let tb = t.grid.bbox(t.width, t.height)
+    let world = gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0)
+    let over = tb.minx < -180.0 || tb.maxx > 180.0 || tb.miny < -90.0 || tb.maxy > 90.0
+    let cells = t.width * t.height
+    if over || cells > 2 * MOST_RASTER_CELLS {
+        let box = if over { gtx.geom.Bbox.of(std.num.max(tb.minx, world.minx), std.num.max(tb.miny, world.miny), std.num.min(tb.maxx, world.maxx), std.num.min(tb.maxy, world.maxy)) } else { tb }
+        if box.is_empty() || !(box.maxx > box.minx && box.maxy > box.miny) { fail gtx.raster.Error { code: "raster-grid", message: "`${r.name}` is not anywhere on the Earth" } }
+        let (xres, yres) = t.grid.resolution()
+        let w = (box.maxx - box.minx) / xres
+        let h = (box.maxy - box.miny) / yres
+        let f = std.num.max(std.f64.sqrt(w * h / (2 * MOST_RASTER_CELLS).to_f64()), 1.0)
+        o.bbox = .Some(box)
+        o.width = std.num.max(std.f64.floor(w / f + 0.5), 1.0).to_u64()
+        o.height = std.num.max(std.f64.floor(h / f + 0.5), 1.0).to_u64()
+    }
+    let warped = gtx.raster.warp(src, o)?
+    let cover = on_earth(warped.bbox())
+    warnings.push("drawn in longitude and latitude, from ${r.crs.label()}")
+    let stats = band_stats(r)
+    let heights = gtx.raster.is_elevation(r)
+    ShownRaster { raster: r, level, full_width, full_height, file: file.clone(), drawn: .Some(warped), cover, legend: no_legend(), warnings, stats, heights }
+}
+
+/// The raster read, as the map shows it, with what reading it said.
+pub fn shown_of(move opened: gtx.cli.OpenedRaster) -> ShownRaster fails { gtx.raster.Error } {
+    let full = opened.tiff.images[0]
+    let said = opened.warnings.clone()
+    let sr = shown_raster(move opened.raster, opened.level, full.width, full.height, gtx.ops.tiff_text(opened.tiff))?
+    for w in sr.warnings { said.push(w.clone()) }
+    sr.warnings = said
+    sr
+}
+
+/// A raster made here, by a tool, as the map shows it: of heights only if `heights`, as when the
+/// tool keeps its input's values.
+pub fn shown_made(move r: gtx.raster.Raster, heights: bool) -> ShownRaster fails { gtx.raster.Error } {
+    let w = r.width
+    let h = r.height
+    let sr = shown_raster(move r, 0, w, h, "")?
+    sr.heights = sr.heights && heights
+    sr
+}
+
+/// Its outline, in its own CRS, as the layer that stands for it on the map: its grid's edges,
+/// each in 16 pieces, so that they bend as the map's CRS bends them.
+pub fn footprint_of(r: gtx.raster.Raster) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new(r.name.clone(), r.crs.clone())
+    let w = r.width.to_f64()
+    let h = r.height.to_f64()
+    let n: u64 = 16
+    let ring: Vec<gtx.geom.Coord> = []
+    for i in 0..n { ring.push(r.grid.at(i.to_f64() / n.to_f64() * w, 0.0)) }
+    for i in 0..n { ring.push(r.grid.at(w, i.to_f64() / n.to_f64() * h)) }
+    for i in 0..n { ring.push(r.grid.at(w - i.to_f64() / n.to_f64() * w, h)) }
+    for i in 0..n { ring.push(r.grid.at(0.0, h - i.to_f64() / n.to_f64() * h)) }
+    ring.push(ring[0])
+    // Counterclockwise, as GeoJSON has outer rings.
+    if signed_area(ring) < 0.0 { ring.reverse() }
+    l.geoms.push(gtx.geom.Geometry.Polygon([ring]))
+    l.ids.push(gtx.table.Value.Null)
+    l
+}
+
+priv fn signed_area(ring: [gtx.geom.Coord]) -> f64 {
+    let a = 0.0
+    for i in 1..ring.len() { a += ring[i - 1].x * ring[i].y - ring[i].x * ring[i - 1].y }
+    a / 2.0
+}
+
+/// What a raster holds, as the Layer view says it: "180 × 120 cells, 1 band of float32".
+pub fn raster_summary(sr: ShownRaster) -> str {
+    let r = sr.raster
+    let bands = r.bands.len()
+    "${grouped(sr.full_width)} × ${grouped(sr.full_height)} cells, $bands ${if bands == 1 { "band" } else { "bands" }} of ${r.kind.name()}"
+}
+
+/// A color, `0xRRGGBBAA`, as `#rrggbb`.
+priv fn color_hex(c: u32) -> str { "#${hex2(((c >> 24) & 0xff).to_u64())}${hex2(((c >> 16) & 0xff).to_u64())}${hex2(((c >> 8) & 0xff).to_u64())}" }
+
+/// What band `b` of `r` is called: its name, where the file gives one, or "band 2", from 1.
+pub fn band_name(r: gtx.raster.Raster, b: u64) -> str {
+    if b < r.names.len() && r.names[b] != "" { return r.names[b].clone() }
+    "band ${b + 1}"
+}
+
+/// A raster error as text.
+priv fn raster_why(e: gtx.raster.Error) -> str { e.message.clone() }
+
+/// The heights a legend of the elevation's ramp may name, from the highest.
+priv fn legend_heights() -> Vec<f64> { [8000.0, 6000.0, 4000.0, 3000.0, 2000.0, 1000.0, 500.0, 200.0, 0.0, -200.0, -1000.0, -3000.0, -6000.0, -9000.0] }
+
+/// The legend of `r` colored by `s`: the colors of its palette that it has; red, green and blue;
+/// heights over the elevation's ramp; or five values over another ramp, from the highest.
+pub fn raster_legend(r: gtx.raster.Raster, s: gtx.raster.Style, heights: bool) -> Legend fails { gtx.raster.Error } {
+    let entries: Vec<Entry> = []
+    if s.palette {
+        let seen: Vec<bool> = Vec.filled(r.palette.len(), false)
+        for i in 0..r.cells() {
+            let v = r.get(0, i)
+            if r.is_nodata(v) || v < 0.0 || v >= r.palette.len().to_f64() { continue }
+            seen[v.to_u64()] = true
+        }
+        let shown: u64 = 0
+        let more: u64 = 0
+        for k in 0..seen.len() {
+            if !seen[k] { continue }
+            if shown < MOST_CLASSES * 2 {
+                entries.push(Entry { color: color_hex(r.palette[k]), label: "$k" })
+                shown += 1
+            } else {
+                more += 1
+            }
+        }
+        if more > 0 { entries.push(Entry { color: OTHER, label: "$more more" }) }
+        return Legend { title: band_name(r, 0), entries }
+    }
+    if s.rgb is .Some(bands) {
+        let (a, b, c) = bands
+        entries.push(Entry { color: "#e0393e", label: "Red: ${band_name(r, a)}" })
+        entries.push(Entry { color: "#3c9d4e", label: "Green: ${band_name(r, b)}" })
+        entries.push(Entry { color: "#3d6fd6", label: "Blue: ${band_name(r, c)}" })
+        return Legend { title: "Red, green and blue", entries }
+    }
+    if s.band >= r.bands.len() { fail gtx.raster.Error { code: "param-invalid", message: "the raster has ${r.bands.len()} band(s); there is no band ${s.band + 1}" } }
+    let title = band_name(r, s.band)
+    let values: Vec<f64> = []
+    if gtx.raster.is_absolute_ramp(s.ramp) {
+        // Heights within the raster's, with its highest and lowest.
+        let st = r.stats(s.band)
+        if st.count == 0 { return Legend { title, entries } }
+        values.push(st.max)
+        let within: Vec<f64> = []
+        for v in legend_heights() {
+            if v < st.max && v > st.min { within.push(v) }
+        }
+        let step = std.num.max((within.len() + 6) / 7, 1)
+        let k: u64 = 0
+        while k < within.len() {
+            values.push(within[k])
+            k += step
+        }
+        if st.min < st.max { values.push(st.min) }
+    } else {
+        let stops = gtx.raster.legend(r, gtx.raster.Style { shade: 0.0, ..s.clone() }, 5)?
+        let k = stops.len()
+        while k > 0 {
+            k -= 1
+            values.push(stops[k].0)
+        }
+    }
+    // The colors as the picture has them: a row of the values colored in the same style.
+    let row = gtx.raster.Raster.new("legend", values.len(), 1, r.bands.len(), .F64, gtx.raster.Grid.pixels(), r.crs.clone())
+    for i in 0..values.len() { row.set(s.band, i, values[i]) }
+    let (lo, hi) = gtx.raster.stretch_range(r, s.band, s)
+    let rgba = gtx.raster.colorize(row, gtx.raster.Style { stretch: .Range, low: lo, high: hi, shade: 0.0, rgb: .None, palette: false, ..s.clone() })?
+    let unit = if heights || s.ramp == "elevation" { " m" } else { "" }
+    for i in 0..values.len() {
+        let c = (rgba[i * 4].to_u32() << 24) | (rgba[i * 4 + 1].to_u32() << 16) | (rgba[i * 4 + 2].to_u32() << 8) | 0xffu32
+        entries.push(Entry { color: color_hex(c), label: "${short_number(values[i])}$unit" })
+    }
+    Legend { title, entries }
+}
+
+/// The picture of `sr` colored by `s`, named for its file; its legend; and the values its band
+/// was spread over its ramp from and to.
+pub fn painted_raster(sr: ShownRaster, s: gtx.raster.Style) -> (gtx.render.Picture, Legend, (f64, f64)) fails { gtx.raster.Error } {
+    if sr.drawn is .Some(d) { return painted_cells(d, sr.id, s, sr.heights)? }
+    painted_cells(sr.raster, sr.id, s, sr.heights)?
+}
+
+priv fn painted_cells(r: gtx.raster.Raster, id: u64, s: gtx.raster.Style, heights: bool) -> (gtx.render.Picture, Legend, (f64, f64)) fails { gtx.raster.Error } {
+    let rgba = gtx.raster.colorize(r, s)?
+    let pic = try { gtx.render.Picture.new(raster_source(id), r.width, r.height, rgba)? } catch {
+        gtx.render.Error { code, message } => fail gtx.raster.Error { code: code.clone(), message: message.clone() },
+    }
+    let legend = raster_legend(r, s, heights)?
+    let range: (f64, f64) = if s.band < r.bands.len() { gtx.raster.stretch_range(r, s.band, s) } else { (0.0, 0.0) }
+    (pic, legend, range)
+}
+
+/// Whether the active file is a raster.
+pub fn App.active_raster(s: App) -> bool { s.active < s.files.len() && s.files[s.active].is_raster() }
+
+/// Where raster `id` is among the rasters held.
+pub fn App.raster_at(s: App, id: u64) -> Option<u64> {
+    for k in 0..s.rasters.len() {
+        if s.rasters[k].id == id { return .Some(k) }
+    }
+    .None
+}
+
+/// The raster file `i` shows, if it is one.
+pub fn App.raster_of(s: App, i: u64) -> Option<u64> {
+    if i >= s.files.len() || !s.files[i].is_raster() { return .None }
+    s.raster_at(s.files[i].id)
+}
+
+/// Makes `file` the raster `sr` shows, as a raster is first drawn: by its palette, its red, green
+/// and blue, its heights shaded, or its first band in gray; its cells smoothed, but a palette's.
+pub fn File.become_raster(mut file: File, sr: ShownRaster) {
+    file.cover = .Some(sr.cover)
+    file.summary = raster_summary(sr)
+    file.kinds = [true, false, false]
+    file.names = []
+    file.look.raster = gtx.raster.style_for(sr.raster)
+    if !sr.heights && file.look.raster.ramp == "elevation" { file.look.raster = gtx.raster.Style {} }
+    file.look.smooth = sr.raster.palette.len() == 0
+    file.look.opacity = 1.0
+    file.look.label = NO_LABELS
+}
+
+/// Colors each raster of `files` whose picture is not among `pictures`, or is of another style
+/// than its look's, from the cells among `rasters`, and puts the new picture among them. What
+/// cannot be colored is said in `notes`.
+pub fn paint_rasters(files: [File], mut rasters: Vec<ShownRaster>, mut pictures: Vec<gtx.render.Picture>, mut notes: Vec<str>) {
+    for f in files {
+        if !f.is_raster() { continue }
+        let k = for j in 0..rasters.len() {
+            if rasters[j].id == f.id { break j }
+        } else {
+            continue
+        }
+        let name = raster_source(f.id)
+        let at: Option<u64> = .None
+        for p in 0..pictures.len() {
+            if pictures[p].name == name { at = .Some(p) }
+        }
+        let style = f.look.raster.clone()
+        if at is .Some(_) && rasters[k].painted == .Some(style.clone()) { continue }
+        let made = try { Option.Some(painted_raster(rasters[k], style)?) } catch {
+            e => {
+                notes.push("cannot color `${f.name}`: ${raster_why(e)}")
+                .None
+            },
+        }
+        if move made is .Some(m) {
+            let (pic, legend, range) = m
+            if at is .Some(p) { pictures[p] = pic } else { pictures.push(pic) }
+            rasters[k].painted = .Some(style)
+            rasters[k].legend = legend
+            let (lo, hi) = range
+            rasters[k].low = lo
+            rasters[k].high = hi
+        } else if at is .None {
+            // A picture of nothing, so that the map still opens.
+            let blank = (try { Option.Some(gtx.render.Picture.new(name, 1, 1, [0u8, 0u8, 0u8, 0u8])?) }).ok() ?? .None
+            if move blank is .Some(b) { pictures.push(b) }
+        }
+    }
+}
+
+/// The rasters' legends, in place of those `style_for` gives them.
+pub fn App.raster_legends(s: App, mut legends: Vec<Legend>) {
+    for i in 0..s.files.len() {
+        if i >= legends.len() { break }
+        if s.raster_of(i) is .Some(k) { legends[i] = s.rasters[k].legend.clone() }
+    }
+}
+
+/// Colors again, on the map, each raster whose picture is of another style than its look's.
+pub fn App.repaint_rasters(mut s: App) {
+    let taken = s.map.take()
+    if move taken is .Some(m) {
+        let stale: Vec<File> = []
+        for f in s.files {
+            if !f.is_raster() { continue }
+            let k = s.raster_at(f.id) ?? continue
+            if m.has_picture(raster_source(f.id)) && s.rasters[k].painted == .Some(f.look.raster.clone()) { continue }
+            stale.push(f.clone())
+        }
+        if stale.len() > 0 {
+            let pictures: Vec<gtx.render.Picture> = []
+            let notes: Vec<str> = []
+            paint_rasters(stale, mut s.rasters, mut pictures, mut notes)
+            for p in move pictures { m.put_picture(move p) }
+            if notes.len() > 0 { s.note = std.text.join(notes, "; ") }
+        }
+        s.map = .Some(m)
+    }
+}
+
+/// Colors the active raster's first three bands, or those its file says are, as red, green and
+/// blue.
+pub fn App.raster_rgb(mut s: App) {
+    let k = s.raster_of(s.active) ?? return
+    let r = s.rasters[k].raster
+    if r.bands.len() < 3 {
+        s.note = "`${s.files[s.active].name}` has ${r.bands.len()} band(s): red, green and blue need 3"
+        return
+    }
+    let first = gtx.raster.style_for(r)
+    let l = s.files[s.active].look.raster.clone()
+    l.rgb = .Some(first.rgb ?? (0, 1, 2))
+    l.palette = false
+    if r.kind == .U8 {
+        l.stretch = .Range
+        l.low = 0.0
+        l.high = 255.0
+    }
+    s.files[s.active].look.raster = l
+    s.restyle()
+}
+
+/// Spreads the active raster's values over its ramp by `stretch`: from the values the stretch had,
+/// for a range of values.
+pub fn App.restretch(mut s: App, stretch: gtx.raster.Stretch) {
+    let k = s.raster_of(s.active) ?? return
+    let l = s.files[s.active].look.raster.clone()
+    if l.stretch == stretch { return }
+    let (lo, hi) = gtx.raster.stretch_range(s.rasters[k].raster, l.band, l)
+    l.stretch = stretch
+    if stretch == .Range {
+        l.low = lo
+        l.high = hi
+    } else if stretch == .Percent {
+        l.low = 2.0
+        l.high = 98.0
+    }
+    s.files[s.active].look.raster = l
+    s.restyle()
+}
+
+/// Spreads the active raster's values over its ramp from the low and high values written, or
+/// those it has, when one is not written; what cannot be read as numbers is said.
+pub fn App.set_limits(mut s: App) {
+    if s.raster_of(s.active) is .None { return }
+    let l = s.files[s.active].look.raster.clone()
+    let low: Option<f64> = if std.text.trim(s.raster_low) == "" { .Some(l.low) } else { (try { std.num.parse_f64(std.text.trim(s.raster_low))? }).ok() }
+    let high: Option<f64> = if std.text.trim(s.raster_high) == "" { .Some(l.high) } else { (try { std.num.parse_f64(std.text.trim(s.raster_high))? }).ok() }
+    if low is .Some(a) {
+        if high is .Some(b) {
+            if !(a.is_finite() && b.is_finite() && a < b) {
+                s.note = "the low value must be under the high one"
+                return
+            }
+            l.stretch = .Range
+            l.low = a
+            l.high = b
+            s.raster_low = ""
+            s.raster_high = ""
+            s.files[s.active].look.raster = l
+            s.restyle()
+            return
+        }
+    }
+    s.note = "write the low and high values as numbers, as 0 and 2500"
+}
+
+/// Colors the active raster's band over `ramp`: a ramp of heights over the heights there are,
+/// and another from its values' percentiles, after one.
+pub fn App.reramp(mut s: App, ramp: str) {
+    if s.raster_of(s.active) is .None { return }
+    let l = s.files[s.active].look.raster.clone()
+    let was = gtx.raster.is_absolute_ramp(l.ramp)
+    let now = gtx.raster.is_absolute_ramp(ramp)
+    l.ramp = ramp.clone()
+    l.rgb = .None
+    l.palette = false
+    if now {
+        l.stretch = .Range
+        l.low = -11000.0
+        l.high = 8800.0
+    } else if was {
+        l.stretch = .Percent
+        l.low = 2.0
+        l.high = 98.0
+    }
+    s.files[s.active].look.raster = l
+    s.restyle()
+}
+
+/// The values of `sr`'s cells at longitude and latitude `c`, band by band, NaN where a cell has
+/// none; `.None` off the raster.
+pub fn cells_at(sr: ShownRaster, c: gtx.geom.Coord) -> Option<Vec<f64>> {
+    let r = sr.raster
+    let p = c
+    if !is_lonlat(r.crs) {
+        let t = (try { Option.Some(gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), r.crs)?) }).ok() ?? .None
+        let tr = t ?? return .None
+        p = tr.apply(c)
+    }
+    if !(p.x.is_finite() && p.y.is_finite()) { return .None }
+    let (fx, fy) = r.grid.cell(p.x, p.y)
+    if !(fx >= 0.0 && fy >= 0.0 && fx < r.width.to_f64() && fy < r.height.to_f64()) { return .None }
+    let out: Vec<f64> = []
+    for b in 0..r.bands.len() { out.push(gtx.raster.value_at(r, b, p, false)) }
+    .Some(out)
+}
+
+/// Writes raster file `i`'s cells in full to `path`, as a COG, and says how that went. A raster
+/// made here is in that file from then on.
+pub fn App.export_raster(mut s: App, i: u64, path: str) -> str needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let said = try {
+        let (r, _) = s.file_raster(i, false)?
+        gtx.cli.save_raster(r, path)?
+        "exported `${s.files[i].name}`, ${grouped(r.width)} × ${grouped(r.height)} cells, to `$path`"
+    } catch {
+        gtx.cli.OpenError { message, .. } => "cannot export: $message",
+    }
+    if said.starts_with("exported") && s.files[i].path == "" && s.files[i].data == "" { s.files[i].path = path.clone() }
+    said
+}
+
+/// The Earth's elevation, as `gtx` reads it: where it is, or "" with no Earth.
+pub fn App.elevation_path(s: App) -> str {
+    if s.earth is .Some(e) { return std.path.join(e.dir, "elevation.tif") }
+    ""
+}
+
+/// Opens the Earth's elevation as a raster of its own, over the files, as a step of the history.
+pub fn App.add_elevation(mut s: App) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let path = s.elevation_path()
+    if path == "" {
+        s.note = "there is no Earth here, so no elevation to open"
+        return
+    }
+    let r = try { Option.Some(gtx.cli.open_raster(path, MOST_RASTER_CELLS)?) } catch {
+        gtx.cli.OpenError { message, .. } => {
+            s.note = "cannot open the Earth's elevation: $message"
+            .None
+        },
+    }
+    let opened = r ?? return
+    s.add_rasters([(path.clone(), move opened)])
+    if s.files.len() > 0 { s.record_as("Add the elevation", .None) }
+}
+
+/// Adds the rasters `opened`, each read from the path beside it, to the map, as files of their
+/// own, on top of those open; those that cannot be shown are said in `note`.
+pub fn App.add_rasters(mut s: App, move opened: Vec<(str, gtx.cli.OpenedRaster)>) {
+    let layers: Vec<(str, gtx.table.Layer)> = []
+    let notes: Vec<str> = []
+    s.arriving = []
+    for (path, o) in move opened {
+        let name = o.raster.name.clone()
+        let shown = try { Option.Some(shown_of(move o)?) } catch {
+            e => {
+                notes.push("cannot draw `$name`: ${raster_why(e)}")
+                .None
+            },
+        }
+        if move shown is .Some(sr) {
+            layers.push((path, footprint_of(sr.raster)))
+            s.arriving.push(.Some(sr))
+        }
+    }
+    if layers.len() == 0 {
+        s.arriving = []
+        if notes.len() > 0 { s.note = std.text.join(notes, "; ") }
+        return
+    }
+    s.add(move layers)
+    if notes.len() > 0 { s.note = if s.note == "" { std.text.join(notes, "; ") } else { "${s.note}; ${std.text.join(notes, "; ")}" } }
+}
