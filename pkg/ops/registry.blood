@@ -11,8 +11,8 @@ pub struct Error {
 }
 
 /// What a parameter takes. On the command line every kind is written as text; in JSON, `Bbox`,
-/// `Fields`, `Types` and `Stats` are arrays, `Number` a number, `Flag` a boolean, `Distance` a
-/// number or a string, and `Distances` a string.
+/// `Fields`, `Types`, `Stats`, `Words`, `Numbers` and `Rasters` are arrays, `Number` a number,
+/// `Flag` a boolean, `Distance` a number or a string, and `Distances` a string.
 @derive(Eq, Show)
 pub enum Kind {
     Text
@@ -42,6 +42,14 @@ pub enum Kind {
     /// Summaries of fields, comma-separated: `FIELD:STAT`, where STAT is `sum`, `mean`, `min`,
     /// `max`, `count`, `first` or `last`, or `count` alone for the number of features.
     Stats
+    /// Some of a few words, comma-separated.
+    Words(Vec<str>)
+    /// Numbers, comma-separated.
+    Numbers
+    /// A raster, read as a raster INPUT is: a GeoTIFF's path, or an https URL of public data.
+    Raster
+    /// Rasters, comma-separated.
+    Rasters
 }
 
 /// How a parameter is shown in usage lines.
@@ -60,6 +68,10 @@ pub fn Kind.metavar(k: Kind) -> str {
         .Distance => "DISTANCE",
         .Distances => "DISTANCE,...",
         .Stats => "FIELD:STAT,...",
+        .Words(words) => "${std.text.join(words, "|")},...",
+        .Numbers => "N,...",
+        .Raster => "FILE",
+        .Rasters => "FILE,...",
     }
 }
 
@@ -86,13 +98,21 @@ pub struct Example {
     pub params: Vec<(str, str)>
 }
 
-/// What an operation gives back: a new layer, several, or a report on the one it was given.
+/// What an operation gives back: a new layer, several, a raster, or a report on what it was given.
 @derive(Copy, Eq, Show)
 pub enum Output {
     Layer
     /// Layers named by what made each, written to a folder.
     Layers
+    Raster
     Report
+}
+
+/// What an operation runs on: a layer of features, or a raster of cells.
+@derive(Copy, Eq, Show)
+pub enum Input {
+    Layer
+    Raster
 }
 
 @derive(Eq, Show)
@@ -105,6 +125,7 @@ pub struct Op {
     pub command: str
     pub summary: str
     pub params: Vec<Param>
+    pub input: Input
     pub output: Output
     /// Reports leave their input as it was and write nothing.
     pub read_only: bool
@@ -124,7 +145,14 @@ priv fn param(name: str, kind: Kind, required: bool, default: str, doc: str) -> 
 }
 
 priv fn op(id: str, command: str, output: Output, summary: str, params: Vec<Param>, examples: Vec<Example>) -> Op {
-    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), output, read_only: output == .Report, idempotent: true, examples: examples.clone(), one_of: [] }
+    Op { id: id.clone(), version: 1, command: command.clone(), summary: summary.clone(), params: params.clone(), input: .Layer, output, read_only: output == .Report, idempotent: true, examples: examples.clone(), one_of: [] }
+}
+
+/// `op`, for an operation that runs on a raster.
+priv fn raster_op(id: str, command: str, output: Output, summary: str, params: Vec<Param>, examples: Vec<Example>) -> Op {
+    let out = op(id, command, output, summary, params, examples)
+    out.input = .Raster
+    out
 }
 
 priv fn example(about: str, input: str, output: str, params: Vec<(str, str)>) -> Example {
@@ -383,7 +411,173 @@ pub fn registry() -> Vec<Op> {
             example("Draw the countries' outlines.", "countries.geojson", "outlines.geojson", []),
             example("Draw the borders between countries, and the coasts, each once.", "countries.geojson", "borders.geojson", [("neighbors", "true")]),
         ])),
+        raster_op("raster.info", "raster-info", .Report, "Describes a raster: its size, cell type and bands, CRS, extent and cell size, nodata value, each band's statistics, and how its file is laid out.", [], [
+            example("Describe the Earth's elevation.", "elevation.tif", "", []),
+        ]),
+        raster_op("raster.convert", "raster-convert", .Raster, "Copies a raster, with its cells as another type, some of its bands, or another nodata value; written as a GeoTIFF, it is a COG.", [
+            param("type", .Choice(cell_types()), false, "", "The type of the cells: values are rounded to whole numbers for an integer type, and held within what the type holds."),
+            param("bands", .Numbers, false, "", "The bands to keep, from 1, in the order given."),
+            param("nodata", .Text, false, "", "The value that marks cells with none, which the cells with none take, or `none` for no such value."),
+        ], [
+            example("Write the elevation with its heights as 32-bit floats.", "elevation.tif", "elevation-f32.tif", [("type", "float32")]),
+            example("Write it with no nodata value.", "elevation.tif", "elevation-plain.tif", [("nodata", "none")]),
+        ]),
+        one_of(["bbox", "mask"], raster_op("raster.clip", "raster-clip", .Raster, "Cuts a raster to a bounding box, or to the polygons of a layer, whose outside cells are left with no value.", [
+            param("bbox", .Bbox, false, "", "The box to keep: every cell it touches."),
+            param("crs", .Crs, false, "", "The CRS the box is given in, when it is not the raster's."),
+            param("mask", .Layer, false, "", "A layer whose polygons are the area to keep, instead of a box: the cells whose centers are inside them."),
+            param("all-touched", .Flag, false, "false", "Keep every cell a mask's polygons touch, as well as those whose centers are inside."),
+            param("keep-extent", .Flag, false, "false", "Keep the raster's whole extent, with the cells outside left with no value, instead of cutting it down."),
+        ], [
+            example("Cut the elevation to a box around the Alps.", "elevation.tif", "alps.tif", [("bbox", "5,43,17,49")]),
+            example("Keep the heights inside the countries, leaving the sea with no value.", "elevation.tif", "land.tif", [("mask", "countries.geojson")]),
+        ])),
+        raster_op("raster.warp", "warp", .Raster, "Draws a raster again in another CRS, at another cell size or over another box, resampling its cells.", [
+            param("to", .Crs, false, "", "The CRS to draw it in; by default its own."),
+            param("resolution", .Number, false, "", "The size of a new cell, in the new CRS's units; by default about the size of the old cells there."),
+            param("width", .Number, false, "", "The number of cells across, instead of a resolution; given alone, the height keeps the cells square."),
+            param("height", .Number, false, "", "The number of cells down; given alone, the width keeps the cells square."),
+            param("bbox", .Bbox, false, "", "The box to cover, in the new CRS; by default the whole raster."),
+            param("resampling", .Choice(resampling_names()), false, "nearest", "How a new cell's value is found: the `nearest` old cell's; by `bilinear` or `cubic` blending of the old cells around it; or the `average`, `mode`, `min` or `max` of the old cells it covers."),
+            param("align", .Flag, false, "false", "Put the new grid's edges on whole multiples of the resolution."),
+            param("nodata", .Number, false, "", "The new raster's nodata value; by default the old one."),
+            param("type", .Choice(cell_types()), false, "", "The type of the new cells; by default the old ones'."),
+        ], [
+            example("Draw the elevation in the Equal Earth projection, in cells of 20 km.", "elevation.tif", "equal-earth.tif", [("to", "EPSG:8857"), ("resolution", "20000"), ("resampling", "bilinear")]),
+            example("Make a coarser grid of whole degrees, each cell the mean of the heights it covers.", "elevation.tif", "degree.tif", [("resolution", "1"), ("resampling", "average")]),
+        ]),
+        raster_op("raster.hillshade", "hillshade", .Raster, "Shades a raster of heights as the sun would light it, as `uint8` cells from 1, the darkest, to 255; 0 marks cells with no value.", [
+            band_param("heights"),
+            param("azimuth", .Number, false, "315", "Where the sun is, in degrees clockwise from north."),
+            param("altitude", .Number, false, "45", "How high the sun is, in degrees above the horizon."),
+            param("z", .Number, false, "1", "How much to stretch the heights, to make low relief show."),
+            gradient_param(),
+            edges_param(),
+            scale_param(),
+        ], [
+            example("Shade the Earth's relief, lit from the northwest.", "elevation.tif", "shaded.tif", []),
+            example("Light it low from the south, with the heights stretched five times.", "elevation.tif", "shaded-south.tif", [("azimuth", "180"), ("altitude", "20"), ("z", "5")]),
+        ]),
+        raster_op("raster.slope", "slope", .Raster, "Finds how steep a raster of heights is at each cell, in degrees from level or as a percent, as `float32`; -9999 marks cells with no value.", [
+            band_param("heights"),
+            param("percent", .Flag, false, "false", "Give the slope as a percent, the rise over the run times 100, instead of in degrees."),
+            gradient_param(),
+            edges_param(),
+            scale_param(),
+        ], [
+            example("Find the slope of the ground and the sea floor.", "elevation.tif", "slope.tif", []),
+            example("Find it as a percent, on the edges too.", "elevation.tif", "slope-percent.tif", [("percent", "true"), ("edges", "true")]),
+        ]),
+        raster_op("raster.aspect", "aspect", .Raster, "Finds which way a raster of heights faces at each cell, in degrees clockwise from north, as `float32`; -9999 marks cells with no value, and level ones.", [
+            band_param("heights"),
+            param("trigonometric", .Flag, false, "false", "Measure the direction counterclockwise from east, as mathematics measures angles."),
+            param("zero-for-flat", .Flag, false, "false", "Give level cells 0 instead of no value."),
+            gradient_param(),
+            edges_param(),
+        ], [
+            example("Find which way the ground faces.", "elevation.tif", "aspect.tif", []),
+        ]),
+        one_of(["interval", "levels"], raster_op("raster.contour", "contour", .Layer, "Draws lines along a raster's heights, every interval or at the levels given, each line with its height in a field.", [
+            band_param("heights"),
+            param("interval", .Number, false, "", "The height between lines."),
+            param("levels", .Numbers, false, "", "The heights to draw lines at, instead of an interval."),
+            param("base", .Number, false, "0", "A height a line is drawn at, from which the interval counts up and down."),
+            param("field", .Text, false, "elev", "The field for each line's height."),
+        ], [
+            example("Draw a line every 1,000 meters of height.", "elevation.tif", "contours.geojson", [("interval", "1000")]),
+            example("Draw the coasts, and the line 200 meters down that the continental shelves end near.", "elevation.tif", "coasts.fgb", [("levels", "-200,0")]),
+        ])),
+        raster_op("raster.calculate", "raster-calc", .Raster, "Works out each cell's value from an expression of the cells of rasters on one grid: `A`, the input's, and `B`, `C` and so on, those given `with`.", [
+            param("expr", .Expr, true, "", "The expression, such as `if(A > 0, A, null)`: `null` leaves a cell with no value, and `A[2]` is band 2 of A."),
+            param("with", .Rasters, false, "", "More rasters on the input's grid, which the expression calls B, C and so on, in order."),
+            param("type", .Choice(cell_types()), false, "float32", "The type of the new cells."),
+            param("nodata", .Number, false, "", "The value that marks the new cells with none; by default NaN in a float type, the lowest value in a signed integer type, and the highest in an unsigned one."),
+            param("name", .Text, false, "calc", "The new band's name."),
+        ], [
+            example("Keep the heights of land, leaving the sea with no value.", "elevation.tif", "land-heights.tif", [("expr", "if(A > 0, A, null)")]),
+            example("Mark the steep ground above 2,000 meters with 1, from the elevation and its slope.", "elevation.tif", "steep.tif", [("expr", "A > 2000 and B > 2"), ("with", "slope.tif"), ("type", "uint8")]),
+        ]),
+        raster_op("raster.reclassify", "reclassify", .Raster, "Gives the cells of a band new values by ranges of their old ones.", [
+            band_param("values"),
+            param("mapping", .Text, true, "", "The ranges and their new values, separated by `;`, as `[0,100)=1;[100,500)=2`: a bracket takes its end in and a parenthesis leaves it out, `inf` and `-inf` are open ends, a value alone is a range of one, `NO_DATA` leaves cells with none or gives the cells with none a value, and `DEFAULT` gives the cells in no range a value, or with `DEFAULT=PASS_THROUGH` keeps theirs."),
+            param("type", .Choice(cell_types()), false, "", "The type of the new cells; by default the band's."),
+        ], [
+            example("Put the heights in four classes: sea, lowland, upland and mountain.", "elevation.tif", "classes.tif", [("mapping", "[-inf,0)=0;[0,500)=1;[500,2000)=2;[2000,inf]=3"), ("type", "uint8")]),
+        ]),
+        op("raster.zonal_stats", "zonal-stats", .Layer, "Adds to each feature statistics of a raster's cells under it: those whose centers a polygon holds, or that a line or point passes through.", [
+            param("raster", .Raster, true, "", "The raster."),
+            band_param("values"),
+            param("stats", .Words(zonal_stat_names()), false, "count,sum,mean,min,max", "The statistics, each a field: the `count` of cells with a value, their `sum`, `mean`, `min`, `max`, `stdev` (of the population), `median`, `range`, or `mode`, the most common, and the highest of a tie."),
+            param("prefix", .Text, false, "", "Put before each statistic's name to name its field."),
+            param("all-touched", .Flag, false, "false", "Take every cell a polygon touches, as well as those whose centers it holds."),
+        ], [
+            example("Add each country's mean, lowest and highest ground.", "countries.geojson", "country-heights.csv", [("raster", "elevation.tif"), ("stats", "mean,min,max")]),
+            example("Add the median height of every cell each country touches.", "countries.geojson", "country-medians.csv", [("raster", "elevation.tif"), ("stats", "median"), ("all-touched", "true")]),
+        ]),
+        op("raster.sample", "sample", .Layer, "Adds to each point the values of a raster's bands there, each a field named for its band.", [
+            param("raster", .Raster, true, "", "The raster."),
+            param("bands", .Numbers, false, "", "The bands to take, from 1; by default every one."),
+            param("bilinear", .Flag, false, "false", "Blend the values of the four nearest cells by how near each is, instead of taking those of the cell the point is in. A point beside a cell with no value gets none."),
+        ], [
+            example("Add the height of the ground at each city.", "places.csv", "city-heights.csv", [("raster", "elevation.tif")]),
+            example("Blend the heights of the four nearest cells.", "places.csv", "city-heights-blended.csv", [("raster", "elevation.tif"), ("bilinear", "true")]),
+        ]),
+        raster_op("raster.polygonize", "polygonize", .Layer, "Turns each run of cells of one value into a polygon with the value in a field; cells with no value are left out.", [
+            band_param("values"),
+            param("field", .Text, false, "value", "The field for each polygon's value."),
+            param("eight", .Flag, false, "false", "Join cells that meet only at a corner too, not only those side by side."),
+        ], [
+            example("Turn the classes of height into polygons.", "classes.tif", "class-areas.geojson", [("field", "class")]),
+        ]),
+        op("raster.rasterize", "rasterize", .Raster, "Burns a layer's features into a new raster: each sets the cells it covers to a value or to that of a field, the later over the earlier.", [
+            param("resolution", .Number, true, "", "The size of a cell, in the layer's units."),
+            param("bbox", .Bbox, false, "", "The box to cover, in the layer's CRS; by default the layer's extent and half a cell more on every side, so that features on its edge are burned."),
+            param("field", .Text, false, "", "A field whose values to burn, instead of `value`."),
+            param("value", .Number, false, "1", "The value to burn."),
+            param("all-touched", .Flag, false, "false", "Burn every cell a feature touches, as well as those whose centers a polygon holds and those a line steps through."),
+            param("type", .Choice(cell_types()), false, "float64", "The type of the cells."),
+            param("init", .Number, false, "0", "The value of the cells no feature covers."),
+            param("nodata", .Number, false, "", "The value that marks cells with none; by default none does."),
+            param("align", .Flag, false, "false", "Put the grid's edges on whole multiples of the resolution."),
+        ], [
+            example("Burn the countries into a grid of whole degrees: 1 on land and 0 at sea.", "countries.geojson", "land-grid.tif", [("resolution", "1"), ("type", "uint8")]),
+            example("Burn the rivers into a grid of tenths of a degree, every cell they touch.", "rivers.geojson", "rivers.tif", [("resolution", "0.1"), ("all-touched", "true"), ("type", "uint8")]),
+        ]),
     ]
+}
+
+/// The names of the cell types, as `gtx.raster` gives them.
+priv fn cell_types() -> Vec<str> {
+    let out: Vec<str> = []
+    for k in gtx.raster.Kind.all() { out.push(k.name()) }
+    out
+}
+
+priv fn resampling_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for r in gtx.raster.Resampling.all() { out.push(r.name()) }
+    out
+}
+
+priv fn zonal_stat_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in gtx.raster.Stat.all() { out.push(s.name()) }
+    out
+}
+
+/// The band of a raster an operation reads, from 1.
+priv fn band_param(what: str) -> Param { param("band", .Number, false, "1", "The band of $what, from 1.") }
+
+priv fn gradient_param() -> Param {
+    param("gradient", .Choice(["horn", "zevenbergen-thorne"]), false, "horn", "How the slope at a cell is found from its neighbors: by Horn's formula, which smooths and suits rough ground, or by Zevenbergen and Thorne's, which suits smooth ground.")
+}
+
+priv fn edges_param() -> Param {
+    param("edges", .Flag, false, "false", "Work out the cells on the raster's edges and beside cells with no value too, which otherwise have none.")
+}
+
+priv fn scale_param() -> Param {
+    param("scale", .Number, false, "", "How many of the heights' units make one of the grid's, as 111120 for a grid in degrees and heights in meters: by default a grid in degrees is taken as meters on the ground, and any other as in the heights' unit.")
 }
 
 /// The operations at versions no longer current, which `find` still gives by key, so that an op
@@ -463,6 +657,16 @@ priv fn type_names() -> Vec<str> { ["Point", "MultiPoint", "LineString", "MultiL
 priv fn push_default(mut out: str, p: Param) {
     match p.kind {
         .Number | .Flag => out.push(p.default),
+        .Bbox | .Numbers => out.push("[${p.default}]"),
+        .Fields | .Types | .Stats | .Words(_) | .Rasters => {
+            out.push("[")
+            let parts = std.text.split(p.default, ",")
+            for i in 0..parts.len() {
+                if i > 0 { out.push(",") }
+                gtx.table.push_json_str(mut out, std.text.trim(parts[i]))
+            }
+            out.push("]")
+        },
         _ => gtx.table.push_json_str(mut out, p.default),
     }
 }
@@ -500,6 +704,17 @@ priv fn push_param_schema(mut out: str, p: Param) {
         .Distance => out.push(",\"type\":[\"string\",\"number\"],\"examples\":[\"25 m\",\"10 km\",\"500 ft\",\"2 mi\"]"),
         .Distances => out.push(",\"type\":\"string\",\"examples\":[\"50, 100, 200 km\",\"500 m, 2 km\"]"),
         .Stats => out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\",\"pattern\":\"^(count|.+:(sum|mean|min|max|count|first|last))$$\"},\"minItems\":1"),
+        .Words(words) => {
+            out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[")
+            for i in 0..words.len() {
+                if i > 0 { out.push(",") }
+                gtx.table.push_json_str(mut out, words[i])
+            }
+            out.push("]},\"minItems\":1,\"uniqueItems\":true")
+        },
+        .Numbers => out.push(",\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":1"),
+        .Raster => out.push(",\"type\":\"string\",\"examples\":[\"elevation.tif\",\"https://example.com/heights.tif\"]"),
+        .Rasters => out.push(",\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"examples\":[[\"slope.tif\"]]"),
     }
     if p.default != "" {
         out.push(",\"default\":")
@@ -554,12 +769,17 @@ pub fn Op.to_json(op: Op) -> str {
     gtx.table.push_json_str(mut out, op.command)
     out.push(",\"summary\":")
     gtx.table.push_json_str(mut out, op.summary)
+    let input = match op.input {
+        .Layer => "layer",
+        .Raster => "raster",
+    }
     let output = match op.output {
         .Layer => "layer",
         .Layers => "layers",
+        .Raster => "raster",
         .Report => "report",
     }
-    out.push(",\"output\":\"$output\",\"hints\":{\"readOnly\":${op.read_only},\"destructive\":false,\"idempotent\":${op.idempotent},\"deterministic\":true}")
+    out.push(",\"input\":\"$input\",\"output\":\"$output\",\"hints\":{\"readOnly\":${op.read_only},\"destructive\":false,\"idempotent\":${op.idempotent},\"deterministic\":true}")
     out.push(",\"params\":${op.schema()},\"examples\":[")
     for i in 0..op.examples.len() {
         if i > 0 { out.push(",") }
