@@ -1,0 +1,385 @@
+/// Pages, to print: what a print layout puts on its page, maps drawn onto it among the rest.
+///
+/// A scene is what is drawn on a page, in order: areas filled, lines stroked, text, pictures,
+/// and clips to rectangles. Its positions and sizes are in points (1/72 inch) from the page's top
+/// left corner, y down. `Scene.pdf`, `Scene.svg` and `Scene.png` write it out. A map is drawn onto
+/// a page by `LiveMap.scene`, as vectors, with its labels as text; only its rasters are pictures.
+namespace gtx.render
+
+/// A style's sizes are in CSS pixels, and there are 0.75 points to one of those: a map on a page
+/// is drawn with this `ratio` in its view.
+pub const POINTS_PER_PIXEL: f64 = 0.75
+
+/// How the ends of a line are drawn.
+@derive(Copy, Eq, Show)
+pub enum Cap {
+    Butt
+    Round
+    Square
+}
+
+/// How the corners of a line are drawn.
+@derive(Copy, Eq, Show)
+pub enum Join {
+    Miter
+    Round
+    Bevel
+}
+
+/// How a line is stroked: its color and width, in points, and its ends, corners and dashes.
+@derive(Eq, Show)
+pub struct Pen {
+    pub color: Color
+    pub width: f64
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    pub miter: f64 = 4.0
+    /// Dashes and gaps along it, in turn, in points; none for a solid line.
+    pub dash: Vec<f64> = []
+}
+
+/// A line of text on a page, set in the built-in font.
+@derive(Eq, Show)
+pub struct Run {
+    pub text: str
+    /// Where its baseline starts, in points from the page's top left corner.
+    pub x: f64
+    pub y: f64
+    /// The font size, in points.
+    pub size: f64
+    pub face: Face = .Regular
+    pub color: Color
+    /// How far it is turned clockwise about its start, in radians.
+    pub angle: f64 = 0.0
+    /// A halo round its glyphs, reaching `halo_width` points out from them; none at 0.
+    pub halo: Color = Color { r: 0, g: 0, b: 0, a: 0.0 }
+    pub halo_width: f64 = 0.0
+}
+
+/// A picture placed on a page: straight (not premultiplied) RGBA, 4 bytes a pixel, row by row
+/// from the top.
+priv struct Pixels {
+    width: u64
+    height: u64
+    rgba: Vec<u8>
+}
+
+/// One thing drawn on a page.
+priv enum Item {
+    Fill { path: svg.PathBuf, color: Color, even_odd: bool }
+    Stroke { path: svg.PathBuf, pen: Pen }
+    Text { run: Run }
+    /// Picture `at` of the scene's, stretched over the box `w` by `h` at (`x`, `y`).
+    Image { at: u64, x: f64, y: f64, w: f64, h: f64 }
+    /// What is drawn until the `Unclip` after it is clipped to this box, within any clip it is in.
+    Clip { x: f64, y: f64, w: f64, h: f64 }
+    Unclip
+}
+
+/// What is drawn on a page `width` by `height` points.
+pub struct Scene {
+    pub width: f64
+    pub height: f64
+    items: Vec<Item>
+    images: Vec<Pixels>
+}
+
+pub fn Scene.new(width: f64, height: f64) -> Scene { Scene { width, height, items: [], images: [] } }
+
+/// Whether nothing is drawn on it.
+pub fn Scene.is_empty(sc: Scene) -> bool { sc.items.len() == 0 }
+
+fn Scene.fill_path(mut sc: Scene, move path: svg.PathBuf, color: Color, even_odd: bool) {
+    if color.a <= 0.0 || path.is_empty() { return }
+    sc.items.push(.Fill { path, color, even_odd })
+}
+
+fn Scene.stroke_path(mut sc: Scene, move path: svg.PathBuf, pen: Pen) {
+    if pen.color.a <= 0.0 || !(pen.width > 0.0) || path.is_empty() { return }
+    sc.items.push(.Stroke { path, pen: pen.clone() })
+}
+
+/// Fills the box `w` by `h` points at (`x`, `y`) in `fill`, and strokes its edge with `pen`.
+pub fn Scene.rect(mut sc: Scene, x: f64, y: f64, w: f64, h: f64, fill: Color, pen: Option<Pen>) {
+    let path = svg.path_buf_new(5)
+    path.move_to(x, y)
+    path.line_to(x + w, y)
+    path.line_to(x + w, y + h)
+    path.line_to(x, y + h)
+    path.close()
+    sc.fill_path(svg.PathBuf { cmds: path.cmds.clone() }, fill, false)
+    if pen is .Some(pe) { sc.stroke_path(move path, pe) }
+}
+
+/// Fills the area inside `rings`, each a closed ring of positions in points: those in an odd
+/// number of them.
+pub fn Scene.polygon(mut sc: Scene, rings: [Vec<gtx.geom.Coord>], fill: Color) {
+    let path = svg.path_buf_new(0)
+    for ring in rings { push_points(mut path, ring, true) }
+    sc.fill_path(move path, fill, true)
+}
+
+/// Strokes the line through `pts`, in points, with `pen`.
+pub fn Scene.polyline(mut sc: Scene, pts: [gtx.geom.Coord], pen: Pen) {
+    let path = svg.path_buf_new(pts.len())
+    push_points(mut path, pts, false)
+    sc.stroke_path(move path, pen)
+}
+
+/// Fills a circle of radius `r` points about (`cx`, `cy`) in `fill`, and strokes it with `pen`.
+pub fn Scene.circle(mut sc: Scene, cx: f64, cy: f64, r: f64, fill: Color, pen: Option<Pen>) {
+    let path = svg.path_buf_new(6)
+    svg.build_ellipse_path(mut path, cx, cy, r, r)
+    if path.is_empty() { return }
+    sc.fill_path(svg.PathBuf { cmds: path.cmds.clone() }, fill, false)
+    if pen is .Some(pe) { sc.stroke_path(move path, pe) }
+}
+
+/// Sets `run`.
+pub fn Scene.text(mut sc: Scene, run: Run) {
+    if run.color.a <= 0.0 || run.text == "" || !(run.size > 0.0) { return }
+    sc.items.push(.Text { run: run.clone() })
+}
+
+/// Places a picture `width` by `height` pixels, given as straight RGBA, over the box `w` by `h`
+/// points at (`x`, `y`).
+pub fn Scene.image(mut sc: Scene, width: u64, height: u64, move rgba: Vec<u8>, x: f64, y: f64, w: f64, h: f64) {
+    if width == 0 || height == 0 || rgba.len() != 4 * width * height { return }
+    sc.images.push(Pixels { width, height, rgba })
+    sc.items.push(.Image { at: sc.images.len() - 1, x, y, w, h })
+}
+
+/// Clips what is drawn from here to the box `w` by `h` points at (`x`, `y`), until `unclip`.
+pub fn Scene.clip(mut sc: Scene, x: f64, y: f64, w: f64, h: f64) { sc.items.push(.Clip { x, y, w, h }) }
+
+pub fn Scene.unclip(mut sc: Scene) { sc.items.push(.Unclip) }
+
+/// Adds positions `pts` to `path` as a run, closed when it is a `ring`.
+priv fn push_points(mut path: svg.PathBuf, pts: [gtx.geom.Coord], ring: bool) {
+    if pts.len() == 0 { return }
+    path.move_to(pts[0].x, pts[0].y)
+    for i in 1..pts.len() { path.line_to(pts[i].x, pts[i].y) }
+    if ring { path.close() }
+}
+
+/// `path` with each position moved by `tf`.
+priv fn transformed(path: svg.PathBuf, tf: svg.Transform) -> svg.PathBuf {
+    let out = svg.path_buf_new(path.cmds.len())
+    for c in path.cmds {
+        match c {
+            .Move { x, y } => {
+                let p = tf.apply(x, y)
+                out.move_to(p.x, p.y)
+            },
+            .Line { x, y } => {
+                let p = tf.apply(x, y)
+                out.line_to(p.x, p.y)
+            },
+            .Quad { cx, cy, x, y } => {
+                let c1 = tf.apply(cx, cy)
+                let p = tf.apply(x, y)
+                out.quad_to(c1.x, c1.y, p.x, p.y)
+            },
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let a = tf.apply(c1x, c1y)
+                let b = tf.apply(c2x, c2y)
+                let p = tf.apply(x, y)
+                out.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y)
+            },
+            .Close => out.close(),
+        }
+    }
+    out
+}
+
+priv fn cap_from(c: svg.LineCap) -> Cap { match c { .Round => .Round, .Square => .Square, _ => .Butt } }
+
+priv fn join_from(j: svg.LineJoin) -> Join { match j { .Round => .Round, .Bevel => .Bevel, _ => .Miter } }
+
+/// Labels placed in points as `labels` draws them, with `ratio` points on the page to one of
+/// theirs and their (0, 0) at (`dx`, `dy`) on it: each label's icon, then its lines.
+fn Scene.labels(mut sc: Scene, labels: [Label], ratio: f64, dx: f64, dy: f64) {
+    for lb in labels {
+        if lb.icon is .Some(i) { sc.icon(lb, i, ratio, dx, dy) }
+        if lb.color.a <= 0.0 { continue }
+        let cos = std.f64.cos(lb.angle)
+        let sin = std.f64.sin(lb.angle)
+        let halo = if lb.halo_width > 0.0 && lb.halo.a > 0.0 { lb.halo } else { Color { r: 0, g: 0, b: 0, a: 0.0 } }
+        for i in 0..lb.lines.len() {
+            // A turned label's line starts where its start goes, turned about the label's center.
+            let (x, y) = if lb.angle == 0.0 {
+                (lb.xs[i], lb.baselines[i])
+            } else {
+                let u = lb.xs[i] - lb.cx
+                let w = lb.baselines[i] - lb.cy
+                (lb.cx + cos * u - sin * w, lb.cy + sin * u + cos * w)
+            }
+            sc.text(Run {
+                text: lb.lines[i].clone()
+                x: dx + x * ratio
+                y: dy + y * ratio
+                size: lb.size * ratio
+                color: lb.color
+                angle: lb.angle
+                halo
+                halo_width: if halo.a > 0.0 { lb.halo_width * ratio } else { 0.0 }
+            })
+        }
+    }
+}
+
+/// The icon of label `lb`, Maki's `i`, on its disk, edged in the label's halo, as `labels` places
+/// it.
+fn Scene.icon(mut sc: Scene, lb: Label, i: u64, ratio: f64, dx: f64, dy: f64) {
+    let cx = dx + lb.icon_x * ratio
+    let cy = dy + lb.icon_y * ratio
+    if lb.disk > lb.icon_size && lb.disk_color.a > 0.0 {
+        let edge: Option<Pen> = if lb.halo_width > 0.0 && lb.halo.a > 0.0 { .Some(Pen { color: lb.halo, width: ratio, join: .Round }) } else { .None }
+        sc.circle(cx, cy, lb.disk * ratio / 2.0, lb.disk_color, edge)
+    }
+    if lb.icon_color.a <= 0.0 || i >= MAKI_PATHS.len() { return }
+    let d: [u8] = MAKI_PATHS[i]
+    let path = svg.path_buf_new(64)
+    svg.parse_path_d(d, svg.Span { start: 0, end: d.len() }, mut path)
+    let k = lb.icon_size / ICON_SIZE * ratio
+    let half = lb.icon_size * ratio / 2.0
+    sc.fill_path(transformed(path, svg.Transform { a: k, b: 0.0, c: 0.0, d: k, e: cx - half, f: cy - half }), lb.icon_color, false)
+}
+
+/// The view that frames `frame`, a box in the map's projected units, in a picture `width` by
+/// `height` pixels, with `padding` points clear around it.
+pub fn LiveMap.fit_extent(m: LiveMap, frame: gtx.geom.Bbox, width: u64, height: u64, padding: f64, ratio: f64) -> Viewport fails { Error } {
+    m.framing(frame, width, height, padding, ratio)?
+}
+
+/// Where longitude/latitude `c` (WGS84) is on the map, in projected units; `.None` where it has
+/// no place there.
+pub fn LiveMap.projected(m: LiveMap, c: gtx.geom.Coord) -> Option<gtx.geom.Coord> { m.pr.point(c) }
+
+/// Draws view `v` onto `sc` in the box `w` by `h` points at (`x`, `y`), clipped to it, with the
+/// view's center at the box's. The view's pixels are points on the page: it is `ceil(w)` by
+/// `ceil(h)` of them, with `ratio` `POINTS_PER_PIXEL` to draw the style's sizes as they are
+/// meant. Areas and lines are drawn as vectors and labels as text, unless not `labels`; a raster
+/// is drawn as a picture with `dpi` pixels to the inch, made with `p`.
+pub fn LiveMap.scene(m: LiveMap, v: Viewport, x: f64, y: f64, w: f64, h: f64, dpi: f64, labels: bool, mut sc: Scene, mut p: Painter) -> Drawing fails { Error } {
+    let placed = if labels { m.place(v) } else { Placed { labels: [], count: 0, crowded: 0 } }
+    let zoom = m.zoom(v)
+    let whole = v.affine()
+    let dx = x + w / 2.0 - v.width.to_f64() / 2.0
+    let dy = y + h / 2.0 - v.height.to_f64() / 2.0
+    let aff = Affine { s: whole.s, ox: whole.ox + dx, oy: whole.oy + dy }
+    let margin = MARGIN * v.ratio
+    let clip = gtx.geom.Bbox.of(x - margin, y - margin, x + w + margin, y + h + margin)
+    let seen = v.bounds(margin)
+    let out = Drawing { features: 0, positions: 0, labels: placed.count, crowded: placed.crowded }
+    p.dash.clear()
+    sc.clip(x, y, w, h)
+    for i in 0..m.style.layers.len() {
+        let sl = m.style.layers[i]
+        if !m.drawable(i, zoom) { continue }
+        if sl.kind == .Background {
+            let c = sl.color("background-color", m.blank, 0, zoom, Color.black()).fade(sl.num("background-opacity", m.blank, 0, zoom, 1.0))
+            sc.rect(x, y, w, h, c, .None)
+            continue
+        }
+        if sl.kind == .Symbol {
+            if labels { sc.labels(placed.labels[i], v.ratio, dx, dy) }
+            continue
+        }
+        let j = m.source_of[i] ?? continue
+        if sl.kind == .Raster {
+            let k = m.picture_of[j] ?? continue
+            let s = std.f64.max(dpi, 1.0) / 72.0
+            let pw = std.f64.ceil(w * s).to_u64()
+            let ph = std.f64.ceil(h * s).to_u64()
+            let pv = Viewport { width: pw, height: ph, x: v.x, y: v.y, scale: v.scale * s, ratio: v.ratio * s }
+            p.start(pw, ph)?
+            m.pictures[k].paint(raster_paint(sl, m.blank, zoom), m.pr, pv, 0, mut p)
+            p.finish()
+            let iw = pw.to_f64() / s
+            let ih = ph.to_f64() / s
+            sc.image(pw, ph, p.rgba.clone(), x + (w - iw) / 2.0, y + (h - ih) / 2.0, iw, ih)
+            continue
+        }
+        let s = m.shapes[j]
+        let l = m.sources[j].layer
+        let rows = m.rows_in(i, j, seen, zoom)
+        if rows.len() == 0 { continue }
+        let fixed = uniform_paint(sl)
+        let ink = ink_of(sl, l, rows[0], zoom, v.ratio)
+        if sl.kind == .Fill {
+            if s.points { continue }
+            for r in rows {
+                let k = if fixed { ink.clone() } else { ink_of(sl, l, r, zoom, v.ratio) }
+                if k.fill.a <= 0.0 { continue }
+                let (kept, _) = p.trace(s, r, AREAS, aff, clip, REACH, s.feature_at[r], std.u64.MAX)
+                if kept == 0 { continue }
+                sc.fill_path(svg.PathBuf { cmds: p.path.cmds.clone() }, k.fill, true)
+                out.features += 1
+                out.positions += kept
+            }
+            // Fill outlines are drawn after every fill, as MapLibre does.
+            if sl.sets("fill-outline-color") {
+                for r in rows {
+                    let k = if fixed { ink.clone() } else { ink_of(sl, l, r, zoom, v.ratio) }
+                    if k.outline.a <= 0.0 { continue }
+                    let (kept, _) = p.trace(s, r, OUTLINES, aff, clip, REACH, s.feature_at[r], std.u64.MAX)
+                    if kept == 0 { continue }
+                    sc.stroke_path(svg.PathBuf { cmds: p.path.cmds.clone() }, Pen { color: k.outline, width: k.width })
+                    out.positions += kept
+                }
+            }
+        } else if sl.kind == .Line {
+            if s.points { continue }
+            let dashed = sl.sets("line-dasharray")
+            for r in rows {
+                let k = if fixed { ink.clone() } else { ink_of(sl, l, r, zoom, v.ratio) }
+                if !(k.width > 0.0) || k.stroke.a <= 0.0 { continue }
+                let (kept, _) = p.trace(s, r, LINES, aff, clip, REACH, s.feature_at[r], std.u64.MAX)
+                if kept == 0 { continue }
+                let dash: Vec<f64> = if dashed { dashes_of(sl, l, r, zoom, k.width) } else { [] }
+                sc.stroke_path(svg.PathBuf { cmds: p.path.cmds.clone() }, Pen { color: k.stroke, width: k.width, cap: cap_from(k.cap), join: join_from(k.join), miter: k.miter, dash })
+                out.features += 1
+                out.positions += kept
+            }
+        } else if sl.kind == .Circle {
+            let ordered = drawing_order(sl, l, move rows, zoom)
+            if m.centers(i) {
+                sc.circles(sl, l, m.anchors[j], ordered, zoom, v.ratio, aff, clip, mut out)
+            } else {
+                sc.circles(sl, l, s, ordered, zoom, v.ratio, aff, clip, mut out)
+            }
+        }
+    }
+    sc.unclip()
+    out
+}
+
+/// The circles style layer `sl` draws for features `rows` of `l`, in that order, at the
+/// positions `s` has for them, as `Painter.circles` draws them; what it drew added to `out`.
+fn Scene.circles(mut sc: Scene, sl: StyleLayer, l: gtx.table.Layer, s: Shapes, rows: [u64], zoom: f64, ratio: f64, aff: Affine, clip: gtx.geom.Bbox, mut out: Drawing) {
+    let fixed = uniform_paint(sl)
+    let ink = ink_of(sl, l, rows[0], zoom, ratio)
+    for r in rows {
+        let k = if fixed { ink.clone() } else { ink_of(sl, l, r, zoom, ratio) }
+        if k.radius == 0.0 && k.width == 0.0 { continue }
+        if k.fill.a <= 0.0 && (k.width == 0.0 || k.stroke.a <= 0.0) { continue }
+        let rr = k.radius + k.width / 2.0
+        let pen: Option<Pen> = if k.width > 0.0 && k.stroke.a > 0.0 { .Some(Pen { color: k.stroke, width: k.width }) } else { .None }
+        let (a, b) = if s.points { (r, r + 1) } else { (s.feature_at[r], s.feature_at[r + 1]) }
+        let drew = false
+        for run in a..b {
+            if !s.points && s.kinds[run] != RUN_POINTS { continue }
+            let (q0, q1) = if s.points { (run, run + 1) } else { (s.run_at[run], s.run_at[run + 1]) }
+            for q in q0..q1 {
+                let x = aff.ox + s.xy[2 * q] * aff.s
+                let y = aff.oy - s.xy[2 * q + 1] * aff.s
+                if !clip.contains(gtx.geom.xy(x, y)) { continue }
+                sc.circle(x, y, rr, k.fill, pen)
+                out.positions += 1
+                drew = true
+            }
+        }
+        if drew { out.features += 1 }
+    }
+}
