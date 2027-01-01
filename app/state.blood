@@ -168,6 +168,8 @@ pub enum Tab {
     Tools
     /// What has been done to the map, to undo and redo, with the operations run as commands.
     History
+    /// The page to print: how it is set up, a preview of it, and its export as PDF, SVG or PNG.
+    Layout
 }
 
 /// Which part of the Layer view shows.
@@ -195,6 +197,8 @@ pub enum Saving {
     Layer
     Selection
     Map
+    /// The page the Layout view sets up, in `App.page.format`.
+    Page
 }
 
 /// What the window is asked to do. Pointer positions are in points from the map pane's top left
@@ -466,6 +470,19 @@ pub enum Msg {
     ExportLayer
     ExportSelection
     ExportMap
+
+    // The page to print.
+    /// Sets the page's size, by name; whether it is on its side; its title and line of credit;
+    /// whether it has one of its parts; and the pixels to the inch it is exported at as a picture,
+    /// which its rasters are drawn at.
+    PageSize { size: str }
+    PageLandscape { on: bool }
+    PageTitle { text: str }
+    PageCredit { text: str }
+    PagePart { part: PagePart, on: bool }
+    PageDpi { dpi: u64 }
+    /// Asks where to export the page, and exports it there: as "pdf", "svg" or "png".
+    ExportPage { format: str }
 
     // Files, and the clipboard.
     /// Opens the files on the clipboard.
@@ -807,6 +824,8 @@ pub struct App {
     /// not written.
     pub raster_low: str
     pub raster_high: str
+    /// The page to print, as the Layout view sets it up and shows it.
+    pub page: PageView
 }
 
 /// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
@@ -977,6 +996,7 @@ pub fn App.new() -> App {
         elevation_wanted: false
         raster_low: ""
         raster_high: ""
+        page: PageView.new()
     }
 }
 
@@ -1451,11 +1471,13 @@ pub fn App.zoom(s: App) -> f64 {
 /// else the whole map. The zoom is kept within reach of the whole map.
 pub fn App.fit(mut s: App) { s.fit_view(true) }
 
-/// Frames the map in the pane as `fit` does, or the whole map, without `files`.
+/// Frames the map in the pane as `fit` does, or the whole map, without `files`; in the page's
+/// frame, while the Layout view shows it.
 pub fn App.fit_view(mut s: App, files: bool) {
     let w = std.f64.round(s.pane_w * s.ratio).to_u64()
     let h = std.f64.round(s.pane_h * s.ratio).to_u64()
     if w == 0 || h == 0 { return }
+    let (fw, fh) = s.fit_room(w, h)
     let js: Vec<u64> = []
     if files && (s.base.earth.len() > 0 || s.base.relief) {
         for i in 0..s.files.len() {
@@ -1470,8 +1492,9 @@ pub fn App.fit_view(mut s: App, files: bool) {
     if s.map is .Some(m) {
         framed = try {
             let whole = m.fit(w, h, FIT_PADDING, s.ratio)?
-            let v = if js.len() > 0 { (m.fit_sources(js, w, h, FIT_PADDING, s.ratio)?) ?? whole } else { whole }
-            Option.Some((v, whole, m.zoom(whole)))
+            let room = if fw == w && fh == h { whole } else { m.fit(fw, fh, FIT_PADDING, s.ratio)? }
+            let v = if js.len() > 0 { (m.fit_sources(js, fw, fh, FIT_PADDING, s.ratio)?) ?? room } else { room }
+            Option.Some((v.resized(w, h, s.ratio), whole, m.zoom(whole)))
         } catch {
             e => {
                 s.note = "cannot frame the map: ${e.message}"
@@ -1944,6 +1967,7 @@ pub fn App.show_tab(mut s: App, wanted: Tab) {
     s.tab = tab
     s.picking = .Nothing
     if tab == .Measure && s.measures.at == .None && !s.measuring { s.start_measuring() }
+    if tab == .Layout { s.page.stale = true }
 }
 
 /// Keeps the panel's view in order, after any message: the Layer view and Tools only with a
@@ -2604,6 +2628,39 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .ExportLayer => if s.active < s.files.len() { s.saving = .Layer },
         .ExportSelection => if s.sel_rows.len() > 0 { s.saving = .Selection },
         .ExportMap => if s.map is .Some(_) { s.saving = .Map },
+        .PageSize { size } => {
+            s.page.setup.size = size
+            s.page.changed()
+        },
+        .PageLandscape { on } => {
+            s.page.setup.landscape = on
+            s.page.changed()
+        },
+        .PageTitle { text } => {
+            s.page.setup.title = text
+            s.page.changed()
+        },
+        .PageCredit { text } => {
+            s.page.setup.credit = text
+            s.page.changed()
+        },
+        .PagePart { part, on } => {
+            match part {
+                .Legend => s.page.setup.legend = on,
+                .ScaleBar => s.page.setup.scale_bar = on,
+                .NorthArrow => s.page.setup.north_arrow = on,
+                .Inset => s.page.setup.inset = on,
+            }
+            s.page.changed()
+        },
+        .PageDpi { dpi } => {
+            s.page.setup.dpi = dpi
+            s.page.changed()
+        },
+        .ExportPage { format } => if s.map is .Some(_) {
+            s.page.format = format
+            s.saving = .Page
+        },
 
         .Paste => s.pasting = true,
         .CopyImage => if s.map is .Some(_) { s.copy_image = true },
