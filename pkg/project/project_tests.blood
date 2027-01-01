@@ -122,6 +122,62 @@ test "what is not a project, or not one this reads, is refused, saying why" {
     assert std.text.contains(parse_error("$head\"view\":{\"center\":[0,0],\"zoom\":30}}").message, "`zoom` is from 0 to 22")
 }
 
+test "a raster's style is written with what its way of coloring uses, and read back as it was" {
+    let heights = Style.default()
+    heights.opacity = 0.75
+    heights.raster = .Some(RasterStyle { ramp: "elevation", stretch: "range", low: -11000.0, high: 8800.0, shade: 0.6 })
+    let photo = Style.default()
+    photo.raster = .Some(RasterStyle { color: "rgb", rgb: [3, 2, 1], stretch: "minmax", smooth: false })
+    let classes = Style.default()
+    classes.raster = .Some(RasterStyle { color: "palette", smooth: false })
+    let p = Project.new("GroundTruth 0.1.0")
+    p.layers = [
+        Layer { name: "elevation", source: "/Earth/elevation.tif", shown: true, style: heights },
+        Layer { name: "photo", source: "data/photo.tif", shown: true, style: photo },
+        Layer { name: "classes", source: "data/classes.tif", shown: true, style: classes },
+    ]
+    let text = p.to_json()
+    assert std.text.contains(text, "\"raster\": {
+          \"color\": \"band\",
+          \"ramp\": \"elevation\",
+          \"stretch\": \"range\",
+          \"low\": -11000,
+          \"high\": 8800,
+          \"shade\": 0.6
+        }")
+    assert std.text.contains(text, "\"raster\": {
+          \"color\": \"rgb\",
+          \"rgb\": [3, 2, 1],
+          \"stretch\": \"minmax\",
+          \"smooth\": false
+        }")
+    // A palette's colors are its own, so it has no stretch.
+    assert std.text.contains(text, "\"raster\": {
+          \"color\": \"palette\",
+          \"smooth\": false
+        }")
+    let back = Project.parse(text)?
+    assert back == p
+    assert back.to_json() == text
+    // A layer without one is drawn as a raster starts.
+    assert Project.parse("{\"format\":\"groundtruth-project\",\"version\":1,\"layers\":[{\"name\":\"a\",\"source\":\"a.tif\"}]}")?.layers[0].style.raster == .None
+}
+
+test "a raster's style that it cannot be colored by is refused, saying why" {
+    let head = "{\"format\":\"groundtruth-project\",\"version\":1,\"layers\":[{\"name\":\"a\",\"source\":\"a.tif\",\"style\":{\"raster\":"
+    let tail = "}}]}"
+    assert parse_error("$head{\"color\":\"colour\"}$tail").message == "layer `a`: style's `raster`'s `color` is band, rgb or palette, not `colour`"
+    assert std.text.contains(parse_error("$head{\"ramp\":\"rainbow\"}$tail").message, "terrain or elevation, not `rainbow`")
+    assert std.text.contains(parse_error("$head{\"stretch\":\"stretchy\"}$tail").message, "minmax, percent, stddev or range, not `stretchy`")
+    assert std.text.contains(parse_error("$head{\"band\":0}$tail").message, "`band` must be a band, a whole number from 1, not 0")
+    assert std.text.contains(parse_error("$head{\"rgb\":[1,2]}$tail").message, "`rgb` must be a list of three bands")
+    assert std.text.contains(parse_error("$head{\"stretch\":\"range\",\"low\":5,\"high\":1}$tail").message, "`low` must be under `high`")
+    assert std.text.contains(parse_error("$head{\"low\":-5}$tail").message, "percentiles, from 0 to 100")
+    assert std.text.contains(parse_error("$head{\"shade\":2}$tail").message, "`shade` is from 0 to 1")
+    assert std.text.contains(parse_error("$head{\"stdevs\":0}$tail").message, "`stdevs` must be more than 0")
+    assert parse_error("$head[]$tail").message == "layer `a`: style's `raster` must be an object"
+}
+
 test "a layer's source is kept relative to the project when it is beside it" {
     assert source_of("/home/ana/atlas/Atlas.gt", "/home/ana/atlas/Atlas.gt/data/rivers.geojson") == "data/rivers.geojson"
     assert source_of("/home/ana/atlas/Atlas.gt", "/home/ana/atlas/countries.fgb") == "../countries.fgb"
