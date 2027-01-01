@@ -1,0 +1,497 @@
+/// Rasters: grids of cells, each with a value in each band, placed on the ground by an affine
+/// transform in a CRS.
+///
+/// A raster keeps its cells as the bytes of its data type, little-endian, band after band and row
+/// after row, so that a raster of 16-bit heights takes two bytes a cell, as it does on disk.
+/// Operations read and write the cells as `f64`, a row at a time.
+namespace gtx.raster
+
+/// Why a raster could not be read, written or worked on. `code` is stable and kebab-case:
+/// `raster-invalid` for a file that is not a TIFF or is damaged, `raster-unsupported` for a
+/// layout or compression GroundTruth does not read, `raster-limit` for a raster too large to
+/// hold, `raster-grid` for rasters that do not line up, and `param-invalid` for a bad parameter;
+/// reading passes on `gtx.vfs` codes, and CRSs `gtx.crs` codes.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "raster-invalid", message } }
+
+priv fn unsupported(move message: str) -> Error { Error { code: "raster-unsupported", message } }
+
+priv fn bad_param(move message: str) -> Error { Error { code: "param-invalid", message } }
+
+/// The most cells a raster may have in all its bands: 4 GB of 16-bit cells.
+pub const MAX_CELLS: u64 = 2_147_483_648
+
+/// The data type of a raster's cells.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    F32
+    F64
+}
+
+pub fn Kind.all() -> Vec<Kind> { [.U8, .I8, .U16, .I16, .U32, .I32, .F32, .F64] }
+
+/// The bytes a cell takes.
+pub fn Kind.size(k: Kind) -> u64 {
+    match k {
+        .U8 | .I8 => 1,
+        .U16 | .I16 => 2,
+        .U32 | .I32 | .F32 => 4,
+        .F64 => 8,
+    }
+}
+
+/// `uint8`, `int16`, `float32`, ...: how `gtx` names the type.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .U8 => "uint8",
+        .I8 => "int8",
+        .U16 => "uint16",
+        .I16 => "int16",
+        .U32 => "uint32",
+        .I32 => "int32",
+        .F32 => "float32",
+        .F64 => "float64",
+    }
+}
+
+/// `Byte`, `Int16`, `Float32`, ...: how GDAL names the type.
+pub fn Kind.gdal_name(k: Kind) -> str {
+    match k {
+        .U8 => "Byte",
+        .I8 => "Int8",
+        .U16 => "UInt16",
+        .I16 => "Int16",
+        .U32 => "UInt32",
+        .I32 => "Int32",
+        .F32 => "Float32",
+        .F64 => "Float64",
+    }
+}
+
+/// The type a name gives, as `gtx` or GDAL spells it, in any case.
+pub fn Kind.parse(text: str) -> Option<Kind> {
+    let t = std.text.ascii_lower_str(std.text.trim(text))
+    for k in Kind.all() {
+        if t == k.name() || t == std.text.ascii_lower_str(k.gdal_name()) { return .Some(k) }
+    }
+    .None
+}
+
+pub fn Kind.is_float(k: Kind) -> bool { k == .F32 || k == .F64 }
+
+pub fn Kind.is_signed(k: Kind) -> bool { k == .I8 || k == .I16 || k == .I32 || k.is_float() }
+
+/// The lowest value a cell can hold.
+pub fn Kind.lowest(k: Kind) -> f64 {
+    match k {
+        .U8 | .U16 | .U32 => 0.0,
+        .I8 => -128.0,
+        .I16 => -32768.0,
+        .I32 => -2147483648.0,
+        .F32 => -std.f32.MAX.to_f64(),
+        .F64 => -std.f64.MAX,
+    }
+}
+
+/// The highest value a cell can hold.
+pub fn Kind.highest(k: Kind) -> f64 {
+    match k {
+        .U8 => 255.0,
+        .I8 => 127.0,
+        .U16 => 65535.0,
+        .I16 => 32767.0,
+        .U32 => 4294967295.0,
+        .I32 => 2147483647.0,
+        .F32 => std.f32.MAX.to_f64(),
+        .F64 => std.f64.MAX,
+    }
+}
+
+/// `v` as a cell of this type holds it: for an integer type, rounded to the nearest whole number
+/// (halves away from 0) and held within the type's range, with NaN as 0; for `float32`, the
+/// nearest `f32`.
+pub fn Kind.fit(k: Kind, v: f64) -> f64 {
+    match k {
+        .F64 => v,
+        .F32 => v.to_f32().to_f64(),
+        _ => {
+            if v.is_nan() { return 0.0 }
+            std.f64.clamp(v.round(), k.lowest(), k.highest())
+        },
+    }
+}
+
+/// Nodata value `n` for cells of this type: `n` itself when the type holds it exactly, and
+/// otherwise `nodata_for(k)`, so that it does not come to mark a value the cells have, as -99999
+/// held in `uint8` would mark 0.
+pub fn Kind.nodata_of(k: Kind, n: f64) -> f64 {
+    if n.is_nan() { return if k.is_float() { n } else { nodata_for(k) } }
+    if k.fit(n) == n { n } else { nodata_for(k) }
+}
+
+/// Whether a type can hold every value of another exactly.
+pub fn Kind.holds(k: Kind, other: Kind) -> bool {
+    if k == other || k == .F64 { return true }
+    if k == .F32 { return other.size() <= 2 }
+    if k.is_float() != other.is_float() { return other.is_float() == false && k.is_float() }
+    if other.is_float() { return false }
+    k.lowest() <= other.lowest() && k.highest() >= other.highest()
+}
+
+/// The smallest type holding both types' values: what map algebra on two of them gives.
+pub fn Kind.widen(a: Kind, b: Kind) -> Kind {
+    if a.holds(b) { return a }
+    if b.holds(a) { return b }
+    for k in Kind.all() {
+        if k.holds(a) && k.holds(b) { return k }
+    }
+    .F64
+}
+
+/// Where a raster's cells lie: the corner of the first cell and the size of a cell, in the CRS's
+/// units, as GDAL's geotransform has them. The corner of cell column `c`, row `r` is
+/// `x = x0 + c * dx + r * rx`, `y = y0 + c * ry + r * dy`. A north-up raster, whose first row is
+/// its northernmost, has `dy` below 0 and no rotation.
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    pub x0: f64
+    pub dx: f64
+    pub rx: f64 = 0.0
+    pub y0: f64
+    pub ry: f64 = 0.0
+    pub dy: f64
+}
+
+/// A north-up grid with its first cell's corner at `(x0, y0)`, cells `dx` wide and `dy` high,
+/// going down: `dy` is given as a positive size.
+pub fn Grid.north_up(x0: f64, y0: f64, dx: f64, dy: f64) -> Grid { Grid { x0, dx, y0, dy: -dy.abs() } }
+
+/// The grid of a plain image, as GDAL gives one: unit cells, rows going down from (0, 0) as y
+/// grows.
+pub fn Grid.pixels() -> Grid { Grid { x0: 0.0, dx: 1.0, y0: 0.0, dy: 1.0 } }
+
+/// Whether the grid has no rotation.
+pub fn Grid.is_north_up(g: Grid) -> bool { g.rx == 0.0 && g.ry == 0.0 }
+
+/// The point at fractional column `c`, row `r`: (0, 0) is the first cell's outer corner, and
+/// (0.5, 0.5) its center.
+pub fn Grid.at(g: Grid, c: f64, r: f64) -> gtx.geom.Coord {
+    gtx.geom.xy(g.x0 + c * g.dx + r * g.rx, g.y0 + c * g.ry + r * g.dy)
+}
+
+/// The center of cell `(c, r)`.
+pub fn Grid.center(g: Grid, c: u64, r: u64) -> gtx.geom.Coord { g.at(c.to_f64() + 0.5, r.to_f64() + 0.5) }
+
+/// The fractional column and row of a point: `Grid.at` undone.
+pub fn Grid.cell(g: Grid, x: f64, y: f64) -> (f64, f64) {
+    let px = x - g.x0
+    let py = y - g.y0
+    if g.rx == 0.0 && g.ry == 0.0 { return (px / g.dx, py / g.dy) }
+    let det = g.dx * g.dy - g.rx * g.ry
+    ((px * g.dy - py * g.rx) / det, (py * g.dx - px * g.ry) / det)
+}
+
+/// The box holding `w` by `h` cells.
+pub fn Grid.bbox(g: Grid, w: u64, h: u64) -> gtx.geom.Bbox {
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let b = gtx.geom.Bbox.empty()
+    for c in [g.at(0.0, 0.0), g.at(fw, 0.0), g.at(0.0, fh), g.at(fw, fh)] { b = b.add(c) }
+    b
+}
+
+/// The grid of the window whose first cell is `(c, r)`.
+pub fn Grid.shifted(g: Grid, c: f64, r: f64) -> Grid {
+    let o = g.at(c, r)
+    Grid { x0: o.x, y0: o.y, ..g }
+}
+
+/// The grid with cells `f` times as wide and as high, over the same corner.
+pub fn Grid.scaled(g: Grid, fx: f64, fy: f64) -> Grid {
+    Grid { x0: g.x0, dx: g.dx * fx, rx: g.rx * fy, y0: g.y0, ry: g.ry * fx, dy: g.dy * fy }
+}
+
+/// The width of a cell on the ground's x axis, and its height, both positive.
+pub fn Grid.resolution(g: Grid) -> (f64, f64) {
+    (std.f64.hypot(g.dx, g.ry), std.f64.hypot(g.rx, g.dy))
+}
+
+/// A raster: `width` by `height` cells in each band, placed by `grid` in `crs`.
+@derive(Eq, Show)
+pub struct Raster {
+    pub name: str
+    pub width: u64
+    pub height: u64
+    pub kind: Kind
+    /// Each band's cells, row after row, as little-endian bytes of `kind`.
+    pub bands: Vec<Vec<u8>>
+    /// The value of cells that have none; NaN cells have none as well, in a float raster.
+    pub nodata: Option<f64>
+    pub grid: Grid
+    pub crs: gtx.crs.Crs
+    /// Whether the file says where the raster is: when it does not, `grid` is `Grid.pixels()`,
+    /// and `crs` is a placeholder.
+    pub located: bool = true
+    /// Whether the values are samples at the cells' centers (GeoTIFF's PixelIsPoint) rather than
+    /// over their areas. `grid` gives the cells' corners either way.
+    pub point: bool = false
+    /// A color for each value of the first band, as `0xRRGGBBAA`: a paletted raster's. Empty when
+    /// there is none.
+    pub palette: Vec<u32> = []
+    /// What each band holds, where the file says.
+    pub names: Vec<str> = []
+    /// What each band shows, where the file says: `gray`, `red`, `green`, `blue`, `alpha`,
+    /// `palette` or `undefined`.
+    pub colors: Vec<str> = []
+}
+
+/// `bands` bands of `width` by `height` cells of 0.
+pub fn Raster.new(move name: str, width: u64, height: u64, bands: u64, kind: Kind, grid: Grid, move crs: gtx.crs.Crs) -> Raster {
+    let data: Vec<Vec<u8>> = []
+    for _ in 0..bands { data.push(Vec.filled(width * height * kind.size(), 0u8)) }
+    Raster { name, width, height, kind, bands: data, nodata: .None, grid, crs }
+}
+
+/// A raster with the same size, place and CRS as `r`, and `bands` bands of `kind`, all 0.
+pub fn Raster.like(r: Raster, bands: u64, kind: Kind) -> Raster {
+    let out = Raster.new(r.name.clone(), r.width, r.height, bands, kind, r.grid, r.crs.clone())
+    out.located = r.located
+    out.point = r.point
+    out
+}
+
+/// How many bands it has.
+pub fn Raster.band_count(r: Raster) -> u64 { r.bands.len() }
+
+/// How many cells each band has.
+pub fn Raster.cells(r: Raster) -> u64 { r.width * r.height }
+
+/// The box it covers, in its CRS.
+pub fn Raster.bbox(r: Raster) -> gtx.geom.Bbox { r.grid.bbox(r.width, r.height) }
+
+/// The value of cell `i` of band `b`, counting row by row.
+pub fn Raster.get(r: Raster, b: u64, i: u64) -> f64 { load(r.kind, r.bands[b], i) }
+
+/// The value of the cell at column `c`, row `r` of band `b`, or `None` where it has none.
+pub fn Raster.value(r: Raster, b: u64, c: u64, row: u64) -> Option<f64> {
+    if c >= r.width || row >= r.height || b >= r.bands.len() { return .None }
+    let v = r.get(b, row * r.width + c)
+    if r.is_nodata(v) { .None } else { .Some(v) }
+}
+
+/// Sets cell `i` of band `b` to `v`, as the type holds it (see `Kind.fit`).
+pub fn Raster.set(mut r: Raster, b: u64, i: u64, v: f64) { store(r.kind, mut r.bands[b], i, v) }
+
+/// Whether `v` stands for no value: it is NaN, or the raster's nodata value.
+pub fn Raster.is_nodata(r: Raster, v: f64) -> bool {
+    if v.is_nan() { return true }
+    if r.nodata is .Some(n) { v == n } else { false }
+}
+
+/// The value missing cells are given when writing: the nodata value, or NaN for a float raster
+/// without one, or 0.
+pub fn Raster.missing(r: Raster) -> f64 {
+    if r.nodata is .Some(n) { return n }
+    if r.kind.is_float() { std.f64.NAN } else { 0.0 }
+}
+
+/// Puts row `y` of band `b` in `out`, as `f64`, with NaN for the cells that have no value.
+pub fn Raster.row(r: Raster, b: u64, y: u64, mut out: Vec<f64>) {
+    out.clear()
+    let data = r.bands[b]
+    let at = y * r.width
+    let nd = r.nodata
+    for x in 0..r.width {
+        let v = load(r.kind, data, at + x)
+        out.push(if nd is .Some(n) && v == n { std.f64.NAN } else { v })
+    }
+}
+
+/// Sets row `y` of band `b` from `row`, as the type holds each value; NaN becomes the raster's
+/// missing value.
+pub fn Raster.put_row(mut r: Raster, b: u64, y: u64, row: [f64]) {
+    let at = y * r.width
+    let miss = r.missing()
+    let k = r.kind
+    for x in 0..r.width {
+        let v = row[x]
+        store(k, mut r.bands[b], at + x, if v.is_nan() { miss } else { v })
+    }
+}
+
+/// Every cell of band `b`, as `f64`, with NaN for those that have no value.
+pub fn Raster.values(r: Raster, b: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(r.cells())
+    let data = r.bands[b]
+    let nd = r.nodata
+    for i in 0..r.cells() {
+        let v = load(r.kind, data, i)
+        out.push(if nd is .Some(n) && v == n { std.f64.NAN } else { v })
+    }
+    out
+}
+
+/// A raster with the same place as `r`, one band of `kind`, set from `values` (NaN for none),
+/// with `nodata` for the cells that have none.
+pub fn Raster.from_values(r: Raster, kind: Kind, values: [f64], nodata: Option<f64>) -> Raster {
+    let out = r.like(1, kind)
+    out.nodata = nodata.map { move n => kind.fit(n) }
+    let miss = out.missing()
+    for i in 0..values.len() {
+        let v = values[i]
+        store(kind, mut out.bands[0], i, if v.is_nan() { miss } else { v })
+    }
+    out
+}
+
+/// The cells from column `c`, row `r`, `w` wide and `h` high, which must lie within it.
+pub fn Raster.window(r: Raster, c: u64, row: u64, w: u64, h: u64) -> Raster {
+    let s = r.kind.size()
+    let out = Raster { name: r.name.clone(), width: w, height: h, kind: r.kind, bands: [], nodata: r.nodata, grid: r.grid.shifted(c.to_f64(), row.to_f64()), crs: r.crs.clone(), located: r.located, point: r.point, palette: r.palette.clone(), names: r.names.clone(), colors: r.colors.clone() }
+    for b in r.bands {
+        let data: Vec<u8> = Vec.filled(w * h * s, 0u8)
+        for y in 0..h {
+            data.copy_from_slice(y * w * s, b, ((row + y) * r.width + c) * s, w * s)
+        }
+        out.bands.push(data)
+    }
+    out
+}
+
+/// The raster with its cells of `kind`: each value as that type holds it (see `Kind.fit`), and
+/// the nodata value as `Kind.nodata_of` gives it. A cell with no value keeps none: when a float
+/// raster's NaN cells go to integers, which have no NaN, they take the nodata value, or
+/// `nodata_for(kind)` when the raster has none or it is NaN. A value that lands on the nodata
+/// value, as 300 held in `uint8` lands on 255, is moved off it, as GDAL's warp kernel moves it.
+pub fn Raster.converted(r: Raster, kind: Kind) -> Raster {
+    if kind == r.kind { return r.clone() }
+    let out = r.like(r.bands.len(), kind)
+    out.palette = r.palette.clone()
+    out.names = r.names.clone()
+    out.colors = r.colors.clone()
+    out.nodata = .None
+    if r.nodata is .Some(n) {
+        if !n.is_nan() || kind.is_float() { out.nodata = .Some(kind.nodata_of(n)) }
+    }
+    if out.nodata.is_none() && r.kind.is_float() && !kind.is_float() {
+        let nan = for b in 0..r.bands.len() {
+            let found = for i in 0..r.cells() {
+                if r.get(b, i).is_nan() { break true }
+            } else { false }
+            if found { break true }
+        } else { false }
+        if nan { out.nodata = .Some(nodata_for(kind)) }
+    }
+    let miss = out.missing()
+    for b in 0..r.bands.len() {
+        for i in 0..r.cells() {
+            let v = r.get(b, i)
+            let w = if r.is_nodata(v) { miss } else if out.nodata is .Some(n) { off_nodata(kind, kind.fit(v), n) } else { v }
+            store(kind, mut out.bands[b], i, w)
+        }
+    }
+    out
+}
+
+/// What the values of a band are.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Cells with a value.
+    pub count: u64
+    /// Cells without one.
+    pub empty: u64
+    pub min: f64
+    pub max: f64
+    pub mean: f64
+    /// The standard deviation, of the population as GDAL gives it.
+    pub std: f64
+}
+
+/// The statistics of band `b`; min, max, mean and std are NaN when no cell has a value.
+pub fn Raster.stats(r: Raster, b: u64) -> Stats {
+    let count: u64 = 0
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let sum = 0.0
+    let data = r.bands[b]
+    for i in 0..r.cells() {
+        let v = load(r.kind, data, i)
+        if r.is_nodata(v) { continue }
+        count += 1
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        sum += v
+    }
+    if count == 0 { return Stats { count: 0, empty: r.cells(), min: std.f64.NAN, max: std.f64.NAN, mean: std.f64.NAN, std: std.f64.NAN } }
+    let mean = sum / count.to_f64()
+    let ss = 0.0
+    for i in 0..r.cells() {
+        let v = load(r.kind, data, i)
+        if r.is_nodata(v) { continue }
+        ss += (v - mean) * (v - mean)
+    }
+    Stats { count, empty: r.cells() - count, min: lo, max: hi, mean, std: (ss / count.to_f64()).sqrt() }
+}
+
+/// The value at byte-indexed cell `i` of `data`, little-endian `kind`.
+pub fn load(kind: Kind, data: [u8], i: u64) -> f64 {
+    match kind {
+        .U8 => data[i].to_f64(),
+        .I8 => data[i].to_i8().to_f64(),
+        .U16 => std.bytes.load_u16_le(data, i * 2).to_f64(),
+        .I16 => std.bytes.load_i16_le(data, i * 2).to_f64(),
+        .U32 => std.bytes.load_u32_le(data, i * 4).to_f64(),
+        .I32 => std.bytes.load_i32_le(data, i * 4).to_f64(),
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)).to_f64(),
+        .F64 => std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)),
+    }
+}
+
+/// Sets cell `i` of `data` to `v`, as `kind` holds it.
+pub fn store(kind: Kind, mut data: Vec<u8>, i: u64, v: f64) {
+    match kind {
+        .U8 => data[i] = kind.fit(v).to_u8(),
+        .I8 => data[i] = kind.fit(v).to_i8().to_u8(),
+        .U16 => put_u16(mut data, i * 2, kind.fit(v).to_u16()),
+        .I16 => put_u16(mut data, i * 2, kind.fit(v).to_i16().to_u16()),
+        .U32 => put_u32(mut data, i * 4, kind.fit(v).to_u32()),
+        .I32 => put_u32(mut data, i * 4, kind.fit(v).to_i32().to_u32()),
+        .F32 => put_u32(mut data, i * 4, v.to_f32().to_bits()),
+        .F64 => put_u64(mut data, i * 8, v.to_bits()),
+    }
+}
+
+priv fn put_u16(mut data: Vec<u8>, at: u64, v: u16) {
+    data[at] = (v & 0xff).to_u8()
+    data[at + 1] = (v >> 8).to_u8()
+}
+
+priv fn put_u32(mut data: Vec<u8>, at: u64, v: u32) {
+    data[at] = (v & 0xff).to_u8()
+    data[at + 1] = ((v >> 8) & 0xff).to_u8()
+    data[at + 2] = ((v >> 16) & 0xff).to_u8()
+    data[at + 3] = (v >> 24).to_u8()
+}
+
+priv fn put_u64(mut data: Vec<u8>, at: u64, v: u64) {
+    put_u32(mut data, at, (v & 0xffff_ffff).to_u32())
+    put_u32(mut data, at + 4, (v >> 32).to_u32())
+}
+
+/// A number as `gtx` writes it in reports: the shortest form that reads back the same.
+pub fn number_text(v: f64) -> str {
+    let s: str = ""
+    s.push_f64_shortest_compact(v)
+    s
+}
