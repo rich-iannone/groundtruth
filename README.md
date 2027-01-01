@@ -33,7 +33,7 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-909_passing-2ea44f" alt="909 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-937_passing-2ea44f" alt="937 tests, all passing"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/GDAL_oracle-1%2C025_checks-5a9b3e" alt="1,025 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
@@ -125,9 +125,10 @@
   spatial index, and of GeoParquet through its row-group statistics, on disk or over https. A
   corner of a 14 MB file on the web costs 1.5 MB. A COG is read by the tiles a window needs, or
   from one of its overviews.
-- **Maps in any projection.** `gtx render` draws SVG and PNG, styled with a subset of the
-  MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ string of 14
-  methods.
+- **Maps in any projection, and pages to print.** `gtx render` draws SVG and PNG, styled with a
+  subset of the MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ
+  string of 14 methods. `gtx layout` lays maps out on a page, with a title, a legend, a scale bar,
+  a north arrow and an inset, as a PDF with its fonts embedded, an SVG or a PNG.
 - **It runs in a browser too.** The [Playground](https://rich-iannone.github.io/groundtruth/playground/)
   is `gtx` compiled to WebAssembly, with nothing to install.
 
@@ -291,6 +292,10 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   PROJ string, and the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, a raster as a
   COG, or the map as a PNG; or copy the map as a picture with ⌥⌘C.
+- **Lay out a page to print.** The Layout view frames the map on a page, A5 to A0 or Letter to
+  Tabloid, with a title, a credit, a legend, a scale bar, a north arrow and an inset map, shows a
+  preview of it, and exports it as a PDF with its fonts in it, an SVG or a PNG, as `gtx layout`
+  draws its standard page.
 - **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
   lately, tools, projections, features, the Earth's places, and the streets and places nearby by
   name, and reads coordinates and scales to go to.
@@ -299,8 +304,8 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   SF Symbols with their names under them, or as icons alone in rounded groups, or as text. A
   right-click on it picks which, and a tooltip names each tool and its key, or, for one grayed
   out, says why it can't be used yet. At its far right,
-  **Inspector**, **Measure**, **Layer**, **Tools** and **History** pick what the panel at the
-  right shows;
+  **Inspector**, **Measure**, **Layer**, **Tools**, **History** and **Layout** pick what the
+  panel at the right shows;
   picking the one shown, or ⌥⌘I, hides the panel.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
@@ -358,6 +363,13 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-layout.dark.webp">
+    <img src="assets/readme/app-layout.light.webp" width="100%" alt="GroundTruth's window with a project, Africa, opened over Africa in an equal-area projection centered on it: the countries colored by population estimate in Viridis, with the rivers, lakes and places over them. A frame over the map holds Africa, from the Mediterranean to the Cape, and the map outside it is dimmed. The Layout view on the right, picked at the toolbar's far right, shows a preview of the page: 'Africa' in bold across its top, the map of the frame under it, with an inset of the whole hemisphere in its top right corner, and to its right the legend, of Places, Rivers, Lakes and the five classes of Countries by POP_EST, with a scale bar and a north arrow under it. Under the preview it says 1:54,600,000 at the map's center · 297 × 210 mm. Under PAGE, A4 and Landscape are picked; under TEXT, the title is Africa and the credit Data: Natural Earth; under ON THE PAGE, Legend, Scale bar, North arrow and Inset map are all on; and under EXPORT, 150 dpi is picked, over the buttons Export PDF…, SVG… and PNG….">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-url.dark.webp">
     <img src="assets/readme/app-url.light.webp" width="100%" alt="GroundTruth's window with one layer, UScounties, read from FlatGeobuf's test data at https://flatgeobuf.org/test/data/UScounties.fgb, over the southern and central United States at zoom 4.4. The counties are outlined and named, and those of six states are colored by STATE_FIPS: Texas in blue, Kansas in orange, Missouri in light blue, Kentucky in pink, Virginia in green and Georgia in gold, with the rest in gray. The legend in the layers panel lists the six codes and 'and 1 more'. The Layer view's Info on the right gives the layer's URL under its name, its 3,221 areas, its CRS, EPSG:4269 (NAD83), its extent, a Check button for its health, and its six fields.">
   </picture>
@@ -400,11 +412,13 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 | Return | Keep the measurement, in the Measure view and on the map |
 | ⌘1 and ⌘2 | Show the Inspector, or the Measure view |
 | ⌘3, ⌘4 and ⌘5 | Show the active layer's style and info, the tools, or the history |
+| ⌘6 | Lay out a page to print |
 | ⌥⌘I | Show or hide the panel at the right |
 | L | Show or hide the labels |
 | P | Pick a projection, on the flat map |
 | ⌘E | Export the layer |
 | ⌘⇧E | Save the map as a picture |
+| ⌘P | Export the page as PDF |
 | ? | Show the shortcuts |
 | ⌘Q | Quit |
 
@@ -427,8 +441,8 @@ options, to start the window so:
   --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
   --where COND (select the top file's features), --pin LON,LAT,
   --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
-  --table, --health (check the top file),
-  --panel inspector|measure|style|info|tools|history|hidden,
+  --elevation, --table, --health (check the top file),
+  --panel inspector|measure|style|info|tools|history|layout|hidden,
   --size-by FIELD, --palette TEXT, --tool COMMAND (choose a tool), --param NAME=VALUE,
   --run (run it on the top file), --measure LON,LAT/..., --measure-area,
   --measurement N (pick the Nth measurement kept), --bookmark N, --shortcuts,
@@ -453,6 +467,7 @@ GroundTruth --screenshot app-tools.png --size 1280x1120 --at 45,-1,2.0 \
   --tool spatial-filter --param with=rivers --param "distance=100 km" --run \
   countries.geojson rivers.geojson places.geojson
 GroundTruth --screenshot app-project.png --size 1280x800 --panel history Atlas.gt
+GroundTruth --screenshot app-layout.png --size 1280x800 --panel layout Africa.gt
 GroundTruth --screenshot app-url.png --size 1280x800 --at -90,35,4.4 \
   --color-by STATE_FIPS --panel info https://flatgeobuf.org/test/data/UScounties.fgb
 GroundTruth --screenshot app-elevation.png --size 1280x800 --elevation --at 84,31,4 \
@@ -463,7 +478,8 @@ GroundTruth --screenshot app-terrain.png --size 1280x800 --elevation --at 84,31,
 
 For the measurements, `readme.py` first keeps three in the home it gives the app. A screenshot
 reads the measurements kept but never writes them. For the project, it runs `gtx buffer` and
-`gtx dissolve` into `Atlas.gt/data` with the project's op log, and writes its `project.json`.
+`gtx dissolve` into `Atlas.gt/data` with the project's op log, and writes its `project.json`;
+for the page, it writes `Africa.gt/project.json`, with the page set up.
 
 </details>
 
@@ -854,6 +870,20 @@ Without a style, `gtx render` picks quiet colors for each layer and labels what 
 [map styles guide](https://rich-iannone.github.io/groundtruth/user-guide/map-styles.html) covers
 the rest.
 
+`gtx layout` lays a map out on a page to print, A4 on its side unless it says, with a title, a
+legend of what the style draws, a scale bar, a north arrow and an inset, and draws it as a PDF
+with its fonts embedded and its text kept as text, an SVG or a PNG:
+
+```bash
+gtx layout --style world.json -o africa.pdf --title "Africa" \
+  --crs "+proj=laea +lat_0=0 +lon_0=17" --bbox -20,-36,55,38 --inset
+```
+
+A layout file, in JSON, places any number of maps, titles, text, legends, scale bars, north arrows
+and boxes on a page, each in its frame. The
+[print layouts guide](https://rich-iannone.github.io/groundtruth/user-guide/print-layouts.html)
+describes them.
+
 ## The op log
 
 With `GTX_LOG` set to a file, each operation appends one JSON line to it: the command as given,
@@ -919,8 +949,9 @@ analysis job. The bench for converting is `tools/bench/bench.py`; the app has it
 
 ## Tested and validated
 
-- **909 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
-  raster, render, ops and validation packages, the command line and the app, all passing.
+- **937 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+  raster, render, layout, ops and validation packages, the command line and the app, all
+  passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
   read back by them, the files they write are read by `gtx`, and GDAL queries the FlatGeobuf
@@ -962,7 +993,7 @@ analysis job. The bench for converting is `tools/bench/bench.py`; the app has it
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 26 packages, about 72,000 lines of code and 18,000 of tests.
+GroundTruth is a Blood workspace of 28 packages, about 77,000 lines of code and 19,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -987,7 +1018,9 @@ Blood code can use any of the libraries directly; the
 | `gtx.raster` | Rasters: GeoTIFF and COG reading and writing, warping, map algebra, zonal statistics, terrain and contours, and the colors they are drawn in |
 | `gtx.ops` | The registry of operations and their JSON Schemas |
 | `gtx.validate` | The checks of `gtx validate`, after Pointblank's, and the CRS doctor |
-| `gtx.render` | Maps from MapLibre styles, as SVG and PNG, with the Maki icons, and the app's live map |
+| `gtx.render` | Maps from MapLibre styles, as SVG and PNG, with the Maki icons, their legends, pages as PDF with their fonts in them, and the app's live map |
+| `gtx.layout` | Print layouts: the page, its maps, title, text, legends, scale bars, north arrows and insets, kept as a layout file |
+| `gtx.project` | Projects: `project.json`, the layers' paths, and the zip a project is shared as |
 | `cli` | The `gtx` command line |
 | `bin/gtx` | Its entry point, which gives it the network |
 | `web` | The command line in a web page, as WebAssembly, for the Playground |
