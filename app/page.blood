@@ -1,0 +1,391 @@
+/// The page to print: the map laid out as `gtx.layout` lays out its standard page, with a title,
+/// a legend, a scale bar, a north arrow and an inset, as the Layout view sets it up. A frame over
+/// the map shows what the map on the page holds, so that moving and zooming the map frames it;
+/// the view shows a preview of the page, and exports it as PDF, SVG or PNG.
+namespace gtx.app
+
+/// The widest and the tallest the preview of the page is, in points.
+priv const PREVIEW_W: f64 = 290.0
+priv const PREVIEW_H: f64 = 300.0
+
+/// The room kept clear around the page's map frame shown over the map, in points.
+pub const FRAME_INSET: f64 = 28.0
+
+/// How much more than the map an inset shows, across and down.
+priv const INSET_REACH: f64 = 5.0
+
+/// The resolutions the page can be exported at as a picture, with its rasters drawn at them, in
+/// pixels to the inch.
+pub fn page_resolutions() -> Vec<u64> { [96, 150, 300] }
+
+/// A part of the page, besides its title and map, that may be left off.
+@derive(Copy, Eq, Show)
+pub enum PagePart {
+    Legend
+    ScaleBar
+    NorthArrow
+    Inset
+}
+
+/// The page to print, as the Layout view sets it up and shows it.
+pub struct PageView {
+    pub setup: gtx.project.PageSetup
+    /// The preview of the page, `w` by `h` points, and whether it is out of date.
+    pub picture: ui.ImageId
+    pub w: f64
+    pub h: f64
+    pub stale: bool
+    /// The map frame's width over its height, as the page was last laid out; 0 until it is, or
+    /// once its setup changes.
+    pub aspect: f64
+    /// The map's scale and the page's size, as the preview shows them; what the page could not
+    /// have as it is set up; and why it could not be drawn, if it could not.
+    pub about: str
+    pub notes: Vec<str>
+    pub error: str
+    /// The format the page is being exported in: "pdf", "svg" or "png".
+    pub format: str
+}
+
+pub fn PageView.new() -> PageView {
+    PageView { setup: gtx.project.PageSetup {}, picture: ui.ImageId.none(), w: 0.0, h: 0.0, stale: true, aspect: 0.0, about: "", notes: [], error: "", format: "pdf" }
+}
+
+/// The page is to be laid out again, as its setup changed.
+pub fn PageView.changed(mut pv: PageView) {
+    pv.stale = true
+    pv.aspect = 0.0
+}
+
+/// The page the setup has: of its size, turned as it says; or an A4 page, with why, when its size
+/// is none a page can be.
+pub fn page_of(setup: gtx.project.PageSetup) -> (gtx.layout.Page, str) {
+    try { (gtx.layout.Page.of(setup.size, setup.landscape)?, "") } catch {
+        gtx.layout.Error { message, .. } => {
+            let (w, h): (f64, f64) = if setup.landscape { (297.0, 210.0) } else { (210.0, 297.0) }
+            (gtx.layout.Page { size: "A4", width: w, height: h }, "the page is A4, as $message")
+        },
+    }
+}
+
+/// The standard layout of the page set up, with a legend only when it is set up to have one and
+/// `legend`.
+pub fn layout_of(setup: gtx.project.PageSetup, legend: bool) -> gtx.layout.Layout {
+    let (page, _) = page_of(setup)
+    gtx.layout.Layout.with_parts(page, setup.title, gtx.layout.Parts { legend: setup.legend && legend, scale_bar: setup.scale_bar, north_arrow: setup.north_arrow, inset: setup.inset })
+}
+
+/// The width over the height of the layout's first map frame.
+pub fn aspect_of(lay: gtx.layout.Layout) -> f64 {
+    let at = lay.maps()
+    if at.len() == 0 { return 1.0 }
+    let e = lay.elements[at[0]]
+    if e.height > 0.0 { e.width / e.height } else { 1.0 }
+}
+
+/// The map frame's width over its height: as the page was last laid out, or else as it is set
+/// up, with its legend.
+pub fn App.page_aspect(s: App) -> f64 { if s.page.aspect > 0.0 { s.page.aspect } else { aspect_of(layout_of(s.page.setup, true)) } }
+
+/// Where the page's map frame is shown over the map, as (x, y, width, height) in points of the
+/// pane: the largest box of its shape `FRAME_INSET` clear of the pane's edges, at its center. What
+/// is in it is what the map on the page shows. `.None` when the pane is too small for one.
+pub fn App.page_frame(s: App) -> Option<(f64, f64, f64, f64)> {
+    let room_w = s.pane_w - 2.0 * FRAME_INSET
+    let room_h = s.pane_h - 2.0 * FRAME_INSET
+    if room_w < 40.0 || room_h < 40.0 { return .None }
+    let a = s.page_aspect()
+    let w = std.f64.min(room_w, room_h * a)
+    let h = w / a
+    .Some(((s.pane_w - w) / 2.0, (s.pane_h - h) / 2.0, w, h))
+}
+
+/// The pixels the map is framed in, of the pane's `w` by `h`: all of them, or while the Layout
+/// view is shown, those of the page's frame.
+pub fn App.fit_room(s: App, w: u64, h: u64) -> (u64, u64) {
+    if !(s.side && s.tab == .Layout) { return (w, h) }
+    let (_, _, fw, fh) = s.page_frame() ?? return (w, h)
+    (std.num.max(1, std.f64.round(fw * s.ratio).to_u64()), std.num.max(1, std.f64.round(fh * s.ratio).to_u64()))
+}
+
+/// The box the frame over the map shows, in the map's projected units.
+priv fn App.frame_extent(s: App, x: f64, y: f64, w: f64, h: f64) -> gtx.geom.Bbox {
+    let a = s.view.to_map(x * s.ratio, y * s.ratio)
+    let b = s.view.to_map((x + w) * s.ratio, (y + h) * s.ratio)
+    gtx.geom.Bbox.of(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+}
+
+/// What an inset of the map framing `main` shows: `INSET_REACH` times as much about its center,
+/// as far as the map goes.
+priv fn inset_extent(m: gtx.render.LiveMap, main: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    let cx = (main.minx + main.maxx) / 2.0
+    let cy = (main.miny + main.maxy) / 2.0
+    let hw = main.width() * INSET_REACH / 2.0
+    let hh = main.height() * INSET_REACH / 2.0
+    let wide = gtx.geom.Bbox.of(cx - hw, cy - hh, cx + hw, cy + hh)
+    let whole = m.extent
+    if whole.is_empty() { return wide }
+    let kept = gtx.geom.Bbox.of(std.f64.max(wide.minx, whole.minx), std.f64.max(wide.miny, whole.miny), std.f64.min(wide.maxx, whole.maxx), std.f64.min(wide.maxy, whole.maxy))
+    if kept.is_empty() { wide } else { kept.union(main) }
+}
+
+/// The view the map's frame on page `lay` shows `extent` in, as `gtx.layout` draws it.
+priv fn frame_view(m: gtx.render.LiveMap, lay: gtx.layout.Layout, extent: gtx.geom.Bbox) -> Option<gtx.render.Viewport> {
+    let at = lay.maps()
+    if at.len() == 0 { return .None }
+    let e = lay.elements[at[0]]
+    let w = std.f64.max(std.f64.ceil(e.width * gtx.layout.POINTS_PER_MM), 1.0).to_u64()
+    let h = std.f64.max(std.f64.ceil(e.height * gtx.layout.POINTS_PER_MM), 1.0).to_u64()
+    (try { m.fit_extent(extent, w, h, 0.0, gtx.render.POINTS_PER_PIXEL)? }).ok()
+}
+
+/// The legend of the page, for view `v` of map `m`: a part for each file shown, the top one
+/// first, with its keys as the map draws its features and named as the file is. A file colored
+/// by a field is titled by it; the circles of one sized by a field, and the colors of a raster,
+/// are keyed as the Layer view keys them.
+pub fn App.page_legend(s: App, m: gtx.render.LiveMap, v: gtx.render.Viewport) -> Vec<gtx.render.LegendGroup> {
+    let out: Vec<gtx.render.LegendGroup> = []
+    let gray = gtx.render.Color.rgb(200, 200, 200)
+    let white = gtx.render.Color.rgb(255, 255, 255)
+    let clear = gtx.render.Color { r: 0, g: 0, b: 0, a: 0.0 }
+    for i in s.order {
+        if i >= s.files.len() { continue }
+        let f = s.files[i]
+        if !f.shown { continue }
+        let name = gtx.render.layer_title(f.name)
+        let lg = if i < s.legends.len() { s.legends[i].clone() } else { no_legend() }
+        if f.is_raster() {
+            let keys: Vec<gtx.render.Key> = []
+            for e in lg.entries { keys.push(gtx.render.Key { label: e.label.clone(), kind: .Area, fill: gtx.render.Color.parse(e.color) ?? gray, stroke: clear, width: 0.0 }) }
+            if keys.len() > 0 { out.push(gtx.render.LegendGroup { title: if lg.title != "" { "$name: ${lg.title}" } else { name.clone() }, keys }) }
+            continue
+        }
+        for g in m.legend(v, ["${f.name}-fill", "${f.name}-line", "${f.name}-circle"]) {
+            let part = g.clone()
+            if part.title != "" {
+                part.title = if f.look.by != "" { "$name by ${f.look.by}" } else { name.clone() }
+            } else if part.keys.len() == 1 {
+                part.keys[0].label = name.clone()
+            }
+            out.push(part)
+        }
+        if lg.bubbles.len() > 0 {
+            let fill = gtx.render.Color.parse(lg.bubble) ?? gray
+            let keys: Vec<gtx.render.Key> = []
+            for b in lg.bubbles { keys.push(gtx.render.Key { label: b.label.clone(), kind: .Circle, fill, stroke: white, width: 0.75, radius: b.radius * gtx.render.POINTS_PER_PIXEL }) }
+            out.push(gtx.render.LegendGroup { title: "$name sized by ${lg.sized}", keys })
+        }
+    }
+    out
+}
+
+/// The page laid out, drawn: its layout, the page drawn from it, the scale of its map at its
+/// center as the N of 1:N (0 where it cannot be measured), and what the page could not have as
+/// it is set up.
+pub struct PageDrawn {
+    pub layout: gtx.layout.Layout
+    pub composed: gtx.layout.Composed
+    pub scale: f64
+    pub notes: Vec<str>
+}
+
+/// Lays the page out as it is set up, and draws it with the map, its rasters at `dpi` pixels to
+/// the inch, with `p`: its map shows what the frame over the map does, its legend the files shown
+/// there, and its line of credit the streets', as the map's picture has it. A page set up with a
+/// legend has none when nothing shown has a key.
+pub fn App.draw_page(mut s: App, dpi: f64, mut p: gtx.render.Painter) -> PageDrawn fails { gtx.layout.Error } {
+    let taken = s.map.take()
+    let maps: Vec<gtx.render.LiveMap> = []
+    if move taken is .Some(m) { maps.push(m) }
+    if maps.len() == 0 { fail gtx.layout.Error { code: "layout-map", message: "there is no map to lay out" } }
+    let r = try { s.lay_out_page(maps, dpi, mut p)? }
+    s.map = maps.try_pop()
+    r?
+}
+
+priv fn App.lay_out_page(s: App, maps: [gtx.render.LiveMap], dpi: f64, mut p: gtx.render.Painter) -> PageDrawn fails { gtx.layout.Error } {
+    let m = maps[0]
+    let setup = s.page.setup
+    let notes: Vec<str> = []
+    let (_, wrong) = page_of(setup)
+    if wrong != "" { notes.push(wrong) }
+    let lay = layout_of(setup, true)
+    let aspect = aspect_of(lay)
+    let frame = s.page_frame_at(aspect) ?? fail gtx.layout.Error { code: "layout-map", message: "the map is too small to frame the page's map" }
+    let extent = s.frame_extent(frame.0, frame.1, frame.2, frame.3)
+    let groups: Vec<gtx.render.LegendGroup> = []
+    if setup.legend {
+        if frame_view(m, lay, extent) is .Some(v) { groups = s.page_legend(m, v) }
+        if groups.len() == 0 {
+            // With nothing to key, the map takes the legend's room.
+            lay = layout_of(setup, false)
+            let wider = s.page_frame_at(aspect_of(lay)) ?? frame
+            extent = s.frame_extent(wider.0, wider.1, wider.2, wider.3)
+        }
+    }
+    let credit: Vec<str> = []
+    if std.text.trim(setup.credit) != "" { credit.push(std.text.trim(setup.credit)) }
+    if s.picture_credit() != "" { credit.push(s.picture_credit()) }
+    let of: Vec<u64> = []
+    for i in 0..lay.elements.len() {
+        let kind = lay.elements[i].kind
+        let main = lay.elements[i].inset_of == ""
+        if kind == .Map {
+            of.push(0)
+            if main {
+                lay.elements[i].extent = .Some(extent)
+                lay.elements[i].labels = s.labels
+                lay.elements[i].credit = std.text.join(credit, " · ")
+            } else {
+                lay.elements[i].extent = .Some(inset_extent(m, extent))
+            }
+        }
+        if kind == .Legend { lay.elements[i].groups = groups.clone() }
+    }
+    let c = gtx.layout.compose_sharing(lay, maps, of, dpi, mut p)?
+    let scale = if c.views.len() > 0 { gtx.layout.scale_of(m, c.views[0]) ?? 0.0 } else { 0.0 }
+    for w in c.warnings { notes.push(w.clone()) }
+    PageDrawn { layout: lay, composed: c, scale, notes }
+}
+
+/// `page_frame`, for a map frame `aspect` times as wide as it is tall.
+priv fn App.page_frame_at(s: App, aspect: f64) -> Option<(f64, f64, f64, f64)> {
+    let room_w = s.pane_w - 2.0 * FRAME_INSET
+    let room_h = s.pane_h - 2.0 * FRAME_INSET
+    if room_w < 40.0 || room_h < 40.0 || !(aspect > 0.0) { return .None }
+    let w = std.f64.min(room_w, room_h * aspect)
+    let h = w / aspect
+    .Some(((s.pane_w - w) / 2.0, (s.pane_h - h) / 2.0, w, h))
+}
+
+/// The size the preview of `page` is shown at, in points: as wide as the panel has room for, or
+/// as tall.
+pub fn preview_size(page: gtx.layout.Page) -> (f64, f64) {
+    let k = std.f64.min(PREVIEW_W / page.width, PREVIEW_H / page.height)
+    (std.f64.round(page.width * k), std.f64.round(page.height * k))
+}
+
+/// What the preview says of the page drawn: the scale of its map, and its size.
+pub fn page_about(page: gtx.layout.Page, scale: f64) -> str {
+    let size = "${mm_text(page.width)} × ${mm_text(page.height)} mm"
+    if scale > 0.0 { "${scale_text(scale * POINT_METERS)} at the map's center · $size" } else { size }
+}
+
+/// Millimeters, as the preview gives them: "297", "215.9".
+priv fn mm_text(x: f64) -> str {
+    let t: str = ""
+    t.push_f64_shortest_compact(gtx.project.rounded(x, 1))
+    t
+}
+
+/// The name a page exported is offered, before its extension: its title's, or else the active
+/// file's, or "map".
+pub fn App.page_file_name(s: App) -> str {
+    let title = std.text.trim(s.page.setup.title)
+    if title != "" { return gtx.project.file_stem(title) }
+    if s.active < s.files.len() { s.files[s.active].name.clone() } else { "map" }
+}
+
+/// The page, drawn at the resolution it is set up with, as `format` says: PDF, SVG with its text
+/// as text, or PNG.
+pub fn App.page_bytes(mut s: App, format: str) -> Vec<u8> fails { gtx.layout.Error, gtx.render.Error } {
+    let dpi = s.page.setup.dpi.to_f64()
+    let p = gtx.render.Painter.new()
+    let d = s.draw_page(dpi, mut p)?
+    let title = d.layout.document_title()
+    if format == "svg" { return std.bytes.of_str(d.composed.scene.svg(title, .Text)?) }
+    if format == "png" { return d.composed.scene.png(dpi)? }
+    d.composed.scene.pdf(title)
+}
+
+// ---- The Layout view
+
+/// The Layout view: the preview of the page, with the map's scale and what the page could not
+/// have; its size and orientation; its title and line of credit; the parts on it; and its export,
+/// with the resolution a picture of it is drawn at.
+pub fn layout_view(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let st = s.page.setup
+    if !s.page.picture.is_none() && s.page.w > 0.0 {
+        v.row("preview", ui.Box { w: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 6.0 } }) { v =>
+            v.col("sheet", ui.Box { style: k.sheet, w: .Fixed(s.page.w.to_f32()), h: .Fixed(s.page.h.to_f32()) }) { v =>
+                v.image("page", ui.Size { w: s.page.w.to_f32(), h: s.page.h.to_f32() }, s.page.picture)
+            }
+        }
+    }
+    if s.page.error != "" {
+        v.text_box("error", "cannot draw the page: ${s.page.error}", .Fill, .Hug, k.error)
+    } else if s.page.about != "" {
+        v.text_box("about", s.page.about, .Fill, .Hug, k.dim)
+    }
+    v.col("notes", ui.Box { gap: 2.0 }) { v =>
+        for i in 0..s.page.notes.len() { v.text_box("n$i", capital_first(s.page.notes[i]), .Fill, .Hug, k.dim) }
+    }
+    heading("page_h", "PAGE", k, mut v)
+    let sizes = gtx.layout.page_sizes()
+    let iso: Vec<(str, str, bool, Msg)> = []
+    let us: Vec<(str, str, bool, Msg)> = []
+    for name in sizes {
+        let part = (std.text.lower(name), name.clone(), std.text.eq_ignore_ascii_case(st.size, name), Msg.PageSize { size: name.clone() })
+        if name.starts_with("A") { iso.push(part) } else { us.push(part) }
+    }
+    segmented("iso", iso, k, mut v)
+    segmented("us", us, k, mut v)
+    segmented("turn", [("landscape", "Landscape", st.landscape, Msg.PageLandscape { on: true }), ("portrait", "Portrait", !st.landscape, Msg.PageLandscape { on: false })], k, mut v)
+    heading("text_h", "TEXT", k, mut v)
+    v.field("title", "Title", st.title, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.PageTitle { text: t })
+    v.field("credit", "Credit, as “Data: Natural Earth”", st.credit, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.PageCredit { text: t })
+    heading("parts_h", "ON THE PAGE", k, mut v)
+    switch("legend", "Legend", st.legend, k, mut v, |on| Msg.PagePart { part: .Legend, on })
+    switch("scale_bar", "Scale bar", st.scale_bar, k, mut v, |on| Msg.PagePart { part: .ScaleBar, on })
+    switch("north_arrow", "North arrow", st.north_arrow, k, mut v, |on| Msg.PagePart { part: .NorthArrow, on })
+    switch("inset", "Inset map", st.inset, k, mut v, |on| Msg.PagePart { part: .Inset, on })
+    heading("export_h", "EXPORT", k, mut v)
+    let dpis: Vec<(str, str, bool, Msg)> = []
+    for d in page_resolutions() { dpis.push(("d$d", "$d dpi", st.dpi == d, Msg.PageDpi { dpi: d })) }
+    segmented("dpi", dpis, k, mut v)
+    v.row("export", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.button_styled("pdf", "Export PDF…", k.primary, Msg.ExportPage { format: "pdf" })
+        v.describe_click_label("Export the page as a PDF, with its fonts in it (⌘P)")
+        v.button_styled("svg", "SVG…", k.chip, Msg.ExportPage { format: "svg" })
+        v.describe_click_label("Export the page as SVG, its text as text")
+        v.button_styled("png", "PNG…", k.chip, Msg.ExportPage { format: "png" })
+        v.describe_click_label("Export the page as a PNG picture, at ${st.dpi} dpi")
+    }
+    v.spacer("gap", .Fill, .Fixed(4.0))
+    v.text_box("hint", "The frame over the map is what the page's map shows: move and zoom the map to frame it. Areas, lines and text are exported as vectors; rasters, and a PNG, are drawn at the resolution picked.", .Fill, .Hug, k.dim)
+}
+
+/// The page's map frame over the map, with what is outside it dimmed.
+pub fn page_marks(s: App, mut v: ui.View<Msg>) {
+    let f = s.page_frame() ?? return
+    let (x, y, w, h) = f
+    let pw = s.pane_w.to_f32()
+    let ph = s.pane_h.to_f32()
+    let x0 = x.to_f32()
+    let y0 = y.to_f32()
+    let x1 = (x + w).to_f32()
+    let y1 = (y + h).to_f32()
+    v.canvas("page", ui.Size { w: pw, h: ph }, |mut c, _| {
+        let dim = ui.Color.srgb(0u8, 0u8, 0u8, 0.36)
+        // Above, below, left and right of the frame.
+        for (a, b, cc, d) in [(0.0f32, 0.0f32, pw, y0), (0.0f32, y1, pw, ph), (0.0f32, y0, x0, y1), (x1, y0, pw, y1)] {
+            if cc <= a || d <= b { continue }
+            let p00 = ui.canvas.Pt.new(a, b)
+            let p10 = ui.canvas.Pt.new(cc, b)
+            let p11 = ui.canvas.Pt.new(cc, d)
+            let p01 = ui.canvas.Pt.new(a, d)
+            c.tri_solid(p00, p10, p11, dim, 0u32)
+            c.tri_solid(p00, p11, p01, dim, 0u32)
+        }
+        let edge = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(0u8, 0u8, 0u8, 0.55) }
+        let q00 = ui.canvas.Pt.new(x0, y0)
+        let q10 = ui.canvas.Pt.new(x1, y0)
+        let q11 = ui.canvas.Pt.new(x1, y1)
+        let q01 = ui.canvas.Pt.new(x0, y1)
+        c.line(q00, q10, edge)
+        c.line(q10, q11, edge)
+        c.line(q11, q01, edge)
+        c.line(q01, q00, edge)
+    })
+    v.decorative()
+}
