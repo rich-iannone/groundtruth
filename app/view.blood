@@ -103,6 +103,8 @@ pub struct Looks {
     pub seg: ui.StyleId
     pub seg_item: ui.StyleId
     pub seg_item_on: ui.StyleId
+    /// The preview of the page to print, a sheet of paper on the panel.
+    pub sheet: ui.StyleId
 }
 
 /// Under a Mac's title bar, how tall the bar is, and how much of its left the window's buttons
@@ -293,6 +295,7 @@ pub fn looks(mut v: ui.View<Msg>, light: bool) -> Looks {
         seg: v.style(ui.Style { radius: 7.0, bg: .Some(p.chip) })
         seg_item: v.style(seg_item)
         seg_item_on: v.style(ui.Style { bg: .Some(raised), hover_bg: .Some(raised), pressed_bg: .Some(raised), border_w: p.edge_w, border: .Some(p.edge), color: .Some(text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), ..seg_item })
+        sheet: v.style(ui.Style { bg: .Some(ink(255, 255, 255)), border_w: 1.0, border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.18)), shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: 0.22 })
     }
 }
 
@@ -356,6 +359,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
         if !s.active_raster() { v.key(ui.KeyIn.Char { ch: 116u32 }, plain, Msg.Table { on: !s.table }) }
     }
     for ch in [101u32, 69u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.ExportMap) }
+    v.key(ui.KeyIn.Char { ch: 112u32 }, cmd, Msg.ExportPage { format: "pdf" })
     for ch in [100u32, 68u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.DownloadSheet { on: true }) }
     v.key(ui.KeyIn.Char { ch: 99u32 }, cmd, Msg.Copy)
     // With ⌥, a Mac's keyboard may give "ç" for the C.
@@ -382,7 +386,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 109u32 }, plain, Msg.Measure { on: s.tab != .Measure })
     // The panel's views, by their places in the toolbar; and the panel shown or hidden, with ⌥
     // giving "ˆ" for the I on a Mac's keyboard.
-    for (ch, tab) in [(49u32, Tab.Inspect), (50u32, Tab.Measure), (51u32, Tab.Layer), (52u32, Tab.Tools), (53u32, Tab.History)] { v.key(ui.KeyIn.Char { ch }, cmd, Msg.Tab { tab }) }
+    for (ch, tab) in [(49u32, Tab.Inspect), (50u32, Tab.Measure), (51u32, Tab.Layer), (52u32, Tab.Tools), (53u32, Tab.History), (54u32, Tab.Layout)] { v.key(ui.KeyIn.Char { ch }, cmd, Msg.Tab { tab }) }
     for ch in [105u32, 710u32] { v.key(ui.KeyIn.Char { ch }, cmd_opt, Msg.Side { on: !s.side }) }
     v.key(ui.KeyIn.Char { ch: 108u32 }, plain, Msg.Labels { on: !s.labels })
     // The globe has no projection to choose.
@@ -401,6 +405,8 @@ priv fn map_pane(s: App, k: Looks, mut v: ui.View<Msg>) {
             welcome(s, k, mut v)
         } else {
             if !s.picture.is_none() { sheet(s, mut v) }
+            // What the page to print shows of the map.
+            if s.side && s.tab == .Layout { page_marks(s, mut v) }
             if s.measuring || s.measures_drawn() {
                 measure_lines(s, mut v)
                 measure_labels(s, k, mut v)
