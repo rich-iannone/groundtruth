@@ -26,7 +26,7 @@ options, to start the window so:
   --elevation             open the Earth's elevation as a raster, over the files
   --table                 show the table
   --health                check the top file's health, and show it in the Layer view's info
-  --panel inspector|measure|style|info|tools|history|hidden
+  --panel inspector|measure|style|info|tools|history|layout|hidden
                           show this view in the panel at the right, or hide the panel
   --palette TEXT          open the command palette, searching for TEXT
   --tool COMMAND          choose this tool, by its `gtx` command, in the Tools view
@@ -169,13 +169,13 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             } else if a == "--basemap" {
                 o.basemap = .Some(basemap_named(value) ?? fail Usage { message: "`--basemap` is imagery, map or none, not `$value`" })
             } else if a == "--panel" {
-                let known: Vec<str> = ["inspector", "measure", "style", "info", "tools", "history", "hidden"]
+                let known: Vec<str> = ["inspector", "measure", "style", "info", "tools", "history", "layout", "hidden"]
                 let ok = for w in known {
                     if w == value { break true }
                 } else {
                     false
                 }
-                if !ok { fail Usage { message: "`--panel` is inspector, measure, style, info, tools, history or hidden, not `$value`" } }
+                if !ok { fail Usage { message: "`--panel` is inspector, measure, style, info, tools, history, layout or hidden, not `$value`" } }
                 o.panel = .Some(value.clone())
             } else if a == "--measure" {
                 for part in std.text.split(value, "/") {
@@ -468,12 +468,17 @@ priv struct Pictures {
     mark_image: ui.ImageId
     sel: gtx.render.Painter
     sel_image: ui.ImageId
+    /// What the preview of the page to print is drawn with.
+    page: gtx.render.Painter
     /// When the pane last changed size, by `std.perf.now_ns`, until the map is drawn at it.
     resized_at: u64
     /// The window's size, in points, when the pane was last sized, and the view the map was
     /// last framed in.
     window: ui.Size
     framed: gtx.render.Viewport
+    /// The pixels that view was framed in: the pane's, or the page's frame's, as the Layout view
+    /// shows it.
+    framed_room: (u64, u64)
     /// Whether the window's own parts, its title bar and buttons, are drawn light.
     light: bool
     /// Whether each picture is drawn in one go, as offscreen and for the bench, rather than a
@@ -489,9 +494,11 @@ fn Pictures.new() -> Pictures {
         mark_image: ui.ImageId.none()
         sel: gtx.render.Painter.new()
         sel_image: ui.ImageId.none()
+        page: gtx.render.Painter.new()
         resized_at: 0
         window: ui.Size { w: 0.0, h: 0.0 }
         framed: no_view()
+        framed_room: (0, 0)
         light: false
         whole: false
         spent_ns: 0
@@ -562,6 +569,8 @@ priv fn go_on(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool needs {
         s.shown_center = s.turned
         s.rough = false
         s.painting = .None
+        // The page's map shows what the map now does.
+        s.page.stale = true
     } else if failed != "" {
         s.note = "cannot draw the map: $failed"
         s.painting = .None
@@ -653,6 +662,62 @@ priv fn reselect(mut s: App, mut sh: ui.Window, mut pics: Pictures) -> bool need
     }
     s.sel_mark = placed
     true
+}
+
+/// Draws the preview of the page to print again, as wide or as tall as the Layout view has room
+/// for, at the display's pixels: what it shows is what the frame over the map does.
+priv fn preview_page(mut s: App, mut sh: ui.Window, mut pics: Pictures) needs { ui.WindowHost } {
+    s.page.stale = false
+    let (page, _) = page_of(s.page.setup)
+    let (w, h) = preview_size(page)
+    let dpi = w * s.ratio / (page.width / 25.4)
+    let r = try {
+        let d = s.draw_page(dpi, mut pics.page)?
+        let pic = d.composed.scene.picture(dpi)?
+        s.page.picture = sh.replace_image(s.page.picture, pic.rgba.view_of(), pic.width, pic.height)
+        s.page.w = w
+        s.page.h = h
+        s.page.aspect = aspect_of(d.layout)
+        s.page.about = page_about(page, d.scale)
+        s.page.notes = d.notes.clone()
+        ""
+    } catch {
+        gtx.layout.Error { message, .. } => message.clone(),
+        gtx.render.Error { message, .. } => message.clone(),
+    }
+    s.page.error = r
+}
+
+/// Asks where to export the page to print, and exports it there, in `App.page.format`: drawn
+/// again for the export, its rasters at the resolution it is set up with.
+priv fn save_page(mut s: App) needs { std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+    if s.map is .None { return }
+    let fmt = if s.page.format == "svg" || s.page.format == "png" { s.page.format.clone() } else { "pdf" }
+    let what = if fmt == "png" { "picture" } else { std.text.upper(fmt) }
+    let options = ui.desktop.SaveFileOptions { title: .Some("Export the page as a $what"), prompt: .Some("Export"), default_name: .Some("${s.page_file_name()}.$fmt"), allowed_extensions: [fmt.clone()] }
+    let picked = try { ui.desktop.save_file(options)? } catch {
+        e => {
+            s.note = "cannot ask where to export: ${dialog_failure(e)}"
+            .None
+        },
+    }
+    let path = picked ?? return
+    let made = try { s.page_bytes(fmt)? } catch {
+        gtx.layout.Error { message, .. } => {
+            s.note = "cannot make the page: $message"
+            return
+        },
+        gtx.render.Error { message, .. } => {
+            s.note = "cannot make the page: $message"
+            return
+        },
+    }
+    s.note = try {
+        gtx.cli.save_bytes(path, move made)?
+        "exported the page to `$path`"
+    } catch {
+        gtx.cli.OpenError { message, .. } => "cannot export the page: $message",
+    }
 }
 
 /// The formats a layer can be exported in, by their extensions.
@@ -802,10 +867,15 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
             changed = true
         }
     }
+    // The map framed as it was is framed in the page's frame as the Layout view is shown, or the
+    // page changes shape, and in the pane again once it is not shown.
+    let room = s.fit_room(s.view.width, s.view.height)
+    if room != pics.framed_room && s.view == pics.framed && s.view.width > 0 && s.flight == .None { s.refit = true }
     if s.refit && s.map is .Some(_) && s.pane_w > 0.0 {
         let from = s.fit_from.take()
         s.fit()
         pics.framed = s.view
+        pics.framed_room = s.fit_room(s.view.width, s.view.height)
         if from is .Some(f) { let _ = s.fly(f) }
         changed = true
     }
@@ -844,10 +914,15 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
     if go_on(mut s, mut sh, mut pics) { changed = true }
     if remark(mut s, mut sh, mut pics) { changed = true }
     if reselect(mut s, mut sh, mut pics) { changed = true }
+    // The preview of the page to print, once the map it shows is drawn and still.
+    if s.side && s.tab == .Layout && s.page.stale && s.painting == .None && !s.stale && s.flight == .None && !s.moving && s.map is .Some(_) && s.view.width > 0 {
+        preview_page(mut s, mut sh, mut pics)
+        changed = true
+    }
     if s.saving != .Nothing {
         let what = s.saving
         s.saving = .Nothing
-        save(mut s, what, pics)
+        if what == .Page { save_page(mut s) } else { save(mut s, what, pics) }
         changed = true
     }
     // The tool asked to run, as the op log records it; and what was asked of projects: saving,
@@ -1084,7 +1159,7 @@ priv fn start(mut s: App, o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, 
     // choice is not kept.
     if o.panel is .Some(name) {
         if !open && (name == "style" || name == "info" || name == "tools") { return "`--panel $name` needs a file" }
-        let msg = if name == "inspector" { Msg.Tab { tab: .Inspect } } else if name == "measure" { Msg.Tab { tab: .Measure } } else if name == "style" { Msg.LayerPart { part: .Style } } else if name == "info" { Msg.LayerPart { part: .Info } } else if name == "tools" { Msg.Tab { tab: .Tools } } else if name == "history" { Msg.Tab { tab: .History } } else { Msg.Side { on: false } }
+        let msg = if name == "inspector" { Msg.Tab { tab: .Inspect } } else if name == "measure" { Msg.Tab { tab: .Measure } } else if name == "style" { Msg.LayerPart { part: .Style } } else if name == "info" { Msg.LayerPart { part: .Info } } else if name == "tools" { Msg.Tab { tab: .Tools } } else if name == "history" { Msg.Tab { tab: .History } } else if name == "layout" { Msg.Tab { tab: .Layout } } else { Msg.Side { on: false } }
         let _ = on(mut s, move msg, ui.Cmds.new())
         s.settings_dirty = false
     }
