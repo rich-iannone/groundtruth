@@ -10,6 +10,8 @@
   health checked, which finds them so.
 - `app-sized`: the countries colored by continent, with circles sized by population.
 - `app-bookmarks`: the globe at the last of three bookmarks kept.
+- `app-alps`: the flat map at the second of them, the Alps, with the streets' main roads, fetched
+  from OpenFreeMap (so this needs the network).
 - `app-tools`: the places within 100 km of a river, selected by location in the Tools view, in a
   taller window, to show the tool's form.
 - `app-project`: a project opened, Atlas.gt, with the History view showing the operations its op
@@ -21,6 +23,13 @@
 - `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
   OpenStreetMap's streets fetched from OpenFreeMap (so these need the network): a feature
   picked, measurements kept, and the sheet that downloads an area.
+- `app-elevation` and `app-terrain`: the Earth's elevation over Central and South Asia, shaded,
+  and contoured every 1,000 m by the Tools view.
+- `app-palette`: the command palette, with "lake" typed in it, over the countries in Equal Earth.
+- `app-projection`: the Earth, with no file open, in a Lambert azimuthal equal-area projection
+  centered on Europe.
+- `app-theme`: Paris on OpenStreetMap's streets (so this needs the network), with the toolbar's
+  icons alone and the Louvre's pyramid picked; the README shows its light and dark side by side.
 - `africa`: the map the README's tour ends with, made by the tour's own commands.
 
 The pictures in the README's "Why GroundTruth", one to each point it makes, as WebP tiles:
@@ -597,6 +606,7 @@ SHOTS = {
     "app-health": ["--health", "swapped.geojson"],
     "app-sized": ["--crs", "EPSG:8857", "--color-by", "CONTINENT", "--size-by", "POP_EST", "--panel", "style", "countries.geojson"],
     "app-bookmarks": ["--bookmark", "3"],
+    "app-alps": ["--bookmark", "2"],
     # The last `--size` given is the one the window takes.
     "app-tools": ["--size", "1280x1000", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
     "app-project": ["--panel", "history", "Atlas.gt"],
@@ -607,6 +617,10 @@ SHOTS = {
     "app-download": ["--at", "-79.38,43.66,12", "--panel", "hidden", "--download"],
     "app-elevation": ["--elevation", "--at", "84,31,4", "--panel", "style"],
     "app-terrain": ["--elevation", "--at", "84,31,4", "--tool", "contour", "--param", "interval=1000", "--run"],
+    "app-palette": ["--crs", "EPSG:8857", "--palette", "lake", "places.geojson", "rivers.geojson", "lakes.geojson", "countries.geojson"],
+    # A PROJ string, not EPSG:3035, whose datum, ETRS89, the status bar would note.
+    "app-projection": ["--flat", "--crs", "+proj=laea +lat_0=52 +lon_0=10", "--at", "15,53,3.3"],
+    "app-theme": ["--toolbar", "icon-only", "--basemap", "map", "--at", "2.3370,48.8610,15.6", "--pin", "2.33585,48.86100"],
 }
 
 # The measurements app-measure shows kept: a name, a line or an area, and its longitudes and
@@ -739,9 +753,9 @@ def shot(work: Path, name: str, theme: str) -> Path:
     staged(work)
     # A home of its own, so that the window lists no file opened lately on this computer.
     env = {**os.environ, "HOME": str(work)}
-    # Only app-measure keeps measurements, and only app-bookmarks bookmarks; the others are of a
-    # window that has none.
-    kept = measurements(work) if name == "app-measure" else bookmarks(work) if name == "app-bookmarks" else None
+    # Only app-measure keeps measurements, and only app-bookmarks and app-alps bookmarks; the
+    # others are of a window that has none.
+    kept = measurements(work) if name == "app-measure" else bookmarks(work) if name in ("app-bookmarks", "app-alps") else None
     done = subprocess.run([str(APP), "--screenshot", str(picture), "--size", "1280x800", "--theme", theme, *SHOTS[name]], cwd=work, env=env, capture_output=True, text=True)
     if kept:
         kept.unlink()
