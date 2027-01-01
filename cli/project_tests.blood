@@ -189,3 +189,32 @@ test "a project is zipped to share with the files it reads, and checked as a zip
         }
     }
 }
+
+test "gtx project checks a raster layer by its file's header, and how its style colors it" {
+    let alps = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/raster/alps.tif")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.make_dir_all("/w/Peaks.gt/data")?
+        std.sys.Fs.write("/w/Peaks.gt/data/alps.tif", alps)?
+        let p = gtx.project.Project.new("GroundTruth 0.1.0")
+        let style = gtx.project.Style.default()
+        style.raster = .Some(gtx.project.RasterStyle { ramp: "terrain", shade: 0.6 })
+        p.layers.push(gtx.project.Layer { name: "alps", source: "data/alps.tif", shown: true, style })
+        p.active = "alps"
+        std.sys.Fs.write("/w/Peaks.gt/project.json", bytes_of(p.to_json()))?
+        let plain = ran(["project", "/w/Peaks.gt"])?
+        assert plain.code == 0 && plain.err == ""
+        assert std.text.contains(plain.out, "\n  alps  data/alps.tif: 180 × 120 cells, 1 band of float32\n")
+        assert plain.out.ends_with("\nchecked /w/Peaks.gt: no errors\n")
+        // A band it does not have, or a palette, is warned of.
+        p.layers[0].style.raster = .Some(gtx.project.RasterStyle { band: 2 })
+        std.sys.Fs.write("/w/Peaks.gt/project.json", bytes_of(p.to_json()))?
+        assert std.text.contains(ran(["project", "/w/Peaks.gt"])?.out, "\nwarning: layer `alps`: its style's `raster` colors band 2, and it has 1 band\n")
+        p.layers[0].style.raster = .Some(gtx.project.RasterStyle { color: "palette" })
+        std.sys.Fs.write("/w/Peaks.gt/project.json", bytes_of(p.to_json()))?
+        assert std.text.contains(ran(["project", "/w/Peaks.gt"])?.out, "\nwarning: layer `alps`: its style's `raster` colors it by its palette, and it has none\n")
+        // A file that is not a GeoTIFF is an error.
+        std.sys.Fs.write("/w/Peaks.gt/data/alps.tif", bytes_of("not a tiff at all, but long enough"))?
+        let bad = ran(["project", "/w/Peaks.gt"])?
+        assert bad.code == 1 && std.text.contains(bad.out, "  alps  data/alps.tif: cannot be read\n") && std.text.contains(bad.out, "\nerror: layer `alps`: ")
+    }
+}
