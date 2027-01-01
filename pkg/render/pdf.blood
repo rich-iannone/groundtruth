@@ -1,0 +1,545 @@
+/// Scenes as PDF: one page, its areas, lines and text as vectors, its text set in subsets of the
+/// built-in font embedded in the file, and its pictures as images.
+///
+/// The file holds no dates and no ID, so that the same page makes the same file.
+namespace gtx.render
+
+/// `x` with at most `places` decimals, and no trailing zeros, exponent or negative zero.
+priv fn push_fixed(mut out: str, x: f64, places: u64) {
+    let scale: i64 = 1
+    for _ in 0..places { scale *= 10 }
+    let n = if x.is_finite() { std.f64.round(x * scale.to_f64()).to_i64() } else { 0 }
+    if n < 0 {
+        out.push("-")
+        n = -n
+    }
+    std.text.push_i64(mut out, n / scale)
+    let frac = n % scale
+    if frac == 0 { return }
+    let digits = places
+    while frac % 10 == 0 {
+        frac /= 10
+        digits -= 1
+    }
+    out.push(".")
+    std.text.push_u64_pad_start(mut out, frac.to_u64(), digits, std.text.Char('0'))
+}
+
+/// A position or length on the page, to 0.01 point.
+priv fn push_pt(mut out: str, x: f64) { push_fixed(mut out, x, 2) }
+
+/// `c`'s red, green and blue, from 0 to 1.
+priv fn rgb_operands(c: Color) -> str {
+    let out = ""
+    push_fixed(mut out, c.r.to_f64() / 255.0, 4)
+    out.push(" ")
+    push_fixed(mut out, c.g.to_f64() / 255.0, 4)
+    out.push(" ")
+    push_fixed(mut out, c.b.to_f64() / 255.0, 4)
+    out
+}
+
+/// An opacity in thousandths.
+priv fn alpha_key(a: f64) -> u64 { std.f64.round(std.f64.clamp(a, 0.0, 1.0) * 1000.0).to_u64() }
+
+/// What the content stream has set, so that it sets each thing only when it changes.
+priv struct PdfState {
+    fill: str = "0 0 0"
+    stroke: str = "0 0 0"
+    fill_alpha: u64 = 1000
+    stroke_alpha: u64 = 1000
+    width: f64 = 1.0
+    cap: u64 = 0
+    join: u64 = 0
+    miter: f64 = 10.0
+    dash: str = "[] 0"
+}
+
+/// The content stream of a page being written, and what it uses.
+priv struct PdfContent {
+    out: str
+    height: f64
+    st: PdfState
+    saved: Vec<PdfState>
+    /// The opacities of fills and of strokes it sets, in thousandths.
+    fill_alphas: Vec<u64>
+    stroke_alphas: Vec<u64>
+    /// Each face's glyph for each slot of the font: 0 for one not set.
+    gids: Vec<Vec<u64>>
+    /// The halo forms it draws, by face and slot, and each one's number among them.
+    halos: Vec<(Face, u64)>
+    halo_of: Vec<Vec<Option<u64>>>
+    images: Vec<u64>
+}
+
+priv fn add_key(mut keys: Vec<u64>, k: u64) {
+    for x in keys {
+        if x == k { return }
+    }
+    keys.push(k)
+}
+
+priv fn face_index(face: Face) -> u64 { if face == .Bold { 1 } else { 0 } }
+
+fn PdfContent.fill_color(mut c: PdfContent, color: Color) {
+    let ops = rgb_operands(color)
+    if ops != c.st.fill {
+        c.out.push("$ops rg\n")
+        c.st.fill = ops
+    }
+    let k = alpha_key(color.a)
+    if k != c.st.fill_alpha {
+        c.out.push("/Fa$k gs\n")
+        c.st.fill_alpha = k
+        add_key(mut c.fill_alphas, k)
+    }
+}
+
+fn PdfContent.stroke_color(mut c: PdfContent, color: Color) {
+    let ops = rgb_operands(color)
+    if ops != c.st.stroke {
+        c.out.push("$ops RG\n")
+        c.st.stroke = ops
+    }
+    let k = alpha_key(color.a)
+    if k != c.st.stroke_alpha {
+        c.out.push("/Sa$k gs\n")
+        c.st.stroke_alpha = k
+        add_key(mut c.stroke_alphas, k)
+    }
+}
+
+fn PdfContent.line_width(mut c: PdfContent, w: f64) {
+    if w == c.st.width { return }
+    push_fixed(mut c.out, w, 3)
+    c.out.push(" w\n")
+    c.st.width = w
+}
+
+fn PdfContent.line_join(mut c: PdfContent, join: Join, miter: f64) {
+    let j: u64 = match join { .Miter => 0, .Round => 1, .Bevel => 2 }
+    if j != c.st.join {
+        c.out.push("$j j\n")
+        c.st.join = j
+    }
+    let m = std.f64.max(miter, 1.0)
+    if j == 0 && m != c.st.miter {
+        push_fixed(mut c.out, m, 3)
+        c.out.push(" M\n")
+        c.st.miter = m
+    }
+}
+
+fn PdfContent.pen(mut c: PdfContent, pen: Pen) {
+    c.stroke_color(pen.color)
+    c.line_width(pen.width)
+    let cap: u64 = match pen.cap { .Butt => 0, .Round => 1, .Square => 2 }
+    if cap != c.st.cap {
+        c.out.push("$cap J\n")
+        c.st.cap = cap
+    }
+    c.line_join(pen.join, pen.miter)
+    let total = 0.0
+    for d in pen.dash { total += std.f64.max(d, 0.0) }
+    let dash = "["
+    if total > 0.0 {
+        for i in 0..pen.dash.len() {
+            if i > 0 { dash.push(" ") }
+            push_pt(mut dash, std.f64.max(pen.dash[i], 0.0))
+        }
+    }
+    dash.push("] 0")
+    if dash != c.st.dash {
+        c.out.push("$dash d\n")
+        c.st.dash = dash
+    }
+}
+
+/// `x` and `y` on the page, y up.
+fn PdfContent.point(mut c: PdfContent, x: f64, y: f64) {
+    push_pt(mut c.out, x)
+    c.out.push(" ")
+    push_pt(mut c.out, c.height - y)
+}
+
+/// Path `path`, in points on the page; a quadratic as the cubic that draws it.
+fn PdfContent.path(mut c: PdfContent, path: svg.PathBuf) {
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                c.point(x, y)
+                c.out.push(" m\n")
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+            },
+            .Line { x, y } => {
+                c.point(x, y)
+                c.out.push(" l\n")
+                cx = x
+                cy = y
+            },
+            .Quad { cx: qx, cy: qy, x, y } => {
+                c.point(cx + 2.0 / 3.0 * (qx - cx), cy + 2.0 / 3.0 * (qy - cy))
+                c.out.push(" ")
+                c.point(x + 2.0 / 3.0 * (qx - x), y + 2.0 / 3.0 * (qy - y))
+                c.out.push(" ")
+                c.point(x, y)
+                c.out.push(" c\n")
+                cx = x
+                cy = y
+            },
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                c.point(c1x, c1y)
+                c.out.push(" ")
+                c.point(c2x, c2y)
+                c.out.push(" ")
+                c.point(x, y)
+                c.out.push(" c\n")
+                cx = x
+                cy = y
+            },
+            .Close => {
+                c.out.push("h\n")
+                cx = sx
+                cy = sy
+            },
+        }
+    }
+}
+
+/// The glyphs of `run`, as Identity-H codes: each its glyph in the embedded font, in hex.
+fn PdfContent.codes(c: PdfContent, run: Run) -> str {
+    let gids = c.gids[face_index(run.face)]
+    let out = ""
+    for ch in run.text.chars() { std.text.push_hex_u64_upper(mut out, gids[glyph_slot(ch)], 4) }
+    out
+}
+
+/// The halo of `run`: each glyph's outline filled and stroked in the halo's color, as its form.
+fn PdfContent.halo(mut c: PdfContent, run: Run) {
+    let f = face_index(run.face)
+    let k = run.size / 1000.0
+    let cos = std.f64.cos(run.angle)
+    let sin = std.f64.sin(run.angle)
+    let x = run.x
+    let y = c.height - run.y
+    c.fill_color(run.halo)
+    c.stroke_color(run.halo)
+    c.line_width(2.0 * run.halo_width / k)
+    c.line_join(.Round, 4.0)
+    for (slot, xg) in face_run(run.text, run.face) {
+        let n = match c.halo_of[f][slot] {
+            .Some(n) => n,
+            .None => {
+                c.halos.push((run.face, slot))
+                c.halo_of[f][slot] = .Some(c.halos.len() - 1)
+                c.halos.len() - 1
+            },
+        }
+        let g = xg.to_f64() * k
+        c.out.push("q ")
+        push_fixed(mut c.out, k * cos, 6)
+        c.out.push(" ")
+        push_fixed(mut c.out, -k * sin, 6)
+        c.out.push(" ")
+        push_fixed(mut c.out, k * sin, 6)
+        c.out.push(" ")
+        push_fixed(mut c.out, k * cos, 6)
+        c.out.push(" ")
+        push_pt(mut c.out, x + g * cos)
+        c.out.push(" ")
+        push_pt(mut c.out, y - g * sin)
+        c.out.push(" cm /H$n Do Q\n")
+    }
+}
+
+fn PdfContent.text(mut c: PdfContent, run: Run) {
+    if run.halo_width > 0.0 && run.halo.a > 0.0 { c.halo(run) }
+    c.fill_color(run.color)
+    let cos = std.f64.cos(run.angle)
+    let sin = std.f64.sin(run.angle)
+    c.out.push("BT\n/F${face_index(run.face) + 1} ")
+    push_fixed(mut c.out, run.size, 3)
+    c.out.push(" Tf\n")
+    push_fixed(mut c.out, cos, 6)
+    c.out.push(" ")
+    push_fixed(mut c.out, -sin, 6)
+    c.out.push(" ")
+    push_fixed(mut c.out, sin, 6)
+    c.out.push(" ")
+    push_fixed(mut c.out, cos, 6)
+    c.out.push(" ")
+    c.point(run.x, run.y)
+    c.out.push(" Tm\n<${c.codes(run)}> Tj\nET\n")
+}
+
+fn PdfContent.item(mut c: PdfContent, it: Item) {
+    match it {
+        .Fill { path, color, even_odd } => {
+            c.fill_color(color)
+            c.path(path)
+            c.out.push(if even_odd { "f*\n" } else { "f\n" })
+        },
+        .Stroke { path, pen } => {
+            c.pen(pen)
+            c.path(path)
+            c.out.push("S\n")
+        },
+        .Text { run } => c.text(run),
+        .Image { at, x, y, w, h } => {
+            // An image's own alpha is its mask: the fill's opacity would fade it again.
+            c.fill_color(Color { r: 0, g: 0, b: 0, a: 1.0 })
+            c.out.push("q ")
+            push_pt(mut c.out, w)
+            c.out.push(" 0 0 ")
+            push_pt(mut c.out, h)
+            c.out.push(" ")
+            c.point(x, y + h)
+            c.out.push(" cm /Im$at Do Q\n")
+            add_key(mut c.images, at)
+        },
+        .Clip { x, y, w, h } => {
+            c.saved.push(c.st.clone())
+            c.out.push("q ")
+            c.point(x, y + h)
+            c.out.push(" ")
+            push_pt(mut c.out, w)
+            c.out.push(" ")
+            push_pt(mut c.out, h)
+            c.out.push(" re W n\n")
+        },
+        .Unclip => {
+            let n = c.saved.len()
+            if n == 0 { return }
+            c.out.push("Q\n")
+            c.st = c.saved[n - 1].clone()
+            c.saved.truncate(n - 1)
+        },
+    }
+}
+
+/// A PDF file being written: its bytes, and where each object starts in them.
+priv struct PdfFile {
+    out: Vec<u8>
+    offsets: Vec<u64>
+}
+
+/// A number for the next object.
+fn PdfFile.reserve(mut f: PdfFile) -> u64 {
+    f.offsets.push(0)
+    f.offsets.len()
+}
+
+fn PdfFile.object(mut f: PdfFile, id: u64, body: str) {
+    f.offsets[id - 1] = f.out.len()
+    f.out.push_str("$id 0 obj\n$body\nendobj\n")
+}
+
+/// Stream object `id`, with `dict`'s entries and `data` compressed.
+fn PdfFile.stream(mut f: PdfFile, id: u64, dict: str, data: [u8]) {
+    let packed = std.compress.deflate.deflate_zlib_level(data, 6)
+    f.offsets[id - 1] = f.out.len()
+    f.out.push_str("$id 0 obj\n<< $dict/Length ${packed.len()} /Filter /FlateDecode >>\nstream\n")
+    f.out.push_bytes(packed)
+    f.out.push_str("\nendstream\nendobj\n")
+}
+
+/// `s` as a PDF text string: UTF-16, big end first, after its byte order mark, in hex.
+priv fn pdf_text(s: str) -> str {
+    let b: Vec<u8> = [0xFE, 0xFF]
+    push_utf16(mut b, s)
+    let out = "<"
+    for x in b { std.text.push_hex_u64_upper(mut out, x.to_u64(), 2) }
+    out.push(">")
+    out
+}
+
+/// The ToUnicode map of a subset: glyph `i + 1` stands for the character of `slots[i]`.
+priv fn to_unicode(slots: [u64]) -> str {
+    let out = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    let i: u64 = 0
+    while i < slots.len() {
+        let n = std.num.min(slots.len() - i, 100)
+        out.push("$n beginbfchar\n")
+        for k in i..i + n {
+            let b: Vec<u8> = []
+            push_utf16_code(mut b, FONT_CODES[slots[k]].to_u64())
+            out.push("<")
+            std.text.push_hex_u64_upper(mut out, k + 1, 4)
+            out.push("> <")
+            for x in b { std.text.push_hex_u64_upper(mut out, x.to_u64(), 2) }
+            out.push(">\n")
+        }
+        out.push("endbfchar\n")
+        i += n
+    }
+    out.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+/// Writes the embedded font of `face`'s glyphs in `slots` to `f`: the Type 0 font, numbered `id`,
+/// over its CID font, descriptor, font file and ToUnicode map.
+priv fn write_font(mut f: PdfFile, id: u64, face: Face, slots: [u64]) {
+    let tag = subset_tag(face, slots)
+    let name = "$tag+${if face == .Bold { "DejaVuSans-Bold" } else { "DejaVuSans" }}"
+    let font = subset_font(face, slots, tag)
+    let cid = f.reserve()
+    let desc = f.reserve()
+    let file = f.reserve()
+    let cmap = f.reserve()
+    f.object(id, "<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [$cid 0 R] /ToUnicode $cmap 0 R >>")
+    let widths = ""
+    for i in 0..slots.len() {
+        if i > 0 { widths.push(" ") }
+        std.text.push_u64(mut widths, advance_of(slots[i], face))
+    }
+    f.object(cid, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /$name /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor $desc 0 R /DW 500 /W [1 [$widths]] /CIDToGIDMap /Identity >>")
+    let stem: u64 = if face == .Bold { 165 } else { 80 }
+    f.object(desc, "<< /Type /FontDescriptor /FontName /$name /Flags 32 /FontBBox [${font.x0} ${font.y0} ${font.x1} ${font.y1}] /ItalicAngle 0 /Ascent 928 /Descent -236 /CapHeight 729 /XHeight 547 /StemV $stem /FontFile2 $file 0 R >>")
+    f.stream(file, "/Length1 ${font.bytes.len()} ", font.bytes)
+    f.stream(cmap, "", std.bytes.of_str(to_unicode(slots)))
+}
+
+/// The form that draws the halo of the glyph in `slot` of `face`: its outline, in font units,
+/// filled and stroked, in a box grown by `reach` font units for the stroke.
+priv fn halo_form(slot: u64, face: Face, reach: f64) -> (str, Vec<u8>) {
+    let o = outline_at(slot, face)
+    let (x0, y0, x1, y1) = outline_box(o)
+    let r = std.f64.ceil(reach).to_i64() + 1
+    let dict = "/Type /XObject /Subtype /Form /BBox [${x0 - r} ${y0 - r} ${x1 + r} ${y1 + r}] "
+    let d: [u8] = std.bytes.of_str(outline_of(slot, face))
+    let path = svg.path_buf_new(64)
+    svg.parse_path_d(d, svg.Span { start: 0, end: d.len() }, mut path)
+    // The content's y is flipped back, as it is in font units with y up already.
+    let c = PdfContent { out: "", height: 0.0, st: PdfState {}, saved: [], fill_alphas: [], stroke_alphas: [], gids: [], halos: [], halo_of: [], images: [] }
+    c.path(transformed(path, svg.Transform { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: 0.0 }))
+    c.out.push("B\n")
+    (dict, std.bytes.of_str(c.out))
+}
+
+/// Writes picture `px` to `f` as image `id`, with its alpha as a soft mask where it has one;
+/// whether it has one.
+priv fn write_image(mut f: PdfFile, id: u64, px: Pixels) -> bool {
+    let n = px.width * px.height
+    let rgb: Vec<u8> = Vec.with_capacity(3 * n)
+    let alpha: Vec<u8> = Vec.with_capacity(n)
+    let opaque = true
+    for i in 0..n {
+        rgb.push(px.rgba[4 * i])
+        rgb.push(px.rgba[4 * i + 1])
+        rgb.push(px.rgba[4 * i + 2])
+        alpha.push(px.rgba[4 * i + 3])
+        if px.rgba[4 * i + 3] != 255 { opaque = false }
+    }
+    let size = "/Width ${px.width} /Height ${px.height} /BitsPerComponent 8 "
+    if opaque {
+        f.stream(id, "/Type /XObject /Subtype /Image $size/ColorSpace /DeviceRGB ", rgb)
+        return false
+    }
+    let mask = f.reserve()
+    f.stream(id, "/Type /XObject /Subtype /Image $size/ColorSpace /DeviceRGB /SMask $mask 0 R ", rgb)
+    f.stream(mask, "/Type /XObject /Subtype /Image $size/ColorSpace /DeviceGray ", alpha)
+    true
+}
+
+/// The page as a PDF file titled `title`.
+pub fn Scene.pdf(sc: Scene, title: str) -> Vec<u8> {
+    // The glyphs each face sets, and how far out its halos reach, in font units.
+    let slots = scene_slots(sc)
+    let reach: Vec<f64> = [0.0, 0.0]
+    for it in sc.items {
+        if it is .Text { run } {
+            let f = face_index(run.face)
+            if run.halo_width > 0.0 && run.halo.a > 0.0 { reach[f] = std.f64.max(reach[f], run.halo_width * 1000.0 / run.size) }
+        }
+    }
+    let c = PdfContent { out: "", height: sc.height, st: PdfState {}, saved: [], fill_alphas: [], stroke_alphas: [], gids: [[], []], halos: [], halo_of: [[], []], images: [] }
+    for f in 0..2 {
+        for _ in 0..FONT_CODES.len() {
+            c.gids[f].push(0)
+            c.halo_of[f].push(.None)
+        }
+        for i in 0..slots[f].len() { c.gids[f][slots[f][i]] = i + 1 }
+    }
+    for it in sc.items { c.item(it) }
+    while c.saved.len() > 0 { c.item(.Unclip) }
+
+    let file = PdfFile { out: [], offsets: [] }
+    file.out.push_str("%PDF-1.7\n%")
+    file.out.push_bytes([0xE2, 0xE3, 0xCF, 0xD3, 0x0A])
+    let catalog = file.reserve()
+    let pages = file.reserve()
+    let page = file.reserve()
+    let contents = file.reserve()
+    let info = file.reserve()
+    file.object(catalog, "<< /Type /Catalog /Pages $pages 0 R >>")
+    file.object(info, "<< /Producer (GroundTruth) /Title ${pdf_text(title)} >>")
+    file.stream(contents, "", std.bytes.of_str(c.out))
+
+    let resources = ""
+    let fonts = ""
+    for f in 0..2 {
+        if slots[f].len() == 0 { continue }
+        let id = file.reserve()
+        write_font(mut file, id, if f == 1 { .Bold } else { .Regular }, slots[f])
+        fonts.push(" /F${f + 1} $id 0 R")
+    }
+    if fonts != "" { resources.push(" /Font <<$fonts >>") }
+    let states = ""
+    let fa = c.fill_alphas.clone()
+    fa.sort()
+    for k in fa {
+        states.push(" /Fa$k << /ca ")
+        push_fixed(mut states, k.to_f64() / 1000.0, 3)
+        states.push(" >>")
+    }
+    let sa = c.stroke_alphas.clone()
+    sa.sort()
+    for k in sa {
+        states.push(" /Sa$k << /CA ")
+        push_fixed(mut states, k.to_f64() / 1000.0, 3)
+        states.push(" >>")
+    }
+    if states != "" { resources.push(" /ExtGState <<$states >>") }
+    let objects = ""
+    for n in 0..c.halos.len() {
+        let (face, slot) = c.halos[n]
+        let id = file.reserve()
+        let (dict, data) = halo_form(slot, face, reach[face_index(face)])
+        file.stream(id, dict, data)
+        objects.push(" /H$n $id 0 R")
+    }
+    let masked = false
+    for at in c.images {
+        let id = file.reserve()
+        if write_image(mut file, id, sc.images[at]) { masked = true }
+        objects.push(" /Im$at $id 0 R")
+    }
+    if objects != "" { resources.push(" /XObject <<$objects >>") }
+    let see_through = masked || fa.len() > 0 || sa.len() > 0
+    let group = if see_through { " /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>" } else { "" }
+    let media = "[0 0 "
+    push_pt(mut media, sc.width)
+    media.push(" ")
+    push_pt(mut media, sc.height)
+    media.push("]")
+    file.object(page, "<< /Type /Page /Parent $pages 0 R /MediaBox $media /Resources <<$resources >> /Contents $contents 0 R$group >>")
+    file.object(pages, "<< /Type /Pages /Kids [$page 0 R] /Count 1 >>")
+
+    let xref = file.out.len()
+    let n = file.offsets.len() + 1
+    let table = "xref\n0 $n\n0000000000 65535 f \n"
+    for at in file.offsets {
+        std.text.push_u64_pad_start(mut table, at, 10, std.text.Char('0'))
+        table.push(" 00000 n \n")
+    }
+    table.push("trailer\n<< /Size $n /Root $catalog 0 R /Info $info 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    file.out.push_str(table)
+    file.out
+}
