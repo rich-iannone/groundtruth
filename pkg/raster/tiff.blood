@@ -1,0 +1,933 @@
+/// Reading GeoTIFF: classic TIFF and BigTIFF, either byte order, in strips or tiles, with the
+/// overviews a Cloud Optimized GeoTIFF has, read a window at a time.
+///
+/// Opening a file reads its directories and keys, which a COG keeps at its start; reading a
+/// window then reads only the blocks it meets, so a file on a server is read in part. Cells of
+/// 1 to 64 bits are read, in one plane or a plane a band, compressed with LZW, DEFLATE,
+/// PACKBITS, ZSTD, JPEG or WEBP, with or without a predictor. Masks are not read: a file's nodata
+/// value says which cells have none.
+namespace gtx.raster
+
+/// One image in a TIFF: the full raster, or an overview of it.
+@derive(Eq, Show)
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    /// The size of a block: a tile, or a strip as wide as the image.
+    pub block_width: u64
+    pub block_height: u64
+    pub tiled: bool
+    pub bits: u64
+    pub samples: u64
+    /// TIFF's sample format: 1 unsigned, 2 signed, 3 floating point.
+    pub format: u64
+    /// 1 when a pixel's samples are stored together, 2 when each band is stored apart.
+    pub planar: u64
+    pub compression: u64
+    pub predictor: u64
+    pub photometric: u64
+    pub offsets: Vec<u64>
+    pub counts: Vec<u64>
+    /// The JPEG tables the blocks share, for JPEG.
+    pub tables: Vec<u8>
+}
+
+/// How many blocks across and down.
+pub fn Image.blocks(i: Image) -> (u64, u64) {
+    ((i.width + i.block_width - 1) / i.block_width, (i.height + i.block_height - 1) / i.block_height)
+}
+
+/// A metadata item a file carries, as GDAL writes them: for the file, or for one band.
+@derive(Eq, Show)
+pub struct Item {
+    pub name: str
+    /// The band, from 0, or `None` for the file.
+    pub band: Option<u64>
+    pub value: str
+}
+
+/// What a TIFF holds, read from its directories and keys.
+@derive(Eq, Show)
+pub struct Tiff {
+    /// The full raster, then its overviews, each half the size of the one before.
+    pub images: Vec<Image>
+    pub kind: Kind
+    pub bands: u64
+    /// Where the full raster's cells lie.
+    pub grid: Grid
+    pub crs: gtx.crs.Crs
+    pub located: bool
+    pub point: bool
+    pub nodata: Option<f64>
+    pub palette: Vec<u32>
+    pub names: Vec<str>
+    /// What each band shows: `gray`, `red`, `green`, `blue`, `alpha`, `palette` or `undefined`.
+    pub colors: Vec<str>
+    pub metadata: Vec<Item>
+    pub warnings: Vec<str>
+    /// The file's size in bytes.
+    pub size: u64
+    pub big: bool
+    pub little_endian: bool
+    /// Whether the file is laid out as a COG: tiled, with its directories first (GDAL's
+    /// `LAYOUT=IFDS_BEFORE_DATA`).
+    pub cog: bool
+}
+
+pub fn Tiff.width(t: Tiff) -> u64 { t.images[0].width }
+
+pub fn Tiff.height(t: Tiff) -> u64 { t.images[0].height }
+
+/// The grid of image `level`: the full raster's, with cells as much bigger as the overview is
+/// smaller.
+pub fn Tiff.grid_at(t: Tiff, level: u64) -> Grid {
+    if level == 0 { return t.grid }
+    let i = t.images[level]
+    t.grid.scaled(t.width().to_f64() / i.width.to_f64(), t.height().to_f64() / i.height.to_f64())
+}
+
+/// The coarsest image whose cells are no bigger than `cell`, in the CRS's units: the image to
+/// draw the raster from at that scale.
+pub fn Tiff.level_for(t: Tiff, cell: f64) -> u64 {
+    let base = t.grid.resolution()
+    let level: u64 = 0
+    for i in 1..t.images.len() {
+        let f = t.width().to_f64() / t.images[i].width.to_f64()
+        if base.0 * f <= cell * 1.0001 { level = i }
+    }
+    level
+}
+
+/// A window of cells: `width` by `height` from column `col`, row `row`.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub col: u64
+    pub row: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// The cells of the window `w` of image `level` that a box in the raster's CRS meets, or `None`
+/// where it meets none.
+pub fn Tiff.window_for(t: Tiff, level: u64, b: gtx.geom.Bbox) -> Option<Window> {
+    let i = t.images[level]
+    window_in(t.grid_at(level), i.width, i.height, b)
+}
+
+/// The window of a `width` by `height` grid that box `b` meets, or `None`.
+pub fn window_in(g: Grid, width: u64, height: u64, b: gtx.geom.Bbox) -> Option<Window> {
+    let lo_c = std.f64.INFINITY
+    let hi_c = std.f64.NEG_INFINITY
+    let lo_r = std.f64.INFINITY
+    let hi_r = std.f64.NEG_INFINITY
+    for p in [(b.minx, b.miny), (b.maxx, b.miny), (b.minx, b.maxy), (b.maxx, b.maxy)] {
+        let cr = g.cell(p.0, p.1)
+        lo_c = lo_c.min(cr.0)
+        hi_c = hi_c.max(cr.0)
+        lo_r = lo_r.min(cr.1)
+        hi_r = hi_r.max(cr.1)
+    }
+    // A box on the cells' edges, give or take rounding, takes the cells within it.
+    let c0 = std.f64.clamp((lo_c + 1e-6).floor(), 0.0, width.to_f64())
+    let c1 = std.f64.clamp((hi_c - 1e-6).ceil(), 0.0, width.to_f64())
+    let r0 = std.f64.clamp((lo_r + 1e-6).floor(), 0.0, height.to_f64())
+    let r1 = std.f64.clamp((hi_r - 1e-6).ceil(), 0.0, height.to_f64())
+    if c1 <= c0 || r1 <= r0 { return .None }
+    .Some(Window { col: c0.to_u64(), row: r0.to_u64(), width: (c1 - c0).to_u64(), height: (r1 - r0).to_u64() })
+}
+
+/// TIFF's tags, those GroundTruth reads.
+priv const TAG_SUBFILE: u64 = 254
+priv const TAG_WIDTH: u64 = 256
+priv const TAG_HEIGHT: u64 = 257
+priv const TAG_BITS: u64 = 258
+priv const TAG_COMPRESSION: u64 = 259
+priv const TAG_PHOTOMETRIC: u64 = 262
+priv const TAG_STRIP_OFFSETS: u64 = 273
+priv const TAG_SAMPLES: u64 = 277
+priv const TAG_ROWS_PER_STRIP: u64 = 278
+priv const TAG_STRIP_COUNTS: u64 = 279
+priv const TAG_PLANAR: u64 = 284
+priv const TAG_PREDICTOR: u64 = 317
+priv const TAG_COLORMAP: u64 = 320
+priv const TAG_TILE_WIDTH: u64 = 322
+priv const TAG_TILE_HEIGHT: u64 = 323
+priv const TAG_TILE_OFFSETS: u64 = 324
+priv const TAG_TILE_COUNTS: u64 = 325
+priv const TAG_EXTRA_SAMPLES: u64 = 338
+priv const TAG_SAMPLE_FORMAT: u64 = 339
+priv const TAG_JPEG_TABLES: u64 = 347
+priv const TAG_PIXEL_SCALE: u64 = 33550
+priv const TAG_TIEPOINT: u64 = 33922
+priv const TAG_TRANSFORMATION: u64 = 34264
+priv const TAG_GEOKEYS: u64 = 34735
+priv const TAG_GEO_DOUBLES: u64 = 34736
+priv const TAG_GEO_ASCII: u64 = 34737
+priv const TAG_GDAL_METADATA: u64 = 42112
+priv const TAG_GDAL_NODATA: u64 = 42113
+
+priv fn wanted_tag(tag: u64) -> bool {
+    match tag {
+        TAG_SUBFILE | TAG_WIDTH | TAG_HEIGHT | TAG_BITS | TAG_COMPRESSION | TAG_PHOTOMETRIC | TAG_STRIP_OFFSETS | TAG_SAMPLES | TAG_ROWS_PER_STRIP | TAG_STRIP_COUNTS | TAG_PLANAR | TAG_PREDICTOR | TAG_COLORMAP | TAG_TILE_WIDTH | TAG_TILE_HEIGHT | TAG_TILE_OFFSETS | TAG_TILE_COUNTS | TAG_EXTRA_SAMPLES | TAG_SAMPLE_FORMAT | TAG_JPEG_TABLES | TAG_PIXEL_SCALE | TAG_TIEPOINT | TAG_TRANSFORMATION | TAG_GEOKEYS | TAG_GEO_DOUBLES | TAG_GEO_ASCII | TAG_GDAL_METADATA | TAG_GDAL_NODATA => true,
+        _ => false,
+    }
+}
+
+/// The bytes of a value of TIFF field type `t`.
+priv fn type_size(t: u64) -> u64 {
+    match t {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 | 16 | 17 | 18 => 8,
+        _ => 0,
+    }
+}
+
+@derive(Eq, Show)
+priv struct Entry {
+    tag: u64
+    typ: u64
+    count: u64
+    data: Vec<u8>
+}
+
+priv struct Chunk {
+    at: u64
+    bytes: Vec<u8>
+}
+
+/// Reads a file's directories, keeping the spans it has read.
+priv struct Cursor {
+    le: bool
+    big: bool
+    size: u64
+    chunks: Vec<Chunk>
+}
+
+/// The bytes a directory read asks for at once, and the most it keeps.
+priv const CHUNK: u64 = 65536
+priv const CHUNKS_KEPT: u64 = 64
+
+/// The most bytes a directory's value may take: a file with more is damaged.
+priv const MAX_VALUE: u64 = 1073741824
+
+priv fn span(at: u64, len: u64) -> Vec<u8> needs { gtx.vfs.Source } fails { Error } {
+    try { gtx.vfs.read_span(at, len)? } catch {
+        gtx.vfs.Error { code, message } => fail Error { code, message },
+    }
+}
+
+priv fn Cursor.fetch(mut c: Cursor, at: u64, len: u64) -> Vec<u8> needs { gtx.vfs.Source } fails { Error } {
+    if at > c.size || len > c.size - at { fail invalid("the file is shorter than its directories say: it is damaged, or was cut short") }
+    for ch in c.chunks {
+        if at >= ch.at && at + len <= ch.at + ch.bytes.len() {
+            let out: Vec<u8> = Vec.filled(len, 0u8)
+            out.copy_from_slice(0, ch.bytes, at - ch.at, len)
+            return out
+        }
+    }
+    if len >= CHUNK { return span(at, len)? }
+    let b = span(at, std.num.min(CHUNK, c.size - at))?
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    out.copy_from_slice(0, b, 0, len)
+    if c.chunks.len() < CHUNKS_KEPT { c.chunks.push(Chunk { at, bytes: b }) }
+    out
+}
+
+priv fn rd16(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u16_le(b, at).to_u64() } else { std.bytes.load_u16_be(b, at).to_u64() } }
+
+priv fn rd32(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u32_le(b, at).to_u64() } else { std.bytes.load_u32_be(b, at).to_u64() } }
+
+priv fn rd64(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u64_le(b, at) } else { std.bytes.load_u64_be(b, at) } }
+
+/// Reads the directory at `at`: its entries, and where the next one is (0 for none).
+priv fn read_ifd(mut c: Cursor, at: u64) -> (Vec<Entry>, u64) needs { gtx.vfs.Source } fails { Error } {
+    let le = c.le
+    let head: u64 = if c.big { 8 } else { 2 }
+    let nb = c.fetch(at, head)?
+    let n = if c.big { rd64(nb, 0, le) } else { rd16(nb, 0, le) }
+    if n == 0 || n > 4096 { fail invalid("a TIFF directory has $n entries: the file is damaged") }
+    let esize: u64 = if c.big { 20 } else { 12 }
+    let tail: u64 = if c.big { 8 } else { 4 }
+    let body = c.fetch(at + head, n * esize + tail)?
+    let out: Vec<Entry> = []
+    let inline: u64 = if c.big { 8 } else { 4 }
+    for i in 0..n {
+        let e = i * esize
+        let tag = rd16(body, e, le)
+        if !wanted_tag(tag) { continue }
+        let typ = rd16(body, e + 2, le)
+        let count = if c.big { rd64(body, e + 4, le) } else { rd32(body, e + 4, le) }
+        let ts = type_size(typ)
+        if ts == 0 { continue }
+        if count > MAX_VALUE / ts { fail invalid("a TIFF tag holds $count values: the file is damaged") }
+        let vsize = ts * count
+        let vat = e + if c.big { 12 } else { 8 }
+        let data = if vsize <= inline {
+            let d: Vec<u8> = Vec.filled(vsize, 0u8)
+            d.copy_from_slice(0, body, vat, vsize)
+            d
+        } else {
+            let off = if c.big { rd64(body, vat, le) } else { rd32(body, vat, le) }
+            c.fetch(off, vsize)?
+        }
+        out.push(Entry { tag, typ, count, data })
+    }
+    let next = if c.big { rd64(body, n * esize, le) } else { rd32(body, n * esize, le) }
+    (out, next)
+}
+
+priv fn find_entry(es: [Entry], tag: u64) -> Option<Entry> {
+    for e in es {
+        if e.tag == tag { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// The values of an entry, as whole numbers.
+priv fn ints(e: Entry, le: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(e.count)
+    let d = e.data
+    for i in 0..e.count {
+        out.push(match e.typ {
+            1 | 2 | 6 | 7 => d[i].to_u64(),
+            3 | 8 => rd16(d, 2 * i, le),
+            4 | 9 | 13 => rd32(d, 4 * i, le),
+            16 | 17 | 18 => rd64(d, 8 * i, le),
+            _ => 0,
+        })
+    }
+    out
+}
+
+/// The values of an entry, as numbers.
+priv fn reals(e: Entry, le: bool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(e.count)
+    let d = e.data
+    for i in 0..e.count {
+        out.push(match e.typ {
+            11 => std.f32.from_bits(rd32(d, 4 * i, le).to_u32()).to_f64(),
+            12 => std.f64.from_bits(rd64(d, 8 * i, le)),
+            5 => {
+                let den = rd32(d, 8 * i + 4, le)
+                if den == 0 { std.f64.NAN } else { rd32(d, 8 * i, le).to_f64() / den.to_f64() }
+            },
+            8 => rd16(d, 2 * i, le).to_u16().to_i16().to_f64(),
+            9 => rd32(d, 4 * i, le).to_u32().to_i32().to_f64(),
+            _ => {
+                let one = Entry { tag: e.tag, typ: e.typ, count: 1, data: [] }
+                one.data = e.data.clone()
+                let v = ints(one, le)
+                if i < v.len() { v[i].to_f64() } else { 0.0 }
+            },
+        })
+    }
+    out
+}
+
+/// The text of an ASCII entry, without the zero bytes that end it.
+priv fn text_of(e: Entry) -> str {
+    let n = e.data.len()
+    while n > 0 && e.data[n - 1] == 0u8 { n -= 1 }
+    std.text.from_utf8_lossy(e.data.view_of()[0..n])
+}
+
+priv fn int_tag(es: [Entry], tag: u64, le: bool, default: u64) -> u64 {
+    if find_entry(es, tag) is .Some(e) {
+        let v = ints(e, le)
+        if v.len() > 0 { return v[0] }
+    }
+    default
+}
+
+priv fn image_of(es: [Entry], le: bool) -> Image fails { Error } {
+    let width = int_tag(es, TAG_WIDTH, le, 0)
+    let height = int_tag(es, TAG_HEIGHT, le, 0)
+    if width == 0 || height == 0 { fail invalid("a TIFF image has no width or height") }
+    let tiled = find_entry(es, TAG_TILE_WIDTH).is_some()
+    let bw = if tiled { int_tag(es, TAG_TILE_WIDTH, le, 0) } else { width }
+    let bh = if tiled { int_tag(es, TAG_TILE_HEIGHT, le, 0) } else { std.num.min(int_tag(es, TAG_ROWS_PER_STRIP, le, height), height) }
+    if bw == 0 || bh == 0 { fail invalid("a TIFF image has blocks of no size") }
+    let samples = int_tag(es, TAG_SAMPLES, le, 1)
+    let bits = int_tag(es, TAG_BITS, le, 1)
+    let planar = int_tag(es, TAG_PLANAR, le, 1)
+    let offsets = if find_entry(es, if tiled { TAG_TILE_OFFSETS } else { TAG_STRIP_OFFSETS }) is .Some(e) { ints(e, le) } else { [] }
+    let counts = if find_entry(es, if tiled { TAG_TILE_COUNTS } else { TAG_STRIP_COUNTS }) is .Some(e) { ints(e, le) } else { [] }
+    let i = Image {
+        width, height, block_width: bw, block_height: bh, tiled, bits, samples
+        format: int_tag(es, TAG_SAMPLE_FORMAT, le, 1)
+        planar
+        compression: int_tag(es, TAG_COMPRESSION, le, 1)
+        predictor: int_tag(es, TAG_PREDICTOR, le, 1)
+        photometric: int_tag(es, TAG_PHOTOMETRIC, le, 1)
+        offsets, counts
+        tables: if find_entry(es, TAG_JPEG_TABLES) is .Some(e) { e.data } else { [] }
+    }
+    let (across, down) = i.blocks()
+    let want = across * down * (if planar == 2 { samples } else { 1 })
+    if i.offsets.len() < want { fail invalid("a TIFF image has ${i.offsets.len()} blocks, and needs $want") }
+    if i.counts.len() < want {
+        if i.compression != COMPRESSION_NONE { fail invalid("a TIFF image does not say how big its blocks are") }
+        let per = (bw * (if planar == 2 { 1 } else { samples }) * bits + 7) / 8 * bh
+        i.counts = Vec.filled(want, per)
+    }
+    i
+}
+
+/// The kind of cells an image has.
+priv fn kind_of(i: Image) -> Kind fails { Error } {
+    let f = i.format
+    if i.bits < 8 && f == 1 { return .U8 }
+    if f == 3 {
+        if i.bits == 32 { return .F32 }
+        if i.bits == 64 { return .F64 }
+    } else if f == 2 {
+        if i.bits == 8 { return .I8 }
+        if i.bits == 16 { return .I16 }
+        if i.bits == 32 { return .I32 }
+    } else if f == 1 || f == 4 {
+        if i.bits == 8 { return .U8 }
+        if i.bits == 16 { return .U16 }
+        if i.bits == 32 { return .U32 }
+    }
+    let what = if f == 3 { "floating-point" } else if f == 2 { "signed" } else { "unsigned" }
+    fail unsupported("cells of ${i.bits}-bit $what values are not supported")
+}
+
+/// Reads a TIFF's directories and keys from `gtx.vfs.Source`.
+pub fn Tiff.open() -> Tiff needs { gtx.vfs.Source } fails { Error } {
+    let size = gtx.vfs.Source.size()
+    if size < 8 { fail invalid("the file is too short to be a TIFF") }
+    let c = Cursor { le: true, big: false, size, chunks: [] }
+    let h = c.fetch(0, std.num.min(16, size))?
+    if h[0] == 0x49u8 && h[1] == 0x49u8 {
+        c.le = true
+    } else if h[0] == 0x4du8 && h[1] == 0x4du8 {
+        c.le = false
+    } else {
+        fail invalid("the file is not a TIFF")
+    }
+    let version = rd16(h, 2, c.le)
+    let first: u64 = 0
+    if version == 42 {
+        first = rd32(h, 4, c.le)
+    } else if version == 43 {
+        if size < 16 || rd16(h, 4, c.le) != 8 { fail invalid("the file is not a BigTIFF that GroundTruth reads") }
+        c.big = true
+        first = rd64(h, 8, c.le)
+    } else {
+        fail invalid("the file is not a TIFF")
+    }
+    let ghost = ghost_area(mut c)?
+    let le = c.le
+    let images: Vec<Image> = []
+    let warnings: Vec<str> = []
+    let main: Vec<Entry> = []
+    let at = first
+    let seen: Vec<u64> = []
+    let masks: u64 = 0
+    let pages: u64 = 0
+    while at != 0 && seen.len() < 512 {
+        if seen.contains(at) { break }
+        seen.push(at)
+        let (es, next) = read_ifd(mut c, at)?
+        at = next
+        let subfile = int_tag(es, TAG_SUBFILE, le, 0)
+        let photometric = int_tag(es, TAG_PHOTOMETRIC, le, 1)
+        if (subfile & 4) != 0 || photometric == 4 {
+            masks += 1
+            continue
+        }
+        if images.len() == 0 {
+            images.push(image_of(es, le)?)
+            main = es
+            continue
+        }
+        if (subfile & 1) == 0 {
+            pages += 1
+            continue
+        }
+        let o = image_of(es, le)?
+        if o.samples == images[0].samples && o.bits == images[0].bits && o.format == images[0].format { images.push(o) }
+    }
+    if images.len() == 0 { fail invalid("the file has no image") }
+    if masks > 0 { warnings.push("the file's mask is not read; its nodata value, if it has one, says which cells have no value") }
+    if pages > 0 { warnings.push("the file has ${pages + 1} pages; only the first is read") }
+    images.sort_by_key { i => std.u64.MAX - i.width }
+    let img = images[0].clone()
+    let kind = kind_of(img)?
+    check_layout(img)?
+    let t = Tiff {
+        images, kind, bands: img.samples, grid: Grid.pixels(), crs: gtx.crs.Crs.wgs84(), located: false, point: false
+        nodata: .None, palette: [], names: [], colors: [], metadata: [], warnings: [], size, big: c.big, little_endian: le
+        cog: img.tiled && std.text.contains(ghost, "LAYOUT=IFDS_BEFORE_DATA")
+    }
+    georeference(mut t, main, le)?
+    t.warnings.append_move(warnings)
+    if find_entry(main, TAG_GDAL_NODATA) is .Some(e) {
+        let v = parse_number(std.text.trim(text_of(e)))
+        if v is .Some(n) {
+            t.nodata = .Some(if kind == .F32 { n.to_f32().to_f64() } else { n })
+            if !n.is_nan() && (n < kind.lowest() || n > kind.highest() || (!kind.is_float() && n != n.round())) {
+                t.warnings.push("the nodata value ${number_text(n)} is not a ${kind.name()} value, so no cell has it")
+            }
+        } else {
+            t.warnings.push("the nodata value `${text_of(e)}` is not a number, and is left out")
+        }
+    }
+    if find_entry(main, TAG_COLORMAP) is .Some(e) {
+        if img.photometric == 3 { t.palette = palette_of(ints(e, le)) }
+    }
+    if find_entry(main, TAG_GDAL_METADATA) is .Some(e) {
+        t.metadata = metadata_items(text_of(e))
+        for b in 0..t.bands {
+            let name: str = ""
+            for m in t.metadata {
+                if m.band == .Some(b) && m.name == "DESCRIPTION" { name = m.value.clone() }
+            }
+            t.names.push(name)
+        }
+        let any = false
+        for n in t.names {
+            if n != "" { any = true }
+        }
+        if !any { t.names = [] }
+    }
+    let extra = if find_entry(main, TAG_EXTRA_SAMPLES) is .Some(e) { ints(e, le) } else { [] }
+    t.colors = colors_of(img, extra)
+    t
+}
+
+/// The text of GDAL's structural metadata, which a COG has after its header: empty if there is
+/// none.
+priv fn ghost_area(mut c: Cursor) -> str needs { gtx.vfs.Source } fails { Error } {
+    let at: u64 = if c.big { 16 } else { 8 }
+    let key = "GDAL_STRUCTURAL_METADATA_SIZE="
+    if c.size < at + 43 { return "" }
+    let head = c.fetch(at, 43)?
+    let s = std.text.from_utf8_lossy(head)
+    if !s.starts_with(key) { return "" }
+    let digits = std.text.trim(std.text.from_utf8_lossy(head.view_of()[key.len()..key.len() + 6]))
+    let n = (try { std.text.parse_u64(digits)? }).ok() ?? 0
+    if n == 0 || n > 4096 || c.size < at + 43 + n { return "" }
+    std.text.from_utf8_lossy(c.fetch(at + 43, n)?)
+}
+
+/// Refuses the layouts GroundTruth does not read, before any cell is.
+priv fn check_layout(i: Image) fails { Error } {
+    if i.planar != 1 && i.planar != 2 { fail unsupported("TIFF planar configuration ${i.planar} is not supported") }
+    let c = i.compression
+    if c == COMPRESSION_JPEG {
+        if i.bits != 8 || (i.samples != 1 && i.samples != 3) || i.planar != 1 { fail unsupported("JPEG blocks are read for 8-bit cells in 1 or 3 bands only") }
+        return
+    }
+    if c == COMPRESSION_WEBP {
+        if i.bits != 8 || (i.samples != 3 && i.samples != 4) || i.planar != 1 { fail unsupported("WEBP blocks are read for 8-bit cells in 3 or 4 bands only") }
+        return
+    }
+    if c != COMPRESSION_NONE && c != COMPRESSION_LZW && c != COMPRESSION_DEFLATE && c != COMPRESSION_DEFLATE_OLD && c != COMPRESSION_PACKBITS && c != COMPRESSION_ZSTD {
+        fail unsupported("TIFF compression ${compression_name(c)} is not supported; GroundTruth reads none, LZW, DEFLATE, PACKBITS, ZSTD, JPEG and WEBP")
+    }
+    if i.photometric == 6 { fail unsupported("YCbCr cells are read only from JPEG blocks") }
+    if i.photometric == 5 || i.photometric == 8 { fail unsupported("CMYK and CIELab cells are not supported") }
+    if i.bits < 8 && i.bits != 1 && i.bits != 2 && i.bits != 4 { fail unsupported("cells of ${i.bits} bits are not supported") }
+    if i.bits > 8 && i.bits != 16 && i.bits != 32 && i.bits != 64 { fail unsupported("cells of ${i.bits} bits are not supported") }
+    if i.predictor == PREDICTOR_HORIZONTAL && i.bits < 8 { fail unsupported("the horizontal predictor is read for cells of 8 bits or more") }
+    if i.predictor == PREDICTOR_FLOAT && i.format != 3 { fail unsupported("the floating-point predictor is for floating-point cells") }
+    if i.predictor > 3 { fail unsupported("TIFF predictor ${i.predictor} is not supported") }
+}
+
+/// Sets where the cells lie, and in what CRS, from the file's tags and keys.
+priv fn georeference(mut t: Tiff, es: [Entry], le: bool) fails { Error } {
+    let have_grid = false
+    if find_entry(es, TAG_TRANSFORMATION) is .Some(e) {
+        let m = reals(e, le)
+        if m.len() >= 16 {
+            t.grid = Grid { x0: m[3], dx: m[0], rx: m[1], y0: m[7], ry: m[4], dy: m[5] }
+            have_grid = true
+        }
+    }
+    if !have_grid {
+        if find_entry(es, TAG_TIEPOINT) is .Some(tp) {
+            let p = reals(tp, le)
+            if find_entry(es, TAG_PIXEL_SCALE) is .Some(sc) {
+                let s = reals(sc, le)
+                if p.len() >= 6 && s.len() >= 2 && s[0] != 0.0 && s[1] != 0.0 {
+                    t.grid = Grid { x0: p[3] - p[0] * s[0], dx: s[0], y0: p[4] + p[1] * s[1], dy: -s[1] }
+                    have_grid = true
+                }
+            } else if p.len() >= 18 {
+                t.warnings.push("the file is placed by ${p.len() / 6} control points, which GroundTruth does not read: its cells are read without a place")
+            }
+        }
+    }
+    let k = GeoKeys { shorts: [], doubles: [], ascii: "" }
+    if find_entry(es, TAG_GEOKEYS) is .Some(e) {
+        for v in ints(e, le) { k.shorts.push(v.to_u16()) }
+    }
+    if find_entry(es, TAG_GEO_DOUBLES) is .Some(e) { k.doubles = reals(e, le) }
+    if find_entry(es, TAG_GEO_ASCII) is .Some(e) { k.ascii = text_of(e) }
+    let loc = read_geokeys(k)?
+    t.warnings.append_move(loc.warnings)
+    t.point = loc.point
+    if !have_grid { return }
+    t.located = true
+    // GDAL's geotransform gives the corner of the first cell; PixelIsPoint places its center.
+    if t.point { t.grid = t.grid.shifted(-0.5, -0.5) }
+    if loc.crs is .Some(c) {
+        t.crs = c
+    } else {
+        t.crs = gtx.crs.Crs.wgs84()
+        t.warnings.push("the file does not say what CRS its coordinates are in; they are taken as longitude and latitude (give --input-crs to say otherwise)")
+    }
+}
+
+/// `nan`, `inf` and `-inf` as GDAL writes them, or a number.
+priv fn parse_number(t: str) -> Option<f64> {
+    let l = std.text.ascii_lower_str(t)
+    if l == "nan" || l == "-nan" { return .Some(std.f64.NAN) }
+    if l == "inf" || l == "+inf" || l == "infinity" { return .Some(std.f64.INFINITY) }
+    if l == "-inf" || l == "-infinity" { return .Some(std.f64.NEG_INFINITY) }
+    (try { std.num.parse_f64(t)? }).ok()
+}
+
+/// A TIFF color map: the reds, then the greens, then the blues, each 16 bits.
+priv fn palette_of(v: [u64]) -> Vec<u32> {
+    let n = v.len() / 3
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = (v[i] >> 8) & 0xff
+        let g = (v[n + i] >> 8) & 0xff
+        let b = (v[2 * n + i] >> 8) & 0xff
+        out.push(((r << 24) | (g << 16) | (b << 8) | 0xff).to_u32())
+    }
+    out
+}
+
+priv fn colors_of(i: Image, extra: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    let first: Vec<str> = match i.photometric {
+        0 | 1 => ["gray"],
+        2 | 6 => ["red", "green", "blue"],
+        3 => ["palette"],
+        _ => [],
+    }
+    for b in 0..i.samples {
+        if b < first.len() {
+            out.push(first[b].clone())
+        } else {
+            let e = b - first.len()
+            out.push(if e < extra.len() && (extra[e] == 1 || extra[e] == 2) { "alpha" } else { "undefined" })
+        }
+    }
+    out
+}
+
+/// The items of GDAL's metadata XML: `<Item name="..." sample="0">value</Item>`.
+pub fn metadata_items(xml: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let b = std.bytes.of_str(xml)
+    let at: u64 = 0
+    while (try { std.text.find_from(xml, "<Item", at)? }).ok() is .Some(start) {
+        let close = (try { std.text.find_from(xml, ">", start)? }).ok() ?? (return out)
+        let head = std.text.from_utf8_lossy(b.view_of()[start..close])
+        let end = (try { std.text.find_from(xml, "</Item>", close)? }).ok() ?? (return out)
+        let self_closed = close > 0 && b[close - 1] == 0x2fu8
+        let value = if self_closed { "" } else { xml_unescape(std.text.from_utf8_lossy(b.view_of()[close + 1..end])) }
+        let band: Option<u64> = if attribute(head, "sample") is .Some(s) { (try { std.text.parse_u64(s)? }).ok() } else { .None }
+        let role = attribute(head, "role") ?? ""
+        let name = attribute(head, "name") ?? ""
+        out.push(Item { name: if role == "description" { "DESCRIPTION" } else { name }, band, value })
+        at = if self_closed { close + 1 } else { end + 7 }
+    }
+    out
+}
+
+priv fn attribute(head: str, name: str) -> Option<str> {
+    let key = " $name=\""
+    let at = (try { std.text.find(head, key)? }).ok() ?? (return .None)
+    let from = at + key.len()
+    let to = (try { std.text.find_from(head, "\"", from)? }).ok() ?? (return .None)
+    .Some(xml_unescape(std.text.from_utf8_lossy(std.bytes.of_str(head).view_of()[from..to])))
+}
+
+priv fn xml_unescape(s: str) -> str {
+    if !std.text.contains(s, "&") { return s.clone() }
+    let t = std.text.replace(s, "&lt;", "<")
+    t = std.text.replace(t, "&gt;", ">")
+    t = std.text.replace(t, "&quot;", "\"")
+    t = std.text.replace(t, "&apos;", "'")
+    std.text.replace(t, "&amp;", "&")
+}
+
+/// The bytes of compressed blocks read at once, at most: a window is read a row of blocks at a
+/// time, in pieces of this size.
+priv const BATCH: u64 = 67108864
+
+/// Reads window `w` of image `level`, bands `bands` (from 0), from `gtx.vfs.Source`.
+pub fn Tiff.read(t: Tiff, level: u64, w: Window, bands: [u64]) -> Raster needs { gtx.vfs.Source } fails { Error } {
+    if level >= t.images.len() { fail bad_param("the file has ${t.images.len() - 1} overviews, so there is no overview $level") }
+    let img = t.images[level]
+    if w.width == 0 || w.height == 0 || w.col + w.width > img.width || w.row + w.height > img.height {
+        fail bad_param("the window is not within the raster's ${img.width} by ${img.height} cells")
+    }
+    for b in bands {
+        if b >= t.bands { fail bad_param("the raster has ${t.bands} bands, so there is no band ${b + 1}") }
+    }
+    if w.width * w.height * bands.len() > MAX_CELLS {
+        fail Error { code: "raster-limit", message: "${w.width} by ${w.height} cells in ${bands.len()} bands is more than GroundTruth reads at once; read a box (--bbox) or an overview (--overview)" }
+    }
+    let kind = t.kind
+    let s = kind.size()
+    let out = Raster {
+        name: "", width: w.width, height: w.height, kind, bands: [], nodata: t.nodata
+        grid: t.grid_at(level).shifted(w.col.to_f64(), w.row.to_f64()), crs: t.crs.clone(), located: t.located, point: t.point
+        palette: t.palette.clone(), names: []
+    }
+    for b in bands {
+        out.bands.push(Vec.filled(w.width * w.height * s, 0u8))
+        out.names.push(if b < t.names.len() { t.names[b].clone() } else { "" })
+        out.colors.push(if b < t.colors.len() { t.colors[b].clone() } else { "undefined" })
+    }
+    let any_name = false
+    for n in out.names {
+        if n != "" { any_name = true }
+    }
+    if !any_name { out.names = [] }
+    let (across, down) = img.blocks()
+    let bx0 = w.col / img.block_width
+    let bx1 = (w.col + w.width - 1) / img.block_width
+    let by0 = w.row / img.block_height
+    let by1 = (w.row + w.height - 1) / img.block_height
+    let planes: Vec<u64> = []
+    if img.planar == 2 {
+        for b in bands {
+            if !planes.contains(b) { planes.push(b) }
+        }
+    } else {
+        planes.push(0)
+    }
+    for by in by0..by1 + 1 {
+        // The blocks of this row of blocks that the window meets, in every plane it needs.
+        let wanted: Vec<(u64, u64, u64)> = []
+        for p in planes {
+            for bx in bx0..bx1 + 1 { wanted.push((p, bx, p * across * down + by * across + bx)) }
+        }
+        let k: u64 = 0
+        while k < wanted.len() {
+            let spans: Vec<gtx.vfs.Span> = []
+            let total: u64 = 0
+            let from = k
+            while k < wanted.len() && (total < BATCH || k == from) {
+                let idx = wanted[k].2
+                spans.push(gtx.vfs.Span { at: img.offsets[idx], len: img.counts[idx] })
+                total += img.counts[idx]
+                k += 1
+            }
+            let merged = gtx.vfs.merged(spans)
+            let got = try { gtx.vfs.Source.read(merged)? } catch {
+                gtx.vfs.Error { code, message } => fail if code == "vfs-range" { invalid("the file is shorter than its directories say: it is damaged, or was cut short") } else { Error { code, message } },
+            }
+            for j in from..k {
+                let (plane, bx, idx) = wanted[j]
+                let sp = spans[j - from]
+                let rows = std.num.min(img.block_height, img.height - by * img.block_height)
+                let block_rows = if img.tiled { img.block_height } else { rows }
+                if sp.len == 0 || sp.at == 0 {
+                    fill_block(mut out, t, img, w, bands, plane, bx, by, rows)
+                    continue
+                }
+                let raw = slice_of(merged, got, sp)
+                let cells = decode_block(img, t.little_endian, raw, block_rows)?
+                copy_block(mut out, img, cells, w, bands, plane, bx, by, rows, s)
+                let _ = idx
+            }
+        }
+    }
+    out
+}
+
+/// The bytes of span `sp` among the merged spans read.
+priv fn slice_of(merged: [gtx.vfs.Span], got: [Vec<u8>], sp: gtx.vfs.Span) -> Vec<u8> {
+    for i in 0..merged.len() {
+        let m = merged[i]
+        if sp.at >= m.at && sp.at + sp.len <= m.at + m.len {
+            let out: Vec<u8> = Vec.filled(sp.len, 0u8)
+            out.copy_from_slice(0, got[i], sp.at - m.at, sp.len)
+            return out
+        }
+    }
+    []
+}
+
+/// A block's cells, little-endian, as `block_width` by `rows` pixels of the samples it holds (1
+/// in a plane a band).
+priv fn decode_block(img: Image, le: bool, raw: [u8], rows: u64) -> Vec<u8> fails { Error } {
+    let spp = if img.planar == 2 { 1 } else { img.samples }
+    let bw = img.block_width
+    if img.compression == COMPRESSION_JPEG || img.compression == COMPRESSION_WEBP {
+        let bytes = if img.compression == COMPRESSION_JPEG { jpeg_stream(img.tables, raw) } else { raw.to_vec() }
+        let pic = try { image.decode(bytes, image.Caps.default())? } catch {
+            _ => fail invalid("a ${compression_name(img.compression)} block is damaged"),
+        }
+        let out: Vec<u8> = Vec.filled(bw * rows * spp, 0u8)
+        let pw = pic.w.to_u64()
+        let ph = pic.h.to_u64()
+        for y in 0..std.num.min(rows, ph) {
+            for x in 0..std.num.min(bw, pw) {
+                let at = 4 * (y * pw + x)
+                for c in 0..spp { out[(y * bw + x) * spp + c] = pic.pixels[at + c] }
+            }
+        }
+        return out
+    }
+    let row_bytes = (bw * spp * img.bits + 7) / 8
+    let data = decompress(img.compression, raw, row_bytes * rows)?
+    if img.bits < 8 { return unpack_bits(data, bw * spp, rows, row_bytes, img.bits, img.photometric == 0) }
+    let size = img.bits / 8
+    if !le && size > 1 && img.predictor != PREDICTOR_FLOAT { swap_bytes(mut data, size) }
+    if img.predictor == PREDICTOR_HORIZONTAL { undo_horizontal(mut data, bw, rows, spp, size) }
+    if img.predictor == PREDICTOR_FLOAT { undo_float(mut data, bw, rows, spp, size) }
+    if img.photometric == 0 && img.format == 1 && size == 1 {
+        for i in 0..data.len() { data[i] = 255u8 - data[i] }
+    }
+    data
+}
+
+/// A JPEG block made whole: the tables the blocks share, then the block's own stream.
+priv fn jpeg_stream(tables: [u8], raw: [u8]) -> Vec<u8> {
+    let n = tables.len()
+    if n < 4 || raw.len() < 2 { return raw.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(n + raw.len())
+    let head = if tables[n - 2] == 0xffu8 && tables[n - 1] == 0xd9u8 { n - 2 } else { n }
+    out.resize_u8(head, 0u8)
+    out.copy_from_slice(0, tables, 0, head)
+    let skip: u64 = if raw[0] == 0xffu8 && raw[1] == 0xd8u8 { 2 } else { 0 }
+    let at = out.len()
+    out.resize_u8(at + raw.len() - skip, 0u8)
+    out.copy_from_slice(at, raw, skip, raw.len() - skip)
+    out
+}
+
+/// Cells of fewer than 8 bits, most significant first, each as a byte.
+priv fn unpack_bits(data: [u8], per_row: u64, rows: u64, row_bytes: u64, bits: u64, inverted: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(per_row * rows, 0u8)
+    let mask = (1u64 << bits) - 1
+    for y in 0..rows {
+        for x in 0..per_row {
+            let bit = x * bits
+            let byte = data[y * row_bytes + bit / 8].to_u64()
+            let v = (byte >> (8 - bits - bit % 8)) & mask
+            out[y * per_row + x] = (if inverted { mask - v } else { v }).to_u8()
+        }
+    }
+    out
+}
+
+/// Copies the part of a block the window meets into `out`.
+priv fn copy_block(mut out: Raster, img: Image, cells: [u8], w: Window, bands: [u64], plane: u64, bx: u64, by: u64, rows: u64, s: u64) {
+    let spp = if img.planar == 2 { 1 } else { img.samples }
+    let bw = img.block_width
+    let x0 = std.num.max(w.col, bx * bw)
+    let x1 = std.num.min(std.num.min(w.col + w.width, (bx + 1) * bw), img.width)
+    let y0 = std.num.max(w.row, by * img.block_height)
+    let y1 = std.num.min(w.row + w.height, by * img.block_height + rows)
+    if x1 <= x0 || y1 <= y0 { return }
+    let n = x1 - x0
+    for ob in 0..bands.len() {
+        let b = bands[ob]
+        if img.planar == 2 && b != plane { continue }
+        let sample = if img.planar == 2 { 0 } else { b }
+        for y in y0..y1 {
+            let src_px = (y - by * img.block_height) * bw + (x0 - bx * bw)
+            let dst = ((y - w.row) * w.width + (x0 - w.col)) * s
+            if spp == 1 {
+                out.bands[ob].copy_from_slice(dst, cells, src_px * s, n * s)
+            } else {
+                for x in 0..n {
+                    let src = ((src_px + x) * spp + sample) * s
+                    for k in 0..s { out.bands[ob][dst + x * s + k] = cells[src + k] }
+                }
+            }
+        }
+    }
+}
+
+/// Gives the cells of a block the file leaves out (a sparse file's) the nodata value, or 0.
+priv fn fill_block(mut out: Raster, t: Tiff, img: Image, w: Window, bands: [u64], plane: u64, bx: u64, by: u64, rows: u64) {
+    let v = t.nodata ?? 0.0
+    if v == 0.0 { return }
+    let bw = img.block_width
+    let x0 = std.num.max(w.col, bx * bw)
+    let x1 = std.num.min(std.num.min(w.col + w.width, (bx + 1) * bw), img.width)
+    let y0 = std.num.max(w.row, by * img.block_height)
+    let y1 = std.num.min(w.row + w.height, by * img.block_height + rows)
+    for ob in 0..bands.len() {
+        if img.planar == 2 && bands[ob] != plane { continue }
+        for y in y0..y1 {
+            for x in x0..x1 { out.set(ob, (y - w.row) * w.width + (x - w.col), v) }
+        }
+    }
+}
+
+/// How to read a raster.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    /// The CRS of the coordinates, taken instead of the file's.
+    pub crs: Option<gtx.crs.Crs>
+    /// Read only the cells this box meets, given in the raster's CRS.
+    pub bbox: Option<gtx.geom.Bbox>
+    /// Read this overview rather than the full raster: 1 is the first, half the size.
+    pub overview: u64 = 0
+    /// Read these bands, from 0; all of them when empty.
+    pub bands: Vec<u64> = []
+}
+
+pub fn ReadOptions.defaults() -> ReadOptions { ReadOptions { crs: .None, bbox: .None } }
+
+/// A raster read, and what reading it noted.
+@derive(Eq, Show)
+pub struct Read {
+    pub raster: Raster
+    pub tiff: Tiff
+    pub warnings: Vec<str>
+}
+
+/// Reads a GeoTIFF in memory into a raster called `name`.
+pub fn read(src: [u8], move name: str, options: ReadOptions) -> Read fails { Error } {
+    provide { gtx.vfs.Source.Memory(src) } { read_from(name, options)? }
+}
+
+/// Reads the GeoTIFF that `gtx.vfs.Source` holds into a raster called `name`: all of it, or the
+/// cells a box meets, at full size or at an overview.
+pub fn read_from(move name: str, options: ReadOptions) -> Read needs { gtx.vfs.Source } fails { Error } {
+    let t = Tiff.open()?
+    if options.crs is .Some(c) {
+        t.crs = c.clone()
+        if !t.located { t.warnings.push("the file does not say where its cells are, so --input-crs has nothing to place") }
+    }
+    let level = options.overview
+    if level >= t.images.len() {
+        let have = t.images.len() - 1
+        fail bad_param(if have == 0 { "the file has no overviews" } else { "the file has $have overviews, so there is no overview $level" })
+    }
+    let img = t.images[level]
+    let w = Window { col: 0, row: 0, width: img.width, height: img.height }
+    if options.bbox is .Some(b) {
+        w = t.window_for(level, b) ?? (fail Error { code: "raster-empty", message: "the box does not meet the raster" })
+    }
+    let bands: Vec<u64> = options.bands.clone()
+    if bands.len() == 0 {
+        for b in 0..t.bands { bands.push(b) }
+    }
+    let r = t.read(level, w, bands)?
+    r.name = name
+    let warnings = t.warnings.clone()
+    Read { raster: r, tiff: t, warnings }
+}
+
+/// Whether `src` starts as a TIFF does.
+pub fn is_tiff(src: [u8]) -> bool {
+    src.len() >= 4 && ((src[0] == 0x49u8 && src[1] == 0x49u8 && (src[2] == 42u8 || src[2] == 43u8) && src[3] == 0u8) || (src[0] == 0x4du8 && src[1] == 0x4du8 && src[2] == 0u8 && (src[3] == 42u8 || src[3] == 43u8)))
+}
