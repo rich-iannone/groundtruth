@@ -2,8 +2,8 @@
 /// and keep in git. `project.json` says which layers the map shows, the top first, where each is
 /// read from and how it is drawn; how the map is drawn; and where it looks. `bookmarks.geojson`
 /// and `measurements.geojson` keep its bookmarks and measurements, `oplog.jsonl` is the op log of
-/// the operations that made its layers, and `data/` holds the layers made in it, as GeoJSON. A
-/// project is shared as a zip of the folder, `NAME.gtz`.
+/// the operations that made its layers, and `data/` holds the layers made in it, as GeoJSON, and
+/// the rasters, as GeoTIFFs. A project is shared as a zip of the folder, `NAME.gtz`.
 namespace gtx.project
 
 /// What `project.json`'s `format` says, and the version of it this reads and writes.
@@ -60,6 +60,33 @@ pub struct Style {
     /// `""` for none.
     pub size_by: str
     pub largest: str
+    /// How a raster is colored; `.None` for a layer of features, or a raster drawn as it starts.
+    pub raster: Option<RasterStyle> = .None
+}
+
+/// How a raster is colored: one band over a ramp, its values stretched over it, turned around,
+/// and shaded as heights; three bands as red, green and blue; or by its own palette. And whether
+/// its cells are blended, zoomed in, or drawn as squares. The words are those `raster_colors`,
+/// `raster_ramps` and `stretches` list.
+@derive(Eq, Show)
+pub struct RasterStyle {
+    /// `band`, `rgb` or `palette`.
+    pub color: str = "band"
+    /// The band colored over the ramp, from 1; and the bands colored as red, green and blue.
+    pub band: u64 = 1
+    pub rgb: Vec<u64> = [1, 2, 3]
+    pub ramp: str = "gray"
+    /// How the band's values are spread over the ramp: from the lowest to the highest, from
+    /// percentile `low` to percentile `high`, `stdevs` standard deviations either side of the
+    /// mean, or from value `low` to value `high`.
+    pub stretch: str = "percent"
+    pub low: f64 = 2.0
+    pub high: f64 = 98.0
+    pub stdevs: f64 = 2.0
+    pub invert: bool = false
+    /// How much the colors are shaded by the band's hillshade, from 0, not at all, to 1.
+    pub shade: f64 = 0.0
+    pub smooth: bool = true
 }
 
 /// A layer drawn as a layer starts.
@@ -155,6 +182,15 @@ pub fn ramps() -> Vec<str> { ["viridis", "blues", "greens", "heat", "purples", "
 /// How big the largest circle sized by a field is.
 pub fn largest_sizes() -> Vec<str> { ["small", "medium", "large"] }
 
+/// How a raster is colored: one band over a ramp, three as red, green and blue, or its palette.
+pub fn raster_colors() -> Vec<str> { ["band", "rgb", "palette"] }
+
+/// The ramps a raster's band is colored over; `elevation` colors heights, in meters, as they are.
+pub fn raster_ramps() -> Vec<str> { ["gray", "viridis", "magma", "spectral", "blues", "greens", "reds", "terrain", "elevation"] }
+
+/// How a raster's values are spread over its ramp.
+pub fn stretches() -> Vec<str> { ["minmax", "percent", "stddev", "range"] }
+
 /// What the map can draw under the layers.
 pub fn basemaps() -> Vec<str> { ["imagery", "map", "none"] }
 
@@ -218,6 +254,35 @@ priv fn style_json(s: Style) -> std.json.Value {
         o.push("size_by", str_json(s.size_by))
         if s.largest != d.largest { o.push("largest", str_json(s.largest)) }
     }
+    if s.raster is .Some(r) { o.push("raster", raster_style_json(r)) }
+    o.finish()
+}
+
+/// `r`, with the members that are not as a raster style starts.
+priv fn raster_style_json(r: RasterStyle) -> std.json.Value {
+    let d = RasterStyle {}
+    let o = std.json.object()
+    o.push("color", str_json(r.color))
+    if r.color == "band" {
+        if r.band != d.band { o.push("band", std.json.Value.from_u64(r.band)) }
+        o.push("ramp", str_json(r.ramp))
+    }
+    if r.color == "rgb" {
+        let bands: Vec<std.json.Value> = []
+        for b in r.rgb { bands.push(std.json.Value.from_u64(b)) }
+        o.push("rgb", list_json(bands))
+    }
+    if r.color != "palette" {
+        o.push("stretch", str_json(r.stretch))
+        if r.stretch == "percent" || r.stretch == "range" {
+            o.push("low", number_json(r.low))
+            o.push("high", number_json(r.high))
+        }
+        if r.stretch == "stddev" { o.push("stdevs", number_json(r.stdevs)) }
+    }
+    if r.invert != d.invert { o.push("invert", bool_json(r.invert)) }
+    if r.shade != d.shade { o.push("shade", number_json(r.shade)) }
+    if r.smooth != d.smooth { o.push("smooth", bool_json(r.smooth)) }
     o.finish()
 }
 
@@ -411,6 +476,50 @@ priv fn style_of(j: std.json.Value, what: str) -> Style fails { Error } {
         filter: text_member(j, "filter", .Some(d.filter), what)?
         size_by: text_member(j, "size_by", .Some(d.size_by), what)?
         largest: word_member(j, "largest", largest_sizes(), d.largest, what)?
+        raster: if object_member(j, "raster", what)? is .Some(r) { .Some(raster_style_of(r, "${what}`raster`'s ")?) } else { .None }
+    }
+}
+
+/// A band, from 1, as `j` gives it.
+priv fn band_of(j: std.json.Value, what: str) -> u64 fails { Error } {
+    let b = j.as_u64() ?? fail invalid("$what must be a band, a whole number from 1")
+    if b == 0 { fail invalid("$what must be a band, a whole number from 1, not 0") }
+    b
+}
+
+priv fn raster_style_of(j: std.json.Value, what: str) -> RasterStyle fails { Error } {
+    let d = RasterStyle {}
+    let band = d.band
+    if member(j, "band") is .Some(v) { band = band_of(v, "$what`band`")? }
+    let rgb = d.rgb.clone()
+    if member(j, "rgb") is .Some(v) {
+        rgb = []
+        if v is .List { items } {
+            for i in 0..items.len() { rgb.push(band_of(items.get(i), "$what`rgb`'s items")?) }
+        }
+        if rgb.len() != 3 { fail invalid("$what`rgb` must be a list of three bands, the red, the green and the blue") }
+    }
+    let stretch = word_member(j, "stretch", stretches(), d.stretch, what)?
+    let low = number_member(j, "low", d.low, what)?
+    let high = number_member(j, "high", d.high, what)?
+    if (stretch == "percent" || stretch == "range") && !(low < high) { fail invalid("$what`low` must be under `high`, not $low and $high") }
+    if stretch == "percent" && (low < 0.0 || high > 100.0) { fail invalid("$what`low` and `high` are percentiles, from 0 to 100, not $low and $high") }
+    let stdevs = number_member(j, "stdevs", d.stdevs, what)?
+    if !(stdevs > 0.0) { fail invalid("$what`stdevs` must be more than 0, not $stdevs") }
+    let shade = number_member(j, "shade", d.shade, what)?
+    if shade < 0.0 || shade > 1.0 { fail invalid("$what`shade` is from 0 to 1, not $shade") }
+    RasterStyle {
+        color: word_member(j, "color", raster_colors(), d.color, what)?
+        band
+        rgb
+        ramp: word_member(j, "ramp", raster_ramps(), d.ramp, what)?
+        stretch
+        low
+        high
+        stdevs
+        invert: bool_member(j, "invert", d.invert, what)?
+        shade
+        smooth: bool_member(j, "smooth", d.smooth, what)?
     }
 }
 
