@@ -1,0 +1,600 @@
+/// Contours: lines of equal height through a raster, traced as GDAL's `gdal_contour` traces them.
+/// This is GDAL 3.13's marching squares, ported: the squares run between cells' centers and on
+/// out past the raster's sides; a square with corners that have no value is split in four, so
+/// lines reach the raster's edge and go halfway toward cells with none; and the pieces are joined
+/// end to end as GDAL joins them, so the lines come out as GDAL's do, point for point and in the
+/// same order.
+namespace gtx.raster
+
+/// Which heights to draw lines at.
+@derive(Eq, Show)
+pub struct ContourOptions {
+    /// Every `interval` from `base`, up and down; 0 when `levels` are given instead.
+    pub interval: f64 = 0.0
+    pub base: f64 = 0.0
+    /// These heights only.
+    pub levels: Vec<f64> = []
+    /// The field each line's height is written to.
+    pub field: str = "elev"
+}
+
+pub fn ContourOptions.every(interval: f64) -> ContourOptions { ContourOptions { interval } }
+
+/// The most levels a raster's lines are drawn at.
+pub const MAX_LEVELS: u64 = 100_000
+
+/// How near a value must be to a level to be taken as just above it.
+priv const NEAR_LEVEL: f64 = 1e-6
+
+/// No trace: an id past every real one.
+priv const NO_TRACE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A value nudged above `level` when it is within `NEAR_LEVEL` of it, as GDAL nudges it, so no
+/// corner is ever on a line.
+priv fn fudge(v: f64, level: f64) -> f64 { if (level - v).abs() < NEAR_LEVEL { v + NEAR_LEVEL } else { v } }
+
+/// The levels to draw for band values from `lo` to `hi`.
+priv fn levels_of(lo: f64, hi: f64, o: ContourOptions) -> Vec<f64> fails { Error } {
+    if o.levels.len() > 0 {
+        let out: Vec<f64> = []
+        for l in o.levels {
+            if !l.is_finite() { fail bad_param("a contour level must be a number") }
+            if !out.contains(l) { out.push(l) }
+        }
+        out.sort_by_key { l => l }
+        return out
+    }
+    if !(o.interval > 0.0) || !o.interval.is_finite() { fail bad_param("the contour interval must be above 0") }
+    if !o.base.is_finite() { fail bad_param("the contour base must be a number") }
+    let out: Vec<f64> = []
+    // No values, or only one: no lines.
+    if !(lo < hi) { return out }
+    // The first level's step and the step past the last, with a level within NEAR_LEVEL of the
+    // lowest or highest value taken as below it, as GDAL takes it.
+    let first = std.f64.ceil((lo - o.base) / o.interval)
+    let l1 = fudge(lo, fused(first, o.interval, o.base))
+    if l1 > lo { first = std.f64.ceil((l1 - o.base) / o.interval) }
+    let past = std.f64.floor((hi - o.base) / o.interval) + 1.0
+    let l2 = fudge(hi, fused(past, o.interval, o.base))
+    if l2 > hi { past = std.f64.floor((l2 - o.base) / o.interval) + 1.0 }
+    if !(past - first <= MAX_LEVELS.to_f64()) { fail bad_param("an interval of ${number_text(o.interval)} gives more than $MAX_LEVELS levels; give a larger one") }
+    let k = first
+    while k < past {
+        // GDAL's `k * interval + base`, fused as clang fuses it.
+        let l = fused(k, o.interval, o.base)
+        if out.len() == 0 || out[out.len() - 1] < l { out.push(l) }
+        k += 1.0
+    }
+    out
+}
+
+/// The lines of band `band` at the levels `o` gives, as a layer of line strings with each one's
+/// level in field `o.field`, in the order GDAL writes them.
+pub fn contour(r: Raster, band: u64, o: ContourOptions) -> gtx.table.Layer fails { Error } {
+    if band >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${band + 1}") }
+    if o.field == "" { fail bad_param("the field for the levels needs a name") }
+    let (lo, hi) = value_range(r, band)
+    let levels = levels_of(lo, hi, o)?
+    let b = gtx.table.Builder.new(r.name.clone(), r.crs.clone())
+    b.declare(o.field, .Float)
+    if levels.len() == 0 || r.width == 0 || r.height == 0 { return b.finish() }
+    let w = r.width
+    let m = Merger.new(levels, r.grid, o.field, b)
+    let above: Vec<f64> = Vec.filled(w, std.f64.NAN)
+    let below: Vec<f64> = []
+    // Each row of squares has the previous row of cells above and this one below; one more row
+    // past the last has none below.
+    for y in 0..r.height + 1 {
+        if y < r.height { r.row(band, y, mut below) } else { below = Vec.filled(w, std.f64.NAN) }
+        let top = y.to_f64() - 0.5
+        let bottom = y.to_f64() + 0.5
+        // From the square left of the first column to the one right of the last.
+        for c in 0..w + 1 {
+            let left = c.to_f64() - 0.5
+            let right = c.to_f64() + 0.5
+            let s = Square {
+                ul: Corner { x: left, y: top, v: if c > 0 { above[c - 1] } else { std.f64.NAN } },
+                ur: Corner { x: right, y: top, v: if c < w { above[c] } else { std.f64.NAN } },
+                ll: Corner { x: left, y: bottom, v: if c > 0 { below[c - 1] } else { std.f64.NAN } },
+                lr: Corner { x: right, y: bottom, v: if c < w { below[c] } else { std.f64.NAN } },
+                split: false,
+            }
+            s.process(levels, mut m)
+        }
+        let t = above
+        above = below
+        below = t
+        m.end_row()
+    }
+    m.end_all()
+    m.layer()
+}
+
+/// The least and greatest values of band `b`, or NaN for both where it has none.
+priv fn value_range(r: Raster, b: u64) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let data = r.bands[b]
+    for i in 0..r.cells() {
+        let v = load(r.kind, data, i)
+        if r.is_nodata(v) { continue }
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    if lo > hi { (std.f64.NAN, std.f64.NAN) } else { (lo, hi) }
+}
+
+/// A corner of a square, in cell space (cell `(c, r)` spans `c` to `c + 1` across and `r` to
+/// `r + 1` down), with the value there: NaN for none.
+@derive(Copy)
+priv struct Corner {
+    x: f64
+    y: f64
+    v: f64
+}
+
+/// A square of four corners. A quarter of a square with corners that have no value is `split`:
+/// its sides are already halves.
+priv struct Square {
+    ul: Corner
+    ur: Corner
+    ll: Corner
+    lr: Corner
+    split: bool
+}
+
+/// Halfway between two corners, with the one value there is, or the mean of both.
+priv fn halfway(a: Corner, b: Corner) -> Corner {
+    let v = if a.v.is_nan() { b.v } else if b.v.is_nan() { a.v } else { 0.5 * (a.v + b.v) }
+    Corner { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y), v }
+}
+
+/// Puts the pieces of every level that crosses square `s` in `m`. A square with corners that have
+/// no value is split in four and its quarters with a value at their outer corner are done instead.
+priv fn Square.process(s: Square, levels: [f64], mut m: Merger) {
+    let nans: u64 = (if s.ul.v.is_nan() { 1 } else { 0 }) + (if s.ur.v.is_nan() { 1 } else { 0 }) + (if s.ll.v.is_nan() { 1 } else { 0 }) + (if s.lr.v.is_nan() { 1 } else { 0 })
+    if nans == 4 { return }
+    if nans > 0 {
+        let up = halfway(s.ul, s.ur)
+        let left = halfway(s.ul, s.ll)
+        let right = halfway(s.ur, s.lr)
+        let down = halfway(s.ll, s.lr)
+        let sum = (if s.ll.v.is_nan() { 0.0 } else { s.ll.v }) + (if s.ul.v.is_nan() { 0.0 } else { s.ul.v }) + (if s.lr.v.is_nan() { 0.0 } else { s.lr.v }) + (if s.ur.v.is_nan() { 0.0 } else { s.ur.v })
+        let mid = Corner { x: 0.5 * (s.ul.x + s.lr.x), y: 0.5 * (s.ul.y + s.lr.y), v: sum / (4 - nans).to_f64() }
+        if !s.ul.v.is_nan() {
+            let q = Square { ul: s.ul, ur: up, ll: left, lr: mid, split: true }
+            q.process(levels, mut m)
+        }
+        if !s.ur.v.is_nan() {
+            let q = Square { ul: up, ur: s.ur, ll: mid, lr: right, split: true }
+            q.process(levels, mut m)
+        }
+        if !s.ll.v.is_nan() {
+            let q = Square { ul: left, ur: mid, ll: s.ll, lr: down, split: true }
+            q.process(levels, mut m)
+        }
+        if !s.lr.v.is_nan() {
+            let q = Square { ul: mid, ur: right, ll: down, lr: s.lr, split: true }
+            q.process(levels, mut m)
+        }
+        return
+    }
+    let lo = std.f64.min(std.f64.min(s.ul.v, s.ur.v), std.f64.min(s.ll.v, s.lr.v))
+    let hi = std.f64.max(std.f64.max(s.ul.v, s.ur.v), std.f64.max(s.ll.v, s.lr.v))
+    if lo == hi { return }
+    // Most squares fall between the same two levels as the one before: above the level below
+    // and clear of the one above, they cross none.
+    let k = m.gap
+    if (k == 0 || levels[k - 1] < lo) && (k == levels.len() || levels[k] - hi >= NEAR_LEVEL) { return }
+    let (first, past) = level_span(levels, lo, hi)
+    m.gap = first
+    for li in first..past {
+        let l = levels[li]
+        // Which corners are above the level: 1 upper left, 2 lower left, 4 lower right, 8 upper
+        // right.
+        let case: u64 = (if l < fudge(s.ul.v, l) { 1 } else { 0 }) | (if l < fudge(s.ll.v, l) { 2 } else { 0 }) | (if l < fudge(s.lr.v, l) { 4 } else { 0 }) | (if l < fudge(s.ur.v, l) { 8 } else { 0 })
+        if case == 0 || case == 15 { continue }
+        let (one, two) = pieces(case)
+        m.add(li, s.side_point(one / 4, l), s.side_point(one % 4, l))
+        if two != NO_PIECE { m.add(li, s.side_point(two / 4, l), s.side_point(two % 4, l)) }
+    }
+}
+
+/// The levels from the first not below `lo` (one within NEAR_LEVEL above it is below) to the last
+/// not above `hi`, as GDAL's fixed-level iterator picks them: the first index and the one past the
+/// last.
+priv fn level_span(levels: [f64], lo: f64, hi: f64) -> (u64, u64) {
+    let a: u64 = 0
+    let z = levels.len()
+    while a < z {
+        let mid = (a + z) / 2
+        if levels[mid] < fudge(lo, levels[mid]) { a = mid + 1 } else { z = mid }
+    }
+    let e = a
+    z = levels.len()
+    while e < z {
+        let mid = (e + z) / 2
+        if levels[mid] <= fudge(hi, levels[mid]) { e = mid + 1 } else { z = mid }
+    }
+    (a, e)
+}
+
+/// No second piece.
+priv const NO_PIECE: u64 = 16
+
+/// The pieces across a square in case `case`, each as `from * 4 + to` of the sides (0 left, 1
+/// lower, 2 right, 3 upper), with the values above the level on the right going from one to the
+/// other. A saddle is always split the same way, as GDAL splits it.
+priv fn pieces(case: u64) -> (u64, u64) {
+    match case {
+        1 => (3 * 4 + 0, NO_PIECE),
+        2 => (0 * 4 + 1, NO_PIECE),
+        4 => (1 * 4 + 2, NO_PIECE),
+        8 => (2 * 4 + 3, NO_PIECE),
+        3 => (3 * 4 + 1, NO_PIECE),
+        6 => (0 * 4 + 2, NO_PIECE),
+        12 => (1 * 4 + 3, NO_PIECE),
+        9 => (2 * 4 + 0, NO_PIECE),
+        14 => (0 * 4 + 3, NO_PIECE),
+        13 => (1 * 4 + 0, NO_PIECE),
+        11 => (2 * 4 + 1, NO_PIECE),
+        7 => (3 * 4 + 2, NO_PIECE),
+        _ => (0 * 4 + 1, 2 * 4 + 3),
+    }
+}
+
+/// Where level `l` crosses side `side` of square `s` (0 left, 1 lower, 2 right, 3 upper).
+priv fn Square.side_point(s: Square, side: u64, l: f64) -> Pt {
+    let halve = !s.split
+    match side {
+        0 => Pt { x: s.ul.x, y: crossing(l, s.ll.y, s.ul.y, s.ll.v, s.ul.v, halve) },
+        1 => Pt { x: crossing(l, s.ll.x, s.lr.x, s.ll.v, s.lr.v, halve), y: s.ll.y },
+        2 => Pt { x: s.ur.x, y: crossing(l, s.lr.y, s.ur.y, s.lr.v, s.ur.v, halve) },
+        _ => Pt { x: crossing(l, s.ul.x, s.ur.x, s.ul.v, s.ur.v, halve), y: s.ul.y },
+    }
+}
+
+/// Where level `l` lies from `x1` (value `v1`) to `x2` (value `v2`). A whole side is crossed in
+/// the half the level is in, as a split square's half side is, so a side's point is the same from
+/// either square it bounds.
+priv fn crossing(l: f64, x1: f64, x2: f64, v1: f64, v2: f64, halve: bool) -> f64 {
+    let a = x1
+    let b = x2
+    let va = v1
+    let vb = v2
+    if halve {
+        let xm = 0.5 * (x1 + x2)
+        let vm = 0.5 * (v1 + v2)
+        let f1 = fudge(v1, l)
+        let fm = fudge(vm, l)
+        if (f1 < l && l < fm) || (f1 > l && l > fm) {
+            b = xm
+            vb = vm
+        } else {
+            a = xm
+            va = vm
+        }
+    }
+    let fa = fudge(va, l)
+    let t = (l - fa) / (fudge(vb, l) - fa)
+    // GDAL's `x1 * (1 - t) + x2 * t`, with the first product fused into the sum as clang fuses it.
+    fused(a, 1.0 - t, b * t)
+}
+
+/// A point in cell space.
+@derive(Copy)
+priv struct Pt {
+    x: f64
+    y: f64
+}
+
+priv fn same(a: Pt, b: Pt) -> bool { a.x == b.x && a.y == b.y }
+
+/// A point at a level, as a key.
+@derive(Copy, Eq, Hash)
+priv struct End {
+    level: u64
+    x: u64
+    y: u64
+}
+
+// Adding 0 makes -0 into 0, which it equals.
+priv fn end_of(level: u64, p: Pt) -> End { End { level, x: std.f64.to_bits(p.x + 0.0), y: std.f64.to_bits(p.y + 0.0) } }
+
+/// No node: an index past every real one.
+priv const NO_NODE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A point of a line being traced, linked to the points beside it, `a` and `b`, in no order, so
+/// a line is joined to another, either way around, by linking their ends.
+@derive(Copy)
+priv struct LinePoint {
+    p: Pt
+    a: u64
+    b: u64
+}
+
+/// A line being traced at a level: its points run from node `front` to node `back`.
+@derive(Copy)
+priv struct Trace {
+    level: u64
+    front: u64
+    back: u64
+    /// The last row of squares a piece joined it in.
+    row: u64
+    live: bool
+}
+
+/// GDAL's segment merger: pieces are joined to the oldest line at their level with an end where
+/// they start or end, and that line to the oldest one after it that it then meets. A line no piece
+/// joined in a row of squares is done, and goes into the layer as it is done, as GDAL writes it.
+priv struct Merger {
+    traces: Vec<Trace>
+    nodes: Vec<LinePoint>
+    /// The nodes of lines done and points dropped, to use again.
+    free: Vec<u64>
+    /// Each level's traces, oldest first.
+    order: Vec<Vec<u64>>
+    /// A live trace with an end at each point, and any more there.
+    ends: Map<End, u64>
+    more: Map<End, Vec<u64>>
+    row: u64
+    /// The first level not below the last square's lowest value, to try the next square by.
+    gap: u64
+    /// Where the lines go: cell space to the raster's CRS, each line's level and its field.
+    grid: Grid
+    levels: Vec<f64>
+    field: str
+    out: gtx.table.Builder
+}
+
+priv fn Merger.new(levels: [f64], grid: Grid, field: str, move out: gtx.table.Builder) -> Merger {
+    let order: Vec<Vec<u64>> = []
+    for _ in 0..levels.len() { order.push([]) }
+    let kept: Vec<f64> = []
+    for l in levels { kept.push(l) }
+    Merger { traces: [], nodes: [], free: [], order, ends: Map.new<End, u64>(), more: Map.new<End, Vec<u64>>(), row: 0, gap: 0, grid, levels: kept, field: field.clone(), out }
+}
+
+/// The layer of the lines done.
+priv fn Merger.layer(move m: Merger) -> gtx.table.Layer { m.out.finish() }
+
+priv fn Merger.front(m: Merger, id: u64) -> Pt { m.nodes[m.traces[id].front].p }
+
+priv fn Merger.back(m: Merger, id: u64) -> Pt { m.nodes[m.traces[id].back].p }
+
+/// A new node at `p`, linked to nothing.
+priv fn Merger.node(mut m: Merger, p: Pt) -> u64 {
+    let n = m.free.len()
+    if n > 0 {
+        let k = m.free[n - 1]
+        m.free.truncate(n - 1)
+        m.nodes[k] = LinePoint { p, a: NO_NODE, b: NO_NODE }
+        return k
+    }
+    m.nodes.push(LinePoint { p, a: NO_NODE, b: NO_NODE })
+    m.nodes.len() - 1
+}
+
+/// Links node `k` to node `to`, at the end of a line, where one side is free.
+priv fn Merger.attach(mut m: Merger, k: u64, to: u64) {
+    if m.nodes[k].a == NO_NODE { m.nodes[k].a = to } else { m.nodes[k].b = to }
+}
+
+priv fn Merger.link(mut m: Merger, j: u64, k: u64) {
+    m.attach(j, k)
+    m.attach(k, j)
+}
+
+/// The node beside `k` that is not `from`.
+priv fn Merger.next(m: Merger, k: u64, from: u64) -> u64 {
+    let n = m.nodes[k]
+    if n.a == from || n.a == NO_NODE { n.b } else { n.a }
+}
+
+/// Drops end node `k` of a line, whose one neighbor becomes the end, and returns that neighbor.
+priv fn Merger.drop_node(mut m: Merger, k: u64) -> u64 {
+    let c = m.next(k, NO_NODE)
+    if m.nodes[c].a == k { m.nodes[c].a = NO_NODE } else { m.nodes[c].b = NO_NODE }
+    m.free.push(k)
+    c
+}
+
+priv fn Merger.push_back(mut m: Merger, id: u64, p: Pt) {
+    let k = m.node(p)
+    m.link(m.traces[id].back, k)
+    m.traces[id].back = k
+}
+
+priv fn Merger.push_front(mut m: Merger, id: u64, p: Pt) {
+    let k = m.node(p)
+    m.link(m.traces[id].front, k)
+    m.traces[id].front = k
+}
+
+priv fn Merger.pop_back(mut m: Merger, id: u64) { m.traces[id].back = m.drop_node(m.traces[id].back) }
+
+priv fn Merger.pop_front(mut m: Merger, id: u64) { m.traces[id].front = m.drop_node(m.traces[id].front) }
+
+/// The oldest trace from `from` on with an end at `k`, or `best` if it is older.
+priv fn Merger.oldest(m: Merger, k: End, from: u64, best: u64) -> u64 {
+    let out = best
+    if m.ends.get_cloned(k) is .Some(id) {
+        if id >= from && id < out { out = id }
+        if m.more.len() == 0 { return out }
+        if m.more.get_view(k) is .Some(ids) {
+            for i in ids {
+                if i >= from && i < out { out = i }
+            }
+        }
+    }
+    out
+}
+
+priv fn Merger.index(mut m: Merger, id: u64) {
+    let level = m.traces[id].level
+    m.add_end(end_of(level, m.front(id)), id)
+    m.add_end(end_of(level, m.back(id)), id)
+}
+
+priv fn Merger.unindex(mut m: Merger, id: u64) {
+    let level = m.traces[id].level
+    m.drop_end(end_of(level, m.front(id)), id)
+    m.drop_end(end_of(level, m.back(id)), id)
+}
+
+priv fn Merger.add_end(mut m: Merger, k: End, id: u64) {
+    if m.ends.contains(k) { m.more.push_entry(k, id) } else { m.ends.insert(k, id) }
+}
+
+priv fn Merger.drop_end(mut m: Merger, k: End, id: u64) {
+    let first = m.ends.get_cloned(k) ?? NO_TRACE
+    if first == NO_TRACE { return }
+    if first == id && m.more.len() == 0 {
+        m.ends.remove(k)
+        return
+    }
+    let rest = m.more.remove(k) ?? []
+    let kept: Vec<u64> = []
+    let dropped = first == id
+    for i in rest {
+        if i == id && !dropped { dropped = true } else { kept.push(i) }
+    }
+    if first == id {
+        if kept.len() == 0 {
+            m.ends.remove(k)
+            return
+        }
+        m.ends.insert(k, kept[kept.len() - 1])
+        kept.truncate(kept.len() - 1)
+    }
+    if kept.len() > 0 { m.more.insert(k, kept) }
+}
+
+/// Joins the piece from `s` to `e` at level `level`.
+priv fn Merger.add(mut m: Merger, level: u64, s: Pt, e: Pt) {
+    if same(s, e) { return }
+    let it = m.oldest(end_of(level, s), 0, m.oldest(end_of(level, e), 0, NO_TRACE))
+    if it == NO_TRACE {
+        let id = m.traces.len()
+        let a = m.node(s)
+        let b = m.node(e)
+        m.link(a, b)
+        m.traces.push(Trace { level, front: a, back: b, row: m.row, live: true })
+        m.order[level].push(id)
+        m.index(id)
+        return
+    }
+    m.unindex(it)
+    // The first of these that holds, as GDAL tries them.
+    let f = m.front(it)
+    let b = m.back(it)
+    if same(b, e) { m.push_back(it, s) } else if same(f, e) { m.push_front(it, s) } else if same(b, s) { m.push_back(it, e) } else { m.push_front(it, e) }
+    m.traces[it].row = m.row
+    let f2 = m.front(it)
+    let b2 = m.back(it)
+    let other = m.oldest(end_of(level, f2), it + 1, m.oldest(end_of(level, b2), it + 1, NO_TRACE))
+    if other == NO_TRACE {
+        m.index(it)
+        return
+    }
+    m.unindex(other)
+    let of = m.front(other)
+    let ob = m.back(other)
+    let kept = it
+    let o = m.traces[other]
+    if same(b2, of) {
+        // This line, then the other.
+        m.pop_back(it)
+        m.link(m.traces[it].back, o.front)
+        m.traces[it].back = o.back
+        m.traces[other].live = false
+    } else if same(ob, f2) {
+        // The other line, then this one.
+        m.pop_front(it)
+        m.link(o.back, m.traces[it].front)
+        m.traces[other].back = m.traces[it].back
+        m.traces[other].row = m.row
+        m.traces[it].live = false
+        kept = other
+    } else if same(b2, ob) {
+        // This line, then the other backward.
+        m.pop_back(it)
+        m.link(m.traces[it].back, o.back)
+        m.traces[it].back = o.front
+        m.traces[other].live = false
+    } else {
+        // The other line backward, then this one.
+        m.pop_front(it)
+        m.link(o.front, m.traces[it].front)
+        m.traces[it].front = o.back
+        m.traces[other].live = false
+    }
+    // A line that closes into a ring is done.
+    if same(m.front(kept), m.back(kept)) { m.finish(kept) } else { m.index(kept) }
+}
+
+/// Puts trace `id` in the layer, and its nodes up for use again.
+priv fn Merger.finish(mut m: Merger, id: u64) {
+    m.traces[id].live = false
+    let t = m.traces[id]
+    let g = m.grid
+    // Counted first, so that the line holds just its points.
+    let n: u64 = 0
+    let k = t.front
+    let from = NO_NODE
+    while k != NO_NODE {
+        n += 1
+        let next = if k == t.back { NO_NODE } else { m.next(k, from) }
+        from = k
+        k = next
+    }
+    let line: Vec<gtx.geom.Coord> = Vec.with_capacity(n)
+    k = t.front
+    from = NO_NODE
+    while k != NO_NODE {
+        let p = m.nodes[k].p
+        // GDAL's `x0 + dx * x + rx * y`, fused as clang fuses it, and the same for y.
+        line.push(gtx.geom.xy(fused(p.y, g.rx, fused(p.x, g.dx, g.x0)), fused(p.y, g.dy, fused(p.x, g.ry, g.y0))))
+        let next = if k == t.back { NO_NODE } else { m.next(k, from) }
+        m.free.push(k)
+        from = k
+        k = next
+    }
+    m.out.push(.LineString(line), .Null, [gtx.table.Prop { key: m.field.clone(), value: .Float(m.levels[t.level]) }])
+}
+
+/// The lines no piece joined in this row of squares are done: level by level, oldest first.
+priv fn Merger.end_row(mut m: Merger) {
+    for level in 0..m.order.len() {
+        let n = m.order[level].len()
+        if n == 0 { continue }
+        let kept: u64 = 0
+        for i in 0..n {
+            let id = m.order[level][i]
+            if !m.traces[id].live { continue }
+            if m.traces[id].row != m.row {
+                m.unindex(id)
+                m.finish(id)
+            } else {
+                m.order[level][kept] = id
+                kept += 1
+            }
+        }
+        m.order[level].truncate(kept)
+    }
+    m.row += 1
+}
+
+/// Every line left is done, level by level, oldest first.
+priv fn Merger.end_all(mut m: Merger) {
+    for level in 0..m.order.len() {
+        for i in 0..m.order[level].len() {
+            let id = m.order[level][i]
+            if m.traces[id].live {
+                m.unindex(id)
+                m.finish(id)
+            }
+        }
+        m.order[level].clear()
+    }
+}
