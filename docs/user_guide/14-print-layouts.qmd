@@ -1,0 +1,271 @@
+---
+title: "Print Layouts"
+guide-section: "Maps"
+lightbox: auto
+---
+
+# Print Layouts
+
+A layout is a page to print, with a map on it and what a reader needs to make sense of the map: a
+title, a legend, a scale bar, a north arrow, a line of credit, text, and an inset that shows where
+the map is. `gtx layout` draws a page as PDF, SVG or PNG. It lays out a standard page by itself, or
+draws any page that a layout file describes, with as many maps as it places. The app lays out the
+standard page in its [Layout view](the-app.qmd#laying-out-a-page).
+
+## A First Page
+
+This draws Africa in the world style from [Installation](installation.qmd), in an equal-area
+projection centered on it, on an A4 page:
+
+```{.bash filename="Terminal"}
+gtx layout --style world.json -o africa.pdf --title "Africa" \
+  --crs "+proj=laea +lat_0=0 +lon_0=17" --bbox -20,-36,55,38 \
+  --inset --credit "Data: Natural Earth"
+```
+
+```text
+wrote africa.pdf: an A4 page on its side, 297 × 210 mm, its map in +proj=laea +lat_0=0 +lon_0=17 +x_0=0 +y_0=0 +ellps=GRS80 +units=m, with an inset
+```
+
+![Africa, laid out on an A4 page](images/africa-page.png){fig-alt="An A4 page on its side. 'Africa' is across the top in bold. Under it, the map of Africa in the world style fills most of the page, with the countries in soft colors and labeled, the rivers and lakes in blue and the capitals as red dots. In the map's top right corner, an inset shows the whole Earth as a disk, with Africa outlined on it in red. To the right of the map is the legend, with Capitals, Rivers and Lakes, then the seven colors of Countries, and under it a scale bar of 0, 500 and 1000 km and a north arrow. 'Data: Natural Earth' is in small type in the map's bottom right corner."}
+
+The picture is the same page drawn as a PNG, with `-o africa-page.png --dpi 120`.
+
+The options for the map are those of [`gtx render`](drawing-maps.qmd): INPUTs or a `--style` say
+what it draws, `--crs` the projection, and `--bbox` the box it frames, in longitude and latitude.
+Without a box, the map shows all of its data. `--title` sets the title across the top, and
+`--credit` a line of credit in the map's bottom right corner. `--inset` adds an inset in the map's
+top right corner: a map of all of the data, with what the main map shows outlined in red on it.
+
+### The Standard Layout
+
+Without a layout file, the page is laid out as the one above. The title is across the top, 20
+points and bold, and the page keeps 10 mm clear at its edges. On a page on its side, the legend,
+scale bar and north arrow are to the right of the map; on an upright page, they are under it,
+with the legend at the left. The map takes the rest. The legend has a key for each area, line and
+circle layer with features in view, the top one first, as [Legends](#legends-scale-bars-and-north-arrows)
+describes.
+
+`--size` picks the page: `A5`, `A4`, `A3`, `A2`, `A1`, `A0`, `Letter`, `Legal` or `Tabloid`, or
+`WIDTHxHEIGHT` in millimeters, as `300x200`. A4 is the default. `--orientation` turns it,
+`landscape` or `portrait`, and landscape is the default:
+
+```{.bash filename="Terminal"}
+gtx layout countries.geojson --style income.json -o income.pdf --title "Income Groups" \
+  --size Letter --orientation portrait
+```
+
+A page's sides are at most 2000 mm.
+
+## PDF, SVG and PNG
+
+The extension of `-o` gives the format. Areas, lines and text are drawn as vectors in every format
+but PNG, so a page prints sharp at any size:
+
+- **PDF** embeds the fonts it uses, DejaVu Sans and DejaVu Sans Bold, with only the letters on the
+  page, so it looks the same on any computer and any printer. Its text stays text, to select,
+  copy and search. Its document title is the page's title.
+- **SVG** embeds the same fonts, so it too looks the same everywhere, and keeps its text as
+  `<text>` elements. `--text paths` draws the text as outlines instead, for a program that reads no
+  fonts in SVG. Without `-o`, or with `-o -`, the SVG goes to standard output.
+- **PNG** is drawn by GroundTruth itself, at `--dpi` pixels to the inch, 150 unless it says. An
+  A4 page at 150 dpi is 1754 × 1241 pixels.
+
+A raster on the page is drawn as a picture at `--dpi`, in every format. Features are cut to a
+little more than their map's frame, and positions closer than a quarter of a point to the last one
+are left out, so detail too fine to print stays out of the file.
+
+## Layout Files
+
+A layout file says what is placed on the page, and where, in JSON. This is `hemispheres.json`, from
+[Installation](installation.qmd), which places two maps side by side:
+
+```{.json filename="hemispheres.json"}
+{
+  "format": "groundtruth-layout",
+  "version": 1,
+  "page": {"size": "A4", "orientation": "landscape", "background": "#fbfaf7"},
+  "elements": [
+    {"type": "title", "frame": [10, 10, 277, 12], "text": "The Two Hemispheres", "align": "center"},
+    {"type": "map", "id": "west", "frame": [14, 30, 128, 128], "style": "world.json",
+     "crs": "+proj=ortho +lat_0=0 +lon_0=-80", "border": 0},
+    {"type": "map", "id": "east", "frame": [155, 30, 128, 128], "style": "world.json",
+     "crs": "+proj=ortho +lat_0=0 +lon_0=100", "border": 0},
+    {"type": "text", "frame": [14, 161, 128, 6], "text": "Western Hemisphere", "size": 11,
+     "align": "center", "bold": true},
+    {"type": "text", "frame": [155, 161, 128, 6], "text": "Eastern Hemisphere", "size": 11,
+     "align": "center", "bold": true},
+    {"type": "legend", "frame": [14, 174, 150, 26], "layers": ["lakes", "rivers", "capitals"],
+     "title": "Water and cities"},
+    {"type": "text", "frame": [170, 176, 113, 20], "size": 8, "align": "right",
+     "text": "Each hemisphere as seen from far out in space, centered on the equator.\nData: Natural Earth."}
+  ]
+}
+```
+
+Give it to `gtx layout` as an operand:
+
+```{.bash filename="Terminal"}
+gtx layout hemispheres.json -o hemispheres.pdf
+```
+
+![The two hemispheres, from a layout file](images/hemispheres.png){fig-alt="An A4 page on its side, on off-white paper. 'The Two Hemispheres' is centered across the top in bold. Under it are two globes side by side in the world style, the Western Hemisphere on the left, with the Americas, and the Eastern Hemisphere on the right, with Europe, Africa, Asia and Australia, each named in bold under it. At the bottom left is a legend titled 'Water and cities', with Capitals, Rivers and Lakes, and at the bottom right, in small type set to the right, 'Each hemisphere as seen from far out in space, centered on the equator. Data: Natural Earth.'"}
+
+Each element has a `type` and a `frame`, `[x, y, width, height]` in millimeters from the page's top
+left corner. The elements are drawn in order, each over those before it, so a box listed first is
+under what follows, and an inset listed after its map is over it. The paths in a layout file are
+read from the folder it is in. Its maps' data can also be https URLs of public data, as `gtx
+render` reads them, but the layout file itself is read only from this computer: an https URL given
+as an operand is a layer, never a layout.
+
+The `page` has a `size`, a name as `--size` takes one or `[width, height]` in millimeters; an
+`orientation`, for a size by name; a `margin`, the room the standard layout keeps clear, 10 mm
+unless it says; and a `background`, white unless it says.
+
+### What Each Element Takes
+
+| `type` | What it draws | Keys |
+|---|---|---|
+| `map` | a map, clipped to its frame | `id`, `style`, `data`, `crs`, `bbox`, `center`, `scale`, `labels`, `background`, `border`, `border-color`, `credit` and `inset-of` |
+| `title` | a title, centered from top to bottom, made smaller until it fits | `text`, `size`, `align`, `bold` and `color` |
+| `text` | lines of text from the top of its frame, broken between words to fit its width | `text`, `size`, `align`, `bold` and `color` |
+| `legend` | what the colors and symbols of a map stand for | `map`, `title`, `layers`, `size`, `color`, `fill`, `border` and `border-color` |
+| `scale-bar` | a bar of lengths easy to read, measured at its map's center | `map`, `units`, `size` and `color` |
+| `north-arrow` | an arrow pointing north at its map's center | `map` and `color` |
+| `box` | a filled or outlined box, as a panel to set text on | `fill`, `border` and `border-color` |
+
+A `size` is in points. A title is 20 points and bold unless it says, text is 10, a legend 8 and a
+scale bar 7. `align` is `left`, `center` or `right`. A color is written as a style writes one, as
+`#1f78b4`, `rgba(0, 0, 0, 0.5)` or `navy`; text and lines are near-black unless it says. A
+`border` is the width of the frame's edge in points: a map's and a box's are 0.75, and a legend
+has none.
+
+### Maps
+
+A map draws its `style`, a MapLibre style as `--style` takes one, or its `data`, a list of
+layers drawn in plain colors, or both, as `gtx render` draws them. Its `crs` is the one it is drawn
+in, and without one, its style's `gtx:crs` or its first layer's.
+
+What a map shows is, in this order:
+
+- a `bbox`, `[west, south, east, north]` in degrees, framed in it;
+- a `center`, `[longitude, latitude]`, and a `scale`, the N of 1:N, so that a page's maps can be
+  drawn at a scale a reader measures them by. Either one alone keeps the other as all of its
+  data has it;
+- all of its data.
+
+`labels: false` leaves its labels out, and `credit` sets a line of credit in its bottom right
+corner. Each map has an `id`, which the legends, scale bars, north arrows and insets name it by.
+One without an `id` is `map`, then `map2`, and so on, and an element that names no map is of the
+first.
+
+A map with an `inset-of` is an inset: it outlines the frame of the map it names in red, lightly
+filled when the whole frame is in view, or marks it with a dot when it is too small to see. An
+inset with no `style` or `data` of its own draws those of its map, in its map's CRS unless it
+gives one, and all of its data unless it gives a box or a center. Maps that draw the same style,
+data and CRS, as such an inset does, read them once.
+
+### Legends, Scale Bars and North Arrows
+
+A legend keys what its map shows, as its style draws it: each area, line and circle layer with
+features in view has a part, the top layer first. A layer of one color is one key, with the
+layer's name. A layer colored by a `match`, `step`, `interpolate` or `case` has a key for each
+class under its name, as the legend of `hemispheres.json` would have for the seven colors of its
+countries if its `layers` did not leave them out. `layers` lists the ids of the style's layers
+it keys; without it, it keys them all. Its `title` is "Legend" unless it says, and `""` leaves it
+out. A legend is set in as many columns as its frame needs, and made smaller until it fits.
+
+A scale bar measures its map at the map's center, in `metric` units, meters and kilometers, or
+`imperial` ones, feet and miles. Its lengths are 1, 2 or 5 times a power of ten, as long as fit its
+frame. On a map of the whole world, where the scale differs a great deal across the map, it holds
+only at the center.
+
+A north arrow points to the north at its map's center, so on a polar map it is turned as the
+meridians are there.
+
+### The Command Line and a Layout File
+
+With a layout file, the options change its first map: INPUTs replace its `data`, and `--style`,
+`--crs`, `--bbox` and `--credit` what it says of them. `--title` changes the text of its first
+title, or gives the document a title when it has none. `--size`, `--orientation` and `--inset`
+are for the standard layout, and are refused with a layout file, since it gives its page and its
+maps.
+
+`-o` with a `.json` file writes the layout instead of drawing it, with its paths from where it is
+written. That is a way to start a layout file from the standard one, and then move and add to
+what is on it:
+
+```{.bash filename="Terminal"}
+gtx layout countries.geojson lakes.geojson -o world-page.json --title "The World"
+```
+
+```{.json filename="world-page.json"}
+{
+  "format": "groundtruth-layout",
+  "version": 1,
+  "page": {
+    "size": "A4",
+    "orientation": "landscape"
+  },
+  "elements": [
+    {
+      "type": "title",
+      "frame": [10, 10, 277, 12],
+      "text": "The World"
+    },
+    {
+      "type": "map",
+      "frame": [10, 26, 205.52, 174],
+      "id": "map",
+      "data": ["countries.geojson", "lakes.geojson"]
+    },
+    {
+      "type": "legend",
+      "frame": [220.52, 26, 66.48, 140]
+    },
+    {
+      "type": "scale-bar",
+      "frame": [220.52, 188, 46.48, 12]
+    },
+    {
+      "type": "north-arrow",
+      "frame": [273, 176, 14, 24]
+    }
+  ]
+}
+```
+
+What an element is when it says no more is left out of the file. `gtx layout world-page.json -o
+world.pdf` draws it.
+
+## Warnings and Errors
+
+What doesn't fit is drawn as well as it can be, with a warning on standard error:
+
+```text
+warning: a legend is cut off at the edge of its frame
+```
+
+The warnings are for a title that doesn't fit its frame at the smallest size it is made, text cut
+off at the bottom of its frame, a legend cut off at its frame's edge, and a legend with nothing
+to show. `--quiet` leaves them out, with the summary.
+
+A layout that can't be drawn is an error, with one of these codes:
+
+| Code | What is wrong |
+|------|---------------|
+| `layout-invalid` | the layout file is not JSON, or breaks its rules, as a `frame` of three numbers does |
+| `layout-unknown` | a `type`, key or word that a layout doesn't have; the error says which was meant |
+| `layout-size` | a page or a frame of no size, a frame off the page, or a page larger than 2000 mm |
+| `layout-map` | an element names a map the layout doesn't have, or a map can't be framed as it says |
+| `layout-version` | the layout file is of a later version, from a newer GroundTruth |
+
+For example:
+
+```text
+error[layout-unknown]: hemispheres.json: element 6: `type` is `map`, `title`, `text`, `legend`, `scale-bar`, `north-arrow` or `box`, not `legnd`; did you mean `legend`?
+```
+
+The exit status is 1 for these, and for the errors of the maps' styles and data, which are those
+of [Map Styles](map-styles.qmd#errors). A mistake in the command, such as a `--size` that is no
+page, or `--inset` with a layout file, has status 2. See [Scripting](scripting.qmd).
