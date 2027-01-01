@@ -15,12 +15,12 @@ priv fn op_spec(mut s: cli.Spec, o: gtx.ops.Op) {
             value_arg(mut s, cmd, param.name, param.kind.metavar(), param.doc, param_offer(param.kind))
         }
     }
-    input_spec(mut s, cmd)
+    if o.input == .Raster { raster_input_spec(mut s, cmd) } else { input_spec(mut s, cmd) }
     if is_report(o) {
         flag_arg(mut s, cmd, "json", "Print the report as JSON instead of text.")
         flag_arg(mut s, cmd, "quiet", "Print no warnings on standard error.")
     } else {
-        output_spec(mut s, cmd)
+        if o.output == .Raster { raster_output_spec(mut s, cmd) } else { output_spec(mut s, cmd) }
         flag_arg(mut s, cmd, "json", "Print the operation's report as JSON on standard output.")
         flag_arg(mut s, cmd, "quiet", "Print no summary or warnings on standard error.")
     }
@@ -32,7 +32,7 @@ priv fn param_offer(kind: gtx.ops.Kind) -> Offer {
     match kind {
         .Crs => crs_codes(),
         .Choice(words) => .Words(words.clone()),
-        .Layer => .Files,
+        .Layer | .Raster | .Rasters => .Files,
         _ => .Nothing,
     }
 }
@@ -81,17 +81,21 @@ priv struct Done {
     held: Vec<(str, Vec<u8>)>
     /// The report, as JSON.
     report: str
-    /// When held: what the operation said, the warnings, and the layer it made.
+    /// When held: what the operation said, the warnings, and the layer or raster it made.
     text: str = ""
     warnings: Vec<str> = []
     layer: Option<gtx.table.Layer> = .None
+    raster: Option<gtx.raster.Raster> = .None
 }
 
 /// Runs the operation `o` as `p` gives it, in `mode`, at the time `at`. With `hash`, the files
 /// read and written are hashed.
 priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Done needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let cmd = o.command
-    if p.positionals.len() == 0 { fail usage("`gtx $cmd` needs an INPUT layer: a file, or `-` for GeoJSON on standard input") }
+    let on_raster = o.input == .Raster
+    if p.positionals.len() == 0 {
+        fail usage(if on_raster { "`gtx $cmd` needs an INPUT raster: a GeoTIFF, or `-` for one on standard input" } else { "`gtx $cmd` needs an INPUT layer: a file, or `-` for GeoJSON on standard input" })
+    }
     let most: u64 = if is_report(o) { 1 } else { 2 }
     if p.positionals.len() > most {
         let what = if is_report(o) { "one INPUT" } else { "an INPUT and an OUTPUT" }
@@ -105,13 +109,21 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
     }
     let to_stdout = output == "" || output == "-"
     let several = o.output == .Layers
+    let makes_raster = o.output == .Raster
     // A bad OUTPUT is found before INPUT is read.
     let as_format = if several { layers_format(cmd, output, p)? } else { Format.GeoJson }
     let json = has_flag(p, "json")
     if json && !is_report(o) && to_stdout {
-        fail usage("`--json` prints the report on standard output, where the layer would go; give an OUTPUT file")
+        let made = if makes_raster { "raster" } else { "layer" }
+        fail usage("`--json` prints the report on standard output, where the $made would go; give an OUTPUT file")
     }
-    if !is_report(o) && !several { let _ = output_format(output, p)? }
+    if makes_raster {
+        raster_output(cmd, output)?
+    } else if !is_report(o) && !several {
+        let _ = output_format(output, p)?
+    }
+    let writing = if makes_raster { raster_writing(p)? } else { gtx.raster.WriteOptions.defaults() }
+    if on_raster { raster_path("INPUT", input)? }
     // A version kept for replay takes only the parameters it had.
     for param in find_op(cmd)?.params {
         let own = for q in o.params {
@@ -133,30 +145,57 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
     let named = try { gtx.ops.layer_params(o.key(), params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
     let layers: Vec<(str, gtx.table.Layer)> = []
     let files: Vec<gtx.ops.FileDigest> = []
-    let layer_warnings: Vec<str> = []
+    let other_warnings: Vec<str> = []
     for (name, path) in named {
         if path == "-" { fail usage("`--$name` names a file; standard input can only be INPUT") }
         let other = read_layer(path, stem_of(path), plain_line(path)?, .All, hash)?
         tell_read(p, path, other, mut noticed)
-        for w in other.warnings { layer_warnings.push("$path: $w") }
+        for w in other.warnings { other_warnings.push("$path: $w") }
         for f in other.files { files.push(f.clone()) }
         layers.push((name.clone(), other.layer))
     }
     // An operation with a window, as `clip` has its box or mask, needs only what meets it.
     let window = try { gtx.ops.window(o.key(), params, layers)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
-    let want = if window is .Some(w) { Want.Window(w) } else { Want.All }
-    let read = read_layer(input, stem_of(input), p, want, hash)?
-    tell_read(p, input, read, mut noticed)
-    let all_read: Vec<gtx.ops.FileDigest> = read.files.clone()
+    let all_read: Vec<gtx.ops.FileDigest> = []
+    let warned: Vec<str> = []
+    let on_layer = gtx.table.Layer.new("", gtx.crs.Crs.wgs84())
+    let on_cells: Option<RasterRead> = .None
+    // What INPUT covers, which is all of a raster that a parameter names that is needed.
+    let near: Option<gtx.ops.Window> = .None
+    if on_raster {
+        let want = RasterWant { window, pad: 1, level: overview_option(p)?, crs: crs_option(p, "input-crs")? }
+        let read = read_raster(input, stem_of(input), want, hash)?
+        let what = if option(p, "mask") != .None { "that meet the mask's box" } else { "that meet the box" }
+        tell_raster_read(p, input, read, what, mut noticed)
+        for f in read.files { all_read.push(f.clone()) }
+        for w in read.warnings { warned.push("$input: $w") }
+        on_cells = .Some(move read)
+    } else {
+        let want = if window is .Some(w) { Want.Window(w) } else { Want.All }
+        let read = read_layer(input, stem_of(input), p, want, hash)?
+        tell_read(p, input, read, mut noticed)
+        for f in read.files { all_read.push(f.clone()) }
+        for w in read.warnings { warned.push("$input: $w") }
+        let b = read.layer.bbox()
+        if !b.is_empty() { near = .Some(gtx.ops.Window { bbox: b, crs: .Some(read.layer.crs.clone()) }) }
+        on_layer = move read.layer
+    }
+    let rasters = read_named_rasters(o, p, params, near, input, hash, mut noticed, mut files, mut other_warnings)?
     for f in files {
         if digest_at(all_read, f.path) == .None { all_read.push(f.clone()) }
     }
+    for w in other_warnings { warned.push(w.clone()) }
     if mode is .Replay(e, _) { same_reads(e, all_read)? }
-    let r = try { gtx.ops.run_with(o.key(), move read.layer, params, layers)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let r = try {
+        if on_cells.take() is .Some(read) {
+            gtx.ops.run_raster(o.key(), move read.raster, .Some(read.tiff), params, layers, rasters)?
+        } else {
+            gtx.ops.run_with_rasters(o.key(), move on_layer, params, layers, rasters)?
+        }
+    } catch {
+        gtx.ops.Error { code, message } => fail op_failure(code, message),
+    }
     let hold = mode is .Hold
-    let warned: Vec<str> = []
-    for w in read.warnings { warned.push("$input: $w") }
-    for w in layer_warnings { warned.push(w.clone()) }
     if !hold {
         for w in warned { tell(p, "warning: $w") }
     }
@@ -171,6 +210,34 @@ priv fn op_run(o: gtx.ops.Op, p: Parsed, mode: Mode, hash: bool, at: str) -> Don
         }
         say(if json { "${r.report}\n" } else { r.text.clone() })?
         for w in r.warnings { tell(p, "warning: $w") }
+        return done
+    }
+    if makes_raster {
+        let made = r.raster.take() ?? fail failure("op-output", "`gtx $cmd` made no raster")
+        let bytes = try { gtx.raster.write(made, writing)? } catch { gtx.raster.Error { code, message } => fail failure(code, message) }
+        let path = if to_stdout { "-" } else { output.clone() }
+        if hash { done.wrote = [gtx.ops.FileDigest.of(path, bytes)] }
+        if hold {
+            for w in r.warnings { warned.push(w.clone()) }
+            done.held.push((path.clone(), move bytes))
+            done.text = r.text.clone()
+            done.warnings = warned
+            done.raster = .Some(move made)
+            return done
+        }
+        if r.text != "" { tell(p, std.text.trim_end(r.text)) }
+        for w in r.warnings { tell(p, "warning: $w") }
+        if mode is .Replay(e, write) {
+            same_writes(e, done.wrote)?
+            same_report(e, r.report)?
+            done.held.push((path.clone(), bytes.clone()))
+            if !write { return done }
+        }
+        write_bytes(path, bytes)?
+        if !to_stdout {
+            tell(p, "wrote $output (${raster_text(made)})")
+            if json { say("${r.report}\n")? }
+        }
         return done
     }
     if several {
@@ -302,13 +369,15 @@ pub struct LoggedRun {
     pub entry: gtx.ops.Entry
     /// The layer it made, what it said of it, and what was lost reading and writing.
     pub layer: gtx.table.Layer
+    /// The raster it made, for an operation that makes one.
+    pub raster: Option<gtx.raster.Raster> = .None
     pub text: str
     pub warnings: Vec<str>
     /// What it would have written to OUTPUT, which it does not write.
     pub bytes: Vec<u8>
 }
 
-/// Runs the layer operation `call` asks for, as `gtx` would with `--log`, reading what it reads
+/// Runs the layer or raster operation `call` asks for, as `gtx` would with `--log`, reading what it reads
 /// as `gtx` does, but writing nothing: what it would write is given back, with its entry for the
 /// op log.
 pub fn run_for_log(call: OpCall) -> LoggedRun needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { OpenError } {
@@ -329,7 +398,7 @@ pub fn run_for_log(call: OpCall) -> LoggedRun needs { std.sys.Fs, std.sys.Stdio,
         let bytes: Vec<u8> = []
         for (_, b) in done.held { bytes = b.clone() }
         let layer = done.layer.take() ?? gtx.table.Layer.new("", gtx.crs.Crs.wgs84())
-        LoggedRun { entry: e, layer, text: done.text.clone(), warnings: done.warnings.clone(), bytes }
+        LoggedRun { entry: e, layer, raster: done.raster.take(), text: done.text.clone(), warnings: done.warnings.clone(), bytes }
     } catch {
         Failure { code, message, usage: _ } => fail OpenError { code, message },
     }
@@ -399,8 +468,11 @@ priv fn bad_epoch(v: str) -> Failure {
 /// The options for reading, and for a layer operation writing, that `p` gives, as the op log
 /// records them.
 priv fn logged_options(o: gtx.ops.Op, p: Parsed) -> Vec<(str, std.json.Value)> {
-    let names: Vec<str> = ["input-format", "input-crs", "x", "y", "wkt", "delimiter"]
-    if !is_report(o) {
+    let names: Vec<str> = if o.input == .Raster { ["input-crs", "overview"] } else { ["input-format", "input-crs", "x", "y", "wkt", "delimiter"] }
+    if o.output == .Raster {
+        names.push("compression")
+        names.push("tile")
+    } else if !is_report(o) {
         names.push("format")
         names.push("digits")
     }
@@ -408,7 +480,8 @@ priv fn logged_options(o: gtx.ops.Op, p: Parsed) -> Vec<(str, std.json.Value)> {
     for n in names {
         if option(p, n) is .Some(v) { out.push((n.clone(), .Str { value: v })) }
     }
-    if !is_report(o) && has_flag(p, "rewind") { out.push(("rewind", .Bool { value: true })) }
+    let flag = if o.output == .Raster { "no-overviews" } else { "rewind" }
+    if !is_report(o) && has_flag(p, flag) { out.push((flag, .Bool { value: true })) }
     out
 }
 
@@ -505,6 +578,15 @@ priv fn input_rows(move input: (str, str)) -> Vec<(str, str)> {
     ]
 }
 
+/// The rows of help on reading INPUT as a raster.
+priv fn raster_input_rows() -> Vec<(str, str)> {
+    [
+        ("INPUT", "The raster: a GeoTIFF (.tif or .tiff), striped or tiled, as a COG is, or `-` for one on standard input. It can be an https URL of public data, of which only the parts that are read are fetched."),
+        ("--input-crs CRS", "The CRS of INPUT's cells, when the file does not say or says it wrongly."),
+        ("--overview N", "Read INPUT's overview N, from 1, one of the smaller copies of it the file holds, instead of its full cells; `gtx raster-info` lists them."),
+    ]
+}
+
 /// The row of help on `--log`.
 priv fn log_row() -> (str, str) {
     ("--log FILE", "Add a line to the op log FILE saying what the operation read, wrote and reported, with the BLAKE3 hash of each file, who ran it and when; `GTX_LOG` names a log too, and `GTX_ACTOR` who is running it: `user`, the default, `script:NAME` or `agent:NAME`. `SOURCE_DATE_EPOCH` sets when a line says the operation ran; with `GTX_DETERMINISTIC=1`, that is 1970-01-01T00:00:00Z when it is not set, and the operation took 0 ms, so the same operations make the same log. `gtx log` shows a log, and `gtx replay` runs it again.")
@@ -521,6 +603,18 @@ priv fn expression_rows() -> Vec<(str, str)> {
         ("logic", "`and`, `or` and `not`, with SQL's rules for null."),
         ("arithmetic", "`+`, `-`, `*`, `/` and `%`; `||` joins text."),
         ("functions", std.text.join(calls, ", ")),
+    ]
+}
+
+/// The language of `raster-calc`'s expressions, in brief.
+priv fn raster_expression_rows() -> Vec<(str, str)> {
+    [
+        ("rasters", "`A` is INPUT and `B`, `C` and so on are the rasters given `--with`, in order, each its first band; `A[2]` is band 2 of A."),
+        ("values", "Numbers (`12`, `1.5`, `2e6`), `pi`, `true` (1), `false` (0) and `null`, which leaves a cell with no value."),
+        ("comparisons", "`=`, `!=`, `<`, `<=`, `>`, `>=`, `is null` and `is not null`, each 1 or 0."),
+        ("logic", "`and`, `or` and `not`, with SQL's rules for null."),
+        ("arithmetic", "`+`, `-`, `*`, `/`, `%` and `^`, a power."),
+        ("functions", "abs(x), round(x), floor(x), ceil(x), sqrt(x), exp(x), ln(x), log10(x), sin(x), cos(x), tan(x), asin(x), acos(x), atan(x), atan2(y, x), pow(x, y), min(x, ...), max(x, ...), clamp(x, low, high), if(test, then, else), coalesce(x, ...)"),
     ]
 }
 
@@ -567,6 +661,17 @@ priv fn op_help(o: gtx.ops.Op) -> str {
             ("--quiet", "Print no summary or warnings on standard error."),
             log_row(),
         ]
+    } else if o.output == .Raster {
+        [
+            ("[OUTPUT]", "Where to write the result, as a GeoTIFF (.tif or .tiff): a COG, tiled and with overviews, which can be read in parts over https. It goes to standard output when there is none, or it is `-`, unless that is a terminal."),
+            ("-o, --output PATH", "OUTPUT, given as an option instead."),
+            ("--compression METHOD", "How the cells are compressed: `deflate`, `lzw`, `zstd` or `none`. The default is `deflate`."),
+            ("--tile N", "The width and height of a tile, in cells: a multiple of 16 from 16 to 4096. The default is 512."),
+            ("--no-overviews", "Write no overviews, the smaller copies of the raster that it is shown from zoomed out."),
+            ("--json", "Print the operation's report as JSON on standard output; needs an OUTPUT file."),
+            ("--quiet", "Print no summary or warnings on standard error."),
+            log_row(),
+        ]
     } else {
         [
             ("[OUTPUT]", "Where to write the result. GeoJSON goes to standard output when there is none, or it is `-`. A .shp is written with a .shx, .dbf, .prj and .cpg beside it. A .arrow or .feather is an Arrow IPC file, and a .arrows an Arrow IPC stream."),
@@ -579,7 +684,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
             log_row(),
         ]
     }
-    let inputs = input_rows(("INPUT", "The layer: ${input_kinds()}"))
+    let inputs = if o.input == .Raster { raster_input_rows() } else { input_rows(("INPUT", "The layer: ${input_kinds()}")) }
     let w = wider(wider(name_width(items), name_width(inputs)), name_width(outputs))
     if items.len() > 0 {
         out.push("\nParameters:\n")
@@ -596,7 +701,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
     }
     if takes_expr {
         out.push("\nExpressions:\n")
-        out.push(rows_at(expression_rows(), w))
+        out.push(rows_at(if o.input == .Raster { raster_expression_rows() } else { expression_rows() }, w))
     }
     if cmd == "validate" { out.push("\n${wrapped("The exit status is 1 when a feature has errors: a broken geometry, or one that fails a check asked for. Warnings alone leave it 0.", 0, COLUMNS)}\n") }
     if cmd == "doctor" {
@@ -630,6 +735,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         out.push("\n${wrapped("The expression is worked out for each feature from the values it had, so `--field pop --expr \"pop * 2\"` doubles each population once. A field whose name differs only in case from one the layer has cannot be added, since GeoPackage and shapefiles cannot keep both.", 0, COLUMNS)}\n")
     }
     if analysis_notes(cmd) != "" { out.push("\n${wrapped(analysis_notes(cmd), 0, COLUMNS)}\n") }
+    if raster_notes(cmd) != "" { out.push("\n${wrapped(raster_notes(cmd), 0, COLUMNS)}\n") }
     if o.examples.len() > 0 {
         out.push("\nExamples:\n")
         for x in o.examples { out.push(example_rows(o.example_line(x))) }
@@ -703,6 +809,49 @@ priv fn analysis_notes(cmd: str) -> str {
     ""
 }
 
+/// What `gtx OP --help` says of how an operation on rasters works, or nothing.
+priv fn raster_notes(cmd: str) -> str {
+    let tiles = "From a tiled GeoTIFF, such as a COG, only the tiles that are needed are read, and over https only those are fetched."
+    let edges = "A cell's slope is found from the eight cells around it, as `gdaldem` finds it, so the cells on the raster's edges, and those beside cells with no value, have none unless `--edges` is given."
+    let degrees = "In a grid in degrees, a degree of longitude is taken to be as long as it is at the grid's middle latitude, so a grid that spans more than 20° of latitude is warned about: warp it to a projected CRS first, or give `--scale`."
+    if cmd == "raster-info" {
+        return "The statistics are of every cell with a value, of INPUT's full cells or of the overview `--overview` names, which is quicker to read. The file's row says how the GeoTIFF is laid out: in tiles or strips, how it is compressed, its overviews, and whether it is a COG, a GeoTIFF laid out to be read in parts over https."
+    }
+    if cmd == "raster-convert" {
+        return "Cells with no value keep none, with the new nodata value. Converted to a type that cannot hold the old nodata value, as -99999 cannot be an `int16`, they take the type's own: the lowest value of a signed type, the highest of an unsigned one, and NaN of a float. Written as a GeoTIFF, the copy is a COG, so converting a striped GeoTIFF makes one that can be read in parts over https."
+    }
+    if cmd == "raster-clip" {
+        return "$tiles A box is put into the raster's CRS, and every cell it touches is kept. A mask is read whole and put into the raster's CRS; the cells whose centers are inside its polygons are kept, and the rest of the cells under its box are left with no value. With `--keep-extent`, the whole raster is read."
+    }
+    if cmd == "warp" {
+        return "As `gdalwarp` does, each new cell's center is put back into the old CRS, and its value found from the old cells there. New cells that fall outside the old raster, or on its cells with no value, have none: the nodata value, or 0 when there is none. The whole of INPUT is read, so a large raster needs memory for both it and the new one."
+    }
+    if cmd == "hillshade" || cmd == "slope" { return "$edges $degrees" }
+    if cmd == "aspect" { return edges }
+    if cmd == "contour" {
+        return "Lines are drawn as `gdal_contour` draws them: through the cells' centers, between which heights are taken to change evenly, and broken where they meet cells with no value. Each line is a feature with its height in `--field`; lines are not closed into polygons."
+    }
+    if cmd == "raster-calc" {
+        return "The rasters must be on one grid, of the same size, place and cell size, as `gtx warp` can put them, and are read whole. A cell with no value is null, and so is anything worked out from one, but for `coalesce`, `is null`, and `and` and `or` by SQL's rules. A division by 0 is null too, as is a value an integer `--type` cannot hold. Trigonometry is in degrees."
+    }
+    if cmd == "reclassify" {
+        return "The mapping is written as GDAL's `gdal raster reclassify` writes one. Ranges may not overlap, and a cell whose value no range takes is an error unless there is a `DEFAULT`. Cells with no value keep none unless there is a `NO_DATA` rule."
+    }
+    if cmd == "zonal-stats" {
+        return "The raster is read in only the cells under INPUT's extent. $tiles INPUT's features are put into the raster's CRS to be measured, and kept in their own. The statistics are of the cells with a value."
+    }
+    if cmd == "sample" {
+        return "The raster is read in only the cells around INPUT's extent. $tiles Each point is put into the raster's CRS; one outside the raster, or on a cell with no value, has no value. Of a multipoint, the first point is taken, and lines and polygons have no values; `gtx zonal-stats` measures them."
+    }
+    if cmd == "polygonize" {
+        return "Cells join when their values are exactly equal, so a raster of floats makes a polygon of nearly every cell; `gtx reclassify` puts its values into classes first. Polygons are drawn along the cells' edges, as `gdal_polygonize` draws them, in the raster's CRS."
+    }
+    if cmd == "rasterize" {
+        return "As `gdal_rasterize` burns them, a polygon burns the cells whose centers it holds, a line the cells it steps through, and a point the cell it is in. The raster is in the layer's CRS, so a layer in degrees makes cells in degrees; `gtx reproject` it first for cells in meters."
+    }
+    ""
+}
+
 priv fn ops_spec(mut s: cli.Spec) {
     let cmd = command(mut s, "ops", "Lists the operations, with their parameters as JSON Schema.")
     let names: Vec<str> = []
@@ -730,11 +879,11 @@ priv fn ops_command(p: Parsed) -> u8 needs { std.sys.Stdio } fails { Failure } {
     let gap = padded("", 2 + w + 2)
     let out: str = "Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n"
     for o in ops {
-        let kind = if is_report(o) { "reports on its input" } else if o.output == .Layers { "writes a folder of layers" } else { "writes a layer" }
+        let kind = if is_report(o) { "reports on its input" } else if o.output == .Layers { "writes a folder of layers" } else if o.output == .Raster { "writes a raster" } else { "writes a layer" }
         out.push("  ${padded(o.command, w)}  ${wrapped(o.summary, 2 + w + 2, COLUMNS)}\n$gap${o.key()}, $kind\n")
     }
     out.push("\n")
-    out.push(wrapped("A layer operation writes a new layer, or a folder of them; a report describes its input. `gtx help COMMAND` shows a command's parameters, `gtx ops COMMAND` gives them as JSON Schema, and `gtx ops --json` gives every operation.", 0, COLUMNS))
+    out.push(wrapped("An operation writes a new layer, a folder of them or a raster; a report describes its input. `gtx help COMMAND` shows a command's parameters, `gtx ops COMMAND` gives them as JSON Schema, and `gtx ops --json` gives every operation.", 0, COLUMNS))
     out.push("\n")
     say(out)?
     0
