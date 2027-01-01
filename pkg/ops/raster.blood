@@ -1,0 +1,539 @@
+/// The raster operations: describing, converting, clipping and warping rasters, terrain,
+/// contours, map algebra and classes, and between rasters and layers, zonal statistics, sampling,
+/// polygons and burning.
+namespace gtx.ops
+
+/// Runs the operation called `name` on the raster `input`, with parameters written as on the
+/// command line. `file` is the GeoTIFF it was read from, when it was, for `raster-info` to say how
+/// it is laid out; `layers` and `rasters` hold the layers and rasters its parameters name, read,
+/// as `layer_params` and `raster_params` give them.
+pub fn run_raster(name: str, move input: gtx.raster.Raster, file: Option<gtx.raster.Tiff>, args: [(str, str)], layers: [(str, gtx.table.Layer)], rasters: [(str, gtx.raster.Raster)]) -> Outcome fails { Error } {
+    let o = find(name)?
+    let a = bind(o, args)?
+    if o.input != .Raster { fail Error { code: "op-input", message: "`${o.command}` runs on a layer, not a raster" } }
+    let c = o.command
+    if c == "raster-info" { return raster_info(o, input, file) }
+    if c == "raster-convert" { return raster_convert(o, move input, a)? }
+    if c == "raster-clip" { return raster_clip(o, input, a, layers)? }
+    if c == "warp" { return raster_warp(o, move input, a)? }
+    if c == "hillshade" || c == "slope" || c == "aspect" { return raster_terrain(o, input, a)? }
+    if c == "contour" { return raster_contour(o, input, a)? }
+    if c == "raster-calc" { return raster_calc(o, move input, a, rasters)? }
+    if c == "reclassify" { return raster_reclassify(o, input, a)? }
+    if c == "polygonize" { return raster_polygonize(o, input, a)? }
+    fail Error { code: "op-unknown", message: "`${o.key()}` is registered but cannot run yet" }
+}
+
+priv fn raster_error(e: gtx.raster.Error) -> Error { Error { code: e.code.clone(), message: e.message.clone() } }
+
+priv fn number_arg(a: Args, name: str) -> Option<f64> { if arg(a, name) is .Number(x) { .Some(x) } else { .None } }
+
+priv fn flag_arg(a: Args, name: str) -> bool { if arg(a, name) is .Flag(b) { b } else { false } }
+
+priv fn numbers_arg(a: Args, name: str) -> Vec<f64> { if arg(a, name) is .Numbers(xs) { xs } else { [] } }
+
+priv fn cell_type_arg(a: Args, name: str) -> Option<gtx.raster.Kind> { gtx.raster.Kind.parse(text_arg(a, name)) }
+
+/// A whole number of at least 1 given for parameter `name`, or `.None`.
+priv fn count_arg(o: Op, a: Args, name: str) -> Option<u64> fails { Error } {
+    let x = number_arg(a, name) ?? (return .None)
+    if !(x >= 1.0) || x != std.f64.floor(x) { fail bad("`${o.command}` `$name` is a whole number of at least 1, not ${shown(x, 6)}") }
+    .Some(x.to_u64())
+}
+
+/// Band number `x`, from 1, of `r`, from 0.
+priv fn band_of(o: Op, name: str, x: f64, r: gtx.raster.Raster) -> u64 fails { Error } {
+    let n = r.bands.len()
+    if !(x >= 1.0) || x != std.f64.floor(x) || x > n.to_f64() {
+        let has = if n == 1 { "only band 1" } else { "bands 1 to $n" }
+        fail bad("`${o.command}` `$name` is a band from 1, and `${r.name}` has $has, so not ${shown(x, 6)}")
+    }
+    x.to_u64() - 1
+}
+
+/// The band given for `band`, from 0.
+priv fn band_arg(o: Op, a: Args, r: gtx.raster.Raster) -> u64 fails { Error } { band_of(o, "band", number_arg(a, "band") ?? 1.0, r)? }
+
+/// The raster given for parameter `name`, as it was read.
+priv fn given_raster(o: Op, rasters: [(str, gtx.raster.Raster)], name: str) -> gtx.raster.Raster fails { Error } {
+    for (n, r) in rasters {
+        if n == name { return r.clone() }
+    }
+    fail Error { code: "raster-missing", message: "`${o.command}` `$name` names a raster that was not read" }
+}
+
+/// A layer with no features, to stand for the layer an operation that gives a raster or a report
+/// on one does not give.
+priv fn no_layer(r: gtx.raster.Raster) -> gtx.table.Layer { gtx.table.Layer.new(r.name.clone(), r.crs.clone()) }
+
+/// `W × H cells`, or of one row or column, as it is.
+priv fn cells_text(w: u64, h: u64) -> str { "$w × $h ${if w * h == 1 { "cell" } else { "cells" }}" }
+
+priv fn bands_text(r: gtx.raster.Raster) -> str { "${plural(r.bands.len(), "band", "bands")} of ${r.kind.name()}" }
+
+/// What a raster is, for a report: its size, bands and type.
+priv fn push_raster_json(mut out: str, r: gtx.raster.Raster) {
+    out.push(",\"width\":${r.width},\"height\":${r.height},\"bands\":${r.bands.len()},\"type\":\"${r.kind.name()}\"")
+}
+
+/// An outcome for an operation that made a raster of one: how many cells went in, and the new
+/// raster.
+priv fn raster_outcome(o: Op, cells_in: u64, move out: gtx.raster.Raster, extra: str, move text: str, move warnings: Vec<str>) -> Outcome {
+    let report = report_start(o)
+    report.push(",\"cells_in\":$cells_in")
+    push_raster_json(mut report, out)
+    report.push(extra)
+    report.push("}")
+    Outcome { layer: no_layer(out), report, text, warnings, ok: true, raster: .Some(out) }
+}
+
+/// An outcome for an operation that made a layer of a raster.
+priv fn raster_layer_outcome(o: Op, input: gtx.raster.Raster, move layer: gtx.table.Layer, extra: str, move text: str, move warnings: Vec<str>) -> Outcome {
+    let report = report_start(o)
+    report.push(",\"cells_in\":${input.cells()},\"features_out\":${layer.len()}")
+    report.push(extra)
+    report.push("}")
+    Outcome { layer, report, text, warnings, ok: true }
+}
+
+/// The CRS of a raster for JSON: its code, or its PROJ string when it has none.
+priv fn crs_json(mut out: str, crs: gtx.crs.Crs) { gtx.table.push_json_str(mut out, if crs.code == "" { crs.proj_string() } else { crs.code.clone() }) }
+
+/// `layer` put in `crs`, the CRS of the raster an operation reads, with the transformation's
+/// warnings added to `warnings`; the features with positions it cannot show are left empty, and
+/// `lost_text` says what becomes of them, as "get no values".
+priv fn layer_in(l: gtx.table.Layer, crs: gtx.crs.Crs, lost_text: str, mut warnings: Vec<str>) -> gtx.table.Layer fails { Error } {
+    if l.crs == crs { return l.clone() }
+    let t = try { gtx.crs.Transformer.new(l.crs, crs)? } catch {
+        gtx.crs.Error { message, .. } => fail Error { code: "layer-crs", message: "cannot put `${l.name}`, in ${l.crs.label()}, in ${crs.label()}, the raster's CRS: $message" }
+    }
+    for w in t.warnings { warnings.push("`${l.name}`: $w") }
+    let out = l.clone()
+    out.crs = crs.clone()
+    if t.is_identity() { return out }
+    let lost: u64 = 0
+    for i in 0..out.geoms.len() {
+        let g = t.apply_geometry(out.geoms[i])
+        if !finite_geometry(g) {
+            g = .Empty
+            lost += 1
+        }
+        out.geoms[i] = g
+    }
+    if lost > 0 { warnings.push("`${out.name}`: ${plural(lost, "feature has", "features have")} positions that ${crs.label()} cannot show, so ${if lost == 1 { "it" } else { "they" }} $lost_text") }
+    out
+}
+
+/// The layer with the columns `with` added, of the same rows: `with` is `l`, in another CRS, with
+/// columns added by an operation, which `l` takes back with its own geometries.
+priv fn with_columns_of(l: gtx.table.Layer, move with: gtx.table.Layer) -> gtx.table.Layer {
+    let out = move with
+    out.geoms = l.geoms.clone()
+    out.crs = l.crs.clone()
+    out
+}
+
+// ---- raster-info
+
+priv fn bytes_size(n: u64) -> str {
+    if n < 1000 { return plural(n, "byte", "bytes") }
+    let units: Vec<str> = ["kB", "MB", "GB", "TB"]
+    let x = n.to_f64() / 1000.0
+    let i: u64 = 0
+    while x >= 999.95 && i + 1 < units.len() {
+        x = x / 1000.0
+        i += 1
+    }
+    "${std.text.fmt_f64_fixed(x, 1)} ${units[i]}"
+}
+
+priv fn raster_info(o: Op, r: gtx.raster.Raster, file: Option<gtx.raster.Tiff>) -> Outcome {
+    let geographic = r.located && r.crs.is_geographic()
+    let digits: u8 = if geographic { 6 } else { 2 }
+    let b = r.bbox()
+    let (cw, ch) = r.grid.resolution()
+    let stats: Vec<gtx.raster.Stats> = []
+    for i in 0..r.bands.len() { stats.push(r.stats(i)) }
+    // JSON.
+    let j = report_start(o)
+    j.push(",\"name\":")
+    gtx.table.push_json_str(mut j, r.name)
+    j.push(",\"width\":${r.width},\"height\":${r.height},\"type\":\"${r.kind.name()}\",\"nodata\":")
+    if r.nodata is .Some(n) { push_json_num(mut j, n) } else { j.push("null") }
+    j.push(",\"crs\":")
+    if r.located {
+        j.push("{\"code\":")
+        gtx.table.push_json_str(mut j, r.crs.code)
+        j.push(",\"name\":")
+        gtx.table.push_json_str(mut j, r.crs.name)
+        j.push(",\"geographic\":$geographic,\"unit\":")
+        gtx.table.push_json_str(mut j, r.crs.unit_name())
+        j.push(",\"proj\":")
+        gtx.table.push_json_str(mut j, r.crs.proj_string())
+        j.push("}")
+    } else {
+        j.push("null")
+    }
+    // The grid as GDAL's geotransform has it.
+    j.push(",\"geotransform\":[")
+    let gt: Vec<f64> = [r.grid.x0, r.grid.dx, r.grid.rx, r.grid.y0, r.grid.ry, r.grid.dy]
+    for i in 0..gt.len() {
+        if i > 0 { j.push(",") }
+        push_json_num(mut j, gt[i])
+    }
+    j.push("],\"resolution\":[")
+    push_json_num(mut j, cw)
+    j.push(",")
+    push_json_num(mut j, ch)
+    j.push("],\"bbox\":[")
+    push_json_num(mut j, b.minx)
+    j.push(",")
+    push_json_num(mut j, b.miny)
+    j.push(",")
+    push_json_num(mut j, b.maxx)
+    j.push(",")
+    push_json_num(mut j, b.maxy)
+    j.push("],\"point\":${r.point},\"palette\":${r.palette.len()},\"bands\":[")
+    for i in 0..r.bands.len() {
+        let s = stats[i]
+        if i > 0 { j.push(",") }
+        j.push("{\"band\":${i + 1},\"name\":")
+        gtx.table.push_json_str(mut j, if i < r.names.len() { r.names[i] } else { "" })
+        j.push(",\"color\":")
+        gtx.table.push_json_str(mut j, if i < r.colors.len() { r.colors[i] } else { "" })
+        j.push(",\"count\":${s.count},\"empty\":${s.empty},\"min\":")
+        push_json_num(mut j, s.min)
+        j.push(",\"max\":")
+        push_json_num(mut j, s.max)
+        j.push(",\"mean\":")
+        push_json_num(mut j, s.mean)
+        j.push(",\"stdev\":")
+        push_json_num(mut j, s.std)
+        j.push("}")
+    }
+    j.push("],\"file\":")
+    if file is .Some(t) {
+        let im = t.images[0]
+        j.push("{\"size\":${t.size},\"compression\":")
+        gtx.table.push_json_str(mut j, std.text.lower(gtx.raster.compression_name(im.compression)))
+        j.push(",\"predictor\":${im.predictor},\"layout\":\"${if im.tiled { "tiles" } else { "strips" }}\",\"block\":[${im.block_width},${im.block_height}],\"overviews\":[")
+        for k in 1..t.images.len() {
+            if k > 1 { j.push(",") }
+            j.push("[${t.images[k].width},${t.images[k].height}]")
+        }
+        j.push("],\"cog\":${t.cog},\"bigtiff\":${t.big},\"byte_order\":\"${if t.little_endian { "little" } else { "big" }}\"}")
+    } else {
+        j.push("null")
+    }
+    j.push("}")
+    // Text.
+    let x: str = "${r.name}\n"
+    x.push("  cells     ${cells_text(r.width, r.height)}, ${bands_text(r)}\n")
+    if r.located {
+        x.push("  crs       ${r.crs.label()}, in ${r.crs.unit_name()}s\n")
+        x.push("  extent    ${shown(b.minx, digits)}, ${shown(b.miny, digits)}, ${shown(b.maxx, digits)}, ${shown(b.maxy, digits)}\n")
+        x.push("  cell      ${shown(cw, digits + 2)} × ${shown(ch, digits + 2)} ${r.crs.unit_name()}s${if r.grid.is_north_up() { "" } else { ", turned" }}${if r.point { ", values at their centers" } else { "" }}\n")
+    } else {
+        x.push("  crs       none: the file does not say where the raster is\n")
+    }
+    x.push("  nodata    ${if r.nodata is .Some(n) { gtx.raster.number_text(n) } else { "none" }}\n")
+    if r.palette.len() > 0 { x.push("  palette   ${plural(r.palette.len(), "color", "colors")}\n") }
+    for i in 0..r.bands.len() {
+        let s = stats[i]
+        let name = if i < r.names.len() && r.names[i] != "" { "${r.names[i]}: " } else if i < r.colors.len() && r.colors[i] != "" && r.colors[i] != "undefined" && r.colors[i] != "gray" { "${r.colors[i]}: " } else { "" }
+        let head = padded("  band ${i + 1}", 12)
+        // Floats are shown to two places, as the mean is; the report has them whole.
+        let low = if r.kind.is_float() { shown(s.min, 2) } else { gtx.raster.number_text(s.min) }
+        let high = if r.kind.is_float() { shown(s.max, 2) } else { gtx.raster.number_text(s.max) }
+        let values = if s.count == 0 { "no values" } else { "$low to $high, mean ${shown(s.mean, 2)}" }
+        let empty = if s.empty == 0 { "" } else if s.count == 0 { "" } else { "; ${plural(s.empty, "cell", "cells")} with no value" }
+        x.push("$head$name$values$empty\n")
+    }
+    if file is .Some(t) { x.push("  file      ${tiff_text(t)}\n") }
+    Outcome { layer: no_layer(r), report: j, text: x, warnings: [], ok: true }
+}
+
+/// What a GeoTIFF holds, as `raster-info` says: `a COG, DEFLATE, 128 × 128 tiles, 2 overviews;
+/// 94.8 kB`.
+pub fn tiff_text(t: gtx.raster.Tiff) -> str {
+    let im = t.images[0]
+    let parts: Vec<str> = []
+    if t.cog { parts.push("a COG") }
+    parts.push(if im.compression == 1 { "not compressed" } else { gtx.raster.compression_name(im.compression) })
+    parts.push(if im.tiled { "${im.block_width} × ${im.block_height} tiles" } else { "strips of ${plural(im.block_height, "row", "rows")}" })
+    if t.images.len() > 1 { parts.push(plural(t.images.len() - 1, "overview", "overviews")) }
+    if t.big { parts.push("BigTIFF") }
+    if !t.little_endian { parts.push("big-endian") }
+    "${std.text.join(parts, ", ")}; ${bytes_size(t.size)}"
+}
+
+// ---- raster-convert
+
+/// The bands `picks`, from 0, of `r`, in that order.
+priv fn picked_bands(r: gtx.raster.Raster, picks: [u64]) -> gtx.raster.Raster {
+    let out = r.like(picks.len(), r.kind)
+    out.nodata = r.nodata
+    out.located = r.located
+    out.point = r.point
+    out.names = []
+    out.colors = []
+    for k in 0..picks.len() {
+        let b = picks[k]
+        out.bands[k] = r.bands[b].clone()
+        if b < r.names.len() { out.names.push(r.names[b].clone()) }
+        if b < r.colors.len() { out.colors.push(r.colors[b].clone()) }
+    }
+    if picks.len() > 0 && picks[0] == 0 { out.palette = r.palette.clone() }
+    if out.names.len() != picks.len() { out.names = [] }
+    if out.colors.len() != picks.len() { out.colors = [] }
+    out
+}
+
+priv fn raster_convert(o: Op, move r: gtx.raster.Raster, a: Args) -> Outcome fails { Error } {
+    let cells_in = r.cells()
+    let out = move r
+    let given = numbers_arg(a, "bands")
+    if given.len() > 0 {
+        let picks: Vec<u64> = []
+        for x in given { picks.push(band_of(o, "bands", x, out)?) }
+        out = picked_bands(out, picks)
+    }
+    if cell_type_arg(a, "type") is .Some(k) { out = out.converted(k) }
+    let nd = std.text.trim(text_arg(a, "nodata"))
+    if std.text.lower(nd) == "none" {
+        out.nodata = .None
+    } else if nd != "" {
+        let n = number_of(nd) ?? fail bad("`${o.command}` `nodata` is a number, or `none`, not `$nd`")
+        if !n.is_nan() && out.kind.fit(n) != n { fail bad("`${o.command}` `nodata` must be a value ${out.kind.name()} cells hold, and ${gtx.raster.number_text(n)} is not") }
+        // The cells with no value take the new nodata value.
+        for b in 0..out.bands.len() {
+            for i in 0..out.cells() {
+                if out.is_nodata(out.get(b, i)) { out.set(b, i, n) }
+            }
+        }
+        out.nodata = .Some(n)
+    }
+    raster_outcome(o, cells_in, out, "", "", [])
+}
+
+// ---- raster-clip
+
+priv fn raster_clip(o: Op, r: gtx.raster.Raster, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    let warnings: Vec<str> = []
+    let opts = gtx.raster.ClipOptions { crop: !flag_arg(a, "keep-extent"), all_touched: flag_arg(a, "all-touched") }
+    if arg(a, "mask") is .Layer(_) {
+        let m = layer_in(given_layer(o, layers, "mask")?, r.crs, "mask nothing", mut warnings)?
+        let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+        let others: u64 = 0
+        for g in m.geoms {
+            for s in move g.clone().singles() {
+                if s is .Polygon(rings) { polys.push(rings) } else { others += 1 }
+            }
+        }
+        if polys.len() == 0 { fail Error { code: "mask-empty", message: "`${m.name}`, the mask, has no polygons" } }
+        if others > 0 { warnings.push("`${m.name}`, the mask, has ${plural(others, "point or line", "points and lines")} as well as polygons, which mask nothing") }
+        opts.mask = .Some(.MultiPolygon(polys))
+    } else {
+        let w = clip_window(a)
+        let b = w.bbox
+        if w.crs is .Some(c) {
+            if c != r.crs {
+                let t = try { gtx.crs.Transformer.new(c, r.crs)? } catch {
+                    gtx.crs.Error { message, .. } => fail Error { code: "clip-crs", message: "cannot put the box in the raster's CRS, ${r.crs.label()}: $message" }
+                }
+                b = t.apply_bbox(b)
+            }
+        }
+        opts.bbox = .Some(b)
+    }
+    let out = try { gtx.raster.clip(r, opts)? } catch { e => fail raster_error(e) }
+    let text = "kept ${cells_text(out.width, out.height)} of ${cells_text(r.width, r.height)}\n"
+    raster_outcome(o, r.cells(), out, "", text, warnings)
+}
+
+// ---- warp
+
+priv fn raster_warp(o: Op, move r: gtx.raster.Raster, a: Args) -> Outcome fails { Error } {
+    let input_cells = r.cells()
+    let input_width = r.width
+    let input_height = r.height
+    let opts = gtx.raster.WarpOptions { crs: crs_arg(a, "to"), align: flag_arg(a, "align"), nodata: number_arg(a, "nodata") }
+    if number_arg(a, "resolution") is .Some(x) {
+        if !(x > 0.0) { fail bad("`${o.command}` `resolution` must be above 0") }
+        opts.resolution = .Some((x, x))
+    }
+    let width = count_arg(o, a, "width")?
+    let height = count_arg(o, a, "height")?
+    if (width.is_some() || height.is_some()) && opts.resolution.is_some() { fail Error { code: "param-conflict", message: "`${o.command}` takes `resolution` or `width` and `height`, not both" } }
+    opts.width = width ?? 0
+    opts.height = height ?? 0
+    if arg(a, "bbox") is .Bbox(b) { opts.bbox = .Some(b) }
+    opts.resampling = gtx.raster.Resampling.parse(text_arg(a, "resampling")) ?? .Nearest
+    let kind = cell_type_arg(a, "type")
+    // A wider type is taken before the warp, so that blended values keep their fractions; a
+    // narrower one after it, as GDAL rounds the values it works out.
+    let source = move r
+    if kind is .Some(k) {
+        if k != source.kind && k.holds(source.kind) { source = source.converted(k) }
+    }
+    let out = try { gtx.raster.warp(source, opts)? } catch { e => fail raster_error(e) }
+    if kind is .Some(k) { out = out.converted(k) }
+    let extra: str = ",\"crs\":"
+    crs_json(mut extra, out.crs)
+    let text = "warped ${cells_text(input_width, input_height)} to ${cells_text(out.width, out.height)}, in ${out.crs.label()}\n"
+    let report = report_start(o)
+    report.push(",\"cells_in\":$input_cells")
+    push_raster_json(mut report, out)
+    report.push(extra)
+    report.push("}")
+    Outcome { layer: no_layer(out), report, text, warnings: [], ok: true, raster: .Some(out) }
+}
+
+// ---- terrain
+
+/// Why the terrain of `r` is rough far from its middle latitude, when it is: a grid in degrees is
+/// scaled to meters there, as `gdaldem` scales one.
+priv fn terrain_warning(r: gtx.raster.Raster, given_scale: bool, mut warnings: Vec<str>) {
+    if given_scale || !r.located || !r.crs.is_geographic() { return }
+    let b = r.bbox()
+    if b.maxy - b.miny <= 20.0 { return }
+    let mid = (b.miny + b.maxy) / 2.0
+    warnings.push("`${r.name}` is in degrees, so its cells are measured in meters as they are at its middle latitude, ${shown(mid, 1)}°, as gdaldem measures them; it spans ${shown(b.maxy - b.miny, 1)}° of latitude, and far from the middle the east-west steepness is less true: warp it to a projected CRS first for true slopes")
+}
+
+priv fn raster_terrain(o: Op, r: gtx.raster.Raster, a: Args) -> Outcome fails { Error } {
+    let band = band_arg(o, a, r)?
+    let s = gtx.raster.Surface {
+        gradient: gtx.raster.Gradient.parse(text_arg(a, "gradient")) ?? .Horn,
+        scale: number_arg(a, "scale"),
+        edges: flag_arg(a, "edges"),
+        z: number_arg(a, "z") ?? 1.0,
+        azimuth: number_arg(a, "azimuth") ?? 315.0,
+        altitude: number_arg(a, "altitude") ?? 45.0,
+        percent: flag_arg(a, "percent"),
+        trigonometric: flag_arg(a, "trigonometric"),
+        zero_for_flat: flag_arg(a, "zero-for-flat"),
+    }
+    if s.scale is .Some(k) {
+        if !(k > 0.0) { fail bad("`${o.command}` `scale` must be above 0") }
+    }
+    let m: gtx.raster.Measure = if o.command == "hillshade" { .Hillshade } else if o.command == "slope" { .Slope } else { .Aspect }
+    let warnings: Vec<str> = []
+    if m != .Aspect { terrain_warning(r, s.scale.is_some(), mut warnings) }
+    let out = try { gtx.raster.terrain(r, band, m, s)? } catch { e => fail raster_error(e) }
+    raster_outcome(o, r.cells(), out, "", "", warnings)
+}
+
+// ---- contour
+
+priv fn raster_contour(o: Op, r: gtx.raster.Raster, a: Args) -> Outcome fails { Error } {
+    let band = band_arg(o, a, r)?
+    let opts = gtx.raster.ContourOptions { base: number_arg(a, "base") ?? 0.0, levels: numbers_arg(a, "levels"), field: text_arg(a, "field") }
+    if number_arg(a, "interval") is .Some(x) {
+        if !(x > 0.0) { fail bad("`${o.command}` `interval` must be above 0") }
+        opts.interval = x
+    }
+    if opts.field == "" { fail bad("`${o.command}` `field` needs a name") }
+    let l = try { gtx.raster.contour(r, band, opts)? } catch { e => fail raster_error(e) }
+    let levels: Vec<f64> = []
+    let col = l.field_index(opts.field) ?? 0
+    for i in 0..l.len() {
+        let v = l.get(i, col).as_f64() ?? std.f64.NAN
+        if !levels.contains(v) { levels.push(v) }
+    }
+    let text = "drew ${plural(l.len(), "line", "lines")} at ${plural(levels.len(), "level", "levels")}\n"
+    raster_layer_outcome(o, r, l, ",\"levels\":${levels.len()}", text, [])
+}
+
+// ---- raster-calc and reclassify
+
+priv fn raster_calc(o: Op, move r: gtx.raster.Raster, a: Args, rasters: [(str, gtx.raster.Raster)]) -> Outcome fails { Error } {
+    let cells_in = r.cells()
+    let inputs: Vec<gtx.raster.Raster> = [move r]
+    for (n, x) in rasters {
+        if n == "with" { inputs.push(x.clone()) }
+    }
+    let expr = text_arg(a, "expr")
+    let opts = gtx.raster.CalcOptions { kind: cell_type_arg(a, "type") ?? .F32, nodata: number_arg(a, "nodata"), name: text_arg(a, "name") }
+    let out = try { gtx.raster.calc(inputs, expr, opts)? } catch {
+        gtx.raster.Error { code, message } => {
+            // Mistakes in the expression are the caller's, as `calc`'s are.
+            let c = if std.text.starts_with(code, "expr-") { "calc-expr" } else { code.clone() }
+            fail Error { code: c, message: message.clone() }
+        },
+    }
+    raster_outcome(o, cells_in, out, "", "", [])
+}
+
+priv fn raster_reclassify(o: Op, r: gtx.raster.Raster, a: Args) -> Outcome fails { Error } {
+    let band = band_arg(o, a, r)?
+    let out = try { gtx.raster.reclassify(r, band, text_arg(a, "mapping"), cell_type_arg(a, "type"))? } catch { e => fail raster_error(e) }
+    raster_outcome(o, r.cells(), out, "", "", [])
+}
+
+// ---- polygonize
+
+priv fn raster_polygonize(o: Op, r: gtx.raster.Raster, a: Args) -> Outcome fails { Error } {
+    let band = band_arg(o, a, r)?
+    let l = try { gtx.raster.polygonize(r, band, text_arg(a, "field"), flag_arg(a, "eight"))? } catch { e => fail raster_error(e) }
+    let text = "made ${plural(l.len(), "polygon", "polygons")}\n"
+    raster_layer_outcome(o, r, l, "", text, [])
+}
+
+// ---- zonal statistics, sampling and rasterizing: on layers
+
+priv fn zonal_stats(o: Op, l: gtx.table.Layer, a: Args, rasters: [(str, gtx.raster.Raster)]) -> Outcome fails { Error } {
+    let r = given_raster(o, rasters, "raster")?
+    let band = band_arg(o, a, r)?
+    let stats: Vec<gtx.raster.Stat> = []
+    if arg(a, "stats") is .Fields(names) {
+        for n in names {
+            if gtx.raster.Stat.parse(n) is .Some(s) { stats.push(s) }
+        }
+    }
+    let warnings: Vec<str> = []
+    let there = layer_in(l, r.crs, "get no values", mut warnings)?
+    let z = try { gtx.raster.zonal_stats(r, band, there, stats, text_arg(a, "prefix"), flag_arg(a, "all-touched"))? } catch { e => fail raster_error(e) }
+    let out = with_columns_of(l, move z)
+    layer_outcome(o, l, out, "", "", warnings)
+}
+
+priv fn sample(o: Op, l: gtx.table.Layer, a: Args, rasters: [(str, gtx.raster.Raster)]) -> Outcome fails { Error } {
+    let r = given_raster(o, rasters, "raster")?
+    let bands: Vec<u64> = []
+    for x in numbers_arg(a, "bands") { bands.push(band_of(o, "bands", x, r)?) }
+    if bands.len() == 0 {
+        for b in 0..r.bands.len() { bands.push(b) }
+    }
+    let warnings: Vec<str> = []
+    let there = layer_in(l, r.crs, "get no values", mut warnings)?
+    let s = try { gtx.raster.sample(r, there, bands, flag_arg(a, "bilinear"))? } catch { e => fail raster_error(e) }
+    let out = with_columns_of(l, move s)
+    layer_outcome(o, l, out, "", "", warnings)
+}
+
+priv fn rasterize(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let res = number_arg(a, "resolution") ?? 0.0
+    if !(res > 0.0) { fail bad("`${o.command}` `resolution` must be above 0") }
+    // With no box, the layer's is taken a half cell wider on every side, as `gdal_rasterize` takes
+    // it, so that a point on its edge is burned; to be aligned, it is widened to whole cells anyway.
+    let align = flag_arg(a, "align")
+    let b = if arg(a, "bbox") is .Bbox(x) { x } else if align { l.bbox() } else { l.bbox().expand(res / 2.0) }
+    if b.is_empty() { fail Error { code: "layer-empty", message: "`${l.name}` has nothing to burn: give a box to make an empty raster over" } }
+    let (g, w, h) = try { gtx.raster.grid_for(b, res, res, align)? } catch { e => fail raster_error(e) }
+    let burn = gtx.raster.Burn {
+        field: text_arg(a, "field"),
+        value: number_arg(a, "value") ?? 1.0,
+        kind: cell_type_arg(a, "type") ?? .F64,
+        init: number_arg(a, "init") ?? 0.0,
+        nodata: number_arg(a, "nodata"),
+        all_touched: flag_arg(a, "all-touched"),
+    }
+    let out = try { gtx.raster.rasterize(l, g, w, h, burn)? } catch { e => fail raster_error(e) }
+    let report = report_start(o)
+    report.push(",\"features_in\":${l.len()}")
+    push_raster_json(mut report, out)
+    report.push("}")
+    let text = "burned ${plural(l.len(), "feature", "features")} into ${cells_text(out.width, out.height)}\n"
+    Outcome { layer: no_layer(out), report, text, warnings: [], ok: true, raster: .Some(out) }
+}
