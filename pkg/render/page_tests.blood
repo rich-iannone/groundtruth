@@ -1,0 +1,123 @@
+namespace gtx.render
+
+/// A page with one of each thing a scene draws.
+priv fn sample_page() -> Scene {
+    let sc = Scene.new(420.0, 297.0)
+    sc.rect(0.0, 0.0, 420.0, 297.0, Color.rgb(250, 248, 240), .None)
+    sc.rect(20.0, 20.0, 380.0, 180.0, Color.rgb(200, 225, 240), .Some(Pen { color: Color.rgb(40, 40, 40), width: 1.0 }))
+    sc.clip(20.0, 20.0, 380.0, 180.0)
+    let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(60.0, 60.0), gtx.geom.xy(200.0, 40.0), gtx.geom.xy(260.0, 150.0), gtx.geom.xy(90.0, 230.0), gtx.geom.xy(60.0, 60.0)]
+    let hole: Vec<gtx.geom.Coord> = [gtx.geom.xy(120.0, 90.0), gtx.geom.xy(170.0, 90.0), gtx.geom.xy(150.0, 140.0), gtx.geom.xy(120.0, 90.0)]
+    let rings: Vec<Vec<gtx.geom.Coord>> = [ring, hole]
+    sc.polygon(rings, Color { r: 120, g: 170, b: 90, a: 0.8 })
+    let line: Vec<gtx.geom.Coord> = [gtx.geom.xy(10.0, 180.0), gtx.geom.xy(150.0, 170.0), gtx.geom.xy(300.0, 60.0), gtx.geom.xy(420.0, 90.0)]
+    sc.polyline(line, Pen { color: Color.rgb(200, 60, 40), width: 2.5, cap: .Round, join: .Round, dash: [6.0, 3.0] })
+    sc.circle(330.0, 150.0, 8.0, Color.rgb(250, 200, 40), .Some(Pen { color: Color.rgb(90, 60, 0), width: 1.5 }))
+    sc.text(Run { text: "Lake Élan – “north” shore", x: 120.0, y: 120.0, size: 11.0, color: Color.rgb(20, 60, 120), halo: Color.rgb(255, 255, 255), halo_width: 1.5 })
+    sc.text(Run { text: "Ridge Road", x: 200.0, y: 100.0, size: 9.0, color: Color.rgb(90, 40, 20), angle: -0.6 })
+    sc.unclip()
+    sc.text(Run { text: "A Sample Page", x: 20.0, y: 235.0, size: 22.0, face: .Bold, color: Color.rgb(30, 30, 30) })
+    sc.text(Run { text: "Drawn by gtx: areas, lines, text and a picture.", x: 20.0, y: 255.0, size: 10.0, color: Color.rgb(80, 80, 80) })
+    let rgba: Vec<u8> = []
+    for y in 0..16 {
+        for x in 0..32 {
+            rgba.push((x * 8).to_u8())
+            rgba.push((y * 16).to_u8())
+            rgba.push(160)
+            rgba.push(if x < 4 { 0 } else { 255 })
+        }
+    }
+    sc.image(32, 16, move rgba, 300.0, 225.0, 100.0, 50.0)
+    sc
+}
+
+test "a page writes a PDF with its fonts embedded" {
+    let pdf = sample_page().pdf("A Sample Page")
+    let text = std.text.from_utf8_lossy(pdf)
+    assert std.text.starts_with(text, "%PDF-1.7")
+    assert std.text.contains(text, "/FontFile2")
+    assert std.text.contains(text, "%%EOF")
+    provide { std.sys.Host } { std.sys.Fs.write("/tmp/gtx-page.pdf", pdf)? }
+}
+
+test "a page writes the same PDF each time" {
+    assert sample_page().pdf("A") == sample_page().pdf("A")
+}
+
+test "a page writes SVG with its fonts embedded, or its text as outlines" {
+    let sc = sample_page()
+    let text = sc.svg("A Sample Page", .Text)?
+    assert std.text.starts_with(text, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"148.17mm\" height=\"104.78mm\" viewBox=\"0 0 420 297\">")
+    assert std.text.contains(text, "@font-face { font-family: \"")
+    assert std.text.contains(text, "+DejaVuSans-Bold\"; font-weight: bold; src: url(data:font/ttf;base64,")
+    assert std.text.contains(text, "xml:space=\"preserve\">Lake Élan – “north” shore</text>")
+    assert std.text.contains(text, "fill-rule=\"evenodd\"")
+    assert std.text.contains(text, "stroke-dasharray=\"6 3\"")
+    assert std.text.contains(text, "<g clip-path=\"url(#gtx-clip-1)\">")
+    assert std.text.contains(text, "href=\"data:image/png;base64,")
+    let paths = sc.svg("A Sample Page", .Paths)?
+    assert !std.text.contains(paths, "<text")
+    assert std.text.contains(paths, "<path id=\"gtx-glyph-bold-65\"")
+    assert std.text.contains(paths, "<use href=\"#gtx-glyph-201C\"") || std.text.contains(paths, "<use href=\"#gtx-glyph-8220\"")
+    provide { std.sys.Host } {
+        std.sys.Fs.write("/tmp/gtx-page.svg", std.bytes.of_str(text))?
+        std.sys.Fs.write("/tmp/gtx-page-paths.svg", std.bytes.of_str(paths))?
+    }
+}
+
+test "a page draws a picture at the pixels to the inch asked for" {
+    let sc = sample_page()
+    let pic = sc.picture(144.0)?
+    assert pic.width == 840 && pic.height == 594
+    // The page's background, inside the clip's box and outside it.
+    assert pic.rgba[0] == 250 && pic.rgba[3] == 255
+    // The polygon's hole shows the box under it; the polygon is its green faded over the box.
+    let at: u64 = (210 * 840 + 280) * 4
+    assert pic.rgba[at] == 200 && pic.rgba[at + 1] == 225
+    let green: u64 = (140 * 840 + 180) * 4
+    assert pic.rgba[green + 1] > pic.rgba[green] && pic.rgba[green + 1] > pic.rgba[green + 2]
+    // The line is clipped to the box: it reaches (10, 180) but the box starts at x = 20.
+    let outside: u64 = (360 * 840 + 24) * 4
+    assert pic.rgba[outside] == 250 && pic.rgba[outside + 1] == 248
+    assert sc.picture(144.0)?.rgba == pic.rgba
+    let png = sc.png(144.0)?
+    provide { std.sys.Host } { std.sys.Fs.write("/tmp/gtx-page.png", png)? }
+    let big = try {
+        let _ = sc.picture(10000.0)?
+        "none"
+    } catch {
+        e => e.code,
+    }
+    assert big == "render-size"
+}
+
+test "a map drawn on a page is drawn as it is on screen" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 400, 16.0, 1.0)?
+        let p = Painter.new()
+        let _ = m.draw(v, mut p)?
+        let screen = p.rgba.clone()
+        // 480 by 300 points is 640 by 400 pixels at 96 to the inch, and a style's pixel is a
+        // picture's pixel there.
+        let pv = Viewport { width: 480, height: 300, x: v.x, y: v.y, scale: v.scale * POINTS_PER_PIXEL, ratio: POINTS_PER_PIXEL }
+        let sc = Scene.new(480.0, 300.0)
+        let d = m.scene(pv, 0.0, 0.0, 480.0, 300.0, 96.0, true, mut sc, mut p)?
+        assert d.features > 100 && d.labels > 20
+        let pic = sc.picture(96.0)?
+        assert pic.width == 640 && pic.height == 400
+        let (mean, far) = picture_gap(screen, pic.rgba, 32)
+        assert mean < 1.0 && far < 0.005
+        std.sys.Fs.write("/tmp/gtx-page-map.pdf", sc.pdf("World"))?
+        std.sys.Fs.write("/tmp/gtx-page-map.svg", std.bytes.of_str(sc.svg("World", .Text)?))?
+        std.sys.Fs.write("/tmp/gtx-page-map.png", sc.png(96.0)?)?
+        std.sys.Fs.write("/tmp/gtx-page-map-screen.png", image.png_encode(image.Image { w: 640, h: 400, pixels: screen })?)?
+    }
+}
+
+test "the en dash and the curly quotes have glyphs of their own" {
+    assert text_width("–", 10.0) == 5.0
+    assert glyph_slot(0x201C) != glyph_slot(63)
+    assert glyph_slot(0x2014) != glyph_slot(63)
+}
