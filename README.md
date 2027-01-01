@@ -134,18 +134,24 @@
 
 ## Installation
 
-GroundTruth is built from source with the [Blood](https://github.com/anomalyco/blood) toolchain.
-Its workspace pins Blood 0.0.25; if yours is another version, add that one:
+GroundTruth is built from source with the [Blood](https://github.com/anomalyco/blood) toolchain,
+and its workspace pins Blood 0.0.25. Blood's installer puts that version in `~/.blood`, checking
+the download against the release's SHA-256 sums before it unpacks anything:
 
 ```bash
-blood toolchain install 0.0.25
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Then clone the repository and build `gtx`:
+Add the `export` line to your shell's profile to keep it. If you have Blood already, at another
+version, add this one with `blood toolchain install 0.0.25`.
+
+Then clone the repository, fetch the Blood packages it depends on, and build `gtx`:
 
 ```bash
 git clone https://github.com/rich-iannone/groundtruth.git
 cd groundtruth
+blood pkg fetch
 blood build gtx.main -o build/gtx
 export PATH="$PWD/build:$PATH"
 gtx --version
@@ -154,6 +160,10 @@ gtx --version
 ```text
 gtx 0.1.0
 ```
+
+`blood pkg fetch` is needed once, after cloning. It downloads the 24 packages that `package.lock`
+names, all from Blood's own repository at its 0.0.25 release, and checks each one against the hash
+recorded there.
 
 The desktop app, GroundTruth, is built the same way:
 
