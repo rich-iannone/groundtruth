@@ -1,25 +1,29 @@
 """Build the Earth GroundTruth's app opens onto, in assets/earth/.
 
 The app draws it under the files it opens, and on its own when none is: Natural Earth's
-countries, borders, places, lakes, rivers, seas and more, and NASA's Blue Marble picture of the
-whole world. Both are in the public domain:
+countries, borders, places, lakes, rivers, seas and more, NASA's Blue Marble picture of the
+whole world, and NOAA's heights of the land and depths of the sea, which the app's terrain tools
+run on. All three are in the public domain:
 
 - Natural Earth, https://www.naturalearthdata.com/about/terms-of-use/
 - NASA Earth Observatory's Blue Marble Next Generation (Reto Stöckli),
   https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/
+- NOAA NCEI's ETOPO 2022 Global Relief Model, https://www.ncei.noaa.gov/products/etopo-global-relief-model
 
 This script fetches them over the network, once, into a cache, checks each download against the
 SHA-256 recorded below, and writes what the app reads: a FlatGeobuf for each layer, with the fields
-worth keeping, and relief.jpg. What it writes is kept in the repository, so that a clone has the
-Earth without going online; run this again only to make it anew, as from a new release of
-Natural Earth. The app itself never goes online: app/bundle.sh copies assets/earth into the app,
-and the app reads it from there.
+worth keeping, relief.jpg, and elevation.tif, a COG of ETOPO's heights averaged into cells of
+10 minutes of arc, made with gtx's own `warp`. What it writes is kept in the repository, so that
+a clone has the Earth without going online; run this again only to make it anew, as from a new
+release of Natural Earth. The app itself never goes online: app/bundle.sh copies assets/earth into
+the app, and the app reads it from there.
 
 Usage: python3 tools/earth/make_earth.py [--gtx build/gtx] [--cache build/earth-cache]
-                                         [--out assets/earth] [--trust]
+                                         [--out assets/earth] [--trust] [--elevation-only]
 
 --trust takes downloads whose checksums differ from those recorded, as a new release of
-Natural Earth has, and prints the new ones to record here.
+Natural Earth has, and prints the new ones to record here. --elevation-only makes elevation.tif
+alone, and its credit in README.md, leaving the rest as it is.
 """
 
 import argparse
@@ -82,6 +86,15 @@ LAYERS = [
 ]
 RELIEF_SHA256 = "4f4240673a3a1b173d61b92ca4b07bac5fd17059ea5f725ba6da5a9c5386b7ba"
 
+# ETOPO 2022's surface heights, in cells of 60 seconds of arc: 21,600 × 10,800 cells of float32,
+# 466 MB. elevation.tif averages them into cells of 10 minutes, 2,160 × 1,080 of int16 meters.
+ETOPO = (
+    "https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_surface_elev_gtif/"
+    "ETOPO_2022_v1_60s_N90W180_surface.tif"
+)
+ETOPO_SHA256 = "9d27d4b8ea8e76977e2988bca667d7c8fa68b927355feffcddd6b4875a7fd08e"
+ELEVATION_CELL = "0.16666666666666666"
+
 # The countries' label points, which Natural Earth places by hand, as a layer of their own.
 COUNTRY_POINTS = ["NAME", "ADM0_A3", "LABELRANK", "MIN_LABEL", "MAX_LABEL", "POP_EST"]
 
@@ -105,7 +118,20 @@ relief.jpg: Blue Marble Next Generation, July 2004, with topography and bathymet
 5400 × 2700 pixels. NASA Earth Observatory, Reto Stöckli. NASA's imagery is in the public domain.
 
 {relief}
+
+{elevation}
 """
+
+ELEVATION_CREDIT = """\
+## NOAA ETOPO 2022
+
+elevation.tif: the heights of the land and the depths of the sea, in meters, from the ETOPO 2022
+Global Relief Model's surface heights at 60 seconds of arc, averaged into cells of 10 minutes of
+arc (2160 × 1080 cells) by `gtx warp --resampling average`, and kept as whole meters. NOAA National
+Centers for Environmental Information, 2022: ETOPO 2022 15 Arc-Second Global Relief Model,
+https://doi.org/10.25921/fd45-gt74. A work of the U.S. government, in the public domain.
+
+- elevation.tif: {name}, {sha}"""
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -137,12 +163,28 @@ def gtx(exe: pathlib.Path, *args: str) -> None:
     subprocess.run([str(exe), *args, "--quiet"], check=True)
 
 
+def make_elevation(exe: pathlib.Path, cache: pathlib.Path, out: pathlib.Path, trust: bool) -> str:
+    """Writes elevation.tif from ETOPO 2022, and gives its credit for README.md."""
+    etopo = cache / ETOPO.split("/")[-1]
+    fetch(ETOPO, etopo, ETOPO_SHA256, trust)
+    with tempfile.TemporaryDirectory() as tmp:
+        averaged = pathlib.Path(tmp) / "averaged.tif"
+        # Each cell is the mean of the 100 it covers, rounded to whole meters. Warping the whole
+        # grid at once holds it in memory, about 3.8 GB.
+        gtx(exe, "warp", str(etopo), str(averaged), "--resolution", ELEVATION_CELL,
+            "--resampling", "average", "--type", "int16")
+        gtx(exe, "raster-calc", str(averaged), str(out / "elevation.tif"), "--expr", "A",
+            "--type", "int16", "--name", "elevation")
+    return ELEVATION_CREDIT.format(name=etopo.name, sha=sha256(etopo))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--gtx", default=str(ROOT / "build" / "gtx"))
     ap.add_argument("--cache", default=str(ROOT / "build" / "earth-cache"))
     ap.add_argument("--out", default=str(ROOT / "assets" / "earth"))
     ap.add_argument("--trust", action="store_true")
+    ap.add_argument("--elevation-only", action="store_true")
     a = ap.parse_args()
     exe = pathlib.Path(a.gtx)
     if not exe.exists():
@@ -150,6 +192,14 @@ def main() -> None:
     cache = pathlib.Path(a.cache)
     out = pathlib.Path(a.out)
     cache.mkdir(parents=True, exist_ok=True)
+    if a.elevation_only:
+        credit = make_elevation(exe, cache, out, a.trust)
+        readme = out / "README.md"
+        text = readme.read_text()
+        head = text.split("\n## NOAA ETOPO 2022\n")[0].rstrip("\n")
+        readme.write_text(f"{head}\n\n{credit}\n")
+        print(f"wrote {out / 'elevation.tif'} ({(out / 'elevation.tif').stat().st_size / 1e6:.1f} MB)")
+        return
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -199,11 +249,13 @@ def main() -> None:
     relief = cache / "world.topo.bathy.200407.3x5400x2700.jpg"
     fetch(BLUE_MARBLE, relief, RELIEF_SHA256, a.trust)
     shutil.copyfile(relief, out / "relief.jpg")
+    elevation = make_elevation(exe, cache, out, a.trust)
 
     (out / "README.md").write_text(CREDITS.format(
         version=", ".join(sorted(versions)) or "(unversioned)",
         layers="\n".join(listed),
         relief=f"- relief.jpg: {relief.name}, {sha256(relief)}",
+        elevation=elevation,
     ))
     total = sum(p.stat().st_size for p in out.iterdir())
     print(f"wrote {out} ({len(list(out.iterdir()))} files, {total / 1e6:.1f} MB)")
