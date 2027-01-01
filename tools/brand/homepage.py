@@ -221,9 +221,11 @@ OPS = """
 """
 
 INSTALL = """
-$ blood toolchain install 0.0.25
+$ curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+$ export PATH="$HOME/.blood/bin:$PATH"
 $ git clone https://github.com/rich-iannone/groundtruth.git
 $ cd groundtruth
+$ blood pkg fetch
 $ blood build gtx.main -o build/gtx
 $ build/gtx --version
 gtx 0.1.0
