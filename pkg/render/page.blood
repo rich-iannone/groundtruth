@@ -1,0 +1,691 @@
+/// Scenes as SVG and as pictures.
+///
+/// An SVG page sets its text in the subsets of the built-in font `Scene.pdf` embeds, as web fonts
+/// in the file, or draws it from the font's outlines. A picture of a page is drawn with the
+/// rasterizer the maps are drawn with, at the pixels to the inch asked for.
+namespace gtx.render
+
+/// The glyph slots `sc`'s text sets in each face, in order: the regular face's, then the bold's.
+priv fn scene_slots(sc: Scene) -> Vec<Vec<u64>> {
+    let used: Vec<Vec<bool>> = [[], []]
+    for _ in 0..FONT_CODES.len() {
+        used[0].push(false)
+        used[1].push(false)
+    }
+    for it in sc.items {
+        if it is .Text { run } {
+            let f = face_index(run.face)
+            for ch in run.text.chars() { used[f][glyph_slot(ch)] = true }
+        }
+    }
+    let slots: Vec<Vec<u64>> = [[], []]
+    for f in 0..2 {
+        for s in 0..FONT_CODES.len() {
+            if used[f][s] { slots[f].push(s) }
+        }
+    }
+    slots
+}
+
+/// `text` as the built-in font sets it: `?` for each character it has no glyph for.
+priv fn set_text(text: str) -> str {
+    let out = ""
+    for ch in text.chars() { std.text.push_char(mut out, std.text.Char(FONT_CODES[glyph_slot(ch)])) }
+    out
+}
+
+/// The SVG id for the outline in `slot` of `face`.
+priv fn face_glyph_id(slot: u64, face: Face) -> str { if face == .Bold { "gtx-glyph-bold-${FONT_CODES[slot]}" } else { glyph_id(slot) } }
+
+/// The name a page's SVG gives the subset of `face` it embeds.
+priv fn subset_family(face: Face, slots: [u64]) -> str { "${subset_tag(face, slots)}+${if face == .Bold { "DejaVuSans-Bold" } else { "DejaVuSans" }}" }
+
+/// `path` as SVG path data, to 0.01 point.
+priv fn push_d(mut out: str, path: svg.PathBuf) {
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                out.push("M")
+                push_num(mut out, x)
+                out.push(" ")
+                push_num(mut out, y)
+            },
+            .Line { x, y } => {
+                out.push("L")
+                push_num(mut out, x)
+                out.push(" ")
+                push_num(mut out, y)
+            },
+            .Quad { cx, cy, x, y } => {
+                out.push("Q")
+                push_num(mut out, cx)
+                out.push(" ")
+                push_num(mut out, cy)
+                out.push(" ")
+                push_num(mut out, x)
+                out.push(" ")
+                push_num(mut out, y)
+            },
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                out.push("C")
+                push_num(mut out, c1x)
+                out.push(" ")
+                push_num(mut out, c1y)
+                out.push(" ")
+                push_num(mut out, c2x)
+                out.push(" ")
+                push_num(mut out, c2y)
+                out.push(" ")
+                push_num(mut out, x)
+                out.push(" ")
+                push_num(mut out, y)
+            },
+            .Close => out.push("Z"),
+        }
+    }
+}
+
+/// The attributes that stroke with `pen`, after ` fill="none"`.
+priv fn push_pen(mut out: str, pen: Pen) {
+    out.push(" fill=\"none\"")
+    push_paint(mut out, "stroke", pen.color, "stroke-opacity")
+    out.push(" stroke-width=\"")
+    push_num(mut out, pen.width)
+    out.push("\"")
+    if pen.cap == .Round {
+        out.push(" stroke-linecap=\"round\"")
+    } else if pen.cap == .Square {
+        out.push(" stroke-linecap=\"square\"")
+    }
+    if pen.join == .Round {
+        out.push(" stroke-linejoin=\"round\"")
+    } else if pen.join == .Bevel {
+        out.push(" stroke-linejoin=\"bevel\"")
+    } else if pen.miter != 4.0 {
+        out.push(" stroke-miterlimit=\"")
+        push_num(mut out, std.f64.max(pen.miter, 1.0))
+        out.push("\"")
+    }
+    let total = 0.0
+    for d in pen.dash { total += std.f64.max(d, 0.0) }
+    if total > 0.0 {
+        out.push(" stroke-dasharray=\"")
+        for i in 0..pen.dash.len() {
+            if i > 0 { out.push(" ") }
+            push_num(mut out, std.f64.max(pen.dash[i], 0.0))
+        }
+        out.push("\"")
+    }
+}
+
+/// The glyphs of `run` as outlines, filled in its halo's color and stroked round when `halo`,
+/// else filled in its color.
+priv fn push_run_paths(mut out: str, run: Run, halo: bool) {
+    let k = run.size / 1000.0
+    out.push("<g")
+    if halo {
+        push_paint(mut out, "fill", run.halo, "fill-opacity")
+        push_paint(mut out, "stroke", run.halo, "stroke-opacity")
+        out.push(" stroke-width=\"")
+        push_num(mut out, 2.0 * run.halo_width / k)
+        out.push("\" stroke-linejoin=\"round\"")
+    } else {
+        push_paint(mut out, "fill", run.color, "fill-opacity")
+    }
+    out.push(" transform=\"translate(")
+    push_num(mut out, run.x)
+    out.push(" ")
+    push_num(mut out, run.y)
+    out.push(")")
+    if run.angle != 0.0 {
+        out.push(" rotate(")
+        push_num(mut out, run.angle * 180.0 / std.f64.PI)
+        out.push(")")
+    }
+    out.push(" scale(")
+    out.push_f64_shortest_compact(k)
+    out.push(" ")
+    out.push_f64_shortest_compact(-k)
+    out.push(")\">")
+    for (slot, x) in face_run(run.text, run.face) {
+        out.push("<use href=\"#${face_glyph_id(slot, run.face)}\" x=\"")
+        out.push_i64(x.to_i64())
+        out.push("\"/>")
+    }
+    out.push("</g>\n")
+}
+
+/// `run` as SVG text, in the font named `family` first.
+priv fn push_run_text(mut out: str, run: Run, family: str) {
+    out.push("<text x=\"")
+    push_num(mut out, run.x)
+    out.push("\" y=\"")
+    push_num(mut out, run.y)
+    out.push("\" font-family=\"'$family', $FONT_FAMILY\" font-size=\"")
+    push_num(mut out, run.size)
+    out.push("\"")
+    if run.face == .Bold { out.push(" font-weight=\"bold\"") }
+    push_paint(mut out, "fill", run.color, "fill-opacity")
+    if run.halo_width > 0.0 && run.halo.a > 0.0 {
+        push_paint(mut out, "stroke", run.halo, "stroke-opacity")
+        out.push(" stroke-width=\"")
+        push_num(mut out, 2.0 * run.halo_width)
+        out.push("\" stroke-linejoin=\"round\" paint-order=\"stroke\"")
+    }
+    if run.angle != 0.0 {
+        out.push(" transform=\"rotate(")
+        push_num(mut out, run.angle * 180.0 / std.f64.PI)
+        out.push(" ")
+        push_num(mut out, run.x)
+        out.push(" ")
+        push_num(mut out, run.y)
+        out.push(")\"")
+    }
+    out.push(" xml:space=\"preserve\">")
+    push_xml(mut out, set_text(run.text))
+    out.push("</text>\n")
+}
+
+/// Picture `px` as PNG.
+priv fn pixels_png(px: Pixels) -> Vec<u8> fails { Error } {
+    try { image.png_encode(image.Image { w: px.width.to_u32(), h: px.height.to_u32(), pixels: px.rgba.clone() })? } catch {
+        _ => fail Error { code: "render-raster", message: "a picture on the page could not be encoded as PNG" }
+    }
+}
+
+/// The page as SVG titled `title`, its size in millimeters. With `.Text`, its text is set in
+/// the subsets of the built-in font it embeds; with `.Paths`, it is drawn from the font's
+/// outlines, for viewers that set no text.
+pub fn Scene.svg(sc: Scene, title: str, text: TextMode) -> str fails { Error } {
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\""
+    push_num(mut out, sc.width * 25.4 / 72.0)
+    out.push("mm\" height=\"")
+    push_num(mut out, sc.height * 25.4 / 72.0)
+    out.push("mm\" viewBox=\"0 0 ")
+    push_num(mut out, sc.width)
+    out.push(" ")
+    push_num(mut out, sc.height)
+    out.push("\">\n<title>")
+    push_xml(mut out, title)
+    out.push("</title>\n")
+    let slots = scene_slots(sc)
+    let families: Vec<str> = []
+    for f in 0..2 {
+        let face: Face = if f == 1 { .Bold } else { .Regular }
+        families.push(subset_family(face, slots[f]))
+    }
+    if slots[0].len() > 0 || slots[1].len() > 0 {
+        out.push("<defs>\n")
+        if text == .Paths {
+            for f in 0..2 {
+                let face: Face = if f == 1 { .Bold } else { .Regular }
+                for s in slots[f] {
+                    if has_outline(s) { out.push("<path id=\"${face_glyph_id(s, face)}\" d=\"${outline_of(s, face)}\"/>\n") }
+                }
+            }
+        } else {
+            out.push("<style>\n")
+            for f in 0..2 {
+                if slots[f].len() == 0 { continue }
+                let face: Face = if f == 1 { .Bold } else { .Regular }
+                let font = subset_font(face, slots[f], subset_tag(face, slots[f]))
+                out.push("@font-face { font-family: \"${families[f]}\";")
+                if face == .Bold { out.push(" font-weight: bold;") }
+                out.push(" src: url(data:font/ttf;base64,${std.enc.base64_str(font.bytes, .Standard)}) format(\"truetype\"); }\n")
+            }
+            out.push("</style>\n")
+        }
+        out.push("</defs>\n")
+    }
+    let clips: u64 = 0
+    let open: u64 = 0
+    for it in sc.items {
+        match it {
+            .Fill { path, color, even_odd } => {
+                out.push("<path d=\"")
+                push_d(mut out, path)
+                out.push("\"")
+                push_paint(mut out, "fill", color, "fill-opacity")
+                if even_odd { out.push(" fill-rule=\"evenodd\"") }
+                out.push("/>\n")
+            },
+            .Stroke { path, pen } => {
+                out.push("<path d=\"")
+                push_d(mut out, path)
+                out.push("\"")
+                push_pen(mut out, pen)
+                out.push("/>\n")
+            },
+            .Text { run } => {
+                if text == .Paths {
+                    if run.halo_width > 0.0 && run.halo.a > 0.0 { push_run_paths(mut out, run, true) }
+                    push_run_paths(mut out, run, false)
+                } else {
+                    push_run_text(mut out, run, families[face_index(run.face)])
+                }
+            },
+            .Image { at, x, y, w, h } => {
+                out.push("<image x=\"")
+                push_num(mut out, x)
+                out.push("\" y=\"")
+                push_num(mut out, y)
+                out.push("\" width=\"")
+                push_num(mut out, w)
+                out.push("\" height=\"")
+                push_num(mut out, h)
+                out.push("\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,")
+                out.push(std.enc.base64_str(pixels_png(sc.images[at])?, .Standard))
+                out.push("\"/>\n")
+            },
+            .Clip { x, y, w, h } => {
+                clips += 1
+                open += 1
+                out.push("<clipPath id=\"gtx-clip-$clips\"><rect x=\"")
+                push_num(mut out, x)
+                out.push("\" y=\"")
+                push_num(mut out, y)
+                out.push("\" width=\"")
+                push_num(mut out, w)
+                out.push("\" height=\"")
+                push_num(mut out, h)
+                out.push("\"/></clipPath>\n<g clip-path=\"url(#gtx-clip-$clips)\">\n")
+            },
+            .Unclip => {
+                if open == 0 { continue }
+                open -= 1
+                out.push("</g>\n")
+            },
+        }
+    }
+    for _ in 0..open { out.push("</g>\n") }
+    out.push("</svg>\n")
+    out
+}
+
+/// A picture of a page: straight (not premultiplied) RGBA, 4 bytes a pixel, row by row from the
+/// top.
+pub struct PagePicture {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+/// A layer of a picture being drawn: the whole picture, or what is drawn within a clip, put onto
+/// the layer under it when the clip ends.
+priv struct Layer {
+    canvas: svg.Canvas
+    raster: svg.RasterScratch
+    /// The picture's pixel at the layer's top left corner.
+    x0: f64
+    y0: f64
+    /// The box it is clipped to, in the picture's pixels.
+    box: gtx.geom.Bbox
+}
+
+/// A layer for what is drawn within `box`, in the picture's pixels: one pixel when it is empty.
+priv fn Layer.new(box: gtx.geom.Bbox) -> Layer fails { Error } {
+    let x0 = if box.is_empty() { 0.0 } else { std.f64.floor(box.minx) }
+    let y0 = if box.is_empty() { 0.0 } else { std.f64.floor(box.miny) }
+    let w = if box.is_empty() { 1 } else { std.num.max(std.f64.ceil(box.maxx).to_u64() - x0.to_u64(), 1) }
+    let h = if box.is_empty() { 1 } else { std.num.max(std.f64.ceil(box.maxy).to_u64() - y0.to_u64(), 1) }
+    let canvas = try { svg.canvas_try_new(w, h)? } catch { e => fail Error { code: "render-size", message: svg.error_message(e) } }
+    Layer { canvas, raster: svg.raster_scratch_new(w, h), x0, y0, box }
+}
+
+/// What drawing a page needs: its layers, the stroker's scratch space and the font's outlines.
+priv struct PagePainter {
+    /// Pixels to a point.
+    k: f64
+    top: Layer
+    below: Vec<Layer>
+    stroker: svg.StrokeScratch
+    outline: svg.PathBuf
+    run: Vec<gtx.geom.Coord>
+    /// The outlines of each face, by slot, each read when first drawn.
+    glyphs: Vec<Vec<svg.PathBuf>>
+}
+
+/// Where a position on the page, in points, is in the top layer's pixels.
+priv fn PagePainter.to_layer(p: PagePainter) -> svg.Transform {
+    svg.Transform { a: p.k, b: 0.0, c: 0.0, d: p.k, e: -p.top.x0, f: -p.top.y0 }
+}
+
+/// Fills `path`, moved by `tf` into the top layer's pixels, in `color`.
+priv fn PagePainter.fill(mut p: PagePainter, path: svg.PathBuf, tf: svg.Transform, color: Color, even_odd: bool) {
+    let c = packed(color)
+    if c == 0 || path.is_empty() { return }
+    svg.raster_fill_solid(mut p.top.canvas, path, tf, if even_odd { .EvenOdd } else { .NonZero }, c, mut p.top.raster)
+}
+
+/// Strokes `path`, in the top layer's pixels, with `st` in `color`, as one part.
+priv fn PagePainter.stroke_part(mut p: PagePainter, path: svg.PathBuf, st: svg.StrokeStyle, color: Color) {
+    svg.expand_stroke(path, st, 0.08, mut p.stroker, mut p.outline)
+    p.fill(p.outline.clone(), svg.tf_identity(), color, false)
+}
+
+/// Strokes `path`, in the top layer's pixels, with `st` in `color`, a part of some
+/// `STROKE_CHUNK` commands at a time, each part ending where a run does.
+priv fn PagePainter.stroke(mut p: PagePainter, path: svg.PathBuf, st: svg.StrokeStyle, color: Color) {
+    if path.cmds.len() <= STROKE_CHUNK {
+        p.stroke_part(path, st, color)
+        return
+    }
+    let part = svg.path_buf_new(STROKE_CHUNK)
+    for cmd in path.cmds {
+        let starts = match cmd {
+            .Move { .. } => true,
+            _ => false,
+        }
+        if starts && part.cmds.len() >= STROKE_CHUNK {
+            p.stroke_part(part, st, color)
+            part.clear()
+        }
+        part.cmds.push(cmd)
+    }
+    if !part.is_empty() { p.stroke_part(part, st, color) }
+}
+
+/// Adds the runs of `path`, in pixels, to `out` as dashes of `dash`, each run's dashes starting
+/// at its start; curves are followed by lines a few pixels long.
+priv fn PagePainter.dashed(mut p: PagePainter, path: svg.PathBuf, dash: [f64], near: gtx.geom.Bbox, mut out: svg.PathBuf) {
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    p.run.clear()
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                if p.run.len() > 1 { let _ = push_dashed(mut out, p.run, dash, near, std.u64.MAX) }
+                p.run.clear()
+                p.run.push(gtx.geom.xy(x, y))
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+            },
+            .Line { x, y } => {
+                p.run.push(gtx.geom.xy(x, y))
+                cx = x
+                cy = y
+            },
+            .Quad { cx: qx, cy: qy, x, y } => {
+                let n = curve_steps(cx, cy, qx, qy, qx, qy, x, y)
+                for i in 1..n + 1 {
+                    let t = i.to_f64() / n.to_f64()
+                    let u = 1.0 - t
+                    p.run.push(gtx.geom.xy(u * u * cx + 2.0 * u * t * qx + t * t * x, u * u * cy + 2.0 * u * t * qy + t * t * y))
+                }
+                cx = x
+                cy = y
+            },
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let n = curve_steps(cx, cy, c1x, c1y, c2x, c2y, x, y)
+                for i in 1..n + 1 {
+                    let t = i.to_f64() / n.to_f64()
+                    let u = 1.0 - t
+                    let px = u * u * u * cx + 3.0 * u * u * t * c1x + 3.0 * u * t * t * c2x + t * t * t * x
+                    let py = u * u * u * cy + 3.0 * u * u * t * c1y + 3.0 * u * t * t * c2y + t * t * t * y
+                    p.run.push(gtx.geom.xy(px, py))
+                }
+                cx = x
+                cy = y
+            },
+            .Close => {
+                p.run.push(gtx.geom.xy(sx, sy))
+                cx = sx
+                cy = sy
+            },
+        }
+    }
+    if p.run.len() > 1 { let _ = push_dashed(mut out, p.run, dash, near, std.u64.MAX) }
+}
+
+/// How many lines to follow a curve with, from how long its control polygon is: one every two
+/// pixels or so, from 1 to 64.
+priv fn curve_steps(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) -> u64 {
+    let len = std.f64.hypot(x1 - x0, y1 - y0) + std.f64.hypot(x2 - x1, y2 - y1) + std.f64.hypot(x3 - x2, y3 - y2)
+    std.num.min(std.num.max(std.f64.ceil(len / 2.0).to_u64(), 1), 64)
+}
+
+/// Strokes `path`, in points, with `pen`.
+priv fn PagePainter.pen(mut p: PagePainter, path: svg.PathBuf, pen: Pen) {
+    let w = pen.width * p.k
+    let st = svg.StrokeStyle {
+        width: w
+        cap: match pen.cap { .Butt => .Butt, .Round => .Round, .Square => .Square }
+        join: match pen.join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel }
+        miter_limit: std.f64.max(pen.miter, 1.0)
+    }
+    let px = transformed(path, p.to_layer())
+    let dash: Vec<f64> = []
+    let total = 0.0
+    for d in pen.dash {
+        dash.push(std.f64.max(d, 0.0) * p.k)
+        total += std.f64.max(d, 0.0)
+    }
+    if !(total > 0.0) {
+        p.stroke(px, st, pen.color)
+        return
+    }
+    if dash.len() % 2 == 1 {
+        let n = dash.len()
+        for i in 0..n { dash.push(dash[i]) }
+    }
+    let reach = w * std.f64.max(pen.miter, 1.0) + 2.0
+    let b = p.top.box
+    let near = gtx.geom.Bbox.of(b.minx - p.top.x0 - reach, b.miny - p.top.y0 - reach, b.maxx - p.top.x0 + reach, b.maxy - p.top.y0 + reach)
+    let dashes = svg.path_buf_new(px.cmds.len())
+    p.dashed(px, dash, near, mut dashes)
+    p.stroke(dashes, st, pen.color)
+}
+
+/// The outline of the glyph in `slot` of face `f`, read if it has not been.
+priv fn PagePainter.glyph(mut p: PagePainter, f: u64, slot: u64) -> svg.PathBuf {
+    if p.glyphs[f][slot].is_empty() {
+        let d: [u8] = std.bytes.of_str(outline_of(slot, if f == 1 { .Bold } else { .Regular }))
+        if d.len() == 0 { return svg.path_buf_new(0) }
+        let path = svg.path_buf_new(64)
+        svg.parse_path_d(d, svg.Span { start: 0, end: d.len() }, mut path)
+        p.glyphs[f][slot] = path
+    }
+    p.glyphs[f][slot].clone()
+}
+
+/// Sets `run`: its halo first, each glyph filled and stroked round in the halo's color, then
+/// its glyphs.
+priv fn PagePainter.text(mut p: PagePainter, run: Run) {
+    let f = face_index(run.face)
+    let s = run.size / 1000.0
+    let cos = std.f64.cos(run.angle)
+    let sin = std.f64.sin(run.angle)
+    let glyphs = face_run(run.text, run.face)
+    let halo = run.halo_width > 0.0 && run.halo.a > 0.0
+    for pass in 0..2 {
+        if pass == 0 && !halo { continue }
+        for (slot, xg) in glyphs {
+            let g = p.glyph(f, slot)
+            let x = run.x + s * xg.to_f64() * cos
+            let y = run.y + s * xg.to_f64() * sin
+            let tf = svg.Transform { a: p.k * s * cos, b: p.k * s * sin, c: p.k * s * sin, d: -p.k * s * cos, e: p.k * x - p.top.x0, f: p.k * y - p.top.y0 }
+            if pass == 0 {
+                p.fill(g, tf, run.halo, false)
+                let st = svg.StrokeStyle { width: 2.0 * run.halo_width / s, cap: .Butt, join: .Round, miter_limit: 4.0 }
+                svg.expand_stroke(g, st, 0.08 / (p.k * s), mut p.stroker, mut p.outline)
+                p.fill(p.outline.clone(), tf, run.halo, false)
+            } else {
+                p.fill(g, tf, run.color, false)
+            }
+        }
+    }
+}
+
+/// `px`, premultiplied and scaled by `c` in 0 to 255.
+@inline
+priv fn scaled(px: u32, c: u32) -> u32 {
+    let rb = (px & 0x00FF00FF) * c + 0x00800080
+    rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+    let ag = ((px >> 8) & 0x00FF00FF) * c + 0x00800080
+    ag = (ag + ((ag >> 8) & 0x00FF00FF)) & 0xFF00FF00
+    rb | ag
+}
+
+/// How much of the pixels from `i` to `i + 1` lie from `lo` to `hi`, in 0 to 1.
+priv fn pixel_share(i: f64, lo: f64, hi: f64) -> f64 { std.f64.clamp(std.f64.min(i + 1.0, hi) - std.f64.max(i, lo), 0.0, 1.0) }
+
+/// Draws picture `px` stretched over the box `w` by `h` points at (`x`, `y`), each pixel from the
+/// four nearest of the picture's.
+priv fn PagePainter.image(mut p: PagePainter, px: Pixels, x: f64, y: f64, w: f64, h: f64) {
+    let bx0 = x * p.k - p.top.x0
+    let by0 = y * p.k - p.top.y0
+    let bx1 = (x + w) * p.k - p.top.x0
+    let by1 = (y + h) * p.k - p.top.y0
+    if !(bx1 > bx0) || !(by1 > by0) { return }
+    let cw = p.top.canvas.width
+    let ch = p.top.canvas.height
+    let ix0 = std.f64.max(std.f64.floor(bx0), 0.0).to_u64()
+    let iy0 = std.f64.max(std.f64.floor(by0), 0.0).to_u64()
+    let ix1 = std.num.min(std.f64.max(std.f64.ceil(bx1), 0.0).to_u64(), cw)
+    let iy1 = std.num.min(std.f64.max(std.f64.ceil(by1), 0.0).to_u64(), ch)
+    if ix0 >= ix1 || iy0 >= iy1 { return }
+    let src: Vec<u32> = Vec.with_capacity(px.width * px.height)
+    for i in 0..px.width * px.height {
+        let a = px.rgba[4 * i + 3]
+        src.push(if a == 0 { 0 } else { svg.pack_premul(svg.rgba(px.rgba[4 * i], px.rgba[4 * i + 1], px.rgba[4 * i + 2], 255), a.to_f64() / 255.0) })
+    }
+    // Where each column falls in the picture: its two nearest columns and how far it is from the
+    // first toward the second, in 256ths.
+    let cols: Vec<(u64, u64, u32)> = []
+    let sw = px.width.to_f64()
+    for ix in ix0..ix1 {
+        let u = std.f64.clamp((ix.to_f64() + 0.5 - bx0) / (bx1 - bx0) * sw - 0.5, 0.0, sw - 1.0)
+        let i = std.f64.floor(u).to_u64()
+        cols.push((i, std.num.min(i + 1, px.width - 1), std.f64.round((u - i.to_f64()) * 256.0).to_u32()))
+    }
+    let sh = px.height.to_f64()
+    let pixels = p.top.canvas.pixels.slice_mut(0, p.top.canvas.pixels.len())
+    for iy in iy0..iy1 {
+        let v = std.f64.clamp((iy.to_f64() + 0.5 - by0) / (by1 - by0) * sh - 0.5, 0.0, sh - 1.0)
+        let j = std.f64.floor(v).to_u64()
+        let j1 = std.num.min(j + 1, px.height - 1)
+        let fv = std.f64.round((v - j.to_f64()) * 256.0).to_u32()
+        let cy = pixel_share(iy.to_f64(), by0, by1)
+        for c in 0..cols.len() {
+            let ix = ix0 + c
+            let (i, i1, fu) = cols[c]
+            let top = lerp_px(src[j * px.width + i], src[j * px.width + i1], fu)
+            let bottom = lerp_px(src[j1 * px.width + i], src[j1 * px.width + i1], fu)
+            let s = lerp_px(top, bottom, fv)
+            let cov = std.f64.round(pixel_share(ix.to_f64(), bx0, bx1) * cy * 255.0).to_u32()
+            if cov < 255 { s = scaled(s, cov) }
+            if s == 0 { continue }
+            let at = (iy * cw + ix) * 4
+            if s >> 24 == 255 {
+                std.bytes.store_u32_le_slice(mut pixels, at, s)
+            } else {
+                std.bytes.store_u32_le_slice(mut pixels, at, over(std.bytes.load_u32_le(pixels, at), s))
+            }
+        }
+    }
+}
+
+/// The premultiplied pixel `t` 256ths of the way from `a` to `b`.
+@inline
+priv fn lerp_px(a: u32, b: u32, t: u32) -> u32 {
+    if t == 0 || a == b { return a }
+    if t >= 256 { return b }
+    let out: u32 = 0
+    for shift in [0u32, 8, 16, 24] {
+        let x = (a >> shift) & 0xFF
+        let y = (b >> shift) & 0xFF
+        out = out | (((x * (256 - t) + y * t + 128) >> 8) << shift)
+    }
+    out
+}
+
+/// Starts a layer clipped to the box `w` by `h` points at (`x`, `y`), within the top one's clip.
+priv fn PagePainter.clip(mut p: PagePainter, x: f64, y: f64, w: f64, h: f64) fails { Error } {
+    let b = p.top.box
+    let box = gtx.geom.Bbox.of(std.f64.max(x * p.k, b.minx), std.f64.max(y * p.k, b.miny), std.f64.min((x + w) * p.k, b.maxx), std.f64.min((y + h) * p.k, b.maxy))
+    let layer = Layer.new(if box.minx < box.maxx && box.miny < box.maxy { box } else { gtx.geom.Bbox.empty() })?
+    p.below.push(std.mem.replace(mut p.top, layer))
+}
+
+/// Ends the top layer's clip: puts what was drawn in it within its box onto the layer under it.
+priv fn PagePainter.unclip(mut p: PagePainter) {
+    let under = p.below.pop() ?? return
+    let layer = std.mem.replace(mut p.top, under)
+    let b = layer.box
+    if b.is_empty() { return }
+    let lw = layer.canvas.width
+    let cw = p.top.canvas.width
+    let ox = (layer.x0 - p.top.x0).to_u64()
+    let oy = (layer.y0 - p.top.y0).to_u64()
+    let pixels = p.top.canvas.pixels.slice_mut(0, p.top.canvas.pixels.len())
+    for j in 0..layer.canvas.height {
+        let cy = pixel_share(layer.y0 + j.to_f64(), b.miny, b.maxy)
+        if cy <= 0.0 || oy + j >= p.top.canvas.height { continue }
+        for i in 0..lw {
+            let s = std.bytes.load_u32_le(layer.canvas.pixels, (j * lw + i) * 4)
+            if s == 0 || ox + i >= cw { continue }
+            let cov = std.f64.round(pixel_share(layer.x0 + i.to_f64(), b.minx, b.maxx) * cy * 255.0).to_u32()
+            if cov < 255 { s = scaled(s, cov) }
+            if s == 0 { continue }
+            let at = ((oy + j) * cw + ox + i) * 4
+            if s >> 24 == 255 {
+                std.bytes.store_u32_le_slice(mut pixels, at, s)
+            } else {
+                std.bytes.store_u32_le_slice(mut pixels, at, over(std.bytes.load_u32_le(pixels, at), s))
+            }
+        }
+    }
+}
+
+/// The page drawn with `dpi` pixels to the inch, clear where nothing is drawn on it.
+pub fn Scene.picture(sc: Scene, dpi: f64) -> PagePicture fails { Error } {
+    if !(dpi > 0.0) || !dpi.is_finite() { fail Error { code: "render-size", message: "a page must be drawn at more than 0 pixels to the inch" } }
+    let k = dpi / 72.0
+    let wf = std.f64.ceil(sc.width * k - 0.001)
+    let hf = std.f64.ceil(sc.height * k - 0.001)
+    if !(wf >= 1.0) || !(hf >= 1.0) || wf > MAX_SIZE.to_f64() || hf > MAX_SIZE.to_f64() {
+        fail Error { code: "render-size", message: "a page's picture must be from 1 to $MAX_SIZE pixels a side: at $dpi to the inch it would be ${wf} by ${hf}" }
+    }
+    let width = wf.to_u64()
+    let height = hf.to_u64()
+    let glyphs: Vec<Vec<svg.PathBuf>> = [[], []]
+    for _ in 0..FONT_CODES.len() {
+        glyphs[0].push(svg.path_buf_new(0))
+        glyphs[1].push(svg.path_buf_new(0))
+    }
+    let p = PagePainter {
+        k
+        top: Layer.new(gtx.geom.Bbox.of(0.0, 0.0, width.to_f64(), height.to_f64()))?
+        below: []
+        stroker: svg.stroke_scratch_new()
+        outline: svg.path_buf_new(1024)
+        run: []
+        glyphs
+    }
+    for it in sc.items {
+        match it {
+            .Fill { path, color, even_odd } => p.fill(path, p.to_layer(), color, even_odd),
+            .Stroke { path, pen } => p.pen(path, pen),
+            .Text { run } => p.text(run),
+            .Image { at, x, y, w, h } => p.image(sc.images[at], x, y, w, h),
+            .Clip { x, y, w, h } => p.clip(x, y, w, h)?,
+            .Unclip => p.unclip(),
+        }
+    }
+    while p.below.len() > 0 { p.unclip() }
+    let rgba: Vec<u8> = []
+    svg.canvas_to_rgba8(p.top.canvas, mut rgba)
+    PagePicture { width, height, rgba }
+}
+
+/// The page as PNG, drawn with `dpi` pixels to the inch.
+pub fn Scene.png(sc: Scene, dpi: f64) -> Vec<u8> fails { Error } {
+    let pic = sc.picture(dpi)?
+    try { image.png_encode(image.Image { w: pic.width.to_u32(), h: pic.height.to_u32(), pixels: move pic.rgba })? } catch {
+        _ => fail Error { code: "render-raster", message: "the page could not be encoded as PNG" }
+    }
+}
