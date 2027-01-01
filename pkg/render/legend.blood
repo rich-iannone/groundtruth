@@ -1,0 +1,450 @@
+/// Legends: what the colors and symbols of a map stand for, read from its style, for a print
+/// layout to draw.
+///
+/// Each area, line and circle layer with features in view has a part, the top layer first. A
+/// layer of one color is one key, with the layer's name; a layer colored by `match`, `step`,
+/// `interpolate` or `case` has a key for each class, under its name: each value a `match` tells
+/// apart that features in view have, each range of a `step` (from the least number in view to the
+/// greatest), each stop of an `interpolate`, and each condition of a `case` that features in view
+/// meet. "Other" and "No value" are keys only when features in view are drawn so. A `case` or
+/// `coalesce` that colors features with a value by one of those, and the rest in one color, is
+/// read as that one with "No value" for the rest.
+namespace gtx.render
+
+/// How a key is drawn: as an area, a line or a circle.
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    Area
+    Line
+    Circle
+}
+
+/// One key of a legend: a swatch drawn as the map draws its features, and what they are.
+@derive(Eq, Show)
+pub struct Key {
+    pub label: str
+    pub kind: KeyKind
+    /// An area's or a circle's fill; clear for a line.
+    pub fill: Color
+    /// The line, or the edge of an area or a circle, and its width in points; 0 for none.
+    pub stroke: Color
+    pub width: f64
+    /// A circle's radius, in points.
+    pub radius: f64 = 0.0
+    /// A line's dashes and gaps, in points; none for a solid line.
+    pub dash: Vec<f64> = []
+}
+
+/// The keys of one layer of a legend, under its title: no title for a layer of one color, whose
+/// one key has its name.
+@derive(Eq, Show)
+pub struct LegendGroup {
+    pub title: str
+    pub keys: Vec<Key>
+}
+
+/// `x` short, for a legend: "12.5M", "1,250", "0.25".
+pub fn legend_number(x: f64) -> str {
+    if !x.is_finite() { return "–" }
+    let a = std.f64.abs(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    if a >= 1e9 { return "$sign${without_zeros(std.text.fmt_f64_fixed(a / 1e9, 1))}B" }
+    if a >= 1e6 { return "$sign${without_zeros(std.text.fmt_f64_fixed(a / 1e6, 1))}M" }
+    if a == std.f64.floor(a) { return "$sign${thousands(a.to_u64())}" }
+    let digits: u64 = if a >= 100.0 { 0 } else if a >= 10.0 { 1 } else if a >= 1.0 { 2 } else { 3 }
+    if digits == 0 { return "$sign${thousands(std.f64.round(a).to_u64())}" }
+    "$sign${without_zeros(std.text.fmt_f64_fixed(a, digits))}"
+}
+
+/// `n` with its thousands set off by commas: "1,250".
+priv fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let r = n % 1000
+    let tail = if r < 10 { "00$r" } else if r < 100 { "0$r" } else { "$r" }
+    "${thousands(n / 1000)},$tail"
+}
+
+/// `text`, a number with a decimal point, without the zeros it ends in.
+priv fn without_zeros(text: str) -> str {
+    if !std.text.contains(text, ".") { return text.clone() }
+    let t = text.clone()
+    while t.ends_with("0") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with(".") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+/// A layer's id as a name for a legend: `lakes-fill` is "Lakes", `major_roads` "Major roads".
+pub fn layer_title(id: str) -> str {
+    let t = id.clone()
+    let ends: Vec<str> = ["-fill", "-line", "-lines", "-circle", "-circles", "-outline", "-casing", "-points", "-areas", "_fill", "_line", "_circle", "_outline"]
+    for e in ends {
+        if t.len() > e.len() && t.ends_with(e) {
+            t = t[0..t.len() - e.len()].clone()
+            break
+        }
+    }
+    let words = std.text.trim(std.text.replace(std.text.replace(t, "_", " "), "-", " "))
+    if words == "" { return id.clone() }
+    let out = std.text.Builder.new()
+    let first = true
+    for c in words.chars() {
+        if first {
+            let one = std.text.Builder.new()
+            one.push_char(c)
+            out.push_str(std.text.upper(one.finish()))
+            first = false
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.finish()
+}
+
+/// How a color sorts features: by the value of an input (`match`), where a number falls among
+/// stops (`step`), the stop a number is nearest (`interpolate`), or the first condition that
+/// holds (`case`).
+@derive(Copy, Eq, Show)
+priv enum Sorting {
+    Match
+    Step
+    Ramp
+    Case
+}
+
+/// What tells the features with no value from the rest: nothing, a condition that holds for those
+/// with one (a `case`'s), or an expression that is null for those with none (a `coalesce`'s).
+@derive(Eq, Show)
+priv enum Guard {
+    Never
+    Holds(Ex)
+    Given(Ex)
+}
+
+/// The classes a color expression sorts features into: each one's label and color; the color of
+/// the features in none of them ("Other"), and of those with no value ("No value").
+@derive(Eq, Show)
+priv struct Classes {
+    sorting: Sorting
+    input: Ex
+    names: Vec<str>
+    colors: Vec<Ex>
+    /// For `match`, each class's labels; for `case`, its condition.
+    labels: Vec<Val>
+    conds: Vec<Ex>
+    /// For `step`, the stop each class after the first starts at; for `interpolate`, each
+    /// class's stop.
+    stops: Vec<f64>
+    other: Ex
+    guard: Guard
+    none: Ex
+}
+
+/// The property that gives a layer of `kind` its color.
+priv fn color_property(kind: LayerKind) -> str {
+    match kind {
+        .Fill => "fill-color",
+        .Line => "line-color",
+        _ => "circle-color",
+    }
+}
+
+priv fn property_of(sl: StyleLayer, name: str) -> Option<Ex> {
+    for p in sl.props {
+        if p.name == name { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+/// A `match` label as a legend shows it: text as it is, a number short, several joined.
+priv fn label_text(v: Val) -> str {
+    match v {
+        .Str(s) => if s == "" { "(empty)" } else { s.clone() },
+        .Num(x) => if x == std.f64.floor(x) && std.f64.abs(x) < 1e15 { v.text() } else { legend_number(x) },
+        .List(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(", ") }
+                out.push(label_text(xs[i]))
+            }
+            out
+        },
+        _ => v.text(),
+    }
+}
+
+/// A number the expression gives whatever the feature, as a stop must be.
+priv fn stop_of(e: Ex) -> Option<f64> { if ex_constant(e) { num_of(eval(e, lone_layer("", gtx.crs.Crs.wgs84()), 0, 0.0)) } else { .None } }
+
+/// What condition `e` of a `case` stands for, as a legend labels it.
+priv fn condition_text(e: Ex, k: u64) -> str {
+    if e is .Call { op, args } {
+        if args.len() == 2 {
+            let (lit, gets) = if args[1] is .Lit(v) { (Option<Val>.Some(v.clone()), args[0] is .Get(_)) } else { (Option<Val>.None, false) }
+            if lit is .Some(v) {
+                if gets {
+                    let t = if v is .Num(x) { legend_number(x) } else { label_text(v) }
+                    if op == "==" { return t }
+                    if op == "!=" { return "Not $t" }
+                    if op == "<" { return "Under $t" }
+                    if op == "<=" { return "$t or less" }
+                    if op == ">" { return "Over $t" }
+                    if op == ">=" { return "$t or more" }
+                }
+            }
+        }
+        if op == "!" && args.len() == 1 {
+            if args[0] is .Has(name) { return "Without $name" }
+        }
+    }
+    if e is .Has(name) { return "With $name" }
+    "Case ${k + 1}"
+}
+
+/// The classes color expression `e` sorts features into, or `.None` for one that gives every
+/// feature its color otherwise (as from a field of colors).
+priv fn classes_of(e: Ex) -> Option<Classes> {
+    if ex_uniform(e) { return .None }
+    let clear = Ex.Lit(.Null)
+    let (op, args) = if e is .Call { op, args } { (op.clone(), args.clone()) } else { return .None }
+    let n = args.len()
+    let c = Classes { sorting: .Match, input: clear.clone(), names: [], colors: [], labels: [], conds: [], stops: [], other: clear.clone(), guard: .Never, none: clear.clone() }
+    if op == "coalesce" && n == 2 && ex_uniform(args[1]) && !ex_uniform(args[0]) {
+        let inner = classes_of(args[0]) ?? return .None
+        if inner.guard != .Never { return .None }
+        return .Some(Classes { guard: .Given(args[0].clone()), none: args[1].clone(), ..inner })
+    }
+    if op == "case" && n == 3 && !ex_uniform(args[1]) && ex_uniform(args[2]) {
+        let inner = classes_of(args[1]) ?? return .None
+        if inner.guard != .Never { return .None }
+        return .Some(Classes { guard: .Holds(args[0].clone()), none: args[2].clone(), ..inner })
+    }
+    if op == "match" {
+        c.input = args[0].clone()
+        let i: u64 = 1
+        while i + 1 < n {
+            if !ex_uniform(args[i + 1]) { return .None }
+            let label = if args[i] is .Lit(v) { v.clone() } else { return .None }
+            c.names.push(label_text(label))
+            c.labels.push(label)
+            c.colors.push(args[i + 1].clone())
+            i += 2
+        }
+        if !ex_uniform(args[n - 1]) { return .None }
+        c.other = args[n - 1].clone()
+        c.none = args[n - 1].clone()
+        return .Some(c)
+    }
+    if op == "step" {
+        c.sorting = .Step
+        c.input = args[0].clone()
+        if !ex_uniform(args[1]) { return .None }
+        c.colors.push(args[1].clone())
+        let i: u64 = 2
+        while i + 1 < n {
+            c.stops.push(stop_of(args[i]) ?? return .None)
+            if !ex_uniform(args[i + 1]) { return .None }
+            c.colors.push(args[i + 1].clone())
+            i += 2
+        }
+        return .Some(c)
+    }
+    if op == "interpolate" {
+        c.sorting = .Ramp
+        c.input = args[1].clone()
+        let i: u64 = 2
+        while i + 1 < n {
+            let s = stop_of(args[i]) ?? return .None
+            if !ex_uniform(args[i + 1]) { return .None }
+            c.stops.push(s)
+            c.names.push(legend_number(s))
+            c.colors.push(args[i + 1].clone())
+            i += 2
+        }
+        return .Some(c)
+    }
+    if op == "case" {
+        c.sorting = .Case
+        let i: u64 = 0
+        while i + 1 < n {
+            if !ex_uniform(args[i + 1]) { return .None }
+            c.names.push(condition_text(args[i], c.conds.len()))
+            c.conds.push(args[i].clone())
+            c.colors.push(args[i + 1].clone())
+            i += 2
+        }
+        if !ex_uniform(args[n - 1]) { return .None }
+        c.other = args[n - 1].clone()
+        return .Some(c)
+    }
+    .None
+}
+
+/// The class feature `r` of `l` falls in at `zoom`: one of `c.names`, or past them the features
+/// in none ("Other"), then those with no value.
+priv fn Classes.class_of(c: Classes, l: gtx.table.Layer, r: u64, zoom: f64) -> u64 {
+    let n = c.colors.len()
+    match c.guard {
+        .Holds(e) => if eval(e, l, r, zoom) != .Bool(true) { return n + 1 },
+        .Given(e) => if eval(e, l, r, zoom) == .Null { return n + 1 },
+        .Never => {},
+    }
+    match c.sorting {
+        .Match => {
+            let v = eval(c.input, l, r, zoom)
+            if v == .Null { return n + 1 }
+            for k in 0..n {
+                let hit = if c.labels[k] is .List(xs) { xs.contains(v) } else { c.labels[k] == v }
+                if hit { return k }
+            }
+            n
+        },
+        .Step => {
+            let x = num_of(eval(c.input, l, r, zoom)) ?? return n + 1
+            let k: u64 = 0
+            while k < c.stops.len() && x >= c.stops[k] { k += 1 }
+            k
+        },
+        .Ramp => {
+            let x = num_of(eval(c.input, l, r, zoom)) ?? return n + 1
+            let best: u64 = 0
+            for k in 1..n {
+                if std.f64.abs(x - c.stops[k]) < std.f64.abs(x - c.stops[best]) { best = k }
+            }
+            best
+        },
+        .Case => {
+            for k in 0..n {
+                if eval(c.conds[k], l, r, zoom) == .Bool(true) { return k }
+            }
+            n
+        },
+    }
+}
+
+/// The key of layer `sl` for feature `r` of `l` at `zoom`, labeled `label`, in color `color`
+/// where it is given rather than the feature's own.
+priv fn key_of(sl: StyleLayer, l: gtx.table.Layer, r: u64, zoom: f64, label: str, color: Option<Ex>) -> Key {
+    let k = ink_of(sl, l, r, zoom, POINTS_PER_PIXEL)
+    let clear = Color { r: 0, g: 0, b: 0, a: 0.0 }
+    let own = if color is .Some(e) { Option<Color>.Some(eval(e, l, r, zoom).color() ?? Color.black()) } else { Option<Color>.None }
+    match sl.kind {
+        .Fill => {
+            let opacity = sl.num("fill-opacity", l, r, zoom, 1.0)
+            let fill = if own is .Some(c) { c.fade(opacity) } else { k.fill }
+            let edge = k.outline.a > 0.0
+            Key { label: label.clone(), kind: .Area, fill, stroke: if edge { k.outline } else { clear }, width: if edge { k.width } else { 0.0 } }
+        },
+        .Line => {
+            let stroke = if own is .Some(c) { c.fade(sl.num("line-opacity", l, r, zoom, 1.0)) } else { k.stroke }
+            let dash: Vec<f64> = if sl.sets("line-dasharray") { dashes_of(sl, l, r, zoom, k.width) } else { [] }
+            Key { label: label.clone(), kind: .Line, fill: clear, stroke, width: k.width, dash }
+        },
+        _ => {
+            let fill = if own is .Some(c) { c.fade(sl.num("circle-opacity", l, r, zoom, 1.0)) } else { k.fill }
+            Key { label: label.clone(), kind: .Circle, fill, stroke: k.stroke, width: k.width, radius: k.radius }
+        },
+    }
+}
+
+/// The legend of layer `sl`, drawing features `rows` of `l` in view at `zoom`.
+priv fn layer_legend(sl: StyleLayer, l: gtx.table.Layer, rows: [u64], zoom: f64) -> LegendGroup {
+    let name = layer_title(sl.id)
+    let color = property_of(sl, color_property(sl.kind))
+    let classes = if color is .Some(e) { classes_of(e) } else { Option<Classes>.None }
+    let c = classes ?? return LegendGroup { title: "", keys: [key_of(sl, l, rows[0], zoom, name, .None)] }
+    let n = c.colors.len()
+    // The first feature in view of each class, and the least and greatest numbers a step sorts.
+    let first: Vec<Option<u64>> = Vec.filled(n + 2, Option<u64>.None)
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for r in rows {
+        let k = c.class_of(l, r, zoom)
+        if first[k] == .None { first[k] = .Some(r) }
+        if c.sorting == .Step {
+            if num_of(eval(c.input, l, r, zoom)) is .Some(x) {
+                if x.is_finite() {
+                    lo = std.f64.min(lo, x)
+                    hi = std.f64.max(hi, x)
+                }
+            }
+        }
+    }
+    let keys: Vec<Key> = []
+    for k in 0..n {
+        // Every range and stop is shown, and the values and conditions of features in view.
+        let shown_anyway = c.sorting == .Step || c.sorting == .Ramp
+        if first[k] == .None && !shown_anyway { continue }
+        let r = first[k] ?? rows[0]
+        let label = if c.sorting == .Step { step_label(c.stops, k, lo, hi) } else { c.names[k].clone() }
+        keys.push(key_of(sl, l, r, zoom, label, .Some(c.colors[k].clone())))
+    }
+    if first[n] is .Some(r) { keys.push(key_of(sl, l, r, zoom, "Other", .Some(c.other.clone()))) }
+    if first[n + 1] is .Some(r) { keys.push(key_of(sl, l, r, zoom, "No value", .Some(c.none.clone()))) }
+    LegendGroup { title: name, keys }
+}
+
+/// The label of range `k` of a step with `stops`, the numbers in view running from `lo` to `hi`.
+priv fn step_label(stops: [f64], k: u64, lo: f64, hi: f64) -> str {
+    let n = stops.len()
+    let seen = lo <= hi
+    if k == 0 {
+        if n == 0 { return if seen { "${legend_number(lo)} – ${legend_number(hi)}" } else { "All" } }
+        if seen && lo < stops[0] { return "${legend_number(lo)} – ${legend_number(stops[0])}" }
+        return "Under ${legend_number(stops[0])}"
+    }
+    let from = stops[k - 1]
+    if k == n {
+        if seen && hi > from { return "${legend_number(from)} – ${legend_number(hi)}" }
+        return "${legend_number(from)} or more"
+    }
+    "${legend_number(from)} – ${legend_number(stops[k])}"
+}
+
+/// The legend of view `v`: a part for each area, line and circle layer with features in view,
+/// the top layer first, or for only the layers with ids in `only` when it has any. A line drawn
+/// in one color over the areas of the layer just under it, from the same source, is their edge.
+pub fn LiveMap.legend(m: LiveMap, v: Viewport, only: [str]) -> Vec<LegendGroup> {
+    let zoom = m.zoom(v)
+    let seen = v.bounds(0.0)
+    // Bottom first, as the layers are drawn: each part, its layer and its source.
+    let parts: Vec<(LegendGroup, u64, u64)> = []
+    let wanted: Vec<str> = only.to_vec()
+    for i in 0..m.style.layers.len() {
+        let sl = m.style.layers[i]
+        if wanted.len() > 0 && !wanted.contains(sl.id) { continue }
+        if sl.kind != .Fill && sl.kind != .Line && sl.kind != .Circle { continue }
+        if !m.drawable(i, zoom) { continue }
+        let j = m.source_of[i] ?? continue
+        if m.kinds[j] != .GeoJson || (sl.kind != .Circle && m.shapes[j].points) { continue }
+        let rows = m.rows_in(i, j, seen, zoom)
+        if rows.len() == 0 { continue }
+        let g = layer_legend(sl, m.sources[j].layer, rows, zoom)
+        let n = parts.len()
+        if sl.kind == .Line && g.title == "" && n > 0 && parts[n - 1].1 + 1 == i && parts[n - 1].2 == j {
+            let under = parts[n - 1].0
+            let areas = for k in under.keys {
+                if k.kind != .Area { break false }
+            } else {
+                true
+            }
+            if areas {
+                let line = g.keys[0]
+                for k in 0..under.keys.len() {
+                    parts[n - 1].0.keys[k].stroke = line.stroke
+                    parts[n - 1].0.keys[k].width = line.width
+                    parts[n - 1].0.keys[k].dash = line.dash.clone()
+                }
+                parts[n - 1].1 = i
+                continue
+            }
+        }
+        parts.push((g, i, j))
+    }
+    let out: Vec<LegendGroup> = []
+    let k = parts.len()
+    while k > 0 {
+        k -= 1
+        out.push(parts[k].0.clone())
+    }
+    out
+}
