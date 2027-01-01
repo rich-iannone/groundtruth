@@ -572,6 +572,8 @@ SHOTS = {
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
     "app-download": ["--at", "-79.38,43.66,12", "--panel", "hidden", "--download"],
+    "app-elevation": ["--elevation", "--at", "84,31,4", "--panel", "style"],
+    "app-terrain": ["--elevation", "--at", "84,31,4", "--tool", "contour", "--param", "interval=1000", "--run"],
 }
 
 # The measurements app-measure shows kept: a name, a line or an area, and its longitudes and
