@@ -1,0 +1,95 @@
+namespace gtx.render
+
+/// The legend of `towns` drawn with `style`, framed whole.
+priv fn towns_legend(style: str, only: [str]) -> Vec<LegendGroup> fails { Error } {
+    let m = LiveMap.open(style_of(style)?, [Source { name: "towns", layer: towns() }], .None)?
+    let v = m.fit(400, 300, 16.0, 1.0)?
+    m.legend(v, only)
+}
+
+priv fn labels_of(g: LegendGroup) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in g.keys { out.push(k.label.clone()) }
+    out
+}
+
+test "a legend names each layer of one color, the top layer first" {
+    provide { std.sys.Host } {
+        let world = ne_world()?
+        let m = LiveMap.open(Style.default_for(world, .None), world, .None)?
+        let v = m.fit(640, 400, 16.0, 1.0)?
+        let groups = m.legend(v, [])
+        let names: Vec<str> = []
+        for g in groups {
+            assert g.title == "" && g.keys.len() == 1
+            names.push(g.keys[0].label.clone())
+        }
+        assert names == ["Places", "Rivers", "Lakes", "Countries"]
+        let places = groups[0].keys[0]
+        assert places.kind == .Circle && places.radius == 2.25 && places.width == 0.75
+        assert groups[1].keys[0].kind == .Line && groups[1].keys[0].width == 0.75
+        let countries = groups[3].keys[0]
+        assert countries.kind == .Area && countries.stroke.a > 0.0 && countries.width == 0.75
+        // Only the layers asked for.
+        let only = m.legend(v, ["lakes-fill"])
+        assert only.len() == 1 && only[0].keys[0].label == "Lakes"
+    }
+}
+
+test "a legend has a key for each value a match tells apart in view, and Other when it is used" {
+    let style = "{\"version\":8,\"sources\":{\"towns\":{\"type\":\"geojson\",\"data\":\"towns\"}},\"layers\":[{\"id\":\"towns-circle\",\"type\":\"circle\",\"source\":\"towns\",\"paint\":{\"circle-radius\":4,\"circle-color\":[\"match\",[\"get\",\"kind\"],\"city\",\"#ff0000\",[\"town\",\"village\"],\"#0000ff\",\"port\",\"#00ff00\",\"#888888\"]}}]}"
+    let groups = towns_legend(style, [])?
+    assert groups.len() == 1 && groups[0].title == "Towns"
+    assert labels_of(groups[0]) == ["city", "town, village", "Other"]
+    assert groups[0].keys[0].fill == Color.rgb(255, 0, 0)
+    assert groups[0].keys[2].fill == Color.rgb(136, 136, 136)
+    assert groups[0].keys[0].radius == 3.0
+}
+
+test "a legend gives the ranges of a step, from the least number in view to the greatest" {
+    let step = "[\"step\",[\"get\",\"pop\"],\"#eeeeee\",100,\"#aaaaaa\",1000,\"#333333\"]"
+    let style = "{\"version\":8,\"sources\":{\"towns\":{\"type\":\"geojson\",\"data\":\"towns\"}},\"layers\":[{\"id\":\"towns\",\"type\":\"circle\",\"source\":\"towns\",\"paint\":{\"circle-color\":$step}}]}"
+    let groups = towns_legend(style, [])?
+    assert labels_of(groups[0]) == ["50 – 100", "100 – 1,000", "1,000 – 5,000"]
+    assert groups[0].keys[2].fill == Color.rgb(51, 51, 51)
+    // As the app colors by a field: numbers by the step, and the rest in one color.
+    let guarded = "{\"version\":8,\"sources\":{\"towns\":{\"type\":\"geojson\",\"data\":\"towns\"}},\"layers\":[{\"id\":\"towns\",\"type\":\"circle\",\"source\":\"towns\",\"paint\":{\"circle-color\":[\"case\",[\"==\",[\"typeof\",[\"get\",\"pop\"]],\"number\"],$step,\"#cccccc\"]}}]}"
+    assert labels_of(towns_legend(guarded, [])?[0]) == ["50 – 100", "100 – 1,000", "1,000 – 5,000"]
+    let by_name = std.text.replace(guarded, "\"pop\"", "\"name\"")
+    let g = towns_legend(by_name, [])?[0]
+    assert labels_of(g) == ["Under 100", "100 – 1,000", "1,000 or more", "No value"]
+    assert g.keys[3].fill == Color.rgb(204, 204, 204)
+}
+
+test "a legend gives the stops of an interpolate and the conditions of a case" {
+    let ramp = "{\"version\":8,\"sources\":{\"towns\":{\"type\":\"geojson\",\"data\":\"towns\"}},\"layers\":[{\"id\":\"towns\",\"type\":\"circle\",\"source\":\"towns\",\"paint\":{\"circle-color\":[\"interpolate\",[\"linear\"],[\"get\",\"pop\"],0,\"#ffffff\",2500000,\"#000000\"]}}]}"
+    assert labels_of(towns_legend(ramp, [])?[0]) == ["0", "2.5M"]
+    let cases = "{\"version\":8,\"sources\":{\"towns\":{\"type\":\"geojson\",\"data\":\"towns\"}},\"layers\":[{\"id\":\"towns\",\"type\":\"circle\",\"source\":\"towns\",\"paint\":{\"circle-color\":[\"case\",[\">=\",[\"get\",\"pop\"],1000],\"#000000\",[\"==\",[\"get\",\"kind\"],\"hamlet\"],\"#00ff00\",[\"==\",[\"get\",\"kind\"],\"port\"],\"#0000ff\",\"#ff0000\"]}}]}"
+    assert labels_of(towns_legend(cases, [])?[0]) == ["1,000 or more", "hamlet", "Other"]
+}
+
+test "a legend draws a line of one color over the areas under it as their edge" {
+    provide { std.sys.Host } {
+        let lakes = ne_source("lakes")?
+        let style = "{\"version\":8,\"sources\":{\"lakes\":{\"type\":\"geojson\",\"data\":\"lakes\"}},\"layers\":[{\"id\":\"lakes-fill\",\"type\":\"fill\",\"source\":\"lakes\",\"paint\":{\"fill-color\":\"#0000ff\"}},{\"id\":\"lakes-outline\",\"type\":\"line\",\"source\":\"lakes\",\"paint\":{\"line-color\":\"#000000\",\"line-width\":2,\"line-dasharray\":[2,1]}}]}"
+        let m = LiveMap.open(style_of(style)?, [lakes], .None)?
+        let groups = m.legend(m.fit(400, 300, 16.0, 1.0)?, [])
+        assert groups.len() == 1
+        let k = groups[0].keys[0]
+        assert k.label == "Lakes" && k.kind == .Area && k.fill == Color.rgb(0, 0, 255)
+        assert k.stroke == Color.black() && k.width == 1.5 && k.dash == [3.0, 1.5]
+    }
+    // Areas and lines of points are not drawn, so they have no keys.
+    let style = "{\"version\":8,\"sources\":{\"towns\":{\"type\":\"geojson\",\"data\":\"towns\"}},\"layers\":[{\"id\":\"towns-fill\",\"type\":\"fill\",\"source\":\"towns\",\"paint\":{\"fill-color\":\"#ff0000\"}},{\"id\":\"towns-circle\",\"type\":\"circle\",\"source\":\"towns\"}]}"
+    let groups = towns_legend(style, [])?
+    assert groups.len() == 1 && groups[0].keys[0].kind == .Circle
+}
+
+test "a legend's numbers are short" {
+    assert legend_number(12500000.0) == "12.5M"
+    assert legend_number(1250.0) == "1,250"
+    assert legend_number(0.25) == "0.25"
+    assert legend_number(-3200000000.0) == "-3.2B"
+    assert layer_title("lakes-fill") == "Lakes"
+    assert layer_title("major_roads") == "Major roads"
+}
