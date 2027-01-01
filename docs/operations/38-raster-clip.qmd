@@ -1,0 +1,133 @@
+---
+title: "raster.clip"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Cuts a raster to a bounding box, or to the polygons of a layer, whose outside cells are left with no value.
+
+```text
+gtx raster-clip INPUT [OUTPUT] (--bbox MINX,MINY,MAXX,MAXY | --mask FILE) [--crs CRS] [--all-touched] [--keep-extent] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `raster.clip@1` | `gtx raster-clip` | a new raster | no | no | yes | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `bbox` | `--bbox MINX,MINY,MAXX,MAXY` | 4 numbers | required, or `mask` | The box to keep: every cell it touches. |
+| `crs` | `--crs CRS` | string, such as `EPSG:3857`, `OGC:CRS84` or `+proj=ortho +lat_0=40 +lon_0=-100` |  | The CRS the box is given in, when it is not the raster's. |
+| `mask` | `--mask FILE` | string, such as `lakes.geojson` or `countries.fgb` | required, or `bbox` | A layer whose polygons are the area to keep, instead of a box: the cells whose centers are inside them. |
+| `all-touched` | `--all-touched` | boolean | `false` | Keep every cell a mask's polygons touch, as well as those whose centers are inside. |
+| `keep-extent` | `--keep-extent` | boolean | `false` | Keep the raster's whole extent, with the cells outside left with no value, instead of cutting it down. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx raster-clip`](../reference/cli/raster_clip.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+The box is in the raster's CRS and its units, unless `crs` gives another. Then the box used is the smallest one in the raster's CRS that holds the box given. The cells are cut on the raster's own grid, so none is moved or resampled. A `mask` in another CRS is put into the raster's first.
+
+## Examples
+
+Cut the elevation to a box around the Alps.
+
+```{.bash filename="Terminal"}
+gtx raster-clip elevation.tif alps.tif --bbox 5,43,17,49
+```
+
+```text
+read elevation.tif: the 74 × 38 of 2160 × 1080 cells that meet the box, 369.7 kB of its 4.0 MB
+kept 72 × 36 cells of 74 × 38 cells
+wrote alps.tif (72 × 36 cells, 1 band of int16)
+```
+
+Its parameters, as JSON: `{"bbox":[5,43,17,49]}`
+
+Keep the heights inside the countries, leaving the sea with no value.
+
+```{.bash filename="Terminal"}
+gtx raster-clip elevation.tif land.tif --mask countries.geojson
+```
+
+```text
+read elevation.tif: the 2160 × 1043 of 2160 × 1080 cells that meet the mask's box, 3.0 MB of its 4.0 MB
+kept 2160 × 1042 cells of 2160 × 1043 cells
+wrote land.tif (2160 × 1042 cells, 1 band of int16)
+```
+
+Its parameters, as JSON: `{"mask":"countries.geojson"}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops raster-clip` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "raster.clip@1",
+  "description": "Cuts a raster to a bounding box, or to the polygons of a layer, whose outside cells are left with no value.",
+  "type": "object",
+  "properties": {
+    "bbox": {
+      "description": "The box to keep: every cell it touches.",
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "crs": {
+      "description": "The CRS the box is given in, when it is not the raster's.",
+      "type": "string",
+      "examples": [
+        "EPSG:3857",
+        "OGC:CRS84",
+        "+proj=ortho +lat_0=40 +lon_0=-100"
+      ]
+    },
+    "mask": {
+      "description": "A layer whose polygons are the area to keep, instead of a box: the cells whose centers are inside them.",
+      "type": "string",
+      "examples": [
+        "lakes.geojson",
+        "countries.fgb"
+      ]
+    },
+    "all-touched": {
+      "description": "Keep every cell a mask's polygons touch, as well as those whose centers are inside.",
+      "type": "boolean",
+      "default": false
+    },
+    "keep-extent": {
+      "description": "Keep the raster's whole extent, with the cells outside left with no value, instead of cutting it down.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [],
+  "oneOf": [
+    {
+      "required": [
+        "bbox"
+      ]
+    },
+    {
+      "required": [
+        "mask"
+      ]
+    }
+  ],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [Clipping a Raster](../user-guide/rasters-and-terrain.qmd#clipping-a-raster), in the user guide
+- [`gtx raster-clip`](../reference/cli/raster_clip.qmd), in the CLI reference

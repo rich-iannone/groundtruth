@@ -1,0 +1,124 @@
+---
+title: "raster.calculate"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Works out each cell's value from an expression of the cells of rasters on one grid: `A`, the input's, and `B`, `C` and so on, those given `with`.
+
+```text
+gtx raster-calc INPUT [OUTPUT] --expr EXPR [--with FILE,...] [--type TYPE] [--nodata N] [--name TEXT] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `raster.calculate@1` | `gtx raster-calc` | a new raster | no | no | yes | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `expr` | `--expr EXPR` | string | required | The expression, such as `if(A > 0, A, null)`: `null` leaves a cell with no value, and `A[2]` is band 2 of A. |
+| `with` | `--with FILE,...` | strings |  | More rasters on the input's grid, which the expression calls B, C and so on, in order. |
+| `type` | `--type` | one of `uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `float32` or `float64` | `float32` | The type of the new cells. |
+| `nodata` | `--nodata N` | number |  | The value that marks the new cells with none; by default NaN in a float type, the lowest value in a signed integer type, and the highest in an unsigned one. |
+| `name` | `--name TEXT` | string | `calc` | The new band's name. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx raster-calc`](../reference/cli/raster_calc.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+The rasters `with` gives must be on the input's grid, with the same CRS, size and cells, or it is an error: warp one onto it first. The expression reads the cells' values, so the CRS does not matter to it, and the new raster keeps the input's grid and CRS.
+
+## Examples
+
+Keep the heights of land, leaving the sea with no value.
+
+```{.bash filename="Terminal"}
+gtx raster-calc elevation.tif land-heights.tif --expr "if(A > 0, A, null)"
+```
+
+```text
+wrote land-heights.tif (2160 × 1080 cells, 1 band of float32)
+```
+
+Its parameters, as JSON: `{"expr":"if(A > 0, A, null)"}`
+
+Mark the steep ground above 2,000 meters with 1, from the elevation and its slope.
+
+```{.bash filename="Terminal"}
+gtx raster-calc elevation.tif steep.tif --expr "A > 2000 and B > 2" --with slope.tif --type uint8
+```
+
+```text
+wrote steep.tif (2160 × 1080 cells, 1 band of uint8)
+```
+
+Its parameters, as JSON: `{"expr":"A > 2000 and B > 2","with":["slope.tif"],"type":"uint8"}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops raster-calc` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "raster.calculate@1",
+  "description": "Works out each cell's value from an expression of the cells of rasters on one grid: `A`, the input's, and `B`, `C` and so on, those given `with`.",
+  "type": "object",
+  "properties": {
+    "expr": {
+      "description": "The expression, such as `if(A > 0, A, null)`: `null` leaves a cell with no value, and `A[2]` is band 2 of A.",
+      "type": "string"
+    },
+    "with": {
+      "description": "More rasters on the input's grid, which the expression calls B, C and so on, in order.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "examples": [
+        [
+          "slope.tif"
+        ]
+      ]
+    },
+    "type": {
+      "description": "The type of the new cells.",
+      "type": "string",
+      "enum": [
+        "uint8",
+        "int8",
+        "uint16",
+        "int16",
+        "uint32",
+        "int32",
+        "float32",
+        "float64"
+      ],
+      "default": "float32"
+    },
+    "nodata": {
+      "description": "The value that marks the new cells with none; by default NaN in a float type, the lowest value in a signed integer type, and the highest in an unsigned one.",
+      "type": "number"
+    },
+    "name": {
+      "description": "The new band's name.",
+      "type": "string",
+      "default": "calc"
+    }
+  },
+  "required": [
+    "expr"
+  ],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [The Raster Calculator](../user-guide/rasters-and-terrain.qmd#the-raster-calculator), in the user guide
+- [`gtx raster-calc`](../reference/cli/raster_calc.qmd), in the CLI reference

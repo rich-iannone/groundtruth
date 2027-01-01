@@ -1,0 +1,154 @@
+---
+title: "raster.warp"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Draws a raster again in another CRS, at another cell size or over another box, resampling its cells.
+
+```text
+gtx warp INPUT [OUTPUT] [--to CRS] [--resolution N] [--width N] [--height N] [--bbox MINX,MINY,MAXX,MAXY] [--resampling RESAMPLING] [--align] [--nodata N] [--type TYPE] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `raster.warp@1` | `gtx warp` | a new raster | no | no | yes | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `to` | `--to CRS` | string, such as `EPSG:3857`, `OGC:CRS84` or `+proj=ortho +lat_0=40 +lon_0=-100` |  | The CRS to draw it in; by default its own. |
+| `resolution` | `--resolution N` | number |  | The size of a new cell, in the new CRS's units; by default about the size of the old cells there. |
+| `width` | `--width N` | number |  | The number of cells across, instead of a resolution; given alone, the height keeps the cells square. |
+| `height` | `--height N` | number |  | The number of cells down; given alone, the width keeps the cells square. |
+| `bbox` | `--bbox MINX,MINY,MAXX,MAXY` | 4 numbers |  | The box to cover, in the new CRS; by default the whole raster. |
+| `resampling` | `--resampling` | one of `nearest`, `bilinear`, `cubic`, `average`, `mode`, `min` or `max` | `nearest` | How a new cell's value is found: the `nearest` old cell's; by `bilinear` or `cubic` blending of the old cells around it; or the `average`, `mode`, `min` or `max` of the old cells it covers. |
+| `align` | `--align` | boolean | `false` | Put the new grid's edges on whole multiples of the resolution. |
+| `nodata` | `--nodata N` | number |  | The new raster's nodata value; by default the old one. |
+| `type` | `--type` | one of `uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `float32` or `float64` |  | The type of the new cells; by default the old ones'. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx warp`](../reference/cli/warp.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+The new grid is in `to`, or the raster's own CRS, and `resolution`, `width`, `height` and `bbox` are in its units. Each new cell's center is put back into the old CRS and its value taken from the old cells there, as `gdalwarp` takes it, so the cells are warped from the full raster, not from an overview. GroundTruth does no datum shifts yet, so it puts cells between datums as `reproject` puts features; [Datums](../user-guide/coordinate-reference-systems.qmd#datums) has the details.
+
+## Examples
+
+Draw the elevation in the Equal Earth projection, in cells of 20 km.
+
+```{.bash filename="Terminal"}
+gtx warp elevation.tif equal-earth.tif --to EPSG:8857 --resolution 20000 --resampling bilinear
+```
+
+```text
+warped 2160 × 1080 cells to 1724 × 839 cells, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+wrote equal-earth.tif (1724 × 839 cells, 1 band of int16)
+```
+
+Its parameters, as JSON: `{"to":"EPSG:8857","resolution":20000,"resampling":"bilinear"}`
+
+Make a coarser grid of whole degrees, each cell the mean of the heights it covers.
+
+```{.bash filename="Terminal"}
+gtx warp elevation.tif degree.tif --resolution 1 --resampling average
+```
+
+```text
+warped 2160 × 1080 cells to 360 × 180 cells, in EPSG:4326 (WGS 84)
+wrote degree.tif (360 × 180 cells, 1 band of int16)
+```
+
+Its parameters, as JSON: `{"resolution":1,"resampling":"average"}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops warp` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "raster.warp@1",
+  "description": "Draws a raster again in another CRS, at another cell size or over another box, resampling its cells.",
+  "type": "object",
+  "properties": {
+    "to": {
+      "description": "The CRS to draw it in; by default its own.",
+      "type": "string",
+      "examples": [
+        "EPSG:3857",
+        "OGC:CRS84",
+        "+proj=ortho +lat_0=40 +lon_0=-100"
+      ]
+    },
+    "resolution": {
+      "description": "The size of a new cell, in the new CRS's units; by default about the size of the old cells there.",
+      "type": "number"
+    },
+    "width": {
+      "description": "The number of cells across, instead of a resolution; given alone, the height keeps the cells square.",
+      "type": "number"
+    },
+    "height": {
+      "description": "The number of cells down; given alone, the width keeps the cells square.",
+      "type": "number"
+    },
+    "bbox": {
+      "description": "The box to cover, in the new CRS; by default the whole raster.",
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "resampling": {
+      "description": "How a new cell's value is found: the `nearest` old cell's; by `bilinear` or `cubic` blending of the old cells around it; or the `average`, `mode`, `min` or `max` of the old cells it covers.",
+      "type": "string",
+      "enum": [
+        "nearest",
+        "bilinear",
+        "cubic",
+        "average",
+        "mode",
+        "min",
+        "max"
+      ],
+      "default": "nearest"
+    },
+    "align": {
+      "description": "Put the new grid's edges on whole multiples of the resolution.",
+      "type": "boolean",
+      "default": false
+    },
+    "nodata": {
+      "description": "The new raster's nodata value; by default the old one.",
+      "type": "number"
+    },
+    "type": {
+      "description": "The type of the new cells; by default the old ones'.",
+      "type": "string",
+      "enum": [
+        "uint8",
+        "int8",
+        "uint16",
+        "int16",
+        "uint32",
+        "int32",
+        "float32",
+        "float64"
+      ]
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [Warping](../user-guide/rasters-and-terrain.qmd#warping), in the user guide
+- [`gtx warp`](../reference/cli/warp.qmd), in the CLI reference

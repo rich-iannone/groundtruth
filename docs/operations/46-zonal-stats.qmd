@@ -1,0 +1,134 @@
+---
+title: "raster.zonal_stats"
+---
+
+<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->
+
+Adds to each feature statistics of a raster's cells under it: those whose centers a polygon holds, or that a line or point passes through.
+
+```text
+gtx zonal-stats INPUT [OUTPUT] --raster FILE [--band N] [--stats count|sum|mean|min|max|stdev|median|range|mode,...] [--prefix TEXT] [--all-touched] [OPTIONS]
+```
+
+| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |
+|-----|---------|-------|-----------|-------------|------------|---------------|
+| `raster.zonal_stats@1` | `gtx zonal-stats` | a new layer | no | no | yes | yes |
+
+## Parameters
+
+| Parameter | Option | Takes | Default | Description |
+|-----------|--------|-------|---------|-------------|
+| `raster` | `--raster FILE` | string, such as `elevation.tif` or `https://example.com/heights.tif` | required | The raster. |
+| `band` | `--band N` | number | `1` | The band of values, from 1. |
+| `stats` | `--stats` | strings | `['count', 'sum', 'mean', 'min', 'max']` | The statistics, each a field: the `count` of cells with a value, their `sum`, `mean`, `min`, `max`, `stdev` (of the population), `median`, `range`, or `mode`, the most common, and the highest of a tie. |
+| `prefix` | `--prefix TEXT` | string |  | Put before each statistic's name to name its field. |
+| `all-touched` | `--all-touched` | boolean | `false` | Take every cell a polygon touches, as well as those whose centers it holds. |
+
+On the command line, each parameter is the option of the same name. An array is written with commas between its items, and a boolean is an option with no value.
+
+Every operation also takes the options for reading its INPUT and writing its OUTPUT, such as `--input-crs`, which are not parameters. [`gtx zonal-stats`](../reference/cli/zonal_stats.qmd) in the CLI reference lists them.
+
+## Units and CRS
+
+The layer is put into the raster's CRS first, and the cells under each feature are found on the raster's grid, as GDAL's rasterizer finds them. The features keep their geometry as it was, in the layer's CRS. A feature with positions the raster's CRS cannot show gets no values, with a warning.
+
+## Examples
+
+Add each country's mean, lowest and highest ground.
+
+```{.bash filename="Terminal"}
+gtx zonal-stats countries.geojson country-heights.csv --raster elevation.tif --stats mean,min,max
+```
+
+```text
+read elevation.tif: the 2160 × 1044 of 2160 × 1080 cells around `countries.geojson`, 3.0 MB of its 4.0 MB
+wrote country-heights.csv (177 features)
+```
+
+Its parameters, as JSON: `{"raster":"elevation.tif","stats":["mean","min","max"]}`
+
+Add the median height of every cell each country touches.
+
+```{.bash filename="Terminal"}
+gtx zonal-stats countries.geojson country-medians.csv --raster elevation.tif --stats median --all-touched
+```
+
+```text
+read elevation.tif: the 2160 × 1044 of 2160 × 1080 cells around `countries.geojson`, 3.0 MB of its 4.0 MB
+wrote country-medians.csv (177 features)
+```
+
+Its parameters, as JSON: `{"raster":"elevation.tif","stats":["median"],"all-touched":true}`
+
+## JSON Schema
+
+The parameters as [JSON Schema](https://json-schema.org), as `gtx ops zonal-stats` gives them in `params`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "raster.zonal_stats@1",
+  "description": "Adds to each feature statistics of a raster's cells under it: those whose centers a polygon holds, or that a line or point passes through.",
+  "type": "object",
+  "properties": {
+    "raster": {
+      "description": "The raster.",
+      "type": "string",
+      "examples": [
+        "elevation.tif",
+        "https://example.com/heights.tif"
+      ]
+    },
+    "band": {
+      "description": "The band of values, from 1.",
+      "type": "number",
+      "default": 1
+    },
+    "stats": {
+      "description": "The statistics, each a field: the `count` of cells with a value, their `sum`, `mean`, `min`, `max`, `stdev` (of the population), `median`, `range`, or `mode`, the most common, and the highest of a tie.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "count",
+          "sum",
+          "mean",
+          "min",
+          "max",
+          "stdev",
+          "median",
+          "range",
+          "mode"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "default": [
+        "count",
+        "sum",
+        "mean",
+        "min",
+        "max"
+      ]
+    },
+    "prefix": {
+      "description": "Put before each statistic's name to name its field.",
+      "type": "string"
+    },
+    "all-touched": {
+      "description": "Take every cell a polygon touches, as well as those whose centers it holds.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "raster"
+  ],
+  "additionalProperties": false
+}
+```
+
+## See Also
+
+- [Zonal Statistics](../user-guide/rasters-and-terrain.qmd#zonal-statistics), in the user guide
+- [`gtx zonal-stats`](../reference/cli/zonal_stats.qmd), in the CLI reference
