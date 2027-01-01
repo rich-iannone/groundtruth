@@ -120,11 +120,16 @@ priv fn help_of(topic: str) -> str fails { Failure } {
 /// What `gtx` and `gtx help` print.
 priv fn overview() -> str {
     let layer_ops: Vec<(str, str)> = []
-    for o in gtx.ops.registry() { layer_ops.push((o.command.clone(), o.summary.clone())) }
-    let out: str = "${wrapped("gtx is the GroundTruth command line: it reads and writes vector layers, and reprojects, filters, clips, buffers, dissolves, overlays, joins, splits, simplifies, checks, measures and draws them.", 0, COLUMNS)}\n\nUsage: gtx COMMAND [ARGUMENTS] [OPTIONS]\n\n"
-    let w = name_width(layer_ops)
+    let raster_ops: Vec<(str, str)> = []
+    for o in gtx.ops.registry() {
+        if is_raster_op(o) { raster_ops.push((o.command.clone(), o.summary.clone())) } else { layer_ops.push((o.command.clone(), o.summary.clone())) }
+    }
+    let out: str = "${wrapped("gtx is the GroundTruth command line: it reads and writes vector layers and rasters. It reprojects, filters, clips, buffers, dissolves, overlays, joins, splits, simplifies, checks, measures and draws layers, and warps, clips, shades, contours and measures rasters.", 0, COLUMNS)}\n\nUsage: gtx COMMAND [ARGUMENTS] [OPTIONS]\n\n"
+    let w = wider(name_width(layer_ops), name_width(raster_ops))
     out.push("Operations on layers:\n")
     out.push(rows_at(layer_ops, w))
+    out.push("\nOperations on rasters:\n")
+    out.push(rows_at(raster_ops, w))
     out.push("\nMaps:\n")
     out.push(rows_at([("render", "Draws layers as a map, in SVG or PNG.")], w))
     out.push("\nHistory:\n")
@@ -148,6 +153,8 @@ priv fn overview() -> str {
     out.push("\n")
     out.push(wrapped("Layers are read from and written to GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows). `-` reads standard input, and a layer is written to standard output as GeoJSON when no OUTPUT is given, so commands can be piped together. A layer can also be read from an https URL of public data; FlatGeobuf and GeoParquet are fetched in part, and with a box (`clip --bbox`, `render --bbox`) only the features that meet it are fetched.", 0, COLUMNS))
     out.push("\n\n")
+    out.push(wrapped("Rasters are read from GeoTIFFs (.tif, .tiff), striped or tiled, and written as COGs, tiled and with overviews. A tiled GeoTIFF, such as a COG, is read in only the tiles an operation needs, and over https only those are fetched.", 0, COLUMNS))
+    out.push("\n\n")
     out.push(wrapped("With `--log` and a file, or `GTX_LOG` set to one, an operation adds a line to that op log, saying what it read, wrote and reported, with the BLAKE3 hash of each file. `gtx replay` runs a log again, to check that the same inputs still make the same outputs. With `GTX_DETERMINISTIC=1`, the log's times are fixed, so the same operations make the same log.", 0, COLUMNS))
     out.push("\n\nExamples:\n")
     out.push("  gtx info countries.geojson\n")
@@ -156,6 +163,9 @@ priv fn overview() -> str {
     out.push("  gtx filter places.csv --where \"pop_max > 5e6\" | gtx reproject - big.geojson --to EPSG:8857\n")
     out.push("  gtx dissolve countries.geojson continents.geojson --by CONTINENT --stats POP_EST:sum\n")
     out.push("  gtx render countries.geojson lakes.geojson -o world.svg --crs EPSG:8857\n")
+    out.push("  gtx raster-info elevation.tif\n")
+    out.push("  gtx hillshade elevation.tif shaded.tif --z 2\n")
+    out.push("  gtx zonal-stats countries.geojson heights.csv --raster elevation.tif --stats mean,max\n")
     out.push("  gtx simplify countries.geojson simple.fgb --tolerance 0.1 --log ops.jsonl\n")
     out.push("  gtx replay ops.jsonl --check\n")
     out.push("  gtx project Atlas.gt --replay\n")
