@@ -100,6 +100,18 @@
 - **Dependency-free.** `gtx` is one executable and the app is one application, each with all it
   needs built in, down to the font that labels the maps and, in the app, the Earth. There is
   nothing else to install.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-app.dark.webp">
+    <img src="assets/readme/why-app.light.webp" width="49%" alt="GroundTruth's window on the globe over Southeast Asia, on NASA's Blue Marble imagery, with its countries, cities and seas named. The layers panel on the left keeps three bookmarks, The Great Lakes, The Alps and Southeast Asia, each with Go to, Rename and Delete, and a card over the map offers to open a file to see it over the Earth. The Inspector on the right says to point at a feature to see its fields.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-one-file.dark.webp">
+    <img src="assets/readme/why-one-file.light.webp" width="49%" alt="Two cards. gtx: one executable, 8.8 MB, with 49 operations, 11 formats read and written, 39 named CRSs and PROJ strings, a geometry engine and the font that labels maps built in, and linking to libSystem alone: macOS's system library, and nothing else, no GDAL, PROJ or GEOS. GroundTruth: one application, 23 MB, with every operation in a form, the Earth offline, a globe and any projection, a table, a legend and a layout, and projects, undo and history built in, and linking to AppKit, Metal and 14 more, all 16 of them part of macOS.">
+  </picture>
+</p>
+
 - **It checks your data, and it is checked.** `gtx validate` tests every geometry against the
   OGC Simple Features rules and for coordinates that are suspect without being invalid, and
   `gtx doctor` works out when a layer's CRS is wrong, and how to fix it. Every format is checked
@@ -109,6 +121,18 @@
   command, who ran it, when, where, and the BLAKE3 hash of every file it read and wrote.
   `gtx replay --check` runs the log again and shows that each step still makes what it made. A
   project made in the app keeps the op log of its tools, and `gtx project --replay` checks it.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-health.dark.webp">
+    <img src="assets/readme/why-health.light.webp" width="49%" alt="The app's Layer view, at Info, for swapped, a layer of 243 points whose x and y were swapped: x runs from -41.29207 to 64.14346 and y from -175.22056 to 179.21665. Under Health, all 243 geometries are valid and 50 have out-of-range warnings, and the CRS check says, in red, that x and y look swapped: every x is within -90..90, as latitudes are, and y runs from -175.220564 to 179.216647, as only longitudes do. A Swap x and y button is under it. On the map beside it, the places are drawn in red where the swapped coordinates put them, far from the cities they name.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-op-log.dark.webp">
+    <img src="assets/readme/why-op-log.light.webp" width="49%" alt="Four files, each with its size and its BLAKE3 hash, joined by the gtx commands that made each from the one before: countries.geojson, 310 kB; gtx filter where CONTINENT = 'Africa' made africa.gpkg, 90.1 kB; gtx area --unit km2 made africa.parquet, 30.2 kB; and gtx reproject to +proj=laea +lat_0=5 +lon_0=20 made africa.fgb, 54.9 kB. Beside them is Africa in that projection, its countries shaded by their area. Under them, gtx replay ops.jsonl --check reports: checked 3 operations of ops.jsonl: each still reads what it read, and makes what it made.">
+  </picture>
+</p>
+
 - **Made for scripts and agents as well as people.** Every operation has a name, a version and
   a JSON Schema for its parameters, with hints (read-only, destructive, idempotent,
   deterministic). `gtx ops --json` lists them all, `--json` gives any report as data, and every
@@ -116,6 +140,18 @@
 - **Eleven formats, read and written.** GeoJSON and GeoJSON sequences, CSV and TSV, shapefiles,
   FlatGeobuf, GeoPackage, GeoParquet, and Arrow IPC files and streams, with Z and M values kept
   wherever the format has room for them; and GeoTIFF for rasters, written as COGs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-ops-json.dark.webp">
+    <img src="assets/readme/why-ops-json.light.webp" width="49%" alt="A terminal. gtx ops buffer --json prints the operation as JSON, in part: its key, vector.buffer@1; its hints, deterministic true among them; and its parameters as JSON Schema, where distance is a string or a number, with the examples 25 m, 10 km, 500 ft and 2 mi, join is one of round, miter and bevel, and distance is required. Then gtx buffer rivers.geojson near.fgb with the distance 5 furlongs fails with error[param-invalid]: buffer distance is a distance, such as 25 m, 10 km, 500 ft or 2 mi, or a number in the layer's units, not 5 furlongs; and run gtx help buffer for usage.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-formats.dark.webp">
+    <img src="assets/readme/why-formats.light.webp" width="49%" alt="A bar chart of the world's 177 countries in each format, written by gtx and read back with all 177 and their 17 fields, by size: GeoJSON and GeoJSON sequence, 310 kB; GeoPackage, 274 kB; CSV and TSV, 251 kB; FlatGeobuf, 238 kB; Shapefile, a .shp and 4 more files, 227 kB; Arrow IPC file, 219 kB; Arrow IPC stream, 215 kB; and GeoParquet, in amber, 125 kB. Under it: and GeoTIFF for rasters, written as cloud-optimized GeoTIFFs.">
+  </picture>
+</p>
+
 - **Rasters and terrain.** `gtx` warps rasters to another CRS or grid, clips them, calculates
   with their cells, reclassifies them, summarizes them within polygons, samples them at points,
   and turns them into polygons and back, and draws hillshades, slopes, aspects and contours from
@@ -125,12 +161,35 @@
   spatial index, and of GeoParquet through its row-group statistics, on disk or over https. A
   corner of a 14 MB file on the web costs 1.5 MB. A COG is read by the tiles a window needs, or
   from one of its overviews.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-terrain.dark.webp">
+    <img src="assets/readme/why-terrain.light.webp" width="49%" alt="The western United States in an Albers projection, from the Pacific to the Great Plains: the land tinted by height from green through tan to brown, the highest ground white, and hillshaded as if lit from the northwest, with contours every 1,000 m, state lines, lakes and rivers, and Vancouver, San Francisco, Los Angeles and Denver marked. Under it are the four commands that made it: gtx raster-clip elevation.tif west.tif --bbox -134,22,-86,56; gtx warp west.tif albers.tif --to EPSG:5070 --resampling cubic; gtx hillshade albers.tif shade.tif --z 8 --edges; and gtx contour west.tif contours.geojson --interval 1000.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-remote.dark.webp">
+    <img src="assets/readme/why-remote.light.webp" width="49%" alt="North America in light gray, in an equal-area projection, with New York's counties and its neighbors' in teal inside an amber box: 173 of 3,221 counties, the ones that meet the box, read through the file's spatial index. Under it is the command, gtx clip https://flatgeobuf.org/test/data/UScounties.fgb ny.fgb --bbox -80,40,-72,45, and a bar of what it fetched: 1.5 MB of 14.1 MB, in 6 requests.">
+  </picture>
+</p>
+
 - **Maps in any projection, and pages to print.** `gtx render` draws SVG and PNG, styled with a
   subset of the MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ
   string of 14 methods. `gtx layout` lays maps out on a page, with a title, a legend, a scale bar,
   a north arrow and an inset, as a PDF with its fonts embedded, an SVG or a PNG.
 - **It runs in a browser too.** The [Playground](https://rich-iannone.github.io/groundtruth/playground/)
   is `gtx` compiled to WebAssembly, with nothing to install.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-page.dark.webp">
+    <img src="assets/readme/why-page.light.webp" width="49%" alt="Two printed pages that gtx layout drew, laid at an angle as if on a desk: Africa, a map of its countries with their names, a legend and an inset; and The Two Hemispheres, the western and the eastern hemisphere as seen from far out in space, with cities, rivers and lakes, and a legend. Under them, gtx layout hemispheres.json -o hemispheres.pdf reports: wrote hemispheres.pdf: an A4 page on its side, 297 × 210 mm, 2 maps, the first in +proj=ortho +lat_0=0 +lon_0=-80 +x_0=0 +y_0=0 +ellps=GRS80 +units=m.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-playground.dark.webp">
+    <img src="assets/readme/why-playground.light.webp" width="49%" alt="The Playground in a browser, at rich-iannone.github.io/groundtruth/playground/: a world map with the boxes of a spatial index drawn over it, and Japan picked among Europe, Southern Africa, South America and The whole world. Beside the map: 5 of 177 countries read, the ones whose boxes touch the area; 45 of 190 boxes checked in the index, level by level from the top (1 + 12 + 32); and 21 KB of 238 KB read from the file, 9%. Found: China, Japan, North Korea, Russia and South Korea.">
+  </picture>
+</p>
 
 ## Installation
 
