@@ -1,0 +1,797 @@
+/// Print layouts: a page, and what is placed on it, each in its frame: maps, a title, text,
+/// legends, scale bars, north arrows and boxes. A frame is a box on the page, `[x, y, width,
+/// height]` in millimeters from its top left corner. A layout is kept as JSON, a layout file:
+///
+///     {
+///       "format": "groundtruth-layout",
+///       "version": 1,
+///       "page": {"size": "A4", "orientation": "landscape"},
+///       "elements": [
+///         {"type": "title", "frame": [10, 10, 277, 12], "text": "Lakes of the World"},
+///         {"type": "map", "id": "map", "frame": [10, 26, 207, 174], "data": ["countries.geojson", "lakes.geojson"], "crs": "EPSG:8857"},
+///         {"type": "legend", "frame": [222, 26, 65, 140]},
+///         {"type": "scale-bar", "frame": [222, 188, 45, 12]},
+///         {"type": "north-arrow", "frame": [273, 176, 14, 24]}
+///       ]
+///     }
+///
+/// What reads a layout opens its maps, as only it reads files; `compose` draws the layout onto a
+/// page with them, for `Scene.pdf`, `Scene.svg` and `Scene.png` to write.
+namespace gtx.layout
+
+/// A failure: `code` is stable and kebab-case; `message` is for people.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(move message: str) -> Error { Error { code: "layout-invalid", message } }
+
+/// What a layout file's `format` says, and the version of it this reads and writes.
+pub const FORMAT: str = "groundtruth-layout"
+pub const FORMAT_VERSION: u64 = 1
+
+/// Points to a millimeter: 72 to the inch, which is 25.4 millimeters.
+pub const POINTS_PER_MM: f64 = 2.834645669291339
+
+/// The longest a page's side can be, in millimeters.
+pub const LONGEST_SIDE: f64 = 2000.0
+
+// ---- Pages
+
+/// The sizes a page can be, by name.
+pub fn page_sizes() -> Vec<str> { ["A5", "A4", "A3", "A2", "A1", "A0", "Letter", "Legal", "Tabloid"] }
+
+/// The width and height of page size `name`, upright, in millimeters.
+priv fn upright(name: str) -> Option<(f64, f64)> {
+    if name == "A5" { return .Some((148.0, 210.0)) }
+    if name == "A4" { return .Some((210.0, 297.0)) }
+    if name == "A3" { return .Some((297.0, 420.0)) }
+    if name == "A2" { return .Some((420.0, 594.0)) }
+    if name == "A1" { return .Some((594.0, 841.0)) }
+    if name == "A0" { return .Some((841.0, 1189.0)) }
+    if name == "Letter" { return .Some((215.9, 279.4)) }
+    if name == "Legal" { return .Some((215.9, 355.6)) }
+    if name == "Tabloid" { return .Some((279.4, 431.8)) }
+    .None
+}
+
+/// The page: its size, the room kept clear at its edges, and its color.
+@derive(Eq, Show)
+pub struct Page {
+    /// The name of its size (`A4`), or `""` for one given in millimeters.
+    pub size: str
+    /// Its width and height, in millimeters, as it is turned.
+    pub width: f64
+    pub height: f64
+    /// The room the standard layout keeps clear at the page's edges, in millimeters.
+    pub margin: f64 = 10.0
+    pub background: gtx.render.Color = gtx.render.Color { r: 255, g: 255, b: 255, a: 1.0 }
+}
+
+/// Whether the page is turned on its side: wider than it is tall.
+pub fn Page.landscape(pg: Page) -> bool { pg.width > pg.height }
+
+/// A page of size `size`: a name `page_sizes` lists, in any case, or `WxH` in millimeters
+/// (`300x200`); turned on its side when `landscape`, or upright.
+pub fn Page.of(size: str, landscape: bool) -> Page fails { Error } {
+    let t = std.text.trim(size)
+    for name in page_sizes() {
+        if std.text.eq_ignore_ascii_case(name, t) {
+            let (w, h) = upright(name) ?? (0.0, 0.0)
+            return if landscape { Page { size: name.clone(), width: h, height: w } } else { Page { size: name.clone(), width: w, height: h } }
+        }
+    }
+    let parts = std.text.split(std.text.lower(t), "x")
+    if parts.len() == 2 {
+        let w = (try { std.num.parse_f64(std.text.trim(parts[0]))? }).ok() ?? std.f64.NAN
+        let h = (try { std.num.parse_f64(std.text.trim(parts[1]))? }).ok() ?? std.f64.NAN
+        if w.is_finite() && h.is_finite() {
+            let (a, b) = if landscape == (w >= h) || w == h { (w, h) } else { (h, w) }
+            let pg = Page { size: "", width: a, height: b }
+            check_page(pg)?
+            return pg
+        }
+    }
+    let hint = if gtx.table.closest(t, page_sizes()) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    fail Error { code: "layout-unknown", message: "a page is ${listed(page_sizes())}, or `WIDTHxHEIGHT` in millimeters, not `$t`$hint" }
+}
+
+priv fn check_page(pg: Page) fails { Error } {
+    if !(pg.width > 0.0 && pg.height > 0.0) { fail Error { code: "layout-size", message: "a page must be wider and taller than 0 mm" } }
+    if pg.width > LONGEST_SIDE || pg.height > LONGEST_SIDE { fail Error { code: "layout-size", message: "a page's sides are at most $LONGEST_SIDE mm, not ${mm_text(pg.width)} by ${mm_text(pg.height)}" } }
+    if !(pg.margin >= 0.0) || 2.0 * pg.margin >= std.f64.min(pg.width, pg.height) { fail Error { code: "layout-size", message: "a page's margin must be from 0 to under half its shorter side, not ${mm_text(pg.margin)} mm" } }
+}
+
+// ---- What is placed on it
+
+/// What an element of a layout is.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Map
+    Title
+    Text
+    Legend
+    ScaleBar
+    NorthArrow
+    Box
+}
+
+/// The kinds of element, as a layout file names them.
+pub fn kind_words() -> Vec<str> { ["map", "title", "text", "legend", "scale-bar", "north-arrow", "box"] }
+
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Map => "map",
+        .Title => "title",
+        .Text => "text",
+        .Legend => "legend",
+        .ScaleBar => "scale-bar",
+        .NorthArrow => "north-arrow",
+        .Box => "box",
+    }
+}
+
+priv fn kind_of(word: str) -> Option<Kind> {
+    let kinds: Vec<Kind> = [.Map, .Title, .Text, .Legend, .ScaleBar, .NorthArrow, .Box]
+    for k in kinds {
+        if k.word() == word { return .Some(k) }
+    }
+    .None
+}
+
+/// How the lines of a title or text are set in its frame.
+@derive(Copy, Eq, Show)
+pub enum Align {
+    Left
+    Center
+    Right
+}
+
+priv fn align_words() -> Vec<str> { ["left", "center", "right"] }
+
+priv fn align_word(a: Align) -> str { match a { .Left => "left", .Center => "center", .Right => "right" } }
+
+/// The units a scale bar measures in.
+pub fn unit_words() -> Vec<str> { ["metric", "imperial"] }
+
+/// The color text and lines are drawn in unless a layout says otherwise, and that of a frame's
+/// edge.
+pub fn ink() -> gtx.render.Color { gtx.render.Color.rgb(34, 34, 34) }
+
+pub fn edge_color() -> gtx.render.Color { gtx.render.Color.rgb(68, 68, 68) }
+
+priv fn clear() -> gtx.render.Color { gtx.render.Color { r: 0, g: 0, b: 0, a: 0.0 } }
+
+/// One thing placed on the page, in its frame. What each kind takes of the rest:
+///
+/// - a map: `id`, `style`, `data`, `crs`, what it shows (`bbox`, or `center` and `scale`, or
+///   else all of its data), `labels`, `background`, `border`, `credit`, and `inset_of`, the map
+///   whose frame it outlines;
+/// - a title and text: `text`, `size`, `align`, `bold` and `color`;
+/// - a legend: `map`, its title as `text`, `size`, `layers`, `color`, `fill` and `border`;
+/// - a scale bar: `map`, `units`, `size` and `color`;
+/// - a north arrow: `map` and `color`;
+/// - a box: `fill` and `border`.
+@derive(Eq, Show)
+pub struct Element {
+    pub kind: Kind
+    /// Its frame: its top left corner, width and height on the page, in millimeters.
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    /// A map's id, by which the rest name it.
+    pub id: str = ""
+    /// What a title or text says; a legend's title.
+    pub text: str = ""
+    /// The size of its text, in points.
+    pub size: f64 = 10.0
+    pub align: Align = .Left
+    pub bold: bool = false
+    /// Its text's and lines' color.
+    pub color: gtx.render.Color = gtx.render.Color { r: 34, g: 34, b: 34, a: 1.0 }
+    /// What its frame is filled with under it: a box's fill, a legend's or a map's background.
+    pub fill: gtx.render.Color = gtx.render.Color { r: 0, g: 0, b: 0, a: 0.0 }
+    /// The width of its frame's edge, in points, and its color; none at 0.
+    pub border: f64 = 0.0
+    pub border_color: gtx.render.Color = gtx.render.Color { r: 68, g: 68, b: 68, a: 1.0 }
+    /// The map a legend, scale bar or north arrow is of: its id, or `""` for the first map.
+    pub map: str = ""
+    /// A map's style, a MapLibre style in JSON, and the layers it draws, each a path relative to
+    /// the layout file or an https URL; with no style, its data is drawn in plain colors.
+    pub style: str = ""
+    pub data: Vec<str> = []
+    /// The CRS a map is drawn in, as `gtx` takes one; `""` for its style's, then its first
+    /// layer's.
+    pub crs: str = ""
+    /// What a map shows: a longitude/latitude box to frame, or a longitude and latitude at its
+    /// center and a scale (1:`scale`); with neither, all of its data, or the scale at its center.
+    pub bbox: Option<gtx.geom.Bbox> = .None
+    pub center: Option<gtx.geom.Coord> = .None
+    pub scale: f64 = 0.0
+    /// A box in a map's projected units to frame, as the app frames what it shows; not kept in
+    /// the file.
+    pub extent: Option<gtx.geom.Bbox> = .None
+    /// Whether a map's labels are drawn.
+    pub labels: bool = true
+    /// The line of credit set in a map's bottom right corner.
+    pub credit: str = ""
+    /// The map whose frame an inset outlines, by its id.
+    pub inset_of: str = ""
+    /// The layers a legend has keys for, by their ids in the style; all of them when empty.
+    pub layers: Vec<str> = []
+    /// A legend's parts, given by what composes the layout rather than read from its map's
+    /// style; not kept in the file.
+    pub groups: Vec<gtx.render.LegendGroup> = []
+    /// What a scale bar measures in: `metric` or `imperial`.
+    pub units: str = "metric"
+}
+
+/// An element of `kind` in the frame `width` by `height` millimeters at (`x`, `y`), as a layout
+/// file has it when it says no more.
+pub fn Element.new(kind: Kind, x: f64, y: f64, width: f64, height: f64) -> Element {
+    let e = Element { kind, x, y, width, height }
+    match kind {
+        .Map => e.border = 0.75,
+        .Title => {
+            e.size = 20.0
+            e.bold = true
+        },
+        .Legend => {
+            e.size = 8.0
+            e.text = "Legend"
+        },
+        .ScaleBar => e.size = 7.0,
+        .Box => e.border = 0.75,
+        _ => {},
+    }
+    e
+}
+
+/// A layout: the page, and what is placed on it.
+@derive(Eq, Show)
+pub struct Layout {
+    /// The title of the document drawn from it; `""` for its first title's text.
+    pub title: str = ""
+    pub page: Page
+    /// What is placed on the page, in the order it is drawn, each over those before it.
+    pub elements: Vec<Element>
+}
+
+/// The title of the document drawn from the layout: its own, else its first title's text, else
+/// "Map".
+pub fn Layout.document_title(lay: Layout) -> str {
+    if lay.title != "" { return lay.title.clone() }
+    for e in lay.elements {
+        if e.kind == .Title && std.text.trim(e.text) != "" { return std.text.replace(std.text.trim(e.text), "\n", " ") }
+    }
+    "Map"
+}
+
+/// Where the maps are among the elements, in order.
+pub fn Layout.maps(lay: Layout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..lay.elements.len() {
+        if lay.elements[i].kind == .Map { out.push(i) }
+    }
+    out
+}
+
+/// Which of the maps, counted in order, is the one called `id`; `""` is the first.
+pub fn Layout.map_index(lay: Layout, id: str) -> Option<u64> {
+    let maps = lay.maps()
+    if maps.len() == 0 { return .None }
+    if id == "" { return .Some(0) }
+    for k in 0..maps.len() {
+        if lay.elements[maps[k]].id == id { return .Some(k) }
+    }
+    .None
+}
+
+// ---- The standard layout
+
+/// Which parts the standard layout has besides its title and map: a legend, a scale bar, a north
+/// arrow, and an inset.
+@derive(Copy, Eq, Show)
+pub struct Parts {
+    pub legend: bool = true
+    pub scale_bar: bool = true
+    pub north_arrow: bool = true
+    pub inset: bool = false
+}
+
+/// The standard layout of `page`: `title` across the top when it has one; the map under it; and
+/// beside it when the page is on its side, or else under it, the legend, a scale bar and a north
+/// arrow. With `inset`, an inset in the map's top right corner outlines it on a map of all its
+/// data. The maps draw nothing until their `style` or `data` is given.
+pub fn Layout.standard(page: Page, title: str, inset: bool) -> Layout { Layout.with_parts(page, title, Parts { inset }) }
+
+/// The standard layout of `page` with only `parts`, the map taking the room of those left out:
+/// without a legend, the scale bar and north arrow are under the map, at its left and right.
+pub fn Layout.with_parts(page: Page, title: str, parts: Parts) -> Layout {
+    let m = page.margin
+    let w = page.width - 2.0 * m
+    let bottom = page.height - m
+    let top = m
+    let els: Vec<Element> = []
+    if std.text.trim(title) != "" {
+        let t = Element.new(.Title, m, m, w, 12.0)
+        t.text = title.clone()
+        els.push(t)
+        top = m + 16.0
+    }
+    let side = std.f64.clamp(0.24 * w, 45.0, 75.0)
+    let beside = page.landscape() && parts.legend
+    let marks = parts.scale_bar || parts.north_arrow
+    let map = if beside {
+        Element.new(.Map, m, top, w - side - 5.0, bottom - top)
+    } else if parts.legend {
+        Element.new(.Map, m, top, w, bottom - top - 52.0)
+    } else if marks {
+        Element.new(.Map, m, top, w, bottom - top - 28.0)
+    } else {
+        Element.new(.Map, m, top, w, bottom - top)
+    }
+    map.id = "map"
+    els.push(map.clone())
+    if parts.inset {
+        let iw = std.f64.min(0.28 * map.width, 80.0)
+        let ih = std.f64.min(iw * 0.55, 0.4 * map.height)
+        let i = Element.new(.Map, map.x + map.width - iw - 3.0, map.y + 3.0, iw, ih)
+        i.id = "inset"
+        i.inset_of = "map"
+        i.labels = false
+        i.border = 0.5
+        i.fill = page.background
+        els.push(i)
+    }
+    if beside {
+        let sx = page.width - m - side
+        els.push(Element.new(.Legend, sx, top, side, if marks { bottom - top - 34.0 } else { bottom - top }))
+        if parts.scale_bar { els.push(Element.new(.ScaleBar, sx, bottom - 12.0, if parts.north_arrow { side - 20.0 } else { side }, 12.0)) }
+        if parts.north_arrow { els.push(Element.new(.NorthArrow, page.width - m - 14.0, bottom - 24.0, 14.0, 24.0)) }
+    } else if parts.legend {
+        let band = bottom - 48.0
+        els.push(Element.new(.Legend, m, band, if marks { 0.62 * w } else { w }, 48.0))
+        if parts.north_arrow { els.push(Element.new(.NorthArrow, page.width - m - 14.0, band, 14.0, 24.0)) }
+        if parts.scale_bar { els.push(Element.new(.ScaleBar, page.width - m - 0.34 * w, bottom - 12.0, 0.34 * w, 12.0)) }
+    } else {
+        if parts.scale_bar { els.push(Element.new(.ScaleBar, m, bottom - 12.0, 0.34 * w, 12.0)) }
+        if parts.north_arrow { els.push(Element.new(.NorthArrow, page.width - m - 14.0, bottom - 24.0, 14.0, 24.0)) }
+    }
+    // To a hundredth of a millimeter, as a layout file keeps them.
+    for i in 0..els.len() {
+        els[i].x = gtx.project.rounded(els[i].x, 2)
+        els[i].y = gtx.project.rounded(els[i].y, 2)
+        els[i].width = gtx.project.rounded(els[i].width, 2)
+        els[i].height = gtx.project.rounded(els[i].height, 2)
+    }
+    Layout { page: page.clone(), elements: els }
+}
+
+// ---- Writing it
+
+priv fn str_json(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn bool_json(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn number_json(x: f64) -> std.json.Value {
+    let text: str = ""
+    text.push_f64_shortest_compact(x)
+    .Number { value: std.json.Number { text } }
+}
+
+priv fn list_json(items: [std.json.Value]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for v in items { b.push(v.clone()) }
+    .List { items: move b }
+}
+
+priv fn numbers_json(xs: [f64], places: u64) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for x in xs { items.push(number_json(gtx.project.rounded(x, places))) }
+    list_json(items)
+}
+
+priv fn texts_json(xs: [str]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for x in xs { items.push(str_json(x)) }
+    list_json(items)
+}
+
+/// `c` as a style spells it: `#rrggbb`, `transparent`, or `rgba()` when it is see-through.
+pub fn color_text(c: gtx.render.Color) -> str {
+    if c.a <= 0.0 { return "transparent" }
+    if c.a >= 1.0 { return c.hex() }
+    let a: str = ""
+    a.push_f64_shortest_compact(gtx.project.rounded(c.a, 3))
+    "rgba(${c.r}, ${c.g}, ${c.b}, $a)"
+}
+
+/// A length in millimeters, as a message gives it.
+priv fn mm_text(x: f64) -> str {
+    let t: str = ""
+    t.push_f64_shortest_compact(gtx.project.rounded(x, 2))
+    t
+}
+
+priv fn element_json(e: Element) -> std.json.Value {
+    let d = Element.new(e.kind, e.x, e.y, e.width, e.height)
+    let o = std.json.object()
+    o.push("type", str_json(e.kind.word()))
+    let frame: Vec<f64> = [e.x, e.y, e.width, e.height]
+    o.push("frame", numbers_json(frame, 2))
+    if e.kind == .Map {
+        o.push("id", str_json(e.id))
+        if e.style != "" { o.push("style", str_json(e.style)) }
+        if e.data.len() > 0 { o.push("data", texts_json(e.data)) }
+        if e.crs != "" { o.push("crs", str_json(e.crs)) }
+        if e.bbox is .Some(b) {
+            let xs: Vec<f64> = [b.minx, b.miny, b.maxx, b.maxy]
+            o.push("bbox", numbers_json(xs, 6))
+        }
+        if e.center is .Some(c) {
+            let xs: Vec<f64> = [c.x, c.y]
+            o.push("center", numbers_json(xs, 6))
+        }
+        if e.scale > 0.0 { o.push("scale", number_json(gtx.project.rounded(e.scale, 2))) }
+        if !e.labels { o.push("labels", bool_json(false)) }
+        if e.fill != d.fill { o.push("background", str_json(color_text(e.fill))) }
+        if e.credit != "" { o.push("credit", str_json(e.credit)) }
+        if e.inset_of != "" { o.push("inset-of", str_json(e.inset_of)) }
+    }
+    if e.kind == .Title || e.kind == .Text {
+        o.push("text", str_json(e.text))
+        if e.align != d.align { o.push("align", str_json(align_word(e.align))) }
+        if e.bold != d.bold { o.push("bold", bool_json(e.bold)) }
+    }
+    if e.kind == .Legend || e.kind == .ScaleBar || e.kind == .NorthArrow {
+        if e.map != "" { o.push("map", str_json(e.map)) }
+    }
+    if e.kind == .Legend {
+        if e.text != d.text { o.push("title", str_json(e.text)) }
+        if e.layers.len() > 0 { o.push("layers", texts_json(e.layers)) }
+    }
+    if e.kind == .ScaleBar && e.units != d.units { o.push("units", str_json(e.units)) }
+    if e.kind != .Map && e.kind != .NorthArrow && e.kind != .Box && e.size != d.size { o.push("size", number_json(gtx.project.rounded(e.size, 2))) }
+    if e.kind != .Map && e.kind != .Box && e.color != d.color { o.push("color", str_json(color_text(e.color))) }
+    if (e.kind == .Legend || e.kind == .Box) && e.fill != d.fill { o.push("fill", str_json(color_text(e.fill))) }
+    if e.kind == .Map || e.kind == .Legend || e.kind == .Box {
+        if e.border != d.border { o.push("border", number_json(gtx.project.rounded(e.border, 2))) }
+        if e.border > 0.0 && e.border_color != d.border_color { o.push("border-color", str_json(color_text(e.border_color))) }
+    }
+    o.finish()
+}
+
+/// The layout as a layout file holds it: laid out over lines, two spaces in for each level, with
+/// what an element is when it says no more left out, and a newline at the end.
+pub fn Layout.to_json(lay: Layout) -> str {
+    let o = std.json.object()
+    o.push("format", str_json(FORMAT))
+    o.push("version", std.json.Value.from_u64(FORMAT_VERSION))
+    if lay.title != "" { o.push("title", str_json(lay.title)) }
+    let page = std.json.object()
+    if lay.page.size != "" {
+        page.push("size", str_json(lay.page.size))
+        page.push("orientation", str_json(if lay.page.landscape() { "landscape" } else { "portrait" }))
+    } else {
+        let xs: Vec<f64> = [lay.page.width, lay.page.height]
+        page.push("size", numbers_json(xs, 2))
+    }
+    if lay.page.margin != 10.0 { page.push("margin", number_json(gtx.project.rounded(lay.page.margin, 2))) }
+    if lay.page.background != (Page { size: "", width: 0.0, height: 0.0 }).background { page.push("background", str_json(color_text(lay.page.background))) }
+    o.push("page", page.finish())
+    let els: Vec<std.json.Value> = []
+    for e in lay.elements { els.push(element_json(e)) }
+    o.push("elements", list_json(els))
+    gtx.project.pretty(o.finish())
+}
+
+// ---- Reading it
+
+/// `words` as a message lists them: "`a`, `b` or `c`".
+priv fn listed(words: [str]) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(if i + 1 == words.len() { " or " } else { ", " }) }
+        out.push("`${words[i]}`")
+    }
+    out
+}
+
+/// The failure for `word`, which is none of `words`, as member `key` of `what`.
+priv fn unknown_word(what: str, key: str, word: str, words: [str]) -> Error {
+    let hint = if gtx.table.closest(word, words) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    Error { code: "layout-unknown", message: "$what`$key` is ${listed(words)}, not `$word`$hint" }
+}
+
+priv fn member(j: std.json.Value, key: str) -> Option<std.json.Value> {
+    if j.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// The keys of object `j`, in order.
+priv fn keys_in(j: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if j is .Object { keys, values: _ } {
+        for i in 0..keys.len() {
+            let k: str = ""
+            k.push(keys.get(i))
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// A failure for the first key of `j` that is not one of `known`, saying which is meant when it
+/// is close to one.
+priv fn check_keys(j: std.json.Value, known: [str], what: str) fails { Error } {
+    let names: Vec<str> = known.to_vec()
+    for k in keys_in(j) {
+        if names.contains(k) { continue }
+        let hint = if gtx.table.closest(k, known) is .Some(c) { "; did you mean `$c`?" } else { "" }
+        fail Error { code: "layout-unknown", message: "${what}has no `$k`$hint" }
+    }
+}
+
+priv fn text_member(j: std.json.Value, key: str, fallback: str, what: str) -> str fails { Error } {
+    if member(j, key) is .Some(v) { return v.as_str() ?? fail invalid("$what`$key` must be a string") }
+    fallback.clone()
+}
+
+priv fn bool_member(j: std.json.Value, key: str, fallback: bool, what: str) -> bool fails { Error } {
+    if member(j, key) is .Some(v) { return v.as_bool() ?? fail invalid("$what`$key` must be true or false") }
+    fallback
+}
+
+priv fn number_member(j: std.json.Value, key: str, fallback: f64, what: str) -> f64 fails { Error } {
+    if member(j, key) is .Some(v) {
+        let x = v.as_f64() ?? fail invalid("$what`$key` must be a number")
+        if !x.is_finite() { fail invalid("$what`$key` must be a number") }
+        return x
+    }
+    fallback
+}
+
+/// Member `key` of `j`, a list of numbers.
+priv fn numbers_member(j: std.json.Value, key: str, what: str) -> Option<Vec<f64>> fails { Error } {
+    let v = member(j, key) ?? (return .None)
+    let xs: Vec<f64> = []
+    let good = if v is .List { items } {
+        for i in 0..items.len() {
+            let x = items.get(i).as_f64() ?? std.f64.NAN
+            if !x.is_finite() { break false }
+            xs.push(x)
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    if !good { fail invalid("$what`$key` must be a list of numbers") }
+    .Some(xs)
+}
+
+/// Member `key` of `j`, a list of strings, or one string.
+priv fn texts_member(j: std.json.Value, key: str, what: str) -> Vec<str> fails { Error } {
+    let v = member(j, key) ?? (return [])
+    if v.as_str() is .Some(s) { return [s] }
+    let out: Vec<str> = []
+    let good = if v is .List { items } {
+        for i in 0..items.len() {
+            let s = items.get(i).as_str() ?? break false
+            out.push(s)
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    if !good { fail invalid("$what`$key` must be a list of strings") }
+    out
+}
+
+priv fn color_member(j: std.json.Value, key: str, fallback: gtx.render.Color, what: str) -> gtx.render.Color fails { Error } {
+    let t = text_member(j, key, "", what)?
+    if member(j, key) == .None { return fallback }
+    if std.text.eq_ignore_ascii_case(std.text.trim(t), "none") { return clear() }
+    gtx.render.Color.parse(t) ?? fail invalid("$what`$key` must be a color, as a style gives one (`#1f78b4`, `rgba(0, 0, 0, 0.5)`, `navy`), not `$t`")
+}
+
+priv fn word_member(j: std.json.Value, key: str, words: [str], fallback: str, what: str) -> str fails { Error } {
+    let w = text_member(j, key, fallback, what)?
+    if !words.to_vec().contains(w) { fail unknown_word(what, key, w, words) }
+    w
+}
+
+/// The keys an element of `kind` takes.
+priv fn keys_of(kind: Kind) -> Vec<str> {
+    let own: Vec<str> = match kind {
+        .Map => ["id", "style", "data", "crs", "bbox", "center", "scale", "labels", "background", "border", "border-color", "credit", "inset-of"],
+        .Title => ["text", "size", "align", "bold", "color"],
+        .Text => ["text", "size", "align", "bold", "color"],
+        .Legend => ["map", "title", "size", "layers", "color", "fill", "border", "border-color"],
+        .ScaleBar => ["map", "units", "size", "color"],
+        .NorthArrow => ["map", "color"],
+        .Box => ["fill", "border", "border-color"],
+    }
+    let out: Vec<str> = ["type", "frame"]
+    for k in own { out.push(k.clone()) }
+    out
+}
+
+/// A longitude/latitude box, west, south, east and north, as `what` gives it.
+priv fn lonlat_box(xs: [f64], what: str) -> gtx.geom.Bbox fails { Error } {
+    if xs.len() != 4 { fail invalid("$what`bbox` must be [west, south, east, north] in degrees") }
+    if !(xs[1] <= xs[3]) { fail invalid("$what`bbox` has its south above its north") }
+    if std.f64.abs(xs[1]) > 90.0 || std.f64.abs(xs[3]) > 90.0 || std.f64.abs(xs[0]) > 540.0 || std.f64.abs(xs[2]) > 540.0 { fail invalid("$what`bbox` must be in degrees of longitude and latitude") }
+    gtx.geom.Bbox.of(xs[0], xs[1], xs[2], xs[3])
+}
+
+priv fn element_of(j: std.json.Value, at: u64, page: Page) -> Element fails { Error } {
+    if !(j is .Object { .. }) { fail invalid("element ${at + 1} must be an object") }
+    let word = text_member(j, "type", "", "element ${at + 1}: ")?
+    if member(j, "type") == .None { fail invalid("element ${at + 1} has no `type`: it is ${listed(kind_words())}") }
+    let kind = kind_of(word) ?? fail unknown_word("element ${at + 1}: ", "type", word, kind_words())
+    let what = "element ${at + 1} (${kind.word()}): "
+    check_keys(j, keys_of(kind), what)?
+    let f = numbers_member(j, "frame", what)? ?? fail invalid("${what}has no `frame`: [x, y, width, height] in millimeters from the page's top left corner")
+    if f.len() != 4 { fail invalid("$what`frame` must be [x, y, width, height] in millimeters from the page's top left corner") }
+    if !(f[2] > 0.0 && f[3] > 0.0) { fail Error { code: "layout-size", message: "$what`frame` must be wider and taller than 0 mm" } }
+    if f[0] >= page.width || f[1] >= page.height || f[0] + f[2] <= 0.0 || f[1] + f[3] <= 0.0 { fail Error { code: "layout-size", message: "$what`frame` is off the page, which is ${mm_text(page.width)} by ${mm_text(page.height)} mm" } }
+    let e = Element.new(kind, f[0], f[1], f[2], f[3])
+    let d = e.clone()
+    if kind == .Map {
+        e.id = text_member(j, "id", "", what)?
+        e.style = text_member(j, "style", "", what)?
+        e.data = texts_member(j, "data", what)?
+        e.crs = text_member(j, "crs", "", what)?
+        if numbers_member(j, "bbox", what)? is .Some(xs) { e.bbox = .Some(lonlat_box(xs, what)?) }
+        if numbers_member(j, "center", what)? is .Some(xs) {
+            if xs.len() != 2 || std.f64.abs(xs[0]) > 180.0 || std.f64.abs(xs[1]) > 90.0 { fail invalid("$what`center` must be [longitude, latitude] in degrees") }
+            e.center = .Some(gtx.geom.xy(xs[0], xs[1]))
+        }
+        e.scale = number_member(j, "scale", 0.0, what)?
+        if e.scale < 0.0 || (member(j, "scale") != .None && !(e.scale >= 1.0)) { fail invalid("$what`scale` is the N of a scale of 1:N, at least 1, not ${e.scale}") }
+        if e.bbox != .None && (e.center != .None || e.scale > 0.0) { fail invalid("${what}shows a `bbox`, or a `center` and `scale`, not both") }
+        e.labels = bool_member(j, "labels", true, what)?
+        e.fill = color_member(j, "background", d.fill, what)?
+        e.credit = text_member(j, "credit", "", what)?
+        e.inset_of = text_member(j, "inset-of", "", what)?
+    }
+    if kind == .Title || kind == .Text {
+        e.text = text_member(j, "text", "", what)?
+        e.align = match word_member(j, "align", align_words(), "left", what)? {
+            "center" => .Center,
+            "right" => .Right,
+            _ => .Left,
+        }
+        e.bold = bool_member(j, "bold", d.bold, what)?
+    }
+    if kind == .Legend || kind == .ScaleBar || kind == .NorthArrow { e.map = text_member(j, "map", "", what)? }
+    if kind == .Legend {
+        e.text = text_member(j, "title", d.text, what)?
+        e.layers = texts_member(j, "layers", what)?
+    }
+    if kind == .ScaleBar { e.units = word_member(j, "units", unit_words(), "metric", what)? }
+    if kind != .Map && kind != .NorthArrow && kind != .Box {
+        e.size = number_member(j, "size", d.size, what)?
+        if !(e.size >= 1.0 && e.size <= 400.0) { fail invalid("$what`size` is in points, from 1 to 400, not ${e.size}") }
+    }
+    if kind != .Map && kind != .Box { e.color = color_member(j, "color", d.color, what)? }
+    if kind == .Legend || kind == .Box { e.fill = color_member(j, "fill", d.fill, what)? }
+    if kind == .Map || kind == .Legend || kind == .Box {
+        e.border = number_member(j, "border", d.border, what)?
+        if e.border < 0.0 || e.border > 20.0 { fail invalid("$what`border` is the width of its edge in points, from 0 to 20, not ${e.border}") }
+        e.border_color = color_member(j, "border-color", d.border_color, what)?
+    }
+    e
+}
+
+priv fn page_of(j: std.json.Value) -> Page fails { Error } {
+    let what = "the page's "
+    if !(j is .Object { .. }) { fail invalid("`page` must be an object") }
+    check_keys(j, ["size", "orientation", "margin", "background"], what)?
+    let orientation = if member(j, "orientation") != .None { Option<str>.Some(word_member(j, "orientation", ["landscape", "portrait"], "landscape", what)?) } else { Option<str>.None }
+    let landscape = orientation != .Some("portrait")
+    let pg = if member(j, "size") is .Some(v) {
+        if v.as_str() is .Some(name) {
+            let found = for n in page_sizes() {
+                if std.text.eq_ignore_ascii_case(n, name) { break true }
+            } else {
+                false
+            }
+            if !found { fail unknown_word(what, "size", name, page_sizes()) }
+            Page.of(name, landscape)?
+        } else {
+            let xs = numbers_member(j, "size", what)? ?? []
+            if xs.len() != 2 { fail invalid("$what`size` is ${listed(page_sizes())}, or [width, height] in millimeters") }
+            let (w, h) = (xs[0], xs[1])
+            // Given in millimeters, the page is turned only when its orientation says otherwise.
+            let turned = if orientation is .Some(o) { (o == "landscape") != (w > h) && w != h } else { false }
+            Page { size: "", width: if turned { h } else { w }, height: if turned { w } else { h } }
+        }
+    } else {
+        Page.of("A4", landscape)?
+    }
+    pg.margin = number_member(j, "margin", pg.margin, what)?
+    pg.background = color_member(j, "background", pg.background, what)?
+    check_page(pg)?
+    pg
+}
+
+/// The layout a layout file holds as `text`. Fails with `layout-invalid`, saying why, when it is
+/// not one, `layout-unknown` for a word or member it does not know (saying which is meant when
+/// one is close), `layout-size` for a page or frame of no size or off the page, `layout-map` for
+/// a map that is not there, and `layout-version` when a newer GroundTruth wrote it.
+pub fn Layout.parse(text: str) -> Layout fails { Error } {
+    let j = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let e = std.json.Bad { at, field, expected, found }
+            fail invalid("it is not JSON: ${e.format_in(text)}")
+        },
+    }
+    if !(j is .Object { .. }) { fail invalid("it is not a JSON object") }
+    check_keys(j, ["format", "version", "title", "page", "elements"], "a layout ")?
+    let format = text_member(j, "format", FORMAT, "")?
+    if format != FORMAT { fail invalid("it is not a GroundTruth layout: its `format` is not `$FORMAT`") }
+    if member(j, "version") is .Some(v) {
+        let version = v.as_u64() ?? fail invalid("`version` must be a whole number")
+        if version == 0 { fail invalid("`version` is from 1") }
+        if version > FORMAT_VERSION { fail Error { code: "layout-version", message: "it is version $version of the layout format, from a newer GroundTruth; this one reads version $FORMAT_VERSION" } }
+    }
+    let page = if member(j, "page") is .Some(pj) { page_of(pj)? } else { Page.of("A4", true)? }
+    let list = member(j, "elements") ?? fail invalid("it has no `elements`: what is placed on the page")
+    let elements: Vec<Element> = []
+    if list is .List { items } {
+        for i in 0..items.len() { elements.push(element_of(items.get(i).clone(), i, page)?) }
+    } else {
+        fail invalid("`elements` must be a list")
+    }
+    let lay = Layout { title: text_member(j, "title", "", "")?, page, elements }
+    check_maps(mut lay)?
+    lay
+}
+
+/// Gives each map an id, and fails when two maps have the same one or an element names a map
+/// that is not there.
+priv fn check_maps(mut lay: Layout) fails { Error } {
+    let ids: Vec<str> = []
+    let n: u64 = 0
+    for i in 0..lay.elements.len() {
+        if lay.elements[i].kind != .Map { continue }
+        n += 1
+        if lay.elements[i].id == "" { lay.elements[i].id = if n == 1 { "map" } else { "map$n" } }
+        let id = lay.elements[i].id.clone()
+        if ids.contains(id) { fail invalid("two maps are called `$id`") }
+        ids.push(id)
+    }
+    for i in 0..lay.elements.len() {
+        let e = lay.elements[i]
+        let what = "element ${i + 1} (${e.kind.word()})"
+        let named = if e.kind == .Map { e.inset_of.clone() } else { e.map.clone() }
+        let wants = e.kind == .Legend || e.kind == .ScaleBar || e.kind == .NorthArrow || named != ""
+        if !wants { continue }
+        if ids.len() == 0 { fail Error { code: "layout-map", message: "$what is of a map, but the layout has none" } }
+        if named != "" && !ids.contains(named) {
+            let hint = if gtx.table.closest(named, ids) is .Some(c) { "; did you mean `$c`?" } else { "" }
+            fail Error { code: "layout-map", message: "$what is of map `$named`, which the layout does not have$hint" }
+        }
+        if e.kind == .Map && named == e.id { fail Error { code: "layout-map", message: "$what is an inset of itself" } }
+    }
+}
+
+/// Whether `bytes` are a layout file rather than a layer or style: a JSON object with a list of
+/// `elements`, or a `format` of `groundtruth-layout`.
+pub fn is_layout(bytes: [u8]) -> bool {
+    let found = try {
+        let c = std.json.Cursor.new(bytes)
+        if c.kind()? != .Object { false } else {
+            let els = if c.get_field("elements")? is .Some(v) { v.kind()? == .Array } else { false }
+            let format = if c.get_field("format")? is .Some(v) { v.kind()? == .Str && v.as_str()? == FORMAT } else { false }
+            els || format
+        }
+    }
+    found.ok() ?? false
+}
