@@ -1,0 +1,326 @@
+/// The panels' parts for rasters: the Inspector's card of a raster's cells where it is pointed at,
+/// the Layer view's style and info of one, and the Tools view's picker of rasters, with what to do
+/// when a tool runs on something else than the active file is.
+namespace gtx.app
+
+/// A cell's value as the panels write it: an integer as one, and a float to four decimals.
+priv fn cell_value_text(x: f64, kind: gtx.raster.Kind) -> str {
+    if !x.is_finite() { return "no value" }
+    if kind.is_float() { decimals(x, 4) } else { decimals(x, 0) }
+}
+
+/// What a raster's values are in: meters, for heights.
+priv fn value_unit(sr: ShownRaster) -> str { if sr.heights { " m" } else { "" } }
+
+/// Raster file `i` in the Inspector: what it is, and its cells' values where it is locked or the
+/// pointer is, band by band; to zoom to, or to style.
+priv fn raster_card(s: App, i: u64, locked: bool, k: Looks, mut v: ui.View<Msg>) {
+    let f = s.files[i]
+    let at = s.raster_of(i) ?? return
+    let sr = s.rasters[at]
+    let r = sr.raster
+    v.text_box("name", clipped(f.name, 60), .Fill, .Hug, k.strong)
+    v.text_box("kind", "Raster  ·  ${f.summary}", .Fill, .Hug, k.dim)
+    let place: Option<gtx.geom.Coord> = if locked { s.probe } else if s.pointer is .Some(p) { s.lonlat_at(p.x, p.y) } else { .None }
+    if place is .Some(c) {
+        info_line("at", "Place", lat_lon_text(c, s.dms), k, mut v)
+        let n = std.num.min(r.bands.len(), MOST_BANDS_LISTED)
+        heading("values", if n == 1 { "VALUE" } else { "VALUES" }, k, mut v)
+        if cells_at(sr, c) is .Some(values) {
+            let unit = value_unit(sr)
+            v.col("list", ui.Box { gap: 3.0 }) { v =>
+                for b in 0..std.num.min(values.len(), n) {
+                    let x = values[b]
+                    v.row_ix(b, ui.Box { gap: 8.0, align: .Center }) { v =>
+                        v.text_box("k", clipped(band_name(r, b), 16), .Fixed(92.0), .Hug, k.dim)
+                        // A palette's value is shown in its color.
+                        if b == 0 && r.palette.len() > 0 && x.is_finite() && x >= 0.0 && x < r.palette.len().to_f64() {
+                            swatch_box("color", color_hex(r.palette[x.to_u64()]), 12.0, mut v)
+                        }
+                        v.text_box("v", if x.is_finite() { "${cell_value_text(x, r.kind)}$unit" } else { "no value" }, .Fill, .Hug, k.value)
+                    }
+                }
+                if r.bands.len() > n { v.text("more", "and ${r.bands.len() - n} more bands", k.dim) }
+            }
+            if sr.level > 0 {
+                v.text_box("level", "Read from the file's overview ${sr.level}, of cells ${grouped(sr.full_width / std.num.max(r.width, 1))} times as wide as its own: the tools read its own.", .Fill, .Hug, k.dim)
+            }
+        } else {
+            v.text_box("off", "The raster does not reach here.", .Fill, .Hug, k.dim)
+        }
+    }
+    v.row("acts", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+        v.button_styled("zoom", "Zoom to", k.chip, Msg.ZoomTo { file: i })
+        v.button_styled("style", "Style…", k.chip, Msg.Tab { tab: .Layer })
+        v.describe_click_label("Show how the raster is colored, in the Layer view")
+    }
+}
+
+/// The active raster, `sr`, in the Layer view's Info: its file, cells, CRS, extent, cell size,
+/// the value that marks cells with none, its bands' values, and what reading it said.
+priv fn raster_file_card(s: App, sr: ShownRaster, k: Looks, mut v: ui.View<Msg>) {
+    let f = s.files[s.active]
+    let r = sr.raster
+    heading("file", "RASTER", k, mut v)
+    v.text_box("name", f.name, .Fill, .Hug, k.strong)
+    v.text_box("path", if f.path != "" { clipped(f.path, 90) } else { "Made here and not saved: Export… saves it as a GeoTIFF" }, .Fill, .Hug, k.dim)
+    v.spacer("gap", .Fill, .Fixed(4.0))
+    info_line("holds", "Cells", f.summary, k, mut v)
+    if sr.file != "" { info_line("file", "File", sr.file, k, mut v) }
+    if sr.level > 0 { info_line("level", "Drawn from", "overview ${sr.level}, ${grouped(r.width)} × ${grouped(r.height)} cells", k, mut v) }
+    info_line("crs", "CRS", f.crs, k, mut v)
+    let b = f.bbox
+    if !b.is_empty() {
+        info_line("x", "x", "${decimals(b.minx, 5)} to ${decimals(b.maxx, 5)}", k, mut v)
+        info_line("y", "y", "${decimals(b.miny, 5)} to ${decimals(b.maxy, 5)}", k, mut v)
+    }
+    // The file's own cells' size, its overviews' aside.
+    let (xres, yres) = r.grid.resolution()
+    let fx = r.width.to_f64() / std.num.max(sr.full_width, 1).to_f64()
+    let fy = r.height.to_f64() / std.num.max(sr.full_height, 1).to_f64()
+    let unit = if r.crs.is_geographic() { "°" } else if r.crs.unit_name() == "meter" { " m" } else { "" }
+    info_line("cell", "Cell size", "${decimals(xres * fx, 6)}$unit × ${decimals(yres * fy, 6)}$unit", k, mut v)
+    info_line("nodata", "No value", if r.nodata is .Some(x) { cell_value_text(x, r.kind) } else { "none marked" }, k, mut v)
+    let n = std.num.min(r.bands.len(), MOST_BANDS_LISTED)
+    heading("bands", "BANDS  ${r.bands.len()}", k, mut v)
+    let unit = value_unit(sr)
+    v.col("list", ui.Box { gap: 5.0 }) { v =>
+        for i in 0..n {
+            v.col_ix(i, ui.Box { gap: 1.0 }) { v =>
+                v.row("top", ui.Box { gap: 8.0 }) { v =>
+                    v.text_box("k", clipped(band_name(r, i), 26), .Fill, .Hug, k.value)
+                    v.text("t", if i < r.colors.len() && r.colors[i] != "" { "${r.kind.name()}, ${r.colors[i]}" } else { r.kind.name() }, k.dim)
+                }
+                if i < sr.stats.len() {
+                    let st = sr.stats[i]
+                    let text = if st.count == 0 { "No cell has a value" } else { "${short_number(st.min)}$unit to ${short_number(st.max)}$unit, mean ${short_number(st.mean)}$unit" }
+                    v.text_box("stats", text, .Fill, .Hug, k.dim)
+                }
+            }
+        }
+        if r.bands.len() > n { v.text("more", "and ${r.bands.len() - n} more", k.dim) }
+    }
+    if r.palette.len() > 0 { info_line("palette", "Palette", "${grouped(r.palette.len())} colors", k, mut v) }
+    if sr.warnings.len() > 0 {
+        heading("notes", "NOTES", k, mut v)
+        for w in 0..sr.warnings.len() { v.text_box("w$w", capital_first(sr.warnings[w]), .Fill, .Hug, k.dim) }
+    }
+}
+
+/// What a stretch is called on its segment.
+priv fn stretch_title(st: gtx.raster.Stretch) -> str {
+    match st {
+        .MinMax => "Min–max",
+        .Percent => "Percent",
+        .StdDev => "Std dev",
+        .Range => "Range",
+    }
+}
+
+/// What stretch `l.stretch` does.
+priv fn stretch_about(l: gtx.raster.Style) -> str {
+    match l.stretch {
+        .MinMax => "From the lowest value to the highest.",
+        .Percent => "From percentile ${decimals(l.low, 2)} to percentile ${decimals(l.high, 2)}, so that a few outliers don't wash out the rest.",
+        .StdDev => "${decimals(l.stdevs, 2)} standard deviations either side of the mean.",
+        .Range => "From the values written: press Return, or Set, to change them.",
+    }
+}
+
+/// How the active raster, `sr`, is colored, in the Layer view's Style: by its palette, as red,
+/// green and blue, or one band over a ramp, stretched, turned around and shaded; how it is drawn;
+/// and its legend.
+priv fn raster_style(s: App, sr: ShownRaster, k: Looks, mut v: ui.View<Msg>) {
+    let f = s.files[s.active]
+    let look = f.look
+    let l = look.raster
+    let r = sr.raster
+    let one = l.rgb == .None && !l.palette
+    v.text_box("name", f.name, .Fill, .Hug, k.strong)
+    heading("color_h", "COLOR", k, mut v)
+    let modes: Vec<(str, str, bool, Msg)> = [("band", "One band", one, Msg.RasterBand { band: std.num.min(l.band, r.bands.len() - 1) })]
+    if r.bands.len() >= 3 { modes.push(("rgb", "Red, green, blue", l.rgb != .None, Msg.RasterRgb)) }
+    if r.palette.len() > 0 { modes.push(("palette", "Its palette", l.palette, Msg.RasterPalette)) }
+    if modes.len() > 1 { segmented("mode", modes, k, mut v) }
+    if l.palette {
+        v.text_box("about", "Each value in the color the file gives it.", .Fill, .Hug, k.dim)
+    } else if l.rgb is .Some(bands) {
+        let (a, b, c) = bands
+        v.text_box("about", "${capital_first(band_name(r, a))} as red, ${band_name(r, b)} as green and ${band_name(r, c)} as blue.", .Fill, .Hug, k.dim)
+    } else {
+        if r.bands.len() > 1 {
+            v.col("bands", ui.Box { gap: 4.0 }) { v =>
+                let first: u64 = 0
+                let n = std.num.min(r.bands.len(), MOST_BANDS_LISTED)
+                while first < n {
+                    v.row_ix(first, ui.Box { gap: 4.0, align: .Center }) { v =>
+                        v.text_box("label", if first == 0 { "Band" } else { "" }, .Fixed(44.0), .Hug, k.dim)
+                        for b in first..std.num.min(first + 6, n) {
+                            v.button_styled("b${b - first}", "${b + 1}", if l.band == b { k.chip_on } else { k.chip }, Msg.RasterBand { band: b })
+                            v.describe_click_label("Color ${band_name(r, b)}")
+                        }
+                    }
+                    first += 6
+                }
+                v.text_box("band", capital_first(band_name(r, l.band)), .Fill, .Hug, k.body)
+            }
+        }
+        // The ramps, each as its colors, turned around as the raster's are.
+        v.col("ramps", ui.Box { gap: 2.0 }) { v =>
+            let names = gtx.raster.ramp_names()
+            for i in 0..names.len() {
+                let name = names[i]
+                let flip = l.invert && !gtx.raster.is_absolute_ramp(name)
+                v.row_ix(i, ui.Box { style: if l.ramp == name { k.item_on } else { k.item }, gap: 0.0, align: .Center, pad: ui.Insets.xy(6.0, 3.0) }) { v =>
+                    for c in 0..9 {
+                        let t = c.to_f64() / 8.0
+                        let color = gtx.raster.ramp_color(name, if flip { 1.0 - t } else { t }) ?? 0x808080ffu32
+                        let st = v.style(ui.Style { bg: .Some(color_of(color_hex(color))) })
+                        v.rect("c$c", ui.Box { style: st, w: .Fixed(14.0), h: .Fixed(12.0) })
+                    }
+                    v.spacer("gap", .Fixed(10.0), .Fixed(0.0))
+                    v.text("name", if name == "elevation" { "Elevation, in meters" } else { capital_first(name) }, k.value)
+                }
+                v.on_click(Msg.RasterRamp { ramp: name.clone() })
+            }
+        }
+    }
+    let absolute = one && gtx.raster.is_absolute_ramp(l.ramp)
+    if absolute {
+        v.text_box("absolute", "Heights are colored as they are, the same on any raster: the sea in blues by its depth, and the land from greens through browns to white.", .Fill, .Hug, k.dim)
+    } else if !l.palette {
+        heading("stretch_h", "STRETCH", k, mut v)
+        let parts: Vec<(str, str, bool, Msg)> = []
+        for st in gtx.raster.Stretch.all() { parts.push((st.name(), stretch_title(st), l.stretch == st, Msg.RasterStretch { stretch: st })) }
+        segmented("stretch", parts, k, mut v)
+        v.text_box("about_stretch", stretch_about(l), .Fill, .Hug, k.dim)
+        // The values it runs from and to, as now, to write others over.
+        let (lo, hi): (str, str) = if l.stretch == .Range { (short_value(l.low), short_value(l.high)) } else if one && sr.painted != .None { (short_value(sr.low), short_value(sr.high)) } else { ("", "") }
+        v.row("limits", ui.Box { gap: 6.0, align: .Center }) { v =>
+            v.text_box("label", "From", .Fixed(36.0), .Hug, k.dim)
+            v.field("low", "Low", if s.raster_low != "" { s.raster_low.clone() } else { lo }, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.RasterLimitText { high: false, text: t })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RasterLimits)
+            v.text("to", "to", k.dim)
+            v.field("high", "High", if s.raster_high != "" { s.raster_high.clone() } else { hi }, ui.FieldSpec { h: .Fixed(28.0), style: k.field }, |move t| Msg.RasterLimitText { high: true, text: t })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RasterLimits)
+            v.button_styled("set", "Set", k.chip, Msg.RasterLimits)
+            v.describe_click_label("Spread the colors from the low value to the high one")
+        }
+        if one {
+            switch("invert", "Turn the ramp around", l.invert, k, mut v) { on => Msg.RasterInvert { on } }
+        }
+    }
+    if one {
+        heading("shade_h", "HILLSHADE", k, mut v)
+        v.row("shade", ui.Box { gap: 4.0, align: .Center }) { v =>
+            v.text_box("label", "Shading", .Fixed(72.0), .Hug, k.dim)
+            let shades: Vec<(str, str, f64)> = [("a", "Off", 0.0), ("b", "30%", 0.3), ("c", "60%", 0.6), ("d", "100%", 1.0)]
+            for (key, name, x) in shades {
+                v.button_styled(key, name, if std.f64.abs(l.shade - x) < 0.01 { k.chip_on } else { k.chip }, Msg.RasterShade { shade: x })
+            }
+        }
+        v.text_box("about_shade", "Shades the colors as the sun, from the northwest, would light the band's values as heights.", .Fill, .Hug, k.dim)
+    }
+    heading("legend_h", "LEGEND", k, mut v)
+    legend_lines(s, k, s.active, 12, 0.0, mut v)
+
+    heading("draw_h", "DRAWING", k, mut v)
+    v.row("opacity", ui.Box { gap: 4.0, align: .Center }) { v =>
+        v.text_box("label", "Opacity", .Fixed(72.0), .Hug, k.dim)
+        let opacities: Vec<(str, str, f64)> = [("a", "25%", 0.25), ("b", "50%", 0.5), ("c", "75%", 0.75), ("d", "100%", 1.0)]
+        for (key, name, x) in opacities {
+            v.button_styled(key, name, if std.f64.abs(look.opacity - x) < 0.01 { k.chip_on } else { k.chip }, Msg.Opacity { opacity: x })
+        }
+    }
+    switch("smooth", "Smooth between cells", look.smooth, k, mut v) { on => Msg.RasterSmooth { on } }
+    v.text_box("about_smooth", if look.smooth { "Zoomed in, the colors blend from each cell to the next." } else { "Zoomed in, each cell is a square of one color." }, .Fill, .Hug, k.dim)
+}
+
+/// `x` as a field shows it, to write over: to six significant places or so.
+priv fn short_value(x: f64) -> str {
+    if !x.is_finite() { return "" }
+    let a = std.f64.abs(x)
+    decimals(x, if a >= 1000.0 { 1 } else if a >= 1.0 { 3 } else { 6 })
+}
+
+/// What the rasters a `Rasters` parameter names are called in an expression: `B`, `C` and so on.
+priv fn raster_letter(i: u64) -> str {
+    let letters = "BCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if i < letters.len() { letters[i..i + 1].clone() } else { "" }
+}
+
+/// The rasters a tool's raster parameter `param`, its `p`th, can name, two to a row: those open,
+/// then the Earth's elevation. A parameter of several rasters takes each tile in or out, in the
+/// order picked.
+priv fn raster_picker(s: App, param: gtx.ops.Param, p: u64, now: str, k: Looks, mut v: ui.View<Msg>) {
+    let choices = s.raster_choices()
+    let many = param.kind == .Rasters
+    let picked = file_tokens(param, now)
+    let tiles: Vec<(str, str)> = []
+    if !param.required && !many { tiles.push(("None", "")) }
+    for c in choices { tiles.push((c.title.clone(), c.token.clone())) }
+    v.col("rasters", ui.Box { gap: 4.0 }) { v =>
+        let at: u64 = 0
+        while at < tiles.len() {
+            let end = std.num.min(at + 2, tiles.len())
+            v.row_ix(at, ui.Box { gap: 4.0 }) { v =>
+                for t in at..end {
+                    let (title, token) = tiles[t]
+                    let place: Option<u64> = for j in 0..picked.len() {
+                        if picked[j] == token { break .Some(j) }
+                    } else {
+                        .None
+                    }
+                    let on = if many { place != .None } else { now == token }
+                    let named = if many && place is .Some(j) { "${raster_letter(j)}: ${clipped(title, 18)}" } else { clipped(title, 22) }
+                    let value = if !many { token.clone() } else if place is .Some(j) {
+                        let rest: Vec<str> = []
+                        for x in 0..picked.len() {
+                            if x != j { rest.push(picked[x].clone()) }
+                        }
+                        std.text.join(rest, ",")
+                    } else {
+                        let more = picked.clone()
+                        more.push(token.clone())
+                        std.text.join(more, ",")
+                    }
+                    v.button_box("t${t - at}", named, .Fill, .Hug, if on { k.tile_on } else { k.tile }, Msg.ToolArg { param: p, value })
+                }
+                if end == at + 1 { v.spacer("t1", .Fill, .Fixed(0.0)) }
+            }
+            at = end
+        }
+        if choices.len() == 0 { v.text_box("none", "No raster is open", .Fill, .Hug, k.dim) }
+    }
+}
+
+/// What to do when tool `o` runs on a raster and the active file is a layer of features, or the
+/// other way about: the files of the kind it runs on, to make active, and the Earth's elevation,
+/// to add, when it is a raster's and that is not open.
+priv fn input_guidance(s: App, o: gtx.ops.Op, k: Looks, mut v: ui.View<Msg>) {
+    if s.active >= s.files.len() { return }
+    let f = s.files[s.active]
+    let wants_raster = o.input == .Raster
+    if wants_raster == f.is_raster() { return }
+    v.col("guide", ui.Box { style: k.card, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+        let what = if wants_raster { "It runs on a raster, and “${clipped(f.name, 30)}” is a layer of features." } else { "It runs on a layer of features, and “${clipped(f.name, 30)}” is a raster." }
+        v.text_box("why", what, .Fill, .Hug, k.body)
+        let shown: u64 = 0
+        let elevation = s.elevation_path()
+        let elevation_open = false
+        for i in 0..s.files.len() {
+            let g = s.files[i]
+            if elevation != "" && g.path == elevation { elevation_open = true }
+            if g.is_raster() != wants_raster || shown == 4 { continue }
+            v.button_box("use$i", "Run it on “${clipped(g.name, 28)}”", .Fill, .Hug, k.chip, Msg.Activate { file: i })
+            shown += 1
+        }
+        if wants_raster && elevation != "" && !elevation_open {
+            v.button_box("elevation", "Add the Earth's elevation, to run it on", .Fill, .Hug, k.chip, Msg.AddElevation)
+            v.describe_click_label("Open the Earth's elevation, a raster of heights and depths, as a layer")
+        }
+        if !wants_raster && shown == 0 {
+            v.text_box("earth", "Open a file of features, or add a Natural Earth layer from the layers panel.", .Fill, .Hug, k.dim)
+        }
+    }
+}
