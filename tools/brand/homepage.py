@@ -121,6 +121,24 @@ kept 172 of 173 features; cut 37 features at the box's edge
 wrote ny.fgb (172 features)
 """
 
+RASTER = """
+$ gtx reclassify elevation.tif classes.tif \\
+    --type uint8 --mapping \\
+    "[-inf,0)=0;[0,500)=1;[500,2000)=2;[2000,inf]=3"
+wrote classes.tif (2160 × 1080 cells, 1 band of uint8)
+$ gtx polygonize classes.tif class-areas.geojson \\
+    --field class
+made 5237 polygons
+wrote class-areas.geojson (5237 features)
+$ gtx contour elevation.tif coasts.geojson \\
+    --levels -200,0
+drew 1638 lines at 2 levels
+wrote coasts.geojson (1638 features)
+$ gtx render --style heights.json -o heights.png \\
+    --width 800
+wrote heights.png: 800 × 406 px, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+"""
+
 LOG = """
 $ gtx log ops.jsonl
 ops.jsonl: 4 operations
@@ -261,6 +279,7 @@ page = (HERE / "homepage.qmd.in").read_text()
 fills = {
     "VALIDATE": term("zsh — ~/gt-tour", VALIDATE),
     "TOUR": term("zsh — ~/gt-tour", TOUR),
+    "RASTER": term("zsh — ~/gt-tour", RASTER),
     "REMOTE": term("zsh", REMOTE),
     "LOG": term("zsh — ~/gt-tour", LOG, "entries 1, 2 and 4 left out"),
     "ENTRY": js(ENTRY, hashes=("574a3a10", "46c6eeb9")),
