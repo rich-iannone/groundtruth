@@ -1,0 +1,615 @@
+---
+title: "Rasters and Terrain"
+guide-section: "Working with Rasters"
+lightbox: auto
+---
+
+# Rasters and Terrain
+
+A raster is a grid of cells, each with a value: the height of the ground, the depth of the sea, a
+temperature, a class of land cover, or the red, green and blue of a photograph. GroundTruth reads
+and writes rasters as GeoTIFFs, and its raster commands do for them what the rest of this guide
+does for layers. `gtx raster-info` describes a raster, `gtx raster-convert` copies it with other
+cells or bands, `gtx raster-clip` cuts it to a box or to polygons, and `gtx warp` draws it again
+in another CRS or at another cell size. Four commands read heights: `gtx hillshade`, `gtx slope`,
+`gtx aspect` and `gtx contour`. `gtx raster-calc` works out new cells from an expression, and
+`gtx reclassify` puts cells into classes. Four go between rasters and layers: `gtx zonal-stats`
+and `gtx sample` add a raster's values to features, `gtx polygonize` turns cells into polygons,
+and `gtx rasterize` turns features into cells.
+
+The examples use the Earth's elevation, `elevation.tif`, which [Set Up the
+Examples](installation.qmd#set-up-the-examples) copies beside the Natural Earth layers. It is
+the surface of ETOPO 2022, the model of the Earth's heights and depths that NOAA's National
+Centers for Environmental Information make, averaged from cells of a minute of arc into cells of
+ten, a sixth of a degree: 2160 × 1080 cells for the whole world, each about 18 km across at the
+equator. Each cell holds the height of the ground, or of the ice on it, or the depth of the sea,
+in whole meters. The app draws its relief from the same file, and its terrain tools run on it (see
+[The Earth as Data](the-app.qmd#the-earth-as-data)).
+
+## Describing a Raster
+
+`gtx raster-info` says what a raster holds:
+
+```{.bash filename="Terminal"}
+gtx raster-info elevation.tif
+```
+
+```text
+elevation
+  cells     2160 × 1080 cells, 1 band of int16
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    -180, -90, 180, 90
+  cell      0.16666667 × 0.16666667 degrees
+  nodata    -32768
+  band 1    elevation: -10082 to 6259, mean -1897.14
+  file      a COG, DEFLATE, 512 × 512 tiles, 3 overviews; 4.0 MB
+```
+
+The cells are 16-bit integers, `int16`, one of the eight types a raster's cells can have:
+`uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `float32` and `float64`. The extent is the
+box the cells cover, from their outer edges, and `cell` is the size of one. `nodata` is the value
+that marks a cell with no value, which every command leaves out. Here no cell has it, as the
+model covers the whole Earth. Each band gets its name, if the file gives one, and its range and
+mean: the deepest cell is 10,082 meters down, in the Mariana Trench, and the highest 6,259 meters
+up, in the Himalaya. Neither is the deepest or highest point, as each cell holds the mean of the
+ground it covers; Everest's cell is 5,776 meters. The mean is below 0 since most of the Earth is
+sea.
+
+The last line says how the file is laid out. It is a Cloud Optimized GeoTIFF, a COG: its cells
+are compressed with DEFLATE in tiles of 512 × 512, and it holds three overviews, smaller copies of
+itself, each half the size of the one before, for drawing it zoomed out. `--overview N` reads one
+of them instead of the full cells, for any command:
+
+```{.bash filename="Terminal"}
+gtx raster-info elevation.tif --overview 1
+```
+
+```text
+read elevation.tif: overview 1's 1080 × 540 cells, 844.9 kB of its 4.0 MB
+elevation
+  cells     1080 × 540 cells, 1 band of int16
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    -180, -90, 180, 90
+  cell      0.33333333 × 0.33333333 degrees
+  nodata    -32768
+  band 1    elevation: -9328 to 5795, mean -1897.18
+  file      a COG, DEFLATE, 512 × 512 tiles, 3 overviews; 4.0 MB
+```
+
+An overview's cell is the mean of four of the raster's, so the depths and heights are not as
+deep or as high, but the mean is nearly the same. `--json` gives the same as
+[JSON](scripting.qmd#json-reports), with each band's standard deviation, the file's overviews
+and its byte order as well.
+
+## Reading and Writing Rasters
+
+GroundTruth reads GeoTIFFs: classic TIFF or BigTIFF, in strips or in tiles, as a COG is, with
+cells of 1 to 64 bits compressed with LZW, DEFLATE, PackBits, ZSTD, JPEG or WebP, or not at all. It
+reads the CRS and the grid the file's GeoTIFF keys give, the nodata value, the bands' names and
+colors, and a palette. A file's mask is not read, and a warning says so: its nodata value, if it
+has one, says which cells have none. `--input-crs` gives the CRS of a file that does not say, or
+says it wrongly, as it does for a layer. A raster can have at most 2,147,483,648 cells in all its
+bands, which is 4 GB of 16-bit cells.
+
+Every raster a command makes is written as a COG, tiled and with overviews, laid out as GDAL's COG
+driver lays one out, so that it can be read in part over the network. Three options change how:
+`--compression` (`deflate`, the default, `lzw`, `zstd` or `none`), `--tile` (a multiple of 16 from
+16 to 4096, 512 by default) and `--no-overviews`. The output must be a `.tif` or `.tiff` file, or
+`-` for standard output, when that is not a terminal. The overviews are averaged, or take the
+nearest cell for a raster with a palette, as GDAL averages them.
+
+`gtx raster-convert` copies a raster with other cells. `--type` converts them to another type:
+
+```{.bash filename="Terminal"}
+gtx raster-convert elevation.tif elevation-f32.tif --type float32
+gtx raster-convert elevation.tif plain.tif --compression zstd --tile 256 --no-overviews
+```
+
+```text
+wrote elevation-f32.tif (2160 × 1080 cells, 1 band of float32)
+wrote plain.tif (2160 × 1080 cells, 1 band of int16)
+```
+
+The first file is 4.6 MB, as a 32-bit float compresses less well than a 16-bit integer, and the
+second is 3.5 MB, as it has no overviews. Converting to an integer type rounds the values to whole
+numbers, and a value the type cannot hold becomes the nearest it can. `--bands` keeps some of the
+bands, in the order given (`--bands 3,2,1`), and `--nodata` gives the new raster another nodata
+value, which the cells with none take, or `--nodata none` for none.
+
+### Reading Part of a File
+
+A command that needs only part of a raster reads only that part. `gtx raster-clip` reads the
+cells that meet its box or mask, and `gtx zonal-stats` and `gtx sample` read the cells around
+their layer. A COG reads only the tiles those cells are in. Over https, that means fetching only
+those tiles, with HTTP range requests, as FlatGeobuf and GeoParquet are fetched (see [Reading over
+HTTPS](reading-and-writing-layers.qmd#reading-over-https)). The Copernicus DEM, the European
+Space Agency's model of the Earth's surface at a second of arc, about 30 meters, is kept on
+Amazon's public data as a COG for each degree. This fetches the massif of Mont Blanc from one of
+them:
+
+```{.bash filename="Terminal"}
+gtx raster-clip https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N45_00_E006_00_DEM/Copernicus_DSM_COG_10_N45_00_E006_00_DEM.tif \
+    mont-blanc.tif --bbox 6.75,45.75,7.0,45.95
+gtx raster-info mont-blanc.tif
+```
+
+```text
+note: GroundTruth fetches https URLs with Blood's own TLS, which has not been audited; it reads only public data that way, and sends no credentials
+read https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N45_00_E006_00_DEM/Copernicus_DSM_COG_10_N45_00_E006_00_DEM.tif: the 901 × 723 of 3600 × 3600 cells that meet the box, fetching 4.0 MB of 42.3 MB in 2 requests
+kept 900 × 721 cells of 901 × 723 cells
+wrote mont-blanc.tif (900 × 721 cells, 1 band of float32)
+mont-blanc
+  cells     900 × 721 cells, 1 band of float32
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    6.749861, 45.749861, 6.999861, 45.950139
+  cell      0.00027778 × 0.00027778 degrees, values at their centers
+  nodata    none
+  band 1    789 to 4810.72, mean 2350.14
+  file      a COG, DEFLATE, 512 × 512 tiles, 1 overview; 2.0 MB
+```
+
+It fetched 4.0 MB of the file's 42.3 MB. The highest cell, 4,810.72 meters, is Mont Blanc's summit,
+whose snow this model takes as its surface. "Values at their centers" says the file places its
+values at the cells' centers, as a model of heights often does; as GDAL does, each cell is then
+the square around its center. `https` is read only for public data, with no credentials. The app
+opens rasters from files on this computer; a raster on the web can be fetched with a command such
+as this first.
+
+## Clipping a Raster
+
+`gtx raster-clip` cuts a raster to a box, with `--bbox`, in the raster's CRS unless `--crs` says
+another:
+
+```{.bash filename="Terminal"}
+gtx raster-clip elevation.tif alps.tif --bbox 5,43,17,49
+```
+
+```text
+read elevation.tif: the 74 × 38 of 2160 × 1080 cells that meet the box, 369.7 kB of its 4.0 MB
+kept 72 × 36 cells of 74 × 38 cells
+wrote alps.tif (72 × 36 cells, 1 band of int16)
+```
+
+It keeps the cells the box touches, whole: here 72 × 36, as the box's edges fall on the cells'
+edges, and a box that cuts through cells would keep the cells it cuts. It reads a cell more on
+every side, and keeps only those it needs.
+
+`--mask` cuts a raster to the polygons of a layer instead, leaving the cells outside them with no
+value. A cell is inside when its center is, or with `--all-touched`, when a polygon touches it at
+all:
+
+```{.bash filename="Terminal"}
+gtx filter countries.geojson nepal.geojson --where "NAME = 'Nepal'"
+gtx raster-clip elevation.tif nepal.tif --mask nepal.geojson
+gtx raster-info nepal.tif
+```
+
+```text
+kept 1 of 177 features
+wrote nepal.geojson (1 feature)
+read elevation.tif: the 52 × 27 of 2160 × 1080 cells that meet the mask's box, 393.1 kB of its 4.0 MB
+kept 50 × 25 cells of 52 × 27 cells
+wrote nepal.tif (50 × 25 cells, 1 band of int16)
+nepal
+  cells     50 × 25 cells, 1 band of int16
+  crs       EPSG:4326 (WGS 84), in degrees
+  extent    80, 26.333333, 88.333333, 30.5
+  cell      0.16666667 × 0.16666667 degrees
+  nodata    -32768
+  band 1    elevation: 65 to 5786, mean 2119.13; 747 cells with no value
+  file      a COG, DEFLATE, 512 × 512 tiles; 2.8 kB
+```
+
+The raster is cut to the mask's box, and 747 of its 1,250 cells are outside Nepal, with no value.
+`--keep-extent` keeps the whole raster, with only the cells outside the polygons emptied, so that
+it stays on the grid of the original. The mask can be in any format and any CRS, as it is put
+into the raster's.
+
+## Warping
+
+`gtx warp` draws a raster again: in another CRS with `--to`, at another cell size with
+`--resolution` (or a number of cells, `--width` and `--height`), or over another box with
+`--bbox`. Here the Earth is drawn in Equal Earth, in cells of 20 km:
+
+```{.bash filename="Terminal"}
+gtx warp elevation.tif equal-earth.tif --to EPSG:8857 --resolution 20000 --resampling bilinear
+gtx raster-info equal-earth.tif
+```
+
+```text
+warped 2160 × 1080 cells to 1724 × 839 cells, in EPSG:8857 (WGS 84 / Equal Earth Greenwich)
+wrote equal-earth.tif (1724 × 839 cells, 1 band of int16)
+equal-earth
+  cells     1724 × 839 cells, 1 band of int16
+  crs       EPSG:8857 (WGS 84 / Equal Earth Greenwich), in meters
+  extent    -17243959.06, -8387072.4, 17236040.94, 8392927.6
+  cell      20000 × 20000 meters
+  nodata    -32768
+  band 1    elevation: -9552 to 6060, mean -2390.49; 171567 cells with no value
+  file      a COG, DEFLATE, 512 × 512 tiles, 2 overviews; 2.4 MB
+```
+
+The new grid covers the box the old one takes up in the new CRS, and Equal Earth's world is
+rounded at its sides, so the 171,567 cells in the corners outside it have no value. As `gdalwarp`
+does, each new cell's center is put back into the old CRS, and its value found from the old cells
+there, by `--resampling`:
+
+| Resampling | A new cell is |
+|------------|---------------|
+| `nearest` | the old cell its center falls in, the default, and the one to use for classes |
+| `bilinear` | a blend of the four old cells around its center, by how near each is |
+| `cubic` | a smoother blend of the sixteen around it |
+| `average` | the mean of the old cells it covers, each by how much of it it covers |
+| `mode` | the value that covers most of it |
+| `min`, `max` | the lowest or highest of the old cells it covers |
+
+The blends take more cells when a raster is made more than twice as coarse, so as not to skip
+any. To make cells coarser, `average` is usually the one to use, as it is how the elevation was
+made from ETOPO's cells of a minute:
+
+```{.bash filename="Terminal"}
+gtx warp elevation.tif degree.tif --resolution 1 --resampling average
+```
+
+```text
+warped 2160 × 1080 cells to 360 × 180 cells, in EPSG:4326 (WGS 84)
+```
+
+The mean height, -1,897.13 meters, is the same as the full raster's to a hundredth, since each new
+cell is the mean of 36 old ones. Without `--resolution`, the new cells are about the size of the
+old cells where the raster's middle is. `--align` puts the new grid's edges on whole multiples of
+the resolution, `--type` changes the cells' type, and `--nodata` gives the new raster another
+nodata value.
+
+New cells that fall outside the old raster, or on its cells with no value, get its nodata value,
+or 0 when it has none. So warp a raster that has none with `--nodata`, or those 0s will be taken
+for values. The Mont Blanc raster has none, so to put it in its UTM zone:
+
+```{.bash filename="Terminal"}
+gtx warp mont-blanc.tif mont-blanc-utm.tif --to EPSG:32632 --resolution 30 --resampling bilinear --nodata -9999
+```
+
+```text
+warped 900 × 721 cells to 667 × 759 cells, in EPSG:32632 (WGS 84 / UTM zone 32N)
+wrote mont-blanc-utm.tif (667 × 759 cells, 1 band of float32)
+```
+
+A warp reads the whole raster, as any of its cells could be needed, so a large one needs memory
+for both it and the new one.
+
+## Terrain
+
+Three commands read a raster as heights, and work out how the ground lies at each cell from the
+cells around it, as `gdaldem` does. `gtx hillshade` shades it as the sun would light it, `gtx
+slope` finds how steep it is, and `gtx aspect` which way it faces:
+
+```{.bash filename="Terminal"}
+gtx hillshade mont-blanc.tif mont-blanc-shaded.tif
+gtx slope mont-blanc.tif mont-blanc-slope.tif
+gtx aspect mont-blanc.tif mont-blanc-aspect.tif
+gtx raster-info mont-blanc-slope.tif
+```
+
+```text
+wrote mont-blanc-shaded.tif (900 × 721 cells, 1 band of uint8)
+wrote mont-blanc-slope.tif (900 × 721 cells, 1 band of float32)
+wrote mont-blanc-aspect.tif (900 × 721 cells, 1 band of float32)
+mont-blanc-slope
+  ...
+  nodata    -9999
+  band 1    slope: 0 to 77.81, mean 30.38; 3238 cells with no value
+```
+
+The ground of the massif slopes 30° on average, and its steepest cells, the faces of its needles,
+77.81°. The cells on the raster's edges have no value, as they lack a neighbor on one side, as do
+those beside cells with no value; `--edges` works them out too, from the neighbors they have.
+
+- **`hillshade`** gives `uint8` cells from 1, in shadow, to 255, facing the sun, with 0 for no
+  value. The sun is in the northwest by default, `--azimuth 315`, at `--altitude 45` degrees
+  above the horizon. `--z` stretches the heights, to bring out low relief.
+- **`slope`** gives degrees from level, or with `--percent`, the rise over the run as a percent.
+- **`aspect`** gives degrees clockwise from north: 0 faces north, 90 east. A level cell has no
+  value, or 0 with `--zero-for-flat`, and `--trigonometric` measures counterclockwise from east
+  instead.
+
+Each takes `--band`, for a raster of several, and `--gradient`: `horn`, the default, Horn's
+formula, which smooths over eight neighbors and suits rough ground, or `zevenbergen-thorne`,
+which takes four and suits smooth ground.
+
+### Units
+
+The heights and the grid must be in the same unit. A raster in a projected CRS in meters, with
+heights in meters, needs nothing more. A raster in degrees, as these are, is measured as `gdaldem`
+measures one: north and south by the meters in a degree along the ellipsoid's equator, about
+111,320 on WGS 84, and east and west by that times the cosine of the raster's middle latitude.
+That is close to true for a small raster, as the same slope in UTM shows:
+
+```{.bash filename="Terminal"}
+gtx slope mont-blanc-utm.tif mont-blanc-utm-slope.tif
+gtx raster-info mont-blanc-utm-slope.tif
+```
+
+```text
+wrote mont-blanc-utm-slope.tif (667 × 759 cells, 1 band of float32)
+mont-blanc-utm-slope
+  ...
+  band 1    slope: 0 to 76.74, mean 30.19; 28844 cells with no value
+```
+
+The mean is within a fifth of a degree, the rest of the difference being the warp's blending. For
+a raster that spans more than 20° of latitude the cosine is far off at its top and bottom, and a
+warning says so:
+
+```{.bash filename="Terminal"}
+gtx hillshade elevation.tif shaded.tif
+```
+
+```text
+warning: `elevation` is in degrees, so its cells are measured in meters as they are at its middle latitude, 0°, as gdaldem measures them; it spans 180° of latitude, and far from the middle the east-west steepness is less true: warp it to a projected CRS first for true slopes
+wrote shaded.tif (2160 × 1080 cells, 1 band of uint8)
+```
+
+A shaded relief of the world is still a fine picture, but for slopes, warp first. `--scale` gives
+the number of the heights' units in one of the grid's instead, for a grid in another unit: 111120
+takes a degree as 111,120 meters both ways, as `gdaldem -s 111120` does. The raster must be north
+up, as a warped one is, and the new raster keeps its grid and CRS.
+
+## Contours
+
+`gtx contour` draws lines along a raster's heights, every `--interval` or at the `--levels` given.
+The lines are a layer, in any format a layer is written in, each with its height in a field,
+`elev` unless `--field` names another:
+
+```{.bash filename="Terminal"}
+gtx contour elevation.tif contours.geojson --interval 1000
+gtx contour elevation.tif coasts.geojson --levels -200,0
+```
+
+```text
+drew 22993 lines at 17 levels
+wrote contours.geojson (22993 features)
+drew 1638 lines at 2 levels
+wrote coasts.geojson (1638 features)
+```
+
+Every 1,000 meters from the depths to the heights is 17 levels, from -10,000 to 6,000. The second
+draws the coasts, at 0, and the line 200 meters down, near which the continental shelves end.
+`--base` is a height a line is drawn at, from which the interval counts up and down:
+`--interval 500 --base 250` draws lines at 250, 750, -250 and on. As `gdal_contour` draws them,
+a line crosses each square between four cells' centers where the heights blended between them
+reach its level, it closes on itself around an island or a peak, and it stops at cells with no
+value.
+
+The lines can be drawn with [`gtx render`](drawing-maps.qmd), and measured as any layer is. The
+coasts at 0 meters are 447,358 km long, drawn around cells of 18 km, and that length is longer
+the finer the cells, as coasts are.
+
+## The Raster Calculator
+
+`gtx raster-calc` works out each cell of a new raster from an expression of the cells of rasters on
+one grid. `A` is the input's first band, `A[2]` its second, and `B`, `C` and on are the rasters
+given with `--with`, in order. The expression is written as SQL writes one. This keeps the land,
+giving the sea no value:
+
+```{.bash filename="Terminal"}
+gtx raster-calc elevation.tif land.tif --expr "if(A > 0, A, null)"
+gtx raster-info land.tif
+```
+
+```text
+wrote land.tif (2160 × 1080 cells, 1 band of float32)
+land
+  ...
+  band 1    calc: 1 to 6259, mean 1108.38; 1537740 cells with no value
+```
+
+The land above sea level is 34% of the cells, and its mean height is 1,108 meters. The new band is
+named `calc` unless `--name` says otherwise, and its cells are `float32` unless `--type` says. A
+null is written as `--nodata`, or by default as NaN in a float type, the lowest value in a signed
+integer type and the highest in an unsigned one. An expression can have:
+
+- numbers (`12`, `1.5`, `2e6`), `pi`, `true` (1), `false` (0) and `null`;
+- `+`, `-`, `*`, `/`, `%` and `^` (a power);
+- `=`, `!=` (or `<>`), `<`, `<=`, `>`, `>=` and `is null` or `is not null`, which give 1 or 0;
+- `and`, `or` and `not`;
+- the functions `abs`, `round`, `floor`, `ceil`, `sqrt`, `exp`, `ln`, `log10`, `sin`, `cos`,
+  `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pow(x, y)`, `min(...)`, `max(...)`,
+  `clamp(x, lo, hi)`, `if(test, then, else)` and `coalesce(...)`, with angles in degrees.
+
+A cell with no value is null, and so is anything worked out from one, and a division by 0. As in
+SQL, `coalesce` gives its first value that is not null, and `false and null` is false and
+`true or null` true. So the high, steep ground, with the slope as `B`, is 1 or 0 everywhere but
+where the slope has no value and the ground is high:
+
+```{.bash filename="Terminal"}
+gtx slope elevation.tif slope.tif --quiet
+gtx raster-calc elevation.tif steep.tif --expr "A > 2000 and B > 2" --with slope.tif --type uint8
+```
+
+```text
+wrote steep.tif (2160 × 1080 cells, 1 band of uint8)
+```
+
+2,379 cells are 1: 1,175 in the Himalaya and the mountains of Central Asia, 841 in the Andes, 126
+at the edges of Antarctica's ice, and the rest in New Guinea, the Caucasus, Iran, Ethiopia and the
+west of North America.
+
+The rasters given with `--with` must be on the input's grid, with its CRS, size and cells; warp one
+first if it is not. A mistake in an expression is shown where it is:
+
+```{.bash filename="Terminal"}
+gtx raster-calc elevation.tif x.tif --expr "A +* 2"
+```
+
+```text
+error[calc-expr]: expected a value, found `*`
+  A +* 2
+     ^
+```
+
+## Reclassifying
+
+`gtx reclassify` gives a band's cells new values by ranges of their old ones, with a mapping
+written as GDAL's `gdal raster reclassify` writes one. This puts the Earth in four classes, the
+sea, the lowlands, the uplands and the mountains:
+
+```{.bash filename="Terminal"}
+gtx reclassify elevation.tif classes.tif --mapping "[-inf,0)=0;[0,500)=1;[500,2000)=2;[2000,inf]=3" --type uint8
+```
+
+```text
+wrote classes.tif (2160 × 1080 cells, 1 band of uint8)
+```
+
+Each rule is a value or a range, then `=` and the new value, and rules are separated by `;` or by
+new lines. A range's square bracket takes its end, and a round one does not, so `[0,500)` is 0 up
+to but not including 500. `NO_DATA` is a cell with no value: `NO_DATA=0` gives those cells 0, and
+`[9000,inf]=NO_DATA` takes the values from 9,000 away. `DEFAULT` is any value no rule takes, as
+`DEFAULT=255`, or `DEFAULT=PASS_THROUGH` to keep it; without one, a value no rule takes is an
+error. Cells with no value keep none unless a rule says otherwise.
+
+## Zonal Statistics
+
+`gtx zonal-stats` adds to each feature of a layer statistics of the raster's cells under it: the
+cells whose centers a polygon holds, or with `--all-touched`, every cell it touches, and the cells
+a line or a point passes through:
+
+```{.bash filename="Terminal"}
+gtx zonal-stats countries.geojson country-heights.csv --raster elevation.tif --stats mean,min,max
+```
+
+```text
+read elevation.tif: the 2160 × 1044 of 2160 × 1080 cells around `countries.geojson`, 3.0 MB of its 4.0 MB
+wrote country-heights.csv (177 features)
+```
+
+The statistics are `count`, the cells with a value, and their `sum`, `mean`, `min`, `max`, `stdev`
+(of the population), `median`, `range` and `mode`, the most common value, and the highest of a
+tie; by default the first five. Each is a field, named as the statistic, or after `--prefix`. The
+highest countries by their mean height, and the lowest:
+
+| `NAME` | `mean` | `min` | `max` |
+|--------|-------:|------:|------:|
+| Tajikistan | 2,959 | 293 | 5,445 |
+| Bhutan | 2,865 | 600 | 5,708 |
+| Kyrgyzstan | 2,642 | 544 | 4,803 |
+| Antarctica | 2,360 | -1,451 | 4,081 |
+| Lesotho | 2,165 | 1,525 | 3,069 |
+| Nepal | 2,119 | 65 | 5,786 |
+| … | | | |
+| Netherlands | 7 | -18 | 119 |
+| Bahamas | -125 | -1,210 | 3 |
+
+The Bahamas are below sea level: their islands are narrower than a cell of 18 km, so the cells
+whose centers they hold are mostly the sea around them. At this cell size the statistics suit
+large countries. The raster is read only around the layer, and `--band` picks a band of several.
+The layer and the raster can be in different CRSs, as the layer is put into the raster's to find
+the cells, and the features keep their own.
+
+## Sampling at Points
+
+`gtx sample` adds to each point the value of the raster's bands there, each a field named for its
+band:
+
+```{.bash filename="Terminal"}
+gtx sample places.csv place-heights.csv --raster elevation.tif
+```
+
+```text
+read elevation.tif: the 2132 × 637 of 2160 × 1080 cells around `places.csv`, 2.9 MB of its 4.0 MB
+wrote place-heights.csv (243 features)
+```
+
+The highest of the 243 places are La Paz, at 4,405 meters, Quito at 3,233, Thimphu at 2,951 and
+Bogotá at 2,849. La Paz lies in a canyon, at about 3,640 meters, below the high plain that fills
+most of its cell. `--bilinear` blends the four cells nearest the point, which puts La Paz at
+4,047 meters, and `--bands` picks bands of several. A point outside the raster, or on a cell with
+no value, gets none.
+
+## Cells to Polygons and Back
+
+`gtx polygonize` turns each run of cells of one value into a polygon, with the value in a field,
+`value` unless `--field` names another. Cells with no value are left out. The four classes of
+height become polygons:
+
+```{.bash filename="Terminal"}
+gtx polygonize classes.tif class-areas.geojson --field class
+gtx filter class-areas.geojson mountains.geojson --where "class = 3"
+gtx area mountains.geojson mountain-areas.geojson --unit km2
+```
+
+```text
+made 5237 polygons
+wrote class-areas.geojson (5237 features)
+kept 623 of 5237 features
+wrote mountains.geojson (623 features)
+added `area` (km2, geodesic); the total is 15944195 km2
+wrote mountain-areas.geojson (623 features)
+```
+
+The ground above 2,000 meters is 15.9 million km², nearly half of it the ice of Antarctica, with
+Tibet, the Andes and Greenland's ice. Cells of one value are one polygon when they share an edge;
+with `--eight` they are one when they share a corner too, which makes 3,071 polygons instead of
+5,237. The polygons follow the cells' edges, so they are stepped, and [`gtx
+simplify`](clipping-and-simplifying.qmd#simplifying) smooths them.
+
+![The Earth's heights in four classes, with the coasts and the edges of the continental shelves](images/heights.png){fig-alt="A map of the world in Equal Earth. The sea is pale blue, and the land is in three colors by its height: green below 500 meters, tan from 500 to 2,000 meters, and brown above 2,000 meters, which covers Antarctica, Greenland's middle, Tibet and the Himalaya, and the Andes. A thin blue line offshore follows the edges of the continental shelves, wide around Siberia, northern Europe, Southeast Asia and Argentina, and close to the coast off Africa and the Americas' west."}
+
+The map is drawn by [`gtx render`](drawing-maps.qmd) from the class areas and the coasts, with the
+style `heights.json` that [Set Up the Examples](installation.qmd#set-up-the-examples) copies:
+
+```{.bash filename="Terminal"}
+gtx render --style heights.json -o heights.png --width 800
+```
+
+`gtx rasterize` goes the other way, burning a layer's features into a new raster. Each feature sets
+the cells it covers to `--value`, 1 by default, or to its value of `--field`, the later features
+over the earlier, and the cells no feature covers are `--init`, 0 by default:
+
+```{.bash filename="Terminal"}
+gtx rasterize countries.geojson land-grid.tif --resolution 1 --type uint8
+gtx rasterize rivers.geojson rivers.tif --resolution 0.1 --all-touched --type uint8
+```
+
+```text
+burned 177 features into 361 × 175 cells
+wrote land-grid.tif (361 × 175 cells, 1 band of uint8)
+burned 13 features into 2654 × 1070 cells
+wrote rivers.tif (2654 × 1070 cells, 1 band of uint8)
+```
+
+The grid covers the layer's extent and half a cell more on every side, so that the features on its
+edge are burned, unless `--bbox` gives the box. `--align` puts its edges on whole multiples of the
+resolution. A polygon burns the cells whose centers it holds, and a line the cells it steps
+through; `--all-touched` burns every cell either touches. `--nodata` marks a value as no value,
+which none is by default, and `--type` gives the cells' type, `float64` unless it says.
+
+## Checked Against GDAL
+
+Every raster command is checked against GDAL 3.13, end to end, by `tools/oracle/raster.py`. It
+runs each command with `gtx` and the same with GDAL, on the raster fixtures in the repository and
+on the whole of `elevation.tif`, and reads both results back with GDAL. A raster agrees when its
+grid, CRS, cell type, nodata value and every cell are GDAL's, and a layer when it has GDAL's
+features, values and points in the same order. Of the 149 cases, 101 agree and 48 differ for
+reasons the script records:
+
+- 26 of the terrain cases differ in a few cells: by the last bit of a slope or an aspect, as the
+  system's arctangent is a last bit off, or by one shade of a hillshade whose value falls at an
+  exact half, which rounds either way. Four of them are aspects with 0 for flat cells, to which
+  `gdaldem` gives no nodata value.
+- 7 of the conversions and reclassifications differ because GDAL keeps a nodata value the new
+  type cannot hold, and 5 rasterizations because `gdal_rasterize` writes a nodata value of 0 it was
+  not asked for.
+- 4 polygonizations and contours differ only in the order of features that FlatGeobuf's index puts
+  at one place, which it leaves in no set order.
+- 5 warps differ where GDAL takes 180° around to -180°, takes a cell past 180° as the whole row,
+  or rounds a value at an exact half the other way, and 1 read where GDAL gives 1-bit cells a
+  palette the file does not have.
+
+`tools/bench/raster_bench.py` times the commands against GDAL's on the elevation, on Europe cut
+from ETOPO at a minute of arc, and on the whole of ETOPO at a minute, 21,600 × 10,800 cells.
+Of the 27 jobs, `gtx` is as fast or faster on 20, and takes 0.76 of GDAL's time as a geometric
+mean. The slowest are on the whole of ETOPO: warping it to cells of 10′ takes 1.53 times GDAL's
+time, and its zonal statistics for the countries 1.37 times. Its peak memory is 0.85 of GDAL's as
+a geometric mean, and within twice GDAL's on 25 jobs; the two over are polygonizing the classes
+and sampling at the places, at 134 MB and 152 MB to GDAL's 44 MB and 60 MB.
