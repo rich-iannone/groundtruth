@@ -1,0 +1,352 @@
+namespace gtx.raster
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/raster/$name")?
+}
+
+priv fn open_fixture(name: str) -> Read needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    read(fixture(name)?, name.clone(), ReadOptions.defaults())?
+}
+
+priv fn error_of(src: [u8], options: ReadOptions) -> Error {
+    try {
+        let _ = read(src, "t", options)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+/// The cells `tools/fixtures/make_raster_fixtures.py` gives the values of, as (column, row).
+priv fn cells() -> Vec<(u64, u64)> { [(0, 0), (179, 119), (90, 60), (37, 101), (150, 12)] }
+
+priv fn at_cells(r: Raster, b: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for c in cells() { out.push(r.get(b, c.1 * r.width + c.0)) }
+    out
+}
+
+priv fn sum_of(r: Raster, b: u64) -> f64 {
+    let s = 0.0
+    for i in 0..r.cells() {
+        let v = r.get(b, i)
+        if !r.is_nodata(v) { s += v }
+    }
+    s
+}
+
+/// A run of bytes that compresses somewhat, as cells do: a pseudorandom walk.
+priv fn walk(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x = seed
+    let v: u64 = 128
+    for _ in 0..n {
+        x = std.u64.wrapping_add(std.u64.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+        let step = (x >> 61)
+        v = (v + step + 252) % 256
+        out.push(v.to_u8())
+    }
+    out
+}
+
+test "GDAL's COG reads with its overviews, nodata and band name" {
+    let got = provide { std.sys.Host } { open_fixture("alps.tif")? }
+    assert got.warnings == []
+    let r = got.raster
+    let t = got.tiff
+    assert r.width == 180 && r.height == 120 && r.kind == .F32 && r.band_count() == 1
+    assert r.nodata == .Some(-99999.0)
+    assert r.names == ["elevation"]
+    assert r.colors == ["gray"]
+    assert r.crs.code == "EPSG:4326" && r.located && !r.point
+    assert t.cog && t.images.len() == 3 && t.images[0].tiled && t.images[0].block_width == 128
+    assert t.images[1].width == 90 && t.images[1].height == 60
+    assert t.images[2].width == 45 && t.images[2].height == 30
+    assert t.images[0].compression == COMPRESSION_DEFLATE && t.images[0].predictor == PREDICTOR_FLOAT
+    assert near(r.grid.x0, 6.0, 1e-12) && near(r.grid.y0, 48.0, 1e-12)
+    assert near(r.grid.dx, 1.0 / 30.0, 1e-15) && near(r.grid.dy, -1.0 / 30.0, 1e-15)
+    let want: Vec<f64> = [286.014892578125, 346.87548828125, 810.009033203125, 1605.825439453125, 1162.74951171875]
+    assert at_cells(r, 0) == want
+    // GDAL's overviews, averaged by GDAL.
+    let o1 = provide { std.sys.Host } { read(fixture("alps.tif")?, "o", ReadOptions { crs: .None, bbox: .None, overview: 1 })? }.raster
+    assert o1.width == 90 && o1.height == 60
+    assert near(sum_of(o1, 0), 5161359.907989033, 1e-3)
+    assert near(o1.grid.dx, 1.0 / 15.0, 1e-15)
+    let o2 = provide { std.sys.Host } { read(fixture("alps.tif")?, "o", ReadOptions { crs: .None, bbox: .None, overview: 2 })? }.raster
+    assert near(sum_of(o2, 0), 1290339.9753782228, 1e-3)
+    assert t.level_for(1.0 / 30.0) == 0 && t.level_for(0.07) == 1 && t.level_for(1.0) == 2
+    let e = provide { std.sys.Host } { error_of(fixture("alps.tif")?, ReadOptions { crs: .None, bbox: .None, overview: 3 }) }
+    assert e.code == "param-invalid"
+}
+
+test "every layout GDAL writes reads as the same cells" {
+    let base = provide { std.sys.Host } { open_fixture("alps-int16.tif")? }.raster
+    assert base.kind == .I16 && base.nodata == .None
+    let want: Vec<f64> = [286.0, 347.0, 810.0, 1606.0, 1163.0]
+    assert at_cells(base, 0) == want
+    for name in ["alps-zstd-big.tif", "alps-packbits.tif", "alps-raw-be.tif", "alps-point.tif"] {
+        let got = provide { std.sys.Host } { open_fixture(name)? }
+        assert got.warnings == []
+        assert got.raster.bands == base.bands
+        assert got.raster.crs.code == "EPSG:4326"
+    }
+    let big = provide { std.sys.Host } { open_fixture("alps-zstd-big.tif")? }.tiff
+    assert big.big && big.images[0].compression == COMPRESSION_ZSTD && big.images[0].block_width == 32
+    let be = provide { std.sys.Host } { open_fixture("alps-raw-be.tif")? }.tiff
+    assert !be.little_endian && be.images[0].compression == COMPRESSION_NONE
+    let floats = provide { std.sys.Host } { open_fixture("alps.tif")? }.raster
+    let be_floats = provide { std.sys.Host } { open_fixture("alps-be.tif")? }
+    assert !be_floats.tiff.little_endian && be_floats.tiff.images[0].predictor == PREDICTOR_FLOAT
+    assert be_floats.raster.bands == floats.bands
+}
+
+test "a raster of samples at points is placed by its cells' corners, as GDAL places it" {
+    let p = provide { std.sys.Host } { open_fixture("alps-point.tif")? }.raster
+    assert p.point
+    assert near(p.grid.x0, 6.0, 1e-12) && near(p.grid.y0, 48.0, 1e-12)
+    let c = p.grid.center(0, 0)
+    assert near(c.x, 6.0 + 1.0 / 60.0, 1e-12) && near(c.y, 48.0 - 1.0 / 60.0, 1e-12)
+}
+
+test "colors read from bands together and apart, from JPEG and from WEBP" {
+    let rgb = provide { std.sys.Host } { open_fixture("rgb.tif")? }.raster
+    assert rgb.kind == .U8 && rgb.band_count() == 3
+    assert rgb.colors == ["red", "green", "blue"]
+    let first: Vec<f64> = [64.0, 108.0, 57.0]
+    assert [rgb.get(0, 0), rgb.get(1, 0), rgb.get(2, 0)] == first
+    let mid = 60 * 180 + 90
+    let middle: Vec<f64> = [83.0, 123.0, 77.0]
+    assert [rgb.get(0, mid), rgb.get(1, mid), rgb.get(2, mid)] == middle
+    let apart = provide { std.sys.Host } { open_fixture("rgb-band.tif")? }
+    assert apart.tiff.images[0].planar == 2
+    assert apart.raster.bands == rgb.bands
+    let jpeg = provide { std.sys.Host } { open_fixture("rgb-jpeg.tif")? }.raster
+    assert jpeg.colors == ["red", "green", "blue"]
+    let diff = 0.0
+    for b in 0..3 {
+        for i in 0..rgb.cells() { diff += (jpeg.get(b, i) - rgb.get(b, i)).abs() }
+    }
+    assert diff / (3 * rgb.cells()).to_f64() < 4.0
+    let webp = provide { std.sys.Host } { open_fixture("rgba-webp.tif")? }.raster
+    assert webp.band_count() == 4 && webp.colors == ["red", "green", "blue", "alpha"]
+    for i in 0..rgb.cells() {
+        if webp.get(3, i) == 255.0 {
+            for b in 0..3 { assert webp.get(b, i) == rgb.get(b, i) }
+        }
+    }
+}
+
+test "a palette, and cells of one bit" {
+    let c = provide { std.sys.Host } { open_fixture("classes.tif")? }.raster
+    assert c.palette.len() == 256 && c.palette[0] == 0x1e50a0ffu32 && c.palette[5] == 0xfafafaffu32
+    assert c.colors == ["palette"] && c.names == ["height class"]
+    let want: Vec<f64> = [1.0, 1.0, 2.0, 3.0, 3.0]
+    assert at_cells(c, 0) == want
+    let land = provide { std.sys.Host } { open_fixture("land.tif")? }.raster
+    assert land.kind == .U8
+    for i in 0..land.cells() { assert land.get(0, i) == (if c.get(0, i) >= 1.0 { 1.0 } else { 0.0 }) }
+}
+
+test "CRSs by EPSG code, by keys and by ESRI's WKT" {
+    let utm = provide { std.sys.Host } { open_fixture("alps-utm.tif")? }.raster
+    assert utm.crs.code == "EPSG:32632"
+    assert utm.width == 120 && utm.height == 112 && utm.nodata == .Some(-32768.0)
+    assert near(utm.grid.x0, 259473.6789475095, 1e-6) && near(utm.grid.dy, -4000.0, 1e-9)
+    assert sum_of(utm, 0) == 12303919.0
+    let lcc = provide { std.sys.Host } { open_fixture("alps-lcc.tif")? }.raster
+    assert lcc.crs.method == .Lcc
+    assert lcc.crs.params.lat_1 == 44.0 && lcc.crs.params.lat_2 == Option.Some(48.0f64)
+    assert lcc.crs.params.lon_0 == 9.0 && lcc.crs.params.lat_0 == 46.0 && lcc.crs.params.x_0 == 500000.0
+    assert sum_of(lcc, 0) == 12295054.0
+    let moll = provide { std.sys.Host } { open_fixture("alps-moll.tif")? }.raster
+    assert moll.crs.method == .Moll
+    assert sum_of(moll, 0) == 12270361.0
+}
+
+test "turned grids, and images with no place" {
+    let t = provide { std.sys.Host } { open_fixture("turned.tif")? }.raster
+    assert !t.grid.is_north_up()
+    assert near(t.grid.dx, 866.0254037844387, 1e-9) && near(t.grid.rx, -500.0, 1e-9) && near(t.grid.ry, -500.0, 1e-9)
+    let p = t.grid.at(2.0, 3.0)
+    let back = t.grid.cell(p.x, p.y)
+    assert near(back.0, 2.0, 1e-9) && near(back.1, 3.0, 1e-9)
+    let plain = provide { std.sys.Host } { open_fixture("plain.tif")? }.raster
+    assert !plain.located && plain.grid == Grid.pixels()
+    assert plain.width == 8 && plain.height == 6
+}
+
+test "a box reads only the cells it meets" {
+    let all = provide { std.sys.Host } { open_fixture("alps.tif")? }.raster
+    let part = provide { std.sys.Host } { read(fixture("alps.tif")?, "p", ReadOptions { crs: .None, bbox: .Some(gtx.geom.Bbox.of(8.0, 45.0, 9.0, 46.0)) })? }.raster
+    assert part.width == 30 && part.height == 30
+    assert near(part.grid.x0, 8.0, 1e-12) && near(part.grid.y0, 46.0, 1e-12)
+    assert part.bands == all.window(60, 60, 30, 30).bands
+    // A box in part of a cell takes the whole cell.
+    let one = provide { std.sys.Host } { read(fixture("alps-int16.tif")?, "p", ReadOptions { crs: .None, bbox: .Some(gtx.geom.Bbox.of(9.01, 45.99, 9.02, 46.0)) })? }.raster
+    assert one.width == 1 && one.height == 1 && one.get(0, 0) == 810.0
+    let e = provide { std.sys.Host } { error_of(fixture("alps.tif")?, ReadOptions { crs: .None, bbox: .Some(gtx.geom.Bbox.of(20.0, 45.0, 21.0, 46.0)) }) }
+    assert e.code == "raster-empty"
+    let bands = provide { std.sys.Host } { read(fixture("rgb.tif")?, "p", ReadOptions { crs: .None, bbox: .None, bands: [2] })? }.raster
+    assert bands.band_count() == 1 && bands.colors == ["blue"] && bands.get(0, 0) == 57.0
+}
+
+test "COGs written read back the same, and say they are COGs" {
+    let alps = provide { std.sys.Host } { open_fixture("alps.tif")? }.raster
+    let bytes = write(alps, WriteOptions.defaults())?
+    let back = read(bytes, "alps", ReadOptions.defaults())?
+    assert back.warnings == []
+    assert back.tiff.cog && back.tiff.images.len() == 1
+    assert back.raster.bands == alps.bands && back.raster.nodata == alps.nodata && back.raster.names == alps.names
+    assert back.raster.grid == alps.grid && back.raster.crs.code == "EPSG:4326"
+    // Small tiles make overviews, each half the size, averaged where cells have values.
+    let tiled = read(write(alps, WriteOptions { tile: 64 })?, "alps", ReadOptions.defaults())?
+    assert tiled.tiff.images.len() == 3
+    assert tiled.tiff.images[1].width == 90 && tiled.tiff.images[2].width == 45 && tiled.tiff.images[2].height == 30
+    let half = read(write(alps, WriteOptions { tile: 64 })?, "alps", ReadOptions { crs: .None, bbox: .None, overview: 1 })?.raster
+    assert half.bands == halved(alps, false).bands
+    assert near(sum_of(half, 0), 5161359.907989033, 1.0)
+    for c in [Compression.Lzw, Compression.Zstd, Compression.None] {
+        let b = read(write(alps, WriteOptions { compression: c, tile: 64 })?, "alps", ReadOptions.defaults())?
+        assert b.raster.bands == alps.bands && b.tiff.images[0].compression == c.code()
+    }
+    let big = read(write(alps, WriteOptions { big: true, tile: 64 })?, "alps", ReadOptions.defaults())?
+    assert big.tiff.big && big.raster.bands == alps.bands && big.tiff.images.len() == 3
+    for k in Kind.all() {
+        let r = alps.converted(k)
+        let b = read(write(r, WriteOptions { tile: 32 })?, "alps", ReadOptions.defaults())?.raster
+        assert b.kind == k && b.bands == r.bands && b.nodata == r.nodata
+    }
+}
+
+test "cells with no value keep none in another type" {
+    let r = Raster.new("t", 3, 1, 1, .F32, Grid.north_up(0.0, 1.0, 1.0, 1.0), gtx.crs.Crs.wgs84())
+    r.set(0, 0, 5.4)
+    r.set(0, 1, std.f64.NAN)
+    r.set(0, 2, -7.5)
+    // NaN marks the cell in floats; integers take a nodata value no cell has.
+    let u = r.converted(.U8)
+    assert u.nodata == .Some(255.0) && u.get(0, 0) == 5.0 && u.get(0, 1) == 255.0 && u.get(0, 2) == 0.0
+    assert r.converted(.I16).nodata == .Some(-32768.0) && r.converted(.F64).nodata == .None
+    // A nodata value the type cannot hold is replaced, rather than held as a value cells have.
+    r.nodata = .Some(-99999.0)
+    r.set(0, 1, -99999.0)
+    let s = r.converted(.I16)
+    assert s.nodata == .Some(-32768.0) && s.get(0, 1) == -32768.0 && s.get(0, 2) == -8.0
+    assert r.converted(.I32).nodata == .Some(-99999.0) && r.converted(.U8).nodata == .Some(255.0)
+    // A value that lands on the new nodata value is moved off it.
+    r.set(0, 0, 300.0)
+    r.set(0, 2, -40000.0)
+    let moved = r.converted(.U8)
+    assert moved.get(0, 0) == 254.0 && moved.get(0, 1) == 255.0 && moved.get(0, 2) == 0.0
+    assert r.converted(.I16).get(0, 2) == -32767.0
+    r.set(0, 0, 5.4)
+    r.set(0, 2, -7.5)
+    // With neither, there is nothing to mark.
+    r.nodata = .None
+    r.set(0, 1, 2.0)
+    assert r.converted(.U8).nodata == .None
+}
+
+test "colors, palettes, points, turned grids and plain images are written as read" {
+    for name in ["rgb.tif", "rgb-band.tif", "classes.tif", "land.tif", "alps-point.tif", "turned.tif", "plain.tif", "alps-utm.tif", "alps-lcc.tif", "alps-moll.tif", "rgba-webp.tif"] {
+        let r = provide { std.sys.Host } { open_fixture(name)? }.raster
+        let b = read(write(r, WriteOptions { tile: 64 })?, name.clone(), ReadOptions.defaults())?
+        assert b.warnings == []
+        assert b.raster.bands == r.bands && b.raster.kind == r.kind && b.raster.nodata == r.nodata
+        assert b.raster.palette == r.palette && b.raster.colors == r.colors && b.raster.names == r.names
+        assert b.raster.point == r.point && b.raster.located == r.located
+        let points: Vec<(f64, f64)> = [(0.0, 0.0), (7.0, 5.0)]
+        for (x, y) in points {
+            let p = r.grid.at(x, y)
+            let q = b.raster.grid.at(x, y)
+            assert near(p.x, q.x, 1e-7) && near(p.y, q.y, 1e-7)
+        }
+        if r.located { assert b.raster.crs.proj_string() == r.crs.proj_string() }
+    }
+}
+
+test "GeoTIFF keys say the CRSs they are written for" {
+    let texts: Vec<str> = [
+        "EPSG:4326", "EPSG:3857", "EPSG:32633", "EPSG:32760", "EPSG:3035", "EPSG:2154", "EPSG:4269",
+        "+proj=lcc +lat_1=33 +lat_2=45 +lat_0=39 +lon_0=-96 +datum=NAD83 +units=m",
+        "+proj=tmerc +lat_0=0 +lon_0=15 +k=0.9996 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m",
+        "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m",
+        "+proj=aea +lat_1=29.5 +lat_2=45.5 +lat_0=23 +lon_0=-96 +datum=NAD83 +units=m",
+        "+proj=merc +lon_0=0 +k=1 +datum=WGS84 +units=m",
+        "+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +datum=WGS84 +units=m",
+        "+proj=eqc +lat_ts=0 +lon_0=0 +datum=WGS84 +units=m",
+        "+proj=lcc +lat_1=33 +lat_2=45 +lat_0=39 +lon_0=-96 +x_0=1000 +datum=NAD83 +units=us-ft",
+        "+proj=moll +lon_0=0 +datum=WGS84 +units=m",
+        "+proj=robin +lon_0=0 +datum=WGS84 +units=m",
+        "+proj=eqearth +lon_0=0 +datum=WGS84 +units=m",
+        "+proj=longlat +ellps=intl",
+    ]
+    for t in texts {
+        let c = gtx.crs.Crs.parse(t)?
+        let got = read_geokeys(write_geokeys(c, false))?
+        assert got.warnings == [] && !got.point
+        let back = got.crs ?? (fail Error { code: "test", message: "no CRS for $t" })
+        assert back.proj_string() == c.proj_string()
+    }
+    assert read_geokeys(write_geokeys(gtx.crs.Crs.wgs84(), true))?.point
+}
+
+test "LZW, PackBits and the predictors undo what they do" {
+    for n in [0u64, 1, 2, 300, 5000, 70000, 300000] {
+        let data = walk(n, n + 7)
+        let packed = lzw_encode(data)
+        assert lzw_decode(packed, n)? == data
+    }
+    // Long runs of one byte, which fill the table fast.
+    let runs: Vec<u8> = []
+    for i in 0..200000 { runs.push(((i / 1000) % 3).to_u8()) }
+    assert lzw_decode(lzw_encode(runs), runs.len())? == runs
+    let pb: Vec<u8> = [0x02u8, 1u8, 2u8, 3u8, 0xfeu8, 9u8, 0x80u8, 0x00u8, 7u8]
+    let want: Vec<u8> = [1u8, 2u8, 3u8, 9u8, 9u8, 9u8, 7u8]
+    assert packbits_decode(pb, 7) == want
+    for size in [1u64, 2, 4, 8] {
+        for spp in [1u64, 3] {
+            let data = walk(16 * 5 * spp * size, size * 31 + spp)
+            let h = data.clone()
+            do_horizontal(mut h, 16, 5, spp, size)
+            assert h != data
+            undo_horizontal(mut h, 16, 5, spp, size)
+            assert h == data
+            let f = data.clone()
+            do_float(mut f, 16, 5, spp, size)
+            undo_float(mut f, 16, 5, spp, size)
+            assert f == data
+        }
+    }
+}
+
+test "damaged files and files that are not TIFFs are refused" {
+    let alps = provide { std.sys.Host } { fixture("alps-int16.tif")? }
+    let not_tiff: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert error_of(not_tiff, ReadOptions.defaults()).code == "raster-invalid"
+    assert error_of(alps[0..100].to_vec(), ReadOptions.defaults()).code == "raster-invalid"
+    assert error_of(alps[0..alps.len() - 1000].to_vec(), ReadOptions.defaults()).code == "raster-invalid"
+    assert is_tiff(alps) && !is_tiff(not_tiff)
+    let cog = provide { std.sys.Host } { fixture("alps.tif")? }
+    let lerc = cog.clone()
+    // The main image's compression, made LERC.
+    let t = read(cog, "a", ReadOptions.defaults())?.tiff
+    assert t.images[0].compression == COMPRESSION_DEFLATE
+    let at = find_tag(lerc, 259)
+    put_u16(mut lerc, at + 8, 34887u16)
+    let e = error_of(lerc, ReadOptions.defaults())
+    assert e.code == "raster-unsupported" && std.text.contains(e.message, "LERC")
+}
+
+/// Where the first directory's entry for `tag` is, in a little-endian TIFF.
+priv fn find_tag(b: [u8], tag: u64) -> u64 {
+    let ifd = std.bytes.load_u32_le(b, 4).to_u64()
+    let n = std.bytes.load_u16_le(b, ifd).to_u64()
+    for i in 0..n {
+        let e = ifd + 2 + 12 * i
+        if std.bytes.load_u16_le(b, e).to_u64() == tag { return e }
+    }
+    0
+}
