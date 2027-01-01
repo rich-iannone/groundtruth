@@ -1,4 +1,4 @@
-/// Reading a layer as `gtx` reads one, for other programs: GroundTruth's desktop app opens files
+/// Reading a layer or raster as `gtx` reads one, for other programs: GroundTruth's desktop app opens files
 /// with it.
 namespace gtx.cli
 
@@ -47,6 +47,45 @@ pub fn open_url(url: str) -> Opened needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.N
     } catch {
         Failure { code, message, usage: _ } => fail OpenError { code, message },
     }
+}
+
+/// A raster read from a file, and what was lost reading it.
+pub struct OpenedRaster {
+    pub raster: gtx.raster.Raster
+    /// What the file holds, and the overview read, from 1, or 0 for the full cells.
+    pub tiff: gtx.raster.Tiff
+    pub level: u64
+    pub warnings: Vec<str>
+}
+
+/// Whether `path` names a raster, a GeoTIFF, by its extension, as `gtx` tells one.
+pub fn is_raster_file(path: str) -> bool { is_raster_path(path) }
+
+/// Reads the raster in the GeoTIFF at `path`, named for the file as `gtx` names it, in no more
+/// than `most` cells when it is not 0: the full cells, or the largest overview that has no more,
+/// or else the smallest. Only files on this computer are read: not URLs, nor standard input.
+pub fn open_raster(path: str, most: u64) -> OpenedRaster needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { OpenError } {
+    if path == "-" || gtx.vfs.is_url(path) { fail OpenError { code: "open-local", message: "only files on this computer can be opened, not `$path`" } }
+    try {
+        let r = read_raster(path, stem_of(path), RasterWant { most }, false)?
+        OpenedRaster { raster: r.raster, tiff: r.tiff, level: r.level, warnings: r.warnings }
+    } catch {
+        Failure { code, message, usage: _ } => fail OpenError { code, message },
+    }
+}
+
+/// `r` as a GeoTIFF, a COG, as `gtx` writes one by default.
+pub fn raster_bytes(r: gtx.raster.Raster) -> Vec<u8> fails { OpenError } {
+    try { gtx.raster.write(r, gtx.raster.WriteOptions.defaults())? } catch { gtx.raster.Error { code, message } => fail OpenError { code, message } }
+}
+
+/// Writes `r` to the file at `path` as a GeoTIFF, a COG, as `gtx` writes one by default. Only
+/// files on this computer are written: not URLs, nor standard output.
+pub fn save_raster(r: gtx.raster.Raster, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { OpenError } {
+    if path == "" || path == "-" || gtx.vfs.is_url(path) { fail OpenError { code: "open-local", message: "only files on this computer can be written, not `$path`" } }
+    if !is_raster_path(path) { fail OpenError { code: "format-raster", message: "a raster is written as a GeoTIFF, so `$path` is to be a .tif" } }
+    let bytes = raster_bytes(r)?
+    try { write_bytes(path, bytes)? } catch { Failure { code, message, usage: _ } => fail OpenError { code, message } }
 }
 
 /// What is said, once, before anything is fetched over https: the TLS it is fetched with, and
@@ -98,5 +137,5 @@ pub fn save_layer(l: gtx.table.Layer, path: str, when: str) -> Vec<str> needs { 
 /// Writes `bytes` to the file at `path`, whole or not at all.
 pub fn save_bytes(path: str, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { OpenError } {
     if path == "" || path == "-" || gtx.vfs.is_url(path) { fail OpenError { code: "open-local", message: "only files on this computer can be written, not `$path`" } }
-    try { write_bytes(path, move bytes)? } catch { Failure { code, message, usage: _ } => fail OpenError { code, message } }
+    try { write_bytes(path, bytes)? } catch { Failure { code, message, usage: _ } => fail OpenError { code, message } }
 }
