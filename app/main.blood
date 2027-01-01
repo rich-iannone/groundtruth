@@ -23,6 +23,7 @@ options, to start the window so:
   --at LON,LAT,ZOOM       show this longitude and latitude, zoomed in to this web map zoom
   --offline               draw the streets only from what is kept on this computer
   --download              open the sheet to download an area
+  --elevation             open the Earth's elevation as a raster, over the files
   --table                 show the table
   --health                check the top file's health, and show it in the Layer view's info
   --panel inspector|measure|style|info|tools|history|hidden
@@ -43,8 +44,9 @@ options, to start the window so:
                           or find them, without keeping the choice
   --theme light|dark      show the window in this theme; on a Mac, it starts as the system's
 
-A FILE is a layer's file; a project, a .gt folder or the .gtz it is shared as, which is opened
-alone; or the public https URL of a layer, read with no credentials, as Open URL reads it."
+A FILE is a layer's file or a GeoTIFF raster; a project, a .gt folder or the .gtz it is shared
+as, which is opened alone; or the public https URL of a layer, read with no credentials, as Open
+URL reads it."
 
 /// How the app is to run, from its arguments.
 priv struct Options {
@@ -59,6 +61,8 @@ priv struct Options {
     offline: bool
     /// Whether the sheet to download an area is open.
     download: bool
+    /// Whether the Earth's elevation is opened as a raster, over the files.
+    elevation: bool
     /// What the window starts showing: see `USAGE`.
     crs: Option<str>
     /// The globe, or flat; and what is drawn under the files. Either, given, is as chosen.
@@ -119,7 +123,7 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, tool: .None, params: [], run: false, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, elevation: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, tool: .None, params: [], run: false, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
     let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--size-by", "--where", "--panel", "--palette", "--tool", "--param", "--measure", "--measurement", "--bookmark", "--theme", "--basemap", "--toolbar", "--large-areas"]
     let i: u64 = 0
     while i < args.len() {
@@ -230,6 +234,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.offline = true
         } else if a == "--download" {
             o.download = true
+        } else if a == "--elevation" {
+            o.elevation = true
         } else if a == "--live" {
             o.live = true
         } else if a == "--version" || a == "-V" {
@@ -360,6 +366,7 @@ pub fn write_recent(path: str, recent: [str]) -> bool needs { std.sys.Fs } {
 /// refuses refused: the command line's are, before the window opens, over https.
 pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
     let read: Vec<(str, gtx.table.Layer)> = []
+    let arriving: Vec<Option<ShownRaster>> = []
     let failed: Vec<str> = []
     let noticed = false
     for p in paths {
@@ -375,6 +382,11 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
             let place = (try { gtx.vfs.place(given)? }).ok()
             if place is .Some(.Local(path)) {
                 p = path
+            } else if gtx.cli.is_raster_file(given) {
+                let why = "a raster is opened only from a file on this computer, not `$given`"
+                std.sys.Stdio.eprintln("error[open-local]: $why")
+                failed.push(why)
+                continue
             } else {
                 let why = s.why_not_fetched(given)
                 if why != "" {
@@ -388,9 +400,32 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
                 noticed = true
             }
         }
+        // A raster is read from its largest overview that is not too large to draw, and is shown
+        // by its outline, with its cells beside it.
+        if !remote && gtx.cli.is_raster_file(p) {
+            let shown = try { Option.Some(shown_of(gtx.cli.open_raster(p, MOST_RASTER_CELLS)?)?) } catch {
+                gtx.cli.OpenError { code, message } => {
+                    std.sys.Stdio.eprintln("error[$code]: $message")
+                    failed.push(message.clone())
+                    .None
+                },
+                gtx.raster.Error { code, message } => {
+                    std.sys.Stdio.eprintln("error[$code]: $message")
+                    failed.push(message.clone())
+                    .None
+                },
+            }
+            if move shown is .Some(sr) {
+                read.push((p.clone(), footprint_of(sr.raster)))
+                arriving.push(.Some(sr))
+                s.note_opened(p)
+            }
+            continue
+        }
         try {
             let r = if remote { gtx.cli.open_url(p)? } else { gtx.cli.open_layer(p)? }
             read.push((p.clone(), r.layer))
+            arriving.push(.None)
             if !remote { s.note_opened(p) }
         } catch {
             gtx.cli.OpenError { code, message } => {
@@ -401,6 +436,7 @@ pub fn App.open(mut s: App, paths: [str]) needs { std.sys.Fs, std.sys.Stdio, gtx
     }
     let n = read.len()
     let first = if n > 0 { read[0].1.name.clone() } else { "" }
+    s.arriving = arriving
     s.add(move read)
     if n > 0 { s.record_as(if n == 1 { "Open $first" } else { "Open $n layers" }, .None) }
     if failed.len() > 0 { s.note = std.text.join(failed, "; ") }
@@ -624,14 +660,19 @@ priv fn export_extensions() -> Vec<str> { ["geojson", "geojsonl", "gpkg", "fgb",
 
 /// Asks where to write what `what` is, and writes it there: the active file's features as the map
 /// draws them, those selected, or the map's picture. `note` says how that went.
-priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
+priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gtx.vfs.Net, ui.desktop.Host } {
     let i = if what == .Selection { s.sel_file } else { s.active }
     let map = what == .Map
     // The map's picture is saved with no file open too: of the Earth.
     if i >= s.files.len() && !(map && s.map is .Some(_)) { return }
     let name = if i < s.files.len() { s.files[i].name.clone() } else { "map" }
+    // A raster is exported whole, as a GeoTIFF.
+    let raster: Option<u64> = if !map && i < s.files.len() { s.raster_of(i) } else { .None }
+    if what == .Selection && raster is .Some(_) { return }
     let options = if map {
         ui.desktop.SaveFileOptions { title: .Some("Save the map as a picture"), prompt: .Some("Save"), default_name: .Some("$name.png"), allowed_extensions: ["png"] }
+    } else if raster is .Some(_) {
+        ui.desktop.SaveFileOptions { title: .Some("Export the raster"), prompt: .Some("Export"), default_name: .Some("$name.tif"), allowed_extensions: ["tif", "tiff"] }
     } else {
         let title = if what == .Selection { "Export the selected features" } else { "Export the layer" }
         let file = if what == .Selection { "$name-selected.geojson" } else { "$name.geojson" }
@@ -657,6 +698,10 @@ priv fn save(mut s: App, what: Saving, pics: Pictures) needs { std.sys.Fs, std.s
         } catch {
             gtx.cli.OpenError { message, .. } => "cannot save the map: $message",
         }
+        return
+    }
+    if raster is .Some(_) {
+        s.note = s.export_raster(i, path)
         return
     }
     let j = s.src(i) ?? return
@@ -726,6 +771,11 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
     if s.opening.len() > 0 {
         let paths = std.mem.take(mut s.opening)
         s.open(paths)
+        changed = true
+    }
+    if s.elevation_wanted {
+        s.elevation_wanted = false
+        s.add_elevation()
         changed = true
     }
     let ratio = display_ratio(sh, offscreen)
@@ -952,7 +1002,13 @@ priv fn pin_at(mut s: App, c: gtx.geom.Coord) {
         if hit is .Some(h) {
             if s.file_of(h.source) is .Some(i) {
                 let _ = on(mut s, Msg.Activate { file: i }, ui.Cmds.new())
-                s.select(i, [h.row])
+                // A raster's cells there are shown in the Inspector.
+                if s.files[i].is_raster() {
+                    s.probe = .Some(c)
+                    s.show_tab(.Inspect)
+                } else {
+                    s.select(i, [h.row])
+                }
             } else if s.is_base(h.source) {
                 s.show_tab(.Inspect)
             }
@@ -967,6 +1023,11 @@ priv fn start(mut s: App, o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, 
     if o.crs is .Some(code) {
         s.pick_crs(code)
         if s.crs_error != "" { return "`--crs`: ${s.crs_error}" }
+    }
+    if o.elevation {
+        let n = s.files.len()
+        s.add_elevation()
+        if s.files.len() == n { return "`--elevation`: ${s.note}" }
     }
     let top = if s.order.len() > 0 { s.order[0] } else { 0 }
     let open = s.files.len() > 0
