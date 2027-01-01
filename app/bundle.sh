@@ -89,6 +89,8 @@ cat > "$app/Contents/Info.plist" <<EOF
         <string>feather</string>
         <string>csv</string>
         <string>tsv</string>
+        <string>tif</string>
+        <string>tiff</string>
       </array>
     </dict>
   </array>
