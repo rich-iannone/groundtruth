@@ -1,8 +1,8 @@
 """Writes the operation reference, docs/operations, from the registry that `gtx ops --json`
 gives: an index of the operations, and a page for each with its parameters, its JSON Schema and
-its examples. Each example is run on the Natural Earth layers of tests/fixtures/ne, in a scratch
-directory, and its page shows what it printed. The gtx in build/ is built first when it is
-missing.
+its examples. Each example is run on the Natural Earth layers of tests/fixtures/ne and the
+Earth's elevation in assets/earth, in a scratch directory, and its page shows what it printed. The
+gtx in build/ is built first when it is missing.
 
 The pages are kept in the repository, like the maps docs/make-images.sh draws, so run this after
 changing an operation. With --check, it writes nothing and fails when a page is not as it would
@@ -22,6 +22,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GTX = ROOT / "build" / "gtx"
 NE = ROOT / "tests" / "fixtures" / "ne"
+ELEVATION = ROOT / "assets" / "earth" / "elevation.tif"
 OUT = ROOT / "docs" / "operations"
 
 # The page of the user guide about each operation.
@@ -61,7 +62,32 @@ GUIDE = {
     "split": ("analysis#splitting-by-polygons", "Splitting by Polygons"),
     "summarize-within": ("analysis#summarizing-within-polygons", "Summarizing Within Polygons"),
     "boundary": ("analysis#boundaries-and-borders", "Boundaries and Borders"),
+    "raster-info": ("rasters-and-terrain#describing-a-raster", "Describing a Raster"),
+    "raster-convert": ("rasters-and-terrain#writing-a-raster", "Writing a Raster"),
+    "raster-clip": ("rasters-and-terrain#clipping-a-raster", "Clipping a Raster"),
+    "warp": ("rasters-and-terrain#warping", "Warping"),
+    "hillshade": ("rasters-and-terrain#terrain", "Terrain"),
+    "slope": ("rasters-and-terrain#terrain", "Terrain"),
+    "aspect": ("rasters-and-terrain#terrain", "Terrain"),
+    "contour": ("rasters-and-terrain#contours", "Contours"),
+    "raster-calc": ("rasters-and-terrain#the-raster-calculator", "The Raster Calculator"),
+    "reclassify": ("rasters-and-terrain#reclassifying", "Reclassifying"),
+    "zonal-stats": ("rasters-and-terrain#zonal-statistics", "Zonal Statistics"),
+    "sample": ("rasters-and-terrain#sampling-at-points", "Sampling at Points"),
+    "polygonize": ("rasters-and-terrain#cells-to-polygons-and-back", "Cells to Polygons and Back"),
+    "rasterize": ("rasters-and-terrain#cells-to-polygons-and-back", "Cells to Polygons and Back"),
 }
+
+# The note on heights that the terrain operations share.
+TERRAIN_NOTE = (
+    "The heights and the grid are taken to be in the same unit, as in a projected CRS in meters. A grid "
+    "in degrees is measured in meters as `gdaldem` measures it: north and south by the meters in a degree "
+    "along the ellipsoid's equator, and east and west by that times the cosine of the raster's middle "
+    "latitude. A raster that spans more than 20° of latitude gets a warning, as the east-west steepness "
+    "is less true far from the middle; warping it to a projected CRS first gives true slopes. `scale` "
+    "says how many of the heights' units make one of the grid's, as 111120 for degrees and meters. The "
+    "raster must be north up, as a warped one is, and the new raster keeps its grid and CRS."
+)
 
 # The note on coordinates that the overlay operations share.
 OVERLAY_NOTE = (
@@ -205,9 +231,61 @@ NOTES = {
     "boundary": "The outlines are the features' own coordinates, Z and M values included, in the layer's "
     "CRS. With `neighbors`, edges are found in the plane of the layer's coordinates, and Z and M values "
     "are dropped, with a warning.",
+    "raster-info": "The extent and the cell size are in the raster's CRS and its units, which the `crs` "
+    "line names. A GeoTIFF that does not say where it is has `crs none`, and `--input-crs` gives the "
+    "CRS when the file does not or says it wrongly. The statistics are those of the cells with a value.",
+    "raster-convert": "The cells keep their grid and CRS: nothing is moved or resampled. A value too large "
+    "or too small for the new type is held at the most or least the type holds, as GDAL holds it, and a "
+    "cell with no value takes the new nodata value.",
+    "raster-clip": "The box is in the raster's CRS and its units, unless `crs` gives another. Then the box "
+    "used is the smallest one in the raster's CRS that holds the box given. The cells are cut on the "
+    "raster's own grid, so none is moved or resampled. A `mask` in another CRS is put into the raster's "
+    "first.",
+    "warp": "The new grid is in `to`, or the raster's own CRS, and `resolution`, `width`, `height` and "
+    "`bbox` are in its units. Each new cell's center is put back into the old CRS and its value taken "
+    "from the old cells there, as `gdalwarp` takes it, so the cells are warped from the full raster, "
+    "not from an overview. GroundTruth does no datum shifts yet, so it puts cells between datums as "
+    "`reproject` puts features; [Datums](../user-guide/coordinate-reference-systems.qmd#datums) has the "
+    "details.",
+    "hillshade": TERRAIN_NOTE,
+    "slope": TERRAIN_NOTE,
+    "aspect": "Which way a cell faces is found from the heights around it, in the raster's grid, as "
+    "`gdaldem` finds it. North is the grid's up, so in a projected CRS it is grid north, which can differ "
+    "from true north away from the projection's center. The raster must be north up, as a warped one "
+    "is, and the new raster keeps its grid and CRS.",
+    "contour": "The lines are in the raster's CRS, and pass between the cells' centers. The levels and "
+    "`interval` are in the band's unit, whatever the CRS. A line ends at the raster's edge, and goes "
+    "halfway toward a cell with no value.",
+    "raster-calc": "The rasters `with` gives must be on the input's grid, with the same CRS, size and "
+    "cells, or it is an error: warp one onto it first. The expression reads the cells' values, so the "
+    "CRS does not matter to it, and the new raster keeps the input's grid and CRS.",
+    "reclassify": "The new raster keeps the input's grid and CRS; only the values change.",
+    "zonal-stats": "The layer is put into the raster's CRS first, and the cells under each feature are "
+    "found on the raster's grid, as GDAL's rasterizer finds them. The features keep their geometry as it "
+    "was, in the layer's CRS. A feature with positions the raster's CRS cannot show gets no values, with "
+    "a warning.",
+    "sample": "The points are put into the raster's CRS first, and the values taken in the cell each "
+    "falls in, or blended from the four cells around it. The points keep their geometry as it was, in "
+    "the layer's CRS. A point outside the raster gets no values, and so does a feature that is not a "
+    "point; a multipoint is sampled at its first point.",
+    "polygonize": "The polygons are in the raster's CRS, with edges along the cells' edges, so a polygon "
+    "of many cells has a step at every corner.",
+    "rasterize": "The grid is in the layer's CRS, and `resolution` and `bbox` are in its units: degrees "
+    "for longitude and latitude. The features are burned in the layer's order, each over those before "
+    "it, as GDAL's rasterizer burns them.",
 }
 
+# What each kind of operation gives.
+GIVES = {"layer": "a new layer", "raster": "a new raster", "layers": "a folder of layers", "report": "a report on its input"}
+
 HEADER = "<!-- Written by docs/make-ops.py from `gtx ops --json`; run it again rather than editing this page. -->\n"
+
+
+# What an operation's examples read besides the Natural Earth layers and the elevation.
+PREPARE = {
+    "raster-calc": [["slope", "elevation.tif", "slope.tif"]],
+    "polygonize": [["reclassify", "elevation.tif", "classes.tif", "--mapping", "[-inf,0)=0;[0,500)=1;[500,2000)=2;[2000,inf]=3", "--type", "uint8"]],
+}
 
 
 def gtx(*args, cwd=None):
@@ -309,7 +387,7 @@ def op_page(op, work):
         "",
         "| Key | Command | Gives | Read-only | Destructive | Idempotent | Deterministic |",
         "|-----|---------|-------|-----------|-------------|------------|---------------|",
-        f"| `{op['key']}` | `gtx {cmd}` | {'a new layer' if op['output'] == 'layer' else 'a report on its input'} | "
+        f"| `{op['key']}` | `gtx {cmd}` | {GIVES[op['output']]} | "
         f"{yes(h['readOnly'])} | {yes(h['destructive'])} | {yes(h['idempotent'])} | {yes(h['deterministic'])} |",
         "",
         "## Parameters",
@@ -400,13 +478,14 @@ def index_page(ops):
     ]
     for op in ops:
         # The site drops the numbers that order the pages from their names.
-        gives = "a layer" if op["output"] == "layer" else "a report"
+        gives = GIVES[op["output"]].replace("a new ", "a ").replace(" on its input", "")
         out.append(f"| [`{op['key']}`]({op['command']}.qmd) | `gtx {op['command']}` | {gives} | {cell(op['summary'])} |")
     out += [
         "",
         "The examples read the Natural Earth layers in the repository's `tests/fixtures/ne`: "
-        "`countries.geojson`, `lakes.geojson`, `rivers.geojson` and `places.csv`. A test runs every "
-        "one, and what each page shows it printing is what it printed when the page was made.",
+        "`countries.geojson`, `lakes.geojson`, `rivers.geojson` and `places.csv`, and the Earth's "
+        "elevation in `assets/earth/elevation.tif`. A test runs every one, and what each page shows it "
+        "printing is what it printed when the page was made.",
         "",
     ]
     return "\n".join(out)
@@ -422,6 +501,10 @@ def pages():
             work.mkdir()
             for f in ["countries.geojson", "lakes.geojson", "rivers.geojson", "places.csv"]:
                 shutil.copy(NE / f, work / f)
+            shutil.copy(ELEVATION, work / "elevation.tif")
+            # The rasters that examples read besides, made as the slope and reclassify examples make them.
+            for x in PREPARE.get(op["command"], []):
+                gtx(*x, "--quiet", cwd=work)
             out[f"{i:02d}-{op['command']}.qmd"] = op_page(op, work)
     return out
 
