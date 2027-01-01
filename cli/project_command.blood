@@ -98,6 +98,34 @@ priv fn text_at(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fa
     .Some((try { std.text.from_utf8(bytes)? }).ok() ?? fail failure("project-invalid", "`$path` is not UTF-8 text"))
 }
 
+/// Checks the raster layer `l`, read from `path`: that it is a GeoTIFF, and that its style colors
+/// bands it has, and by a palette only when it has one.
+priv fn check_raster_layer(l: gtx.project.Layer, path: str, mut found: LayerFound, mut c: Checked) needs { std.sys.Fs } {
+    let what = "layer `${l.name}`"
+    let opened = try { Option.Some(provide { gtx.vfs.Source.File(path.clone()) } { gtx.raster.Tiff.open()? }) } catch {
+        gtx.raster.Error { code, message } => {
+            c.errors.push("$what: ${read_failure(path, code, message).message}")
+            .None
+        },
+        gtx.vfs.Error { message, .. } => {
+            c.errors.push("$what: $message")
+            .None
+        },
+    }
+    let t = opened ?? {
+        found.summary = "cannot be read"
+        return
+    }
+    found.summary = "${cells_of(t.width(), t.height())}, ${plural(t.bands, "band", "bands")} of ${t.kind.name()}"
+    for w in t.warnings { c.warnings.push("$what: $w") }
+    let rs = l.style.raster ?? return
+    let bands: Vec<u64> = if rs.color == "band" { [rs.band] } else if rs.color == "rgb" { rs.rgb.clone() } else { [] }
+    for b in bands {
+        if b > t.bands { c.warnings.push("$what: its style's `raster` colors band $b, and it has ${plural(t.bands, "band", "bands")}") }
+    }
+    if rs.color == "palette" && t.palette.len() == 0 { c.warnings.push("$what: its style's `raster` colors it by its palette, and it has none") }
+}
+
 /// Checks the project in the folder `dir`, an absolute path, which messages call `shown`: as
 /// `gtx project` does, and with `replay`, running its op log again.
 priv fn check_project(p: Parsed, dir: str, shown: str, replay: bool) -> Checked needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
@@ -131,6 +159,11 @@ priv fn check_project(p: Parsed, dir: str, shown: str, replay: bool) -> Checked 
         }
         for file in source_files(path) {
             if inside(dir, file) is .Some(rel) { used.push(rel) }
+        }
+        if is_raster_path(path) {
+            check_raster_layer(l, path, mut found, mut c)
+            c.layers.push(found)
+            continue
         }
         let read = try { Option.Some(read_layer(path, stem_of(path), plain_line(path)?, .All, false)?) } catch {
             Failure { message, .. } => {
@@ -335,7 +368,7 @@ priv fn project_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.
                 let at = start_time(deterministic()?)?
                 let zipped = try { share_zip(dir, at)? } catch { OpenError { code, message } => fail failure(code, message) }
                 let n = zipped.len()
-                write_bytes(zip_to, move zipped)?
+                write_bytes(zip_to, zipped)?
                 tell(p, "wrote $zip_to (${bytes_text(n)})")
             }
         }
