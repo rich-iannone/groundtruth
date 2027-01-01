@@ -1,0 +1,1085 @@
+/// Warping: a raster drawn again on another grid, in another CRS or at another resolution, cell by
+/// cell from where each new cell's center falls in the old raster, as GDAL's `gdalwarp` draws it.
+/// And clipping: a raster cut to a box or to the shape of a polygon.
+namespace gtx.raster
+
+/// How a new cell's value is taken from the old cells around where it falls.
+@derive(Copy, Eq, Show)
+pub enum Resampling {
+    /// The cell it falls in: for classes, and the fastest.
+    Nearest
+    /// The four nearest cells' centers, weighted by distance.
+    Bilinear
+    /// The sixteen nearest, by a cubic curve: smoother than bilinear.
+    Cubic
+    /// The mean of the old cells the new one covers, weighted by how much of each it covers.
+    Average
+    /// The value most of the old cells it covers have.
+    Mode
+    Min
+    Max
+}
+
+pub fn Resampling.all() -> Vec<Resampling> { [.Nearest, .Bilinear, .Cubic, .Average, .Mode, .Min, .Max] }
+
+pub fn Resampling.name(r: Resampling) -> str {
+    match r {
+        .Nearest => "nearest",
+        .Bilinear => "bilinear",
+        .Cubic => "cubic",
+        .Average => "average",
+        .Mode => "mode",
+        .Min => "min",
+        .Max => "max",
+    }
+}
+
+pub fn Resampling.parse(text: str) -> Option<Resampling> {
+    let t = std.text.ascii_lower_str(std.text.trim(text))
+    if t == "near" { return .Some(.Nearest) }
+    for r in Resampling.all() {
+        if r.name() == t { return .Some(r) }
+    }
+    .None
+}
+
+/// Whether new cells are taken from an area of old ones rather than around a point.
+priv fn Resampling.is_area(r: Resampling) -> bool { r == .Average || r == .Mode || r == .Min || r == .Max }
+
+/// The nodata value given to a new raster of `k` whose source has none: NaN for floats, the lowest
+/// value for signed integers and the highest for unsigned ones.
+pub fn nodata_for(k: Kind) -> f64 {
+    if k.is_float() { return std.f64.NAN }
+    if k.is_signed() { k.lowest() } else { k.highest() }
+}
+
+/// What to warp to.
+@derive(Eq, Show)
+pub struct WarpOptions {
+    /// The CRS to draw the raster in; `None` keeps its own.
+    pub crs: Option<gtx.crs.Crs> = .None
+    /// The size of a new cell, across and up, in the new CRS's units.
+    pub resolution: Option<(f64, f64)> = .None
+    /// The new raster's size in cells, instead of a resolution; 0 works it out.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// The box to cover, in the new CRS; `None` covers the whole raster.
+    pub bbox: Option<gtx.geom.Bbox> = .None
+    pub resampling: Resampling = .Nearest
+    /// How far, in old cells, the positions worked out along a row may be from the exact ones:
+    /// rows are worked out exactly at a few points and in between by straight lines, split until
+    /// they are this close. 0 works every position out exactly.
+    pub error: f64 = 0.125
+    /// Whether to put the new grid's edges on whole multiples of the resolution.
+    pub align: bool = false
+    /// The new raster's nodata value; `None` keeps the old one's.
+    pub nodata: Option<f64> = .None
+}
+
+pub fn WarpOptions.defaults() -> WarpOptions { WarpOptions {} }
+
+/// The grid a warp draws on, and its size.
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub grid: Grid
+    pub width: u64
+    pub height: u64
+}
+
+/// A CRS error as a raster one.
+priv fn crs_error(e: gtx.crs.Error) -> Error { Error { code: e.code.clone(), message: e.message.clone() } }
+
+priv fn transformer(source: gtx.crs.Crs, target: gtx.crs.Crs) -> gtx.crs.Transformer fails { Error } {
+    try { gtx.crs.Transformer.new(source, target)? } catch { e => fail crs_error(e) }
+}
+
+/// The grid `r` is drawn on in `target`, as `gdalwarp` lays one out: over the box the raster's
+/// edges reach (21 points along each), with square cells as large as the raster's diagonal
+/// divided among its cells' diagonal, fitted as `fitted_cells` has it, unless `o` gives a
+/// resolution, a size or a box.
+pub fn warp_target(r: Raster, target: gtx.crs.Crs, o: WarpOptions) -> Target fails { Error } {
+    let forward = transformer(r.crs, target)?
+    let w = r.width.to_f64()
+    let h = r.height.to_f64()
+    // In the same CRS, a north-up raster keeps its grid unless told otherwise.
+    let same = forward.is_identity() && r.grid.is_north_up() && o.resolution.is_none() && o.width == 0 && o.height == 0
+    let ext = gtx.geom.Bbox.empty()
+    let first = gtx.geom.xy(std.f64.NAN, std.f64.NAN)
+    let last = first
+    let steps: u64 = 20
+    let k: u64 = 0
+    for i in 0..steps + 1 {
+        let t = i.to_f64() / steps.to_f64()
+        let edge: Vec<(f64, f64)> = [(t * w, 0.0), (t * w, h), (0.0, t * h), (w, t * h)]
+        for (px, py) in edge {
+            let p = forward.apply(r.grid.at(px, py))
+            if p.x.is_finite() && p.y.is_finite() { ext = ext.add(p) }
+            if k == 0 { first = p }
+            last = p
+            k += 1
+        }
+    }
+    if ext.is_empty() {
+        // The edges are off the target's reach: try the cells between.
+        for j in 0..steps + 1 {
+            for i in 0..steps + 1 {
+                let p = forward.apply(r.grid.at(i.to_f64() / steps.to_f64() * w, j.to_f64() / steps.to_f64() * h))
+                if p.x.is_finite() && p.y.is_finite() { ext = ext.add(p) }
+            }
+        }
+    }
+    if ext.is_empty() { fail Error { code: "raster-grid", message: "none of the raster reaches ${target.name}" } }
+    if same && o.bbox.is_none() { return Target { grid: r.grid, width: r.width, height: r.height } }
+    let dxd = last.x - first.x
+    let dyd = last.y - first.y
+    if !(dxd.is_finite() && dyd.is_finite()) || dxd == 0.0 || dyd == 0.0 {
+        dxd = ext.maxx - ext.minx
+        dyd = ext.maxy - ext.miny
+    }
+    let px = std.f64.hypot(dxd, dyd) / std.f64.hypot(w, h)
+    let (xres, yres) = if same { r.grid.resolution() } else { (px, px) }
+    // The whole raster's grid: as many cells as fit, to the nearest, then the cells made a little
+    // narrower or shorter where the last column or row would be off the raster. A resolution or a
+    // size alone is laid over this grid's box, as gdalwarp lays it.
+    let wx = std.num.max(std.f64.floor((ext.maxx - ext.minx) / xres + 0.5), 1.0)
+    let wy = std.num.max(std.f64.floor((ext.maxy - ext.miny) / yres + 0.5), 1.0)
+    let whole = ext
+    if !same {
+        let back = transformer(target, r.crs)?
+        let (fx, fy, fitted) = fitted_cells(forward, back, ext, wx, wy, xres, yres, target.is_geographic())
+        xres = fx
+        yres = fy
+        whole = fitted
+    }
+    if o.resolution is .Some(res) {
+        xres = res.0
+        yres = res.1
+        if !(xres > 0.0 && yres > 0.0) { fail bad_param("the resolution must be above 0") }
+    }
+    let b = o.bbox ?? whole
+    if b.is_empty() || !(b.maxx > b.minx && b.maxy > b.miny) { fail bad_param("the box to warp to is empty") }
+    let nx = 0.0
+    let ny = 0.0
+    if o.width > 0 || o.height > 0 {
+        // A size given: the cells divide the box, keeping their shape when one side is left out.
+        nx = o.width.to_f64()
+        ny = o.height.to_f64()
+        if o.width == 0 { nx = std.num.max(std.f64.floor((b.maxx - b.minx) / (b.maxy - b.miny) * ny + 0.5), 1.0) }
+        if o.height == 0 { ny = std.num.max(std.f64.floor((b.maxy - b.miny) / (b.maxx - b.minx) * nx + 0.5), 1.0) }
+        xres = (b.maxx - b.minx) / nx
+        yres = (b.maxy - b.miny) / ny
+    } else if o.resolution.is_some() {
+        if o.bbox.is_none() {
+            if o.align {
+                let eps = 1e-8
+                b = gtx.geom.Bbox.of(std.f64.floor(b.minx / xres + eps) * xres, std.f64.floor(b.miny / yres + eps) * yres, std.f64.ceil(b.maxx / xres - eps) * xres, std.f64.ceil(b.maxy / yres - eps) * yres)
+            }
+            b = trimmed(r, forward, transformer(target, r.crs)?, target, b, xres, yres)
+        }
+        nx = cells_in(b.maxx - b.minx, xres)
+        ny = cells_in(b.maxy - b.miny, yres)
+    } else if o.bbox.is_some() {
+        // A box alone: about the whole grid's resolution, fitted to the box.
+        nx = std.num.max(std.f64.floor((b.maxx - b.minx + xres / 2.0) / xres), 1.0)
+        ny = std.num.max(std.f64.floor((b.maxy - b.miny + yres / 2.0) / yres), 1.0)
+        xres = (b.maxx - b.minx) / nx
+        yres = (b.maxy - b.miny) / ny
+    } else {
+        nx = wx
+        ny = wy
+    }
+    if nx * ny > MAX_CELLS.to_f64() { fail Error { code: "raster-limit", message: "a raster of ${number_text(nx)} by ${number_text(ny)} cells is too large; give a coarser resolution" } }
+    Target { grid: Grid.north_up(b.minx, b.maxy, xres, yres), width: nx.to_u64(), height: ny.to_u64() }
+}
+
+/// How many cells of `res` fit in `span`, to the nearest, and at least 1.
+priv fn cells_in(span: f64, res: f64) -> f64 { std.num.max(std.f64.floor(span / res + 0.5), 1.0) }
+
+/// Box `b` with the blank rows and columns at its edges taken off, as gdalwarp trims the grid it
+/// lays out itself at a given resolution: while every cell center along the top row, the bottom
+/// row, the left column or the right column falls off the raster, or nowhere, that row or column
+/// is dropped, until none is blank or the grid is down to two cells across or up.
+priv fn trimmed(r: Raster, forward: gtx.crs.Transformer, back: gtx.crs.Transformer, target: gtx.crs.Crs, b: gtx.geom.Bbox, xres: f64, yres: f64) -> gtx.geom.Bbox {
+    let minx = b.minx
+    let miny = b.miny
+    let maxx = b.maxx
+    let maxy = b.maxy
+    let wf = r.width.to_f64()
+    let hf = r.height.to_f64()
+    let limit = if target.is_geographic() { 0.1 } else { 10000.0 }
+    let m = Mapper { back: back.clone(), forward: forward.clone(), limit, dst: Grid.north_up(minx, maxy, xres, yres), src: r.grid, error: 0.0 }
+    loop {
+        let nx = cells_in(maxx - minx, xres)
+        let ny = cells_in(maxy - miny, yres)
+        // Past this, gdalwarp leaves the grid as it is, to spare the memory.
+        if !(nx > 1.0 || ny > 1.0) || std.num.max(nx, ny) >= 1e8 { break }
+        m.dst = Grid.north_up(minx, maxy, xres, yres)
+        let top = blank_edge(m, 0, nx, ny, wf, hf)
+        let bottom = blank_edge(m, 1, nx, ny, wf, hf)
+        let left = blank_edge(m, 2, nx, ny, wf, hf)
+        let right = blank_edge(m, 3, nx, ny, wf, hf)
+        if !(top || bottom || left || right) { break }
+        if top {
+            if maxy - miny <= 2.0 * yres { break }
+            maxy -= yres
+        }
+        if bottom {
+            if maxy - miny <= 2.0 * yres { break }
+            miny += yres
+        }
+        if left {
+            if maxx - minx <= 2.0 * xres { break }
+            minx += xres
+        }
+        if right {
+            if maxx - minx <= 2.0 * xres { break }
+            maxx -= xres
+        }
+    }
+    gtx.geom.Bbox.of(minx, miny, maxx, maxy)
+}
+
+/// Whether every cell center along an edge of a grid `nx` by `ny` falls off a raster `wf` by
+/// `hf`, or nowhere: above it for the top row (`side` 0), below it for the bottom row (1), left
+/// of it for the left column (2) and right of it for the right column (3). The ends and the
+/// middle are tried first, as gdalwarp tries them.
+priv fn blank_edge(m: Mapper, side: u8, nx: f64, ny: f64, wf: f64, hf: f64) -> bool {
+    let n = if side < 2 { nx.to_u64() } else { ny.to_u64() }
+    if n > 3 {
+        let ends: Vec<u64> = [0, n / 2, n - 1]
+        for i in ends {
+            if edge_on(m, side, i, nx, ny, wf, hf) { return false }
+        }
+    }
+    for i in 0..n {
+        if edge_on(m, side, i, nx, ny, wf, hf) { return false }
+    }
+    true
+}
+
+/// Whether the center of cell `i` along edge `side`, as `blank_edge` has them, falls on the
+/// raster's side of that edge.
+priv fn edge_on(m: Mapper, side: u8, i: u64, nx: f64, ny: f64, wf: f64, hf: f64) -> bool {
+    let t = i.to_f64() + 0.5
+    match side {
+        0 => m.exact(t, 0.5).1 >= 0.0,
+        1 => m.exact(t, ny - 0.5).1 <= hf,
+        2 => m.exact(0.5, t).0 >= 0.0,
+        _ => m.exact(nx - 0.5, t).0 <= wf,
+    }
+}
+
+/// The cells' size on the grid of `nx` by `ny` cells from the top left of `ext`, and the box the
+/// grid covers, as gdalwarp fits them: where every point along the grid's right edge is off the
+/// raster (it goes back to no place, or to one that comes out more than a cell away), the cells are
+/// made narrower, by a thousandth, a hundredth, a tenth, then the whole of a cell over the row,
+/// until one is on it; and the same for the bottom edge and the cells' height. On a grid of
+/// longitudes and latitudes, the edges go no further than 180° and -90°.
+priv fn fitted_cells(forward: gtx.crs.Transformer, back: gtx.crs.Transformer, ext: gtx.geom.Bbox, nx: f64, ny: f64, xres: f64, yres: f64, degrees: bool) -> (f64, f64, gtx.geom.Bbox) {
+    let ratios: Vec<f64> = [0.0, 0.001, 0.01, 0.1, 1.0]
+    let fx = xres
+    for ratio in ratios {
+        let t = xres - xres * ratio / nx
+        if !edge_off(forward, back, true, ext.minx + nx * t, ext.maxy, nx, ny, t, yres) {
+            fx = t
+            break
+        }
+    }
+    let fy = yres
+    for ratio in ratios {
+        let t = yres - yres * ratio / ny
+        if !edge_off(forward, back, false, ext.minx, ext.maxy - ny * t, nx, ny, fx, t) {
+            fy = t
+            break
+        }
+    }
+    let right = ext.minx + nx * fx
+    let bottom = ext.maxy - ny * fy
+    if degrees {
+        if (ext.maxx <= 180.0 && right > 180.0) || ext.maxx == 180.0 {
+            right = 180.0
+            fx = (right - ext.minx) / nx
+        }
+        if ext.miny >= -90.0 && bottom < -90.0 {
+            bottom = -90.0
+            fy = (ext.maxy - bottom) / ny
+        }
+    }
+    (fx, fy, gtx.geom.Bbox.of(ext.minx, bottom, right, ext.maxy))
+}
+
+/// Whether all 21 points along a grid's right edge, from its top end at `x, y` down, or its
+/// bottom edge, from its left end at `x, y` across, are off the raster: taken back to it, then
+/// forward again, they fail, or come out more than a cell from where they were.
+priv fn edge_off(forward: gtx.crs.Transformer, back: gtx.crs.Transformer, right: bool, x: f64, y: f64, nx: f64, ny: f64, xres: f64, yres: f64) -> bool {
+    for i in 0..21 {
+        let t = std.num.min(i.to_f64() * 0.05, 1.0)
+        let p = if right { gtx.geom.xy(x, y - yres * t * ny) } else { gtx.geom.xy(x + xres * t * nx, y) }
+        let s = back.apply(p)
+        if !(s.x.is_finite() && s.y.is_finite()) { continue }
+        let q = forward.apply(s)
+        if !(q.x.is_finite() && q.y.is_finite()) { continue }
+        if std.f64.abs(q.x - p.x) <= xres && std.f64.abs(q.y - p.y) <= yres { return false }
+    }
+    true
+}
+
+/// Where new cells' centers fall in the old raster.
+priv struct Mapper {
+    back: gtx.crs.Transformer
+    forward: gtx.crs.Transformer
+    /// How far a point may come out from where it was, taken back to the old raster and forward
+    /// again, in the new CRS's units: 0.1 of a degree, or 10,000 of a meter or foot, as GDAL's.
+    limit: f64
+    dst: Grid
+    src: Grid
+    error: f64
+}
+
+/// The old raster's column and row of the new grid's point at column `c`, row `r`. A point that
+/// does not come back to where it was, such as one off the edge of a map of the world that is
+/// taken to the other side of it, falls nowhere, as it does in `gdalwarp`.
+priv fn Mapper.exact(m: Mapper, c: f64, r: f64) -> (f64, f64) {
+    let here = m.dst.at(c, r)
+    let p = m.back.apply(here)
+    if !(p.x.is_finite() && p.y.is_finite()) { return (std.f64.NAN, std.f64.NAN) }
+    if !m.back.is_identity() {
+        let q = m.forward.apply(p)
+        if !(std.f64.abs(q.x - here.x) <= m.limit && std.f64.abs(q.y - here.y) <= m.limit) { return (std.f64.NAN, std.f64.NAN) }
+    }
+    m.src.cell(p.x, p.y)
+}
+
+/// The old raster's columns and rows of the new row's points at columns `xs[i]`, row `r`, as
+/// GDAL's approximate transformer works them out: exactly at the ends and the middle, and in
+/// between by a straight line, split in two while the middle is more than the error off it.
+priv fn Mapper.row(m: Mapper, xs: [f64], r: f64, mut sx: Vec<f64>, mut sy: Vec<f64>) {
+    let n = xs.len()
+    sx.clear()
+    sy.clear()
+    for _ in 0..n {
+        sx.push(0.0)
+        sy.push(0.0)
+    }
+    m.span(xs, r, mut sx, mut sy, 0, n)
+}
+
+priv fn Mapper.span(m: Mapper, xs: [f64], r: f64, mut sx: Vec<f64>, mut sy: Vec<f64>, from: u64, n: u64) {
+    if n == 0 { return }
+    if n <= 5 || m.error <= 0.0 || m.back.is_identity() {
+        m.exactly(xs, r, mut sx, mut sy, from, n)
+        return
+    }
+    let mid = from + (n - 1) / 2
+    let end = from + n - 1
+    let (x0, y0) = m.exact(xs[from], r)
+    let (x1, y1) = m.exact(xs[mid], r)
+    let (x2, y2) = m.exact(xs[end], r)
+    if !(x0.is_finite() && x1.is_finite() && x2.is_finite() && y0.is_finite() && y1.is_finite() && y2.is_finite()) {
+        m.exactly(xs, r, mut sx, mut sy, from, n)
+        return
+    }
+    let run = xs[end] - xs[from]
+    let ddx = (x2 - x0) / run
+    let ddy = (y2 - y0) / run
+    let at = xs[mid] - xs[from]
+    let err = (x0 + ddx * at - x1).abs() + (y0 + ddy * at - y1).abs()
+    if err > m.error {
+        let half = (n - 1) / 2
+        m.span(xs, r, mut sx, mut sy, from, half)
+        m.span(xs, r, mut sx, mut sy, mid, n - half)
+        return
+    }
+    for i in from..from + n {
+        let d = xs[i] - xs[from]
+        sx[i] = x0 + ddx * d
+        sy[i] = y0 + ddy * d
+    }
+}
+
+priv fn Mapper.exactly(m: Mapper, xs: [f64], r: f64, mut sx: Vec<f64>, mut sy: Vec<f64>, from: u64, n: u64) {
+    for i in from..from + n {
+        let (a, b) = m.exact(xs[i], r)
+        sx[i] = a
+        sy[i] = b
+    }
+}
+
+/// `r` drawn again in `o.crs`, on the grid `warp_target` gives, by `o.resampling`. Cells that
+/// fall outside the old raster, or on its missing cells, have no value: the old nodata value, or
+/// `o.nodata`, or with neither 0, as `gdalwarp` leaves them.
+pub fn warp(r: Raster, o: WarpOptions) -> Raster fails { Error } {
+    let target_crs = o.crs ?? r.crs.clone()
+    if !r.located && o.crs.is_some() { fail Error { code: "raster-grid", message: "the raster has no place, so it cannot be put in a CRS" } }
+    if !(o.error >= 0.0) { fail bad_param("the error must be 0 or more") }
+    let t = warp_target(r, target_crs, o)?
+    warp_to(r, target_crs, t, o)?
+}
+
+/// `r` drawn on grid `t` in `crs`, as GDAL's warp kernel draws it: each row's positions worked
+/// out as its approximate transformer works them out, a point it puts just off the old raster
+/// worked out again exactly, and each method's cells and weights as the kernel takes them.
+pub fn warp_to(r: Raster, crs: gtx.crs.Crs, t: Target, o: WarpOptions) -> Raster fails { Error } {
+    if t.width * t.height > MAX_CELLS { fail Error { code: "raster-limit", message: "a raster of ${t.width} by ${t.height} cells is too large" } }
+    let back = transformer(crs, r.crs)?
+    let out = Raster.new(r.name.clone(), t.width, t.height, r.bands.len(), r.kind, t.grid, crs.clone())
+    out.located = r.located
+    out.point = r.point
+    out.palette = r.palette.clone()
+    out.names = r.names.clone()
+    out.colors = r.colors.clone()
+    out.nodata = if o.nodata is .Some(n) { .Some(r.kind.fit(n)) } else { r.nodata }
+    let forward = transformer(r.crs, crs)?
+    let m = Mapper { back, forward, limit: if crs.is_geographic() { 0.1 } else { 10000.0 }, dst: t.grid, src: r.grid, error: o.error }
+    let rs = o.resampling
+    let (scale_x, scale_y) = scales_of(m, t)
+    let sampler = Sampler.new(r, rs, scale_x, scale_y)
+    let w = t.width
+    let wf = r.width.to_f64()
+    let hf = r.height.to_f64()
+    let values: Vec<f64> = Vec.filled(r.bands.len(), 0.0)
+    if rs.is_area() {
+        // Each new cell's top left corner and bottom right one, along a row of each.
+        let lefts: Vec<f64> = Vec.with_capacity(w)
+        let rights: Vec<f64> = Vec.with_capacity(w)
+        for x in 0..w {
+            lefts.push(x.to_f64())
+            rights.push((x + 1).to_f64())
+        }
+        let ax: Vec<f64> = []
+        let ay: Vec<f64> = []
+        let bx: Vec<f64> = []
+        let by: Vec<f64> = []
+        let reach_x = 2.0 * std.num.max(1.0, std.f64.ceil(1.0 / scale_x))
+        let reach_y = 2.0 * std.num.max(1.0, std.f64.ceil(1.0 / scale_y))
+        for y in 0..t.height {
+            m.row(lefts, y.to_f64(), mut ax, mut ay)
+            m.row(rights, (y + 1).to_f64(), mut bx, mut by)
+            for x in 0..w {
+                let ok = if span_of(m, ax, ay, bx, by, x, y, r.width, r.height, reach_x, reach_y) is .Some(a) { sampler.area(a, mut values) } else { false }
+                put_cell(mut out, y * w + x, ok, values)
+            }
+        }
+        return out
+    }
+    let centers: Vec<f64> = Vec.with_capacity(w)
+    for x in 0..w { centers.push(x.to_f64() + 0.5) }
+    let sx: Vec<f64> = []
+    let sy: Vec<f64> = []
+    for y in 0..t.height {
+        let cy = y.to_f64() + 0.5
+        m.row(centers, cy, mut sx, mut sy)
+        for x in 0..w {
+            let px = sx[x]
+            let py = sy[x]
+            let on = placed(px, py, wf, hf)
+            if on == 1 {
+                // Just off the old raster: worked out again exactly, as GDAL does.
+                let (ex, ey) = m.exact(centers[x], cy)
+                px = ex
+                py = ey
+                on = if placed(ex, ey, wf, hf) == 0 { 0 } else { 2 }
+            }
+            let ok = on == 0 && sampler.point(px, py, mut values)
+            put_cell(mut out, y * w + x, ok, values)
+        }
+    }
+    out
+}
+
+/// Whether old column and row `(x, y)` are on the old raster, as GDAL's warp kernel checks
+/// them: 0 if they are, 2 if not, and 1 if the first check they fail is by less than a cell, for
+/// a point the kernel works out again exactly.
+priv fn placed(x: f64, y: f64, w: f64, h: f64) -> u8 {
+    if x.is_nan() || y.is_nan() { return 2 }
+    if x < 0.0 { return if x > -1.0 { 1 } else { 2 } }
+    if y < 0.0 { return if y > -1.0 { 1 } else { 2 } }
+    if x + 1e-10 > w { return if x < w + 1.0 { 1 } else { 2 } }
+    if y + 1e-10 > h { return if y < h + 1.0 { 1 } else { 2 } }
+    0
+}
+
+/// Sets new cell `i` to `values`, or to no value where there are none: rounded for integer
+/// types, and moved off the nodata value where a value lands on it, as GDAL moves it.
+priv fn put_cell(mut out: Raster, i: u64, ok: bool, values: [f64]) {
+    let fill = if out.nodata is .Some(n) { n } else { 0.0 }
+    let k = out.kind
+    for b in 0..out.bands.len() {
+        let v = if ok { values[b] } else { std.f64.NAN }
+        if v.is_nan() {
+            out.set(b, i, fill)
+            continue
+        }
+        let kept = if k.is_float() { k.fit(v) } else { std.f64.clamp(std.f64.floor(v + 0.5), k.lowest(), k.highest()) }
+        if out.nodata is .Some(n) { kept = off_nodata(k, kept, n) }
+        out.set(b, i, kept)
+    }
+}
+
+/// `v`, moved to the next value of `k` where it is the nodata value: down one for integers, or
+/// up one at the lowest, and up to the next float for floats, as GDAL's warp kernel moves it.
+priv fn off_nodata(k: Kind, v: f64, nodata: f64) -> f64 {
+    if v != nodata { return v }
+    if !k.is_float() { return if v == k.lowest() { v + 1.0 } else { v - 1.0 } }
+    if k == .F32 {
+        let f = v.to_f32()
+        let bits = f.to_bits()
+        if f == std.f32.MAX { return std.f32.from_bits(bits - 1).to_f64() }
+        if f == 0.0f32 { return std.f32.from_bits(1).to_f64() }
+        return std.f32.from_bits(if f > 0.0f32 { bits + 1 } else { bits - 1 }).to_f64()
+    }
+    let bits = v.to_bits()
+    if v == std.f64.MAX { return std.f64.from_bits(bits - 1) }
+    if v == 0.0 { return std.f64.from_bits(1) }
+    std.f64.from_bits(if v > 0.0 { bits + 1 } else { bits - 1 })
+}
+
+/// How many new cells there are to an old one, across and up, as GDAL's warp kernel works it
+/// out: a new cell drawn in the old raster at 10 by 10 points over the new grid, its sides'
+/// lengths where it stays about a rectangle and the root of its area where not, averaged without
+/// those under a tenth of the largest, and made a whole fraction where it is close to one.
+priv fn scales_of(m: Mapper, t: Target) -> (f64, f64) {
+    let nx = std.num.min(10, t.width)
+    let ny = std.num.min(10, t.height)
+    let found: Vec<(f64, f64)> = []
+    for iy in 0..ny {
+        let fy = (if iy > 0 && iy == ny - 1 { -1.0 } else { 0.0 }) + (if ny == 1 { 0.0 } else { iy.to_f64() * t.height.to_f64() / (ny - 1).to_f64() })
+        for ix in 0..nx {
+            let fx = (if ix > 0 && ix == nx - 1 { -1.0 } else { 0.0 }) + (if nx == 1 { 0.0 } else { ix.to_f64() * t.width.to_f64() / (nx - 1).to_f64() })
+            let (x0, y0) = m.exact(fx, fy)
+            let (x1, y1) = m.exact(fx + 1.0, fy)
+            let (x2, y2) = m.exact(fx, fy + 1.0)
+            let (x3, y3) = m.exact(fx + 1.0, fy + 1.0)
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x3.is_finite() && y3.is_finite()) { continue }
+            let vx01 = x1 - x0
+            let vy01 = y1 - y0
+            let vx23 = x3 - x2
+            let vy23 = y3 - y2
+            let vx02 = x2 - x0
+            let vy02 = y2 - y0
+            let vx13 = x3 - x1
+            let vy13 = y3 - y1
+            let len01 = vx01 * vx01 + vy01 * vy01
+            let len23 = vx23 * vx23 + vy23 * vy23
+            let len02 = vx02 * vx02 + vy02 * vy02
+            let len13 = vx13 * vx13 + vy13 * vy13
+            if vy01.abs() < 0.35 * vx01 && vy23.abs() < 0.35 * vx23 && (len01 - len23).abs() < 0.1 * len01.abs() && (len02 - len13).abs() < 0.1 * len02.abs() {
+                let across = std.f64.sqrt(std.f64.sqrt(len01 * len23))
+                let up = std.f64.sqrt(std.f64.sqrt(len02 * len13))
+                if across > 1e-10 && up > 1e-10 { found.push((1.0 / across, 1.0 / up)) }
+            } else {
+                let sum = x0 * (y1 - y2) + x1 * (y3 - y0) + x3 * (y2 - y1) + x2 * (y0 - y3)
+                let side = std.f64.sqrt(0.5 * sum.abs())
+                if side > 1e-10 { found.push((1.0 / side, 1.0 / side)) }
+            }
+        }
+    }
+    found.sort_by { a, b => (a.0 * a.1).cmp(b.0 * b.1) }
+    let top_x = 0.0
+    let top_y = 0.0
+    for (a, b) in found {
+        top_x = std.num.max(top_x, a)
+        top_y = std.num.max(top_y, b)
+    }
+    let sx = 0.0
+    let sy = 0.0
+    let n: f64 = 0.0
+    for (a, b) in found {
+        if a > 0.1 * top_x && b > 0.1 * top_y {
+            n += 1.0
+            sx += (a - sx) * (1.0 / n)
+            sy += (b - sy) * (1.0 / n)
+        }
+    }
+    if sx <= 0.0 { sx = 1.0 }
+    if sy <= 0.0 { sy = 1.0 }
+    (whole_fraction(sx), whole_fraction(sy))
+}
+
+/// `scale` as one over a whole number where it is below 1 and its reciprocal is within 0.05 of
+/// one.
+priv fn whole_fraction(scale: f64) -> f64 {
+    if scale >= 1.0 { return scale }
+    let back = 1.0 / scale
+    let whole = std.f64.trunc(back + 0.5)
+    if (back - whole).abs() < 0.05 { 1.0 / whole } else { scale }
+}
+
+/// The old cells a new one covers, as GDAL's warp kernel takes them: from column `c0` up to
+/// `c1` and row `r0` up to `r1`, with the edges at `x0`, `x1`, `y0` and `y1` weighing the cells at
+/// the ends by how much of each is covered; past the last column it wraps around to the first.
+@derive(Copy)
+priv struct Span {
+    x0: f64
+    x1: f64
+    y0: f64
+    y1: f64
+    c0: u64
+    c1: u64
+    r0: u64
+    r1: u64
+}
+
+/// The weight of the cells of row `row`.
+priv fn Span.weight_y(a: Span, row: u64) -> f64 {
+    if row == a.r0 { return if a.r0 + 1 == a.r1 { 1.0 } else { 1.0 - (a.y0 - a.r0.to_f64()) } }
+    if row + 1 == a.r1 { return 1.0 - (a.r1.to_f64() - a.y1) }
+    1.0
+}
+
+/// The weight of the cell at column `col` of a row whose cells weigh `wy`.
+priv fn Span.weight(a: Span, col: u64, wy: f64) -> f64 {
+    if col == a.c0 { return if a.c0 + 1 == a.c1 { wy } else { wy * (1.0 - (a.x0 - a.c0.to_f64())) } }
+    if col + 1 == a.c1 { return wy * (1.0 - (a.c1.to_f64() - a.x1)) }
+    wy
+}
+
+/// The old cells under new cell `(x, y)` of an old raster `w` by `h`, from its top left corner
+/// `(ax[x], ay[x])` and its bottom right one `(bx[x], by[x])`, as GDAL works them out: `None`
+/// where a corner is further off the old raster than `reach_x` or `reach_y`, or the cell misses
+/// it. A cell whose corners are near the old raster's first and last columns, and whose middle is
+/// left of where it starts, wraps around them, as on the antimeridian.
+priv fn span_of(m: Mapper, ax: [f64], ay: [f64], bx: [f64], by: [f64], x: u64, y: u64, w: u64, h: u64, reach_x: f64, reach_y: f64) -> Option<Span> {
+    let x0 = ax[x]
+    let x1 = bx[x]
+    let y0 = ay[x]
+    let y1 = by[x]
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    if !(x0 >= -reach_x && x1 >= -reach_x && y0 >= -reach_y && y1 >= -reach_y && x0 - wf <= reach_x && x1 - wf <= reach_x && y0 - hf <= reach_y && y1 - hf <= reach_y) { return .None }
+    if x0 > x1 {
+        let t = x0
+        x0 = x1
+        x1 = t
+    }
+    let wraps = false
+    let near = std.num.min(2, w / 10).to_f64()
+    if x + 1 < ax.len() && 2.0 * x0 - ax[x + 1] < near && wf - x1 < near {
+        let (mid, _) = m.exact(x.to_f64() + 0.5, y.to_f64())
+        if mid < x0 {
+            wraps = true
+            let t = x0
+            x0 = x1
+            x1 = t + wf
+        }
+    }
+    let eps = 1e-10
+    if !(x1 > -eps && x0 < wf + eps) { return .None }
+    let c0 = std.num.max(std.f64.floor(x0 + eps), 0.0)
+    let c1 = std.f64.ceil(x1 - eps)
+    if !wraps { c1 = std.num.min(c1, wf) }
+    if c0 == c1 && c1 < wf { c1 += 1.0 }
+    if y0 > y1 {
+        let t = y0
+        y0 = y1
+        y1 = t
+    }
+    if !(y1 > -eps && y0 < hf + eps) { return .None }
+    let r0 = std.num.max(std.f64.floor(y0 + eps), 0.0)
+    let r1 = std.num.min(std.f64.ceil(y1 - eps), hf)
+    if r0 == r1 && r1 < hf { r1 += 1.0 }
+    if !(c1 > c0 && r1 > r0) { return .None }
+    .Some(Span { x0, x1, y0, y1, c0: c0.to_u64(), c1: c1.to_u64(), r0: r0.to_u64(), r1: r1.to_u64() })
+}
+
+/// Takes values from the old raster.
+priv struct Sampler {
+    /// The old raster's size, and the size of its cells' type in bytes.
+    width: u64
+    height: u64
+    cell_size: u64
+    resampling: Resampling
+    /// How many bands it has, and whether its cells are kept in `f64`, for types that `f32`
+    /// cannot hold: 32-bit integers and `f64`. Other types are kept in `f32`, which holds them
+    /// exactly, in half the memory.
+    bands: u64
+    wide: bool
+    /// Each band's cells, with NaN for those that have no value, in `cells` or `narrow`.
+    cells: Vec<Vec<f64>>
+    narrow: Vec<Vec<f32>>
+    scale_x: f64
+    scale_y: f64
+    /// Whether bilinear and cubic take the four or sixteen cells around a point, as GDAL does
+    /// unless the raster is made more than twice as coarse.
+    four: bool
+    /// The kernel's first and last cells, from the one left of or above the point, otherwise.
+    first_x: i64
+    first_y: i64
+    last_x: i64
+    last_y: i64
+    wx: Vec<f64>
+    /// The mode's values met so far, and how much of each.
+    bins: Map<u64, u64>
+    bin_values: Vec<f64>
+    bin_counts: Vec<f32>
+}
+
+priv fn Sampler.new(r: Raster, rs: Resampling, scale_x: f64, scale_y: f64) -> Sampler {
+    let wide = r.kind == .U32 || r.kind == .I32 || r.kind == .F64
+    let cells: Vec<Vec<f64>> = []
+    let narrow: Vec<Vec<f32>> = []
+    for b in 0..r.bands.len() {
+        if wide { cells.push(r.values(b)) } else { narrow.push(narrow_values(r, b)) }
+    }
+    let radius: i64 = if rs == .Cubic { 2 } else { 1 }
+    let last_x = if scale_x < 1.0 { std.f64.ceil(radius.to_f64() / scale_x).to_i64() } else { radius }
+    let last_y = if scale_y < 1.0 { std.f64.ceil(radius.to_f64() / scale_y).to_i64() } else { radius }
+    let lead = (radius + 1) % 2
+    Sampler {
+        width: r.width,
+        height: r.height,
+        cell_size: r.kind.size(),
+        resampling: rs,
+        bands: r.bands.len(),
+        wide,
+        cells,
+        narrow,
+        scale_x,
+        scale_y,
+        four: scale_x > 0.5 && scale_y > 0.5,
+        first_x: lead - last_x,
+        first_y: lead - last_y,
+        last_x,
+        last_y,
+        wx: [],
+        bins: Map.new(),
+        bin_values: [],
+        bin_counts: [],
+    }
+}
+
+/// Band `b`'s cells in `f32`, with NaN for those that have no value, for a type `f32` holds.
+priv fn narrow_values(r: Raster, b: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(r.cells())
+    let data = r.bands[b]
+    let nd = r.nodata
+    for i in 0..r.cells() {
+        let v = load(r.kind, data, i)
+        out.push(if nd is .Some(n) && v == n { std.f32.NAN } else { v.to_f32() })
+    }
+    out
+}
+
+/// Cell `i` of band `b`.
+priv fn Sampler.cell(s: Sampler, b: u64, i: u64) -> f64 {
+    if s.wide { s.cells[b][i] } else { s.narrow[b][i].to_f64() }
+}
+
+/// The weight of a cell `d` cells from the point, by the kernel: GDAL's bilinear, or its cubic
+/// (Catmull and Rom's, Keys's with a = -0.5).
+priv fn kernel(rs: Resampling, d: f64) -> f64 {
+    let a = d.abs()
+    if rs == .Bilinear { return if a <= 1.0 { 1.0 - a } else { 0.0 } }
+    if a <= 1.0 { return d * d * (1.5 * a - 2.5) + 1.0 }
+    if a <= 2.0 { return d * d * (-0.5 * a + 2.5) - 4.0 * a + 2.0 }
+    0.0
+}
+
+/// The values at old column and row `(sx, sy)`, on the old raster, in `out`; false where there
+/// are none. A cell with no value where the point falls gives none, as GDAL has it.
+priv fn Sampler.point(mut s: Sampler, sx: f64, sy: f64, mut out: Vec<f64>) -> bool {
+    let w = s.width
+    let h = s.height
+    let ix = std.num.min(std.f64.floor(sx + 1e-10).to_u64(), w - 1)
+    let iy = std.num.min(std.f64.floor(sy + 1e-10).to_u64(), h - 1)
+    let at = iy * w + ix
+    let any = false
+    for b in 0..s.bands {
+        let v = std.f64.NAN
+        if s.cell(b, at).is_nan() {
+            v = std.f64.NAN
+        } else if s.resampling == .Nearest || w == 1 || h == 1 {
+            v = s.cell(b, at)
+        } else if s.four && s.resampling == .Bilinear {
+            v = s.bilinear4(b, sx, sy)
+        } else if s.four {
+            v = s.cubic4(b, sx, sy)
+        } else {
+            v = s.general(b, sx, sy)
+        }
+        out[b] = v
+        if !v.is_nan() { any = true }
+    }
+    any
+}
+
+/// Band `b` at `(sx, sy)` from the four cells around it, as GDAL's four-sample bilinear takes
+/// it: a point within half a cell of the first column or row takes it alone across or up, and the
+/// cells with no value are left out.
+priv fn Sampler.bilinear4(s: Sampler, b: u64, sx: f64, sy: f64) -> f64 {
+    let w = s.width.to_i64()
+    let h = s.height.to_i64()
+    let ix = std.f64.floor(sx - 0.5).to_i64()
+    let iy = std.f64.floor(sy - 0.5).to_i64()
+    let rx = 1.5 - (sx - ix.to_f64())
+    let ry = 1.5 - (sy - iy.to_f64())
+    if ix == -1 {
+        ix = 0
+        rx = 1.0
+    }
+    if iy == -1 {
+        iy = 0
+        ry = 1.0
+    }
+    let sum = 0.0
+    let div = 0.0
+    for j in 0..2 {
+        let y = iy + j.to_i64()
+        if y < 0 || y >= h { continue }
+        let wy = if j == 0 { ry } else { 1.0 - ry }
+        for i in 0..2 {
+            let x = ix + i.to_i64()
+            if x < 0 || x >= w { continue }
+            let c = s.cell(b, (y * w + x).to_u64())
+            if c.is_nan() { continue }
+            let k = (if i == 0 { rx } else { 1.0 - rx }) * wy
+            div += k
+            sum += c * k
+        }
+    }
+    if div == 1.0 { return sum }
+    if div < 0.00001 { return std.f64.NAN }
+    sum / div
+}
+
+/// GDAL's cubic weights of the four cells around a point `x` of a cell past the second's
+/// center.
+priv fn cubic_weights(x: f64) -> (f64, f64, f64, f64) {
+    let half = 0.5 * x
+    let three = 3.0 * x
+    let half2 = half * x
+    (half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x))
+}
+
+/// Band `b` at `(sx, sy)` from the sixteen cells around it, as GDAL's four-sample cubic takes
+/// it: by bilinear instead near the edges and where one of the sixteen has no value.
+priv fn Sampler.cubic4(s: Sampler, b: u64, sx: f64, sy: f64) -> f64 {
+    let w = s.width.to_i64()
+    let h = s.height.to_i64()
+    let ix = std.f64.trunc(sx - 0.5).to_i64()
+    let iy = std.f64.trunc(sy - 0.5).to_i64()
+    if ix - 1 < 0 || ix + 2 >= w || iy - 1 < 0 || iy + 2 >= h { return s.bilinear4(b, sx, sy) }
+    let across = cubic_weights(sx - 0.5 - ix.to_f64())
+    let (b0, b1, b2, b3) = cubic_weights(sy - 0.5 - iy.to_f64())
+    let at = ((iy - 1) * w + ix - 1).to_u64()
+    let step = w.to_u64()
+    let v0 = s.cubic_row(b, at, across)
+    let v1 = s.cubic_row(b, at + step, across)
+    let v2 = s.cubic_row(b, at + 2 * step, across)
+    let v3 = s.cubic_row(b, at + 3 * step, across)
+    if v0.is_nan() || v1.is_nan() || v2.is_nan() || v3.is_nan() { return s.bilinear4(b, sx, sy) }
+    b0 * v0 + b1 * v1 + b2 * v2 + b3 * v3
+}
+
+/// Four cells of band `b` from cell `at` along, by weights `k`; NaN where one has no value.
+priv fn Sampler.cubic_row(s: Sampler, b: u64, at: u64, k: (f64, f64, f64, f64)) -> f64 {
+    let c0 = s.cell(b, at)
+    let c1 = s.cell(b, at + 1)
+    let c2 = s.cell(b, at + 2)
+    let c3 = s.cell(b, at + 3)
+    if c0.is_nan() || c1.is_nan() || c2.is_nan() || c3.is_nan() { return std.f64.NAN }
+    k.0 * c0 + k.1 * c1 + k.2 * c2 + k.3 * c3
+}
+
+/// Band `b` at `(sx, sy)` by the kernel widened to the scale, as GDAL's general resampler takes
+/// it: the cells with no value left out, and the sum divided by the weights unless they are
+/// within 0.00001 of 1.
+priv fn Sampler.general(mut s: Sampler, b: u64, sx: f64, sy: f64) -> f64 {
+    let w = s.width.to_i64()
+    let h = s.height.to_i64()
+    let ix = std.f64.floor(sx - 0.5).to_i64()
+    let iy = std.f64.floor(sy - 0.5).to_i64()
+    let dx = sx - 0.5 - ix.to_f64()
+    let dy = sy - 0.5 - iy.to_f64()
+    let j0 = s.first_y
+    let j1 = s.last_y
+    if iy + j0 < 0 { j0 = -iy }
+    if iy + j1 >= h { j1 = h - iy - 1 }
+    let i0 = s.first_x
+    let i1 = s.last_x
+    if ix + i0 < 0 { i0 = -ix }
+    if ix + i1 >= w { i1 = w - ix - 1 }
+    s.wx.clear()
+    for i in i0..i1 + 1 {
+        let d = i.to_f64() - dx
+        s.wx.push(kernel(s.resampling, if s.scale_x < 1.0 { d * s.scale_x } else { d }))
+    }
+    let sum = 0.0
+    let total = 0.0
+    for j in j0..j1 + 1 {
+        let d = j.to_f64() - dy
+        let wy = kernel(s.resampling, if s.scale_y < 1.0 { d * s.scale_y } else { d })
+        let row = (iy + j) * w + ix
+        let part = 0.0
+        let weight = 0.0
+        for i in i0..i1 + 1 {
+            let c = s.cell(b, (row + i).to_u64())
+            if c.is_nan() { continue }
+            let k = s.wx[(i - i0).to_u64()]
+            part += c * k
+            weight += k
+        }
+        sum += part * wy
+        total += weight * wy
+    }
+    if total < 0.000001 { return std.f64.NAN }
+    if total < 0.99999 || total > 1.00001 { sum / total } else { sum }
+}
+
+/// The values over span `a` of old cells, in `out`; false where there are none.
+priv fn Sampler.area(mut s: Sampler, a: Span, mut out: Vec<f64>) -> bool {
+    let any = false
+    for b in 0..s.bands {
+        let v = match s.resampling {
+            .Average => s.average(b, a),
+            .Mode => s.mode(b, a),
+            _ => s.extreme(b, a),
+        }
+        out[b] = v
+        if !v.is_nan() { any = true }
+    }
+    any
+}
+
+/// The weighted mean of band `b` over `a`, worked out as GDAL works it out, a running mean.
+priv fn Sampler.average(s: Sampler, b: u64, a: Span) -> f64 {
+    let width = s.width
+    let total = 0.0
+    let mean = 0.0
+    for row in a.r0..a.r1 {
+        let wy = a.weight_y(row)
+        for col in a.c0..a.c1 {
+            let c = s.cell(b, row * width + col % width)
+            if c.is_nan() { continue }
+            let k = a.weight(col, wy)
+            if k <= 0.0 { continue }
+            total += k
+            mean += (k / total) * (c - mean)
+        }
+    }
+    if total > 0.0 { mean } else { std.f64.NAN }
+}
+
+/// The least or greatest value of band `b` over `a`.
+priv fn Sampler.extreme(s: Sampler, b: u64, a: Span) -> f64 {
+    let width = s.width
+    let found = std.f64.NAN
+    for row in a.r0..a.r1 {
+        for col in a.c0..a.c1 {
+            let c = s.cell(b, row * width + col % width)
+            if c.is_nan() { continue }
+            if found.is_nan() || (s.resampling == .Min && c < found) || (s.resampling == .Max && c > found) { found = c }
+        }
+    }
+    found
+}
+
+/// The value of band `b` that covers the most of `a`, the cells counted by their weights in
+/// `f32`, as GDAL counts them. For 8- and 16-bit integers, a value takes the lead when its count
+/// passes the leader's, and keeps it on a tie; for wider types and floats, as GDAL has those, a
+/// value takes the lead only when it is met again, or when it is the first.
+priv fn Sampler.mode(mut s: Sampler, b: u64, a: Span) -> f64 {
+    let width = s.width
+    let small = s.cell_size <= 2
+    s.bins.clear()
+    s.bin_values.clear()
+    s.bin_counts.clear()
+    let lead: i64 = -1
+    let top = 0.0f32
+    for row in a.r0..a.r1 {
+        let wy = a.weight_y(row)
+        for col in a.c0..a.c1 {
+            let c = s.cell(b, row * width + col % width)
+            if c.is_nan() { continue }
+            let k = a.weight(col, wy).to_f32()
+            let key = c.to_bits()
+            if s.bins.get_cloned(key) is .Some(i) {
+                s.bin_counts[i] = s.bin_counts[i] + k
+                if small {
+                    if s.bin_counts[i] > top {
+                        lead = i.to_i64()
+                        top = s.bin_counts[i]
+                    }
+                } else if s.bin_counts[i] > s.bin_counts[lead.to_u64()] {
+                    lead = i.to_i64()
+                }
+            } else {
+                let i = s.bin_values.len()
+                s.bins.insert(key, i)
+                s.bin_values.push(c)
+                s.bin_counts.push(k)
+                if small {
+                    if k > top {
+                        lead = i.to_i64()
+                        top = k
+                    }
+                } else if lead < 0 {
+                    lead = i.to_i64()
+                }
+            }
+        }
+    }
+    if s.bin_values.len() == 0 { return std.f64.NAN }
+    // With every weight 0, GDAL's histogram gives -1.
+    if lead < 0 { -1.0 } else { s.bin_values[lead.to_u64()] }
+}
+
+/// How to clip a raster.
+@derive(Eq, Show)
+pub struct ClipOptions {
+    /// The box to keep, in the raster's CRS: the cells it touches.
+    pub bbox: Option<gtx.geom.Bbox> = .None
+    /// The shape to keep, in the raster's CRS: the cells whose centers are in it, or with
+    /// `all_touched` every cell it touches; the rest are set to no value.
+    pub mask: Option<gtx.geom.Geometry> = .None
+    /// Whether to cut the raster down to the box or the mask's box, or keep its size.
+    pub crop: bool = true
+    pub all_touched: bool = false
+}
+
+pub fn ClipOptions.defaults() -> ClipOptions { ClipOptions {} }
+
+/// `r` cut to a box, or to the shape of a mask, or both.
+pub fn clip(r: Raster, o: ClipOptions) -> Raster fails { Error } {
+    if o.bbox.is_none() && o.mask.is_none() { fail bad_param("give a box or a mask to clip to") }
+    let b = gtx.geom.Bbox.empty()
+    if o.bbox is .Some(x) { b = x }
+    if o.mask is .Some(g) {
+        let mb = g.bbox()
+        b = if o.bbox.is_some() { intersection(b, mb) } else { mb }
+    }
+    let out = r.clone()
+    if o.crop {
+        let win = window_in(r.grid, r.width, r.height, b) ?? (fail Error { code: "raster-empty", message: "the raster has no cells in the box to clip to" })
+        out = r.window(win.col, win.row, win.width, win.height)
+    }
+    if o.mask is .Some(g) {
+        if out.nodata.is_none() { out.nodata = .Some(nodata_for(out.kind)) }
+        let miss = out.missing()
+        let c = cover(g, out.grid, out.width, out.height, o.all_touched)
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let inside = x >= c.col && y >= c.row && x < c.col + c.width && y < c.row + c.height && c.cells[(y - c.row) * c.width + (x - c.col)]
+                if inside { continue }
+                for band in 0..out.bands.len() { out.set(band, y * out.width + x, miss) }
+            }
+        }
+    } else if !o.crop {
+        // A box without cropping: the cells outside it are set to no value.
+        if out.nodata.is_none() { out.nodata = .Some(nodata_for(out.kind)) }
+        let miss = out.missing()
+        let win = window_in(r.grid, r.width, r.height, b)
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let inside = if win is .Some(k) { x >= k.col && y >= k.row && x < k.col + k.width && y < k.row + k.height } else { false }
+                if inside { continue }
+                for band in 0..out.bands.len() { out.set(band, y * out.width + x, miss) }
+            }
+        }
+    }
+    out
+}
+
+priv fn intersection(a: gtx.geom.Bbox, b: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    gtx.geom.Bbox.of(std.num.max(a.minx, b.minx), std.num.max(a.miny, b.miny), std.num.min(a.maxx, b.maxx), std.num.min(a.maxy, b.maxy))
+}
