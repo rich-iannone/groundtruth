@@ -47,7 +47,13 @@ pub struct File {
     /// Where it is in a project's folder, as `data/europe.geojson`, when it is kept there: a
     /// layer a tool made, which the op log says how; "" otherwise.
     pub data: str = ""
+    /// For a raster, the longitudes and latitudes its picture covers: its layer is its outline,
+    /// to find it by, and its cells are drawn from `App.rasters`.
+    pub cover: Option<gtx.geom.Bbox> = .None
 }
+
+/// Whether `f` is a raster.
+pub fn File.is_raster(f: File) -> bool { f.cover is .Some(_) }
 
 /// The file read from `path` as `l`, as a source called `name`, drawn as such files start.
 pub fn File.new(name: str, path: str, l: gtx.table.Layer) -> File {
@@ -355,6 +361,26 @@ pub enum Msg {
     SizeBy { field: str }
     Largest { largest: u64 }
     LabelBy { field: str }
+
+    // How a raster is colored.
+    /// Colors band `band`, from 0, over the ramp.
+    RasterBand { band: u64 }
+    /// Colors three bands as red, green and blue.
+    RasterRgb
+    /// Colors the raster by its own palette.
+    RasterPalette
+    RasterStretch { stretch: gtx.raster.Stretch }
+    RasterRamp { ramp: str }
+    RasterInvert { on: bool }
+    /// Shades the colors by the hillshade, from 0 (not at all) to 1.
+    RasterShade { shade: f64 }
+    /// Smooths between cells, or draws them as squares.
+    RasterSmooth { on: bool }
+    /// The low, or the high, value of the stretch being written; and those written, set.
+    RasterLimitText { high: bool, text: str }
+    RasterLimits
+    /// Opens the Earth's elevation as a raster of its own.
+    AddElevation
 
     // Conditions: drawing only the features meeting one, or selecting them.
     WhereText { text: str }
@@ -767,6 +793,20 @@ pub struct App {
     /// Where the measurements and bookmarks are kept when no project is open.
     pub own_measures: str
     pub own_bookmarks: str
+    /// The rasters open, or banked, by their files' ids: their cells, and the pictures drawn of
+    /// them, which are too big to go with the files.
+    pub rasters: Vec<ShownRaster>
+    /// The rasters of the layers being added, beside them: `.None` for a layer of features.
+    pub arriving: Vec<Option<ShownRaster>>
+    /// Where a raster was clicked, in longitude and latitude, for the Inspector to show its cells
+    /// there.
+    pub probe: Option<gtx.geom.Coord>
+    /// Whether the Earth's elevation is to be opened as a raster, once the window is drawn.
+    pub elevation_wanted: bool
+    /// The low and high values written for the active raster's stretch, not yet set; "" for one
+    /// not written.
+    pub raster_low: str
+    pub raster_high: str
 }
 
 /// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
@@ -931,6 +971,12 @@ pub fn App.new() -> App {
         url_error: ""
         own_measures: ""
         own_bookmarks: ""
+        rasters: []
+        arriving: []
+        probe: .None
+        elevation_wanted: false
+        raster_low: ""
+        raster_high: ""
     }
 }
 
@@ -1091,7 +1137,13 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
     let target = s.map_crs(first)
     let notes: Vec<str> = []
     let fresh: Vec<u64> = []
+    // The rasters among the layers added, beside them.
+    let arriving = std.mem.take(mut s.arriving)
+    let paired = arriving.len() == added.len()
+    let at: u64 = 0
     for (path, layer) in move added {
+        let shown: Option<ShownRaster> = if paired { arriving[at].take() } else { .None }
+        at += 1
         let fits = (try {
             let _ = gtx.crs.Transformer.new(layer.crs, target)?
             true
@@ -1105,6 +1157,11 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         let file = File.new(name, path, layer)
         s.next_id += 1
         file.id = s.next_id
+        if move shown is .Some(sr) {
+            file.become_raster(sr)
+            sr.id = file.id
+            s.rasters.push(sr)
+        }
         files.push(file)
         sources.push(gtx.render.Source { name, layer })
     }
@@ -1144,6 +1201,18 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         if streets {
             for src in move empty_streets() { sources.push(src) }
         }
+        // The rasters' pictures: those of the files', colored again if their looks changed, and
+        // the relief's; the others go.
+        let kept: Vec<gtx.render.Picture> = []
+        for p in move pictures {
+            let wanted = p.name == RELIEF
+            for f in files {
+                if f.is_raster() && raster_source(f.id) == p.name { wanted = true }
+            }
+            if wanted { kept.push(p) }
+        }
+        pictures = kept
+        paint_rasters(files, mut s.rasters, mut pictures, mut notes)
         let (style, made) = style_for(files, order, sources, base)
         legends = made
         opened = try { Option.Some(gtx.render.LiveMap.open_with(style, sources, pictures, .Some(target.clone()))?) } catch {
@@ -1182,6 +1251,7 @@ pub fn App.rebuild(mut s: App, move added: Vec<(str, gtx.table.Layer)>, refit: b
         s.order = order
         s.world = world
         s.base = base
+        s.raster_legends(mut legends)
         s.legends = legends
         s.turned = s.center
         if fresh.len() > 0 { s.active = fresh[fresh.len() - 1] }
@@ -1244,9 +1314,11 @@ pub fn App.rows_in(s: App, i: u64) -> u64 {
 
 /// Draws the files as their looks now ask, without reading them again.
 pub fn App.restyle(mut s: App) {
+    s.repaint_rasters()
     let taken = s.map.take()
     if move taken is .Some(m) {
         let (style, legends) = style_for(s.files, s.order, m.sources, s.base)
+        s.raster_legends(mut legends)
         let done = try {
             m.restyle(style)?
             true
@@ -1290,7 +1362,7 @@ pub fn App.show(mut s: App) {
                 (sl.kind != .Symbol || s.labels) && !(s.streets.covering && (sl.kind == .Symbol || sl.kind == .Circle))
             } else {
                 let shown = for f in s.files {
-                    if f.name == sl.source { break f.shown }
+                    if f.name == sl.source || (f.is_raster() && raster_source(f.id) == sl.source) { break f.shown }
                 } else {
                     true
                 }
@@ -1618,6 +1690,8 @@ pub fn App.activate(mut s: App, i: u64) {
     s.active = i
     s.draft = s.files[i].look.filter.clone()
     s.draft_error = ""
+    s.raster_low = ""
+    s.raster_high = ""
     s.picking = .Nothing
     s.pick_text = ""
     s.table_top = 0
@@ -1732,6 +1806,15 @@ priv fn App.click(mut s: App, x: f64, y: f64, add: bool) {
     let hit = s.find(x, y)
     if hit is .Some(h) {
         if s.file_of(h.source) is .Some(i) {
+            // A raster's cells there are locked in the Inspector; it has no features to select.
+            if s.files[i].is_raster() {
+                if !add { s.clear_selection() }
+                s.probe = s.lonlat_at(x, y)
+                s.pinned = hit
+                s.activate(i)
+                s.show_tab(.Inspect)
+                return
+            }
             if add {
                 let now = s.toggle(i, h.row)
                 s.pinned = if now { hit } else { .None }
@@ -2259,6 +2342,28 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.picking = .Nothing
             s.relook(|mut l| l.label = field.clone())
         },
+        .RasterBand { band } => s.relook(|mut l| {
+            l.raster.band = band
+            l.raster.rgb = .None
+            l.raster.palette = false
+        }),
+        .RasterRgb => s.raster_rgb(),
+        .RasterPalette => s.relook(|mut l| {
+            l.raster.palette = true
+            l.raster.rgb = .None
+        }),
+        .RasterStretch { stretch } => {
+            s.raster_low = ""
+            s.raster_high = ""
+            s.restretch(stretch)
+        },
+        .RasterRamp { ramp } => s.reramp(ramp),
+        .RasterInvert { on } => s.relook(|mut l| l.raster.invert = on),
+        .RasterShade { shade } => s.relook(|mut l| l.raster.shade = std.f64.clamp(shade, 0.0, 1.0)),
+        .RasterSmooth { on } => s.relook(|mut l| l.smooth = on),
+        .RasterLimitText { high, text } => if high { s.raster_high = text } else { s.raster_low = text },
+        .RasterLimits => s.set_limits(),
+        .AddElevation => s.elevation_wanted = true,
 
         .WhereText { text } => {
             s.draft = text
