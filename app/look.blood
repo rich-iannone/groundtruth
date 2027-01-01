@@ -44,6 +44,10 @@ pub struct Look {
     pub size_by: str
     /// How big the largest of those circles is, from `largest_names`.
     pub largest: u64
+    /// How a raster's cells are colored: a band over a ramp, three as red, green and blue, or
+    /// its palette; and whether they are smoothed between, or drawn as squares.
+    pub raster: gtx.raster.Style = gtx.raster.Style {}
+    pub smooth: bool = true
 }
 
 /// The label field that means no labels.
@@ -776,6 +780,12 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
         if !first { out.push(",") }
         first = false
         out.push("${json_text(f.name)}:{\"type\":\"geojson\",\"data\":${json_text(f.name)}}")
+        // A raster's cells, as a picture over the longitudes and latitudes it covers.
+        if f.cover is .Some(c) {
+            let (w, e, so, n) = (number_json(c.minx), number_json(c.maxx), number_json(c.miny), number_json(c.maxy))
+            let src = raster_source(f.id)
+            out.push(",\"$src\":{\"type\":\"image\",\"url\":\"$src\",\"coordinates\":[[$w,$n],[$e,$n],[$e,$so],[$w,$so]]}")
+        }
     }
     for name in base.earth {
         if !first { out.push(",") }
@@ -814,6 +824,14 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
         let look = f.look
         let s = sw[std.num.min(look.swatch, sw.len() - 1)]
         let opacity = number_json(look.opacity)
+        // A raster is its picture, with its outline under it to find it by; its legend is its own.
+        if f.is_raster() {
+            open_layer(mut out, "${f.name}-raster", .Raster, raster_source(f.id), "")
+            out.push(",\"paint\":{\"raster-opacity\":$opacity,\"raster-resampling\":\"${if look.smooth { "linear" } else { "nearest" }}\"}}")
+            open_layer(mut out, "${f.name}-fill", .Fill, f.name, "")
+            out.push(",\"paint\":{\"fill-color\":\"#000000\",\"fill-opacity\":0}}")
+            continue
+        }
         let by: Option<Coloring> = if look.by != "" { coloring(l, look) } else { .None }
         let (fill, line, point) = if by is .Some(c) { (c.json.clone(), c.json.clone(), c.json.clone()) } else { ("\"${s.fill}\"", "\"${s.strong}\"", "\"${s.strong}\"") }
         if by is .Some(c) {
@@ -869,7 +887,7 @@ pub fn style_for(files: [File], order: [u64], sources: [gtx.render.Source], base
         while k > 0 {
             k -= 1
             let f = files[order[k]]
-            if !f.kinds[at] { continue }
+            if !f.kinds[at] || f.is_raster() { continue }
             if source_named(sources, f.name) is .Some(j) { push_label_layer(mut out, f, sources[j].layer, kind, suffix) }
         }
     }
