@@ -677,32 +677,52 @@ priv fn cap_of(name: str) -> svg.LineCap { if name == "round" { .Round } else if
 
 priv fn join_of(name: str) -> svg.LineJoin { if name == "round" { .Round } else if name == "bevel" { .Bevel } else { .Miter } }
 
+/// How a feature is painted, as `Paint` has it, with its colors as colors: transparent when not
+/// drawn.
+priv struct Ink {
+    fill: Color
+    outline: Color
+    width: f64
+    stroke: Color
+    radius: f64
+    cap: svg.LineCap
+    join: svg.LineJoin
+    miter: f64
+}
+
 /// How layer `sl` paints feature `r` of `l` at `zoom`, with `ratio` pixels to a point.
 priv fn paint_of(sl: StyleLayer, l: gtx.table.Layer, r: u64, zoom: f64, ratio: f64) -> Paint {
-    let pa = Paint { fill: 0, outline: 0, width: 0.0, stroke: 0, radius: 0.0, cap: .Butt, join: .Miter, miter: 4.0 }
+    let k = ink_of(sl, l, r, zoom, ratio)
+    Paint { fill: packed(k.fill), outline: packed(k.outline), width: k.width, stroke: packed(k.stroke), radius: k.radius, cap: k.cap, join: k.join, miter: k.miter }
+}
+
+/// How layer `sl` paints feature `r` of `l` at `zoom`, as `paint_of` finds it, with its colors.
+priv fn ink_of(sl: StyleLayer, l: gtx.table.Layer, r: u64, zoom: f64, ratio: f64) -> Ink {
+    let clear = Color { r: 0, g: 0, b: 0, a: 0.0 }
+    let k = Ink { fill: clear, outline: clear, width: 0.0, stroke: clear, radius: 0.0, cap: .Butt, join: .Miter, miter: 4.0 }
     match sl.kind {
         .Fill => {
             let opacity = sl.num("fill-opacity", l, r, zoom, 1.0)
-            pa.fill = packed(sl.color("fill-color", l, r, zoom, Color.black()).fade(opacity))
-            if sl.sets("fill-outline-color") { pa.outline = packed(sl.color("fill-outline-color", l, r, zoom, Color.black()).fade(opacity)) }
-            pa.width = ratio
+            k.fill = sl.color("fill-color", l, r, zoom, Color.black()).fade(opacity)
+            if sl.sets("fill-outline-color") { k.outline = sl.color("fill-outline-color", l, r, zoom, Color.black()).fade(opacity) }
+            k.width = ratio
         },
         .Line => {
-            pa.width = sl.num("line-width", l, r, zoom, 1.0) * ratio
-            pa.stroke = packed(sl.color("line-color", l, r, zoom, Color.black()).fade(sl.num("line-opacity", l, r, zoom, 1.0)))
-            pa.cap = cap_of(sl.text("line-cap", l, r, zoom, "butt"))
-            pa.join = join_of(sl.text("line-join", l, r, zoom, "miter"))
-            if pa.join == .Miter { pa.miter = sl.num("line-miter-limit", l, r, zoom, 2.0) }
+            k.width = sl.num("line-width", l, r, zoom, 1.0) * ratio
+            k.stroke = sl.color("line-color", l, r, zoom, Color.black()).fade(sl.num("line-opacity", l, r, zoom, 1.0))
+            k.cap = cap_of(sl.text("line-cap", l, r, zoom, "butt"))
+            k.join = join_of(sl.text("line-join", l, r, zoom, "miter"))
+            if k.join == .Miter { k.miter = sl.num("line-miter-limit", l, r, zoom, 2.0) }
         },
         .Circle => {
-            pa.radius = std.f64.max(sl.num("circle-radius", l, r, zoom, 5.0), 0.0) * ratio
-            pa.fill = packed(sl.color("circle-color", l, r, zoom, Color.black()).fade(sl.num("circle-opacity", l, r, zoom, 1.0)))
-            pa.width = std.f64.max(sl.num("circle-stroke-width", l, r, zoom, 0.0), 0.0) * ratio
-            pa.stroke = packed(sl.color("circle-stroke-color", l, r, zoom, Color.black()).fade(sl.num("circle-stroke-opacity", l, r, zoom, 1.0)))
+            k.radius = std.f64.max(sl.num("circle-radius", l, r, zoom, 5.0), 0.0) * ratio
+            k.fill = sl.color("circle-color", l, r, zoom, Color.black()).fade(sl.num("circle-opacity", l, r, zoom, 1.0))
+            k.width = std.f64.max(sl.num("circle-stroke-width", l, r, zoom, 0.0), 0.0) * ratio
+            k.stroke = sl.color("circle-stroke-color", l, r, zoom, Color.black()).fade(sl.num("circle-stroke-opacity", l, r, zoom, 1.0))
         },
         _ => {},
     }
-    pa
+    k
 }
 
 /// How far from a feature, in pixels, the pointer finds it.
@@ -1002,7 +1022,7 @@ pub fn Painter.new() -> Painter {
 }
 
 /// Readies the canvas for a picture `width` by `height` pixels, clear.
-priv fn Painter.start(mut p: Painter, width: u64, height: u64) fails { Error } {
+fn Painter.start(mut p: Painter, width: u64, height: u64) fails { Error } {
     if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
         fail Error { code: "render-size", message: "a view must be from 1 to $MAX_SIZE pixels a side, not $width by $height" }
     }
@@ -1015,7 +1035,7 @@ priv fn Painter.start(mut p: Painter, width: u64, height: u64) fails { Error } {
 }
 
 /// Makes the canvas the picture in `rgba`.
-priv fn Painter.finish(mut p: Painter) {
+fn Painter.finish(mut p: Painter) {
     svg.canvas_to_rgba8(p.canvas, mut p.rgba)
     p.width = p.canvas.width
     p.height = p.canvas.height
@@ -1185,7 +1205,7 @@ priv fn push_dashed(mut path: svg.PathBuf, pts: [gtx.geom.Coord], dash: [f64], n
 /// run `from` until the path holds `budget` commands. Runs wholly outside `clip` are passed
 /// over, and those reaching more than `reach` pixels past it are clipped to it. Returns how many
 /// positions it kept and the run to go on from.
-priv fn Painter.trace(mut p: Painter, s: Shapes, r: u64, kinds: u32, aff: Affine, clip: gtx.geom.Bbox, reach: f64, from: u64, budget: u64) -> (u64, u64) {
+fn Painter.trace(mut p: Painter, s: Shapes, r: u64, kinds: u32, aff: Affine, clip: gtx.geom.Bbox, reach: f64, from: u64, budget: u64) -> (u64, u64) {
     p.path.clear()
     let kept: u64 = 0
     let end = s.feature_at[r + 1]
@@ -2005,7 +2025,7 @@ pub fn LiveMap.zoom(m: LiveMap, v: Viewport) -> f64 { zoom_of(m.crs, v.scale / v
 
 /// The view that frames `frame`, in projected units, in a picture `width` by `height` pixels,
 /// with `padding` points clear around it.
-priv fn LiveMap.framing(m: LiveMap, frame: gtx.geom.Bbox, width: u64, height: u64, padding: f64, ratio: f64) -> Viewport fails { Error } {
+fn LiveMap.framing(m: LiveMap, frame: gtx.geom.Bbox, width: u64, height: u64, padding: f64, ratio: f64) -> Viewport fails { Error } {
     let o = MapOptions.defaults()
     o.width = width
     o.height = height
@@ -2062,7 +2082,7 @@ pub fn LiveMap.lonlat(m: LiveMap, c: gtx.geom.Coord) -> Option<gtx.geom.Coord> {
 }
 
 /// Whether style layer `i` draws at `zoom`.
-priv fn LiveMap.drawable(m: LiveMap, i: u64, zoom: f64) -> bool {
+fn LiveMap.drawable(m: LiveMap, i: u64, zoom: f64) -> bool {
     let sl = m.style.layers[i]
     if !sl.visible || zoom < sl.minzoom || zoom >= sl.maxzoom { return false }
     if sl.kind == .Background { return true }
@@ -2078,7 +2098,7 @@ priv fn LiveMap.keeps(m: LiveMap, i: u64, l: gtx.table.Layer, r: u64, zoom: f64)
 
 /// Whether style layer `i` draws a circle at the middle of each feature of its source, where
 /// `anchors` has it, rather than at each of its points.
-priv fn LiveMap.centers(m: LiveMap, i: u64) -> bool {
+fn LiveMap.centers(m: LiveMap, i: u64) -> bool {
     let sl = m.style.layers[i]
     if sl.kind != .Circle || !sl.centered { return false }
     if m.source_of[i] is .Some(j) { m.with_anchors[j] } else { false }
@@ -2086,7 +2106,7 @@ priv fn LiveMap.centers(m: LiveMap, i: u64) -> bool {
 
 /// The features of source `j` that style layer `i` draws at `zoom` whose boxes meet `b`: for a
 /// layer that `centers`, those whose middles are in `b`.
-priv fn LiveMap.rows_in(m: LiveMap, i: u64, j: u64, b: gtx.geom.Bbox, zoom: f64) -> Vec<u64> {
+fn LiveMap.rows_in(m: LiveMap, i: u64, j: u64, b: gtx.geom.Bbox, zoom: f64) -> Vec<u64> {
     let l = m.sources[j].layer
     if m.centers(i) { return m.anchors[j].rows_meeting(b) { r: u64 => m.keeps(i, l, r, zoom) } }
     m.shapes[j].rows_meeting(b) { r: u64 => m.keeps(i, l, r, zoom) }
@@ -2139,7 +2159,7 @@ priv fn LiveMap.anchored(m: LiveMap, li: u64, j: u64, r: u64, f: Frame) -> Ancho
 }
 
 /// Places the labels of view `v`, top layer first, in points as `render` places them.
-priv fn LiveMap.place(m: LiveMap, v: Viewport) -> Placed {
+fn LiveMap.place(m: LiveMap, v: Viewport) -> Placed {
     let f = m.frame(v)
     let n = m.style.layers.len()
     let out = Placed { labels: [], count: 0, crowded: 0 }
