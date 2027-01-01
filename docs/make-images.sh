@@ -65,6 +65,11 @@ map world.svg "gtx render --style world.json -o world.svg"
 map income.svg "gtx render countries.geojson --style income.json -o income.svg"
 map people.svg "gtx render --style people.json -o people.svg"
 
+# Print layouts: the guide shows the first page drawn as a PDF, and pictures it as a PNG
+map africa-page.png \
+  "gtx layout --style world.json -o africa-page.png --dpi 120 --title \"Africa\" --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --inset --credit \"Data: Natural Earth\""
+map hemispheres.png "gtx layout hemispheres.json -o hemispheres.png --dpi 120"
+
 # Clipping and simplifying
 map coarse.svg \
   "gtx simplify countries.geojson coarse.geojson --tolerance 1.5" \
