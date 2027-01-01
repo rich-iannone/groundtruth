@@ -1,0 +1,124 @@
+namespace gtx.app
+
+// The page to print: framed over the map, laid out with a legend of what is shown, exported, a
+// step of the history, and kept in a project.
+
+/// The index of the first element of `kind` on page `lay`, or the number of its elements.
+priv fn element_of(lay: gtx.layout.Layout, kind: gtx.layout.Kind) -> u64 {
+    for i in 0..lay.elements.len() {
+        if lay.elements[i].kind == kind { return i }
+    }
+    lay.elements.len()
+}
+
+test "the page's map shows what the frame over the map does, with a legend of what is shown" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES]))
+        let _ = sent(mut s, Msg.Tab { tab: .Layout })
+        assert s.side && s.tab == .Layout && s.page.stale
+        // The frame has the shape of the page's map, clear of the pane's edges, at its center.
+        let (x, y, w, h) = s.page_frame() ?? (0.0, 0.0, 0.0, 0.0)
+        assert w > 0.0 && std.f64.abs(x + w / 2.0 - 380.0) < 0.001 && std.f64.abs(y + h / 2.0 - 260.0) < 0.001
+        assert x >= FRAME_INSET - 0.001 && y >= FRAME_INSET - 0.001 && std.f64.abs(w / h - s.page_aspect()) < 0.000001
+        let p = gtx.render.Painter.new()
+        let d = s.draw_page(96.0, mut p)?
+        assert s.map is .Some(_) && d.composed.views.len() == 1 && d.scale > 0.0 && d.notes.len() == 0
+        let lay = d.layout
+        assert lay.maps().len() == 1 && lay.elements[lay.maps()[0]].extent is .Some(b) && !b.is_empty()
+        let at = element_of(lay, .Legend)
+        assert at < lay.elements.len() && lay.elements[at].groups.len() == 1
+        let one = lay.elements[at].groups[0]
+        assert one.title == "" && one.keys.len() == 1 && one.keys[0].label == "Countries"
+        let about = page_about(page_of(s.page.setup).0, d.scale)
+        assert about.starts_with("1:") && about.ends_with(" at the map's center · 297 × 210 mm")
+        // Colored by a field, the legend is titled by it.
+        let _ = sent(mut s, Msg.ColorBy { field: "POP_EST" })
+        let by = s.draw_page(96.0, mut p)?
+        let g = by.layout.elements[element_of(by.layout, .Legend)].groups
+        assert g.len() == 1 && g[0].title == "Countries by POP_EST" && g[0].keys.len() > 1
+        // The inset shows the map's frame among what is about it.
+        let _ = sent(mut s, Msg.PagePart { part: .Inset, on: true })
+        assert s.page.stale && s.page.aspect == 0.0
+        let inset = s.draw_page(96.0, mut p)?
+        let maps = inset.layout.maps()
+        assert maps.len() == 2 && inset.composed.views.len() == 2
+        let main = inset.layout.elements[maps[0]].extent ?? gtx.geom.Bbox.empty()
+        let wide = inset.layout.elements[maps[1]].extent ?? gtx.geom.Bbox.empty()
+        assert wide.minx <= main.minx && wide.miny <= main.miny && wide.maxx >= main.maxx && wide.maxy >= main.maxy && wide.width() > main.width()
+        // With nothing shown to key, the map takes the legend's room.
+        let narrow = s.page_aspect()
+        let _ = sent(mut s, Msg.Show { file: 0, on: false })
+        let bare = s.draw_page(96.0, mut p)?
+        assert element_of(bare.layout, .Legend) == bare.layout.elements.len() && aspect_of(bare.layout) > narrow
+        // Exported as PDF, SVG or PNG, at the resolution set up.
+        let _ = sent(mut s, Msg.Show { file: 0, on: true })
+        let _ = sent(mut s, Msg.PageDpi { dpi: 96 })
+        let pdf = s.page_bytes("pdf")?
+        assert (std.bytes.to_str(pdf[0..5].to_vec()) ?? "") == "%PDF-"
+        let svg = std.bytes.to_str(s.page_bytes("svg")?) ?? ""
+        assert svg.starts_with("<svg") && std.text.contains(svg, ">Countries by POP_EST</text>")
+        let png = s.page_bytes("png")?
+        assert png.len() > 8 && png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+        assert s.map is .Some(_)
+        // Without a map, there is nothing to lay out.
+        let none = App.new()
+        let r = try { none.draw_page(96.0, mut p)? }
+        if r is .Err(e) { assert e.message == "there is no map to lay out" } else { assert false }
+    }
+}
+
+test "a page that cannot be had as it is set up is A4, saying why" {
+    let (page, why) = page_of(gtx.project.PageSetup { size: "B5", landscape: true })
+    assert page.size == "A4" && page.width == 297.0 && page.height == 210.0 && std.text.contains(why, "the page is A4, as")
+    let (letter, fine) = page_of(gtx.project.PageSetup { size: "Letter", landscape: false })
+    assert letter.width == 215.9 && letter.height == 279.4 && fine == ""
+    assert page_about(letter, 0.0) == "215.9 × 279.4 mm"
+    let (w, h) = preview_size(letter)
+    assert h == 300.0 && w == 232.0
+    let (wide_w, wide_h) = preview_size(page)
+    assert wide_w == 290.0 && wide_h == 205.0
+    assert page_resolutions() == [96, 150, 300]
+}
+
+test "how the page is set up is a step of the history, kept in a project and opened as it was" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/countries.geojson", countries)?
+            let s = framed(args_of(["/work/countries.geojson"]))
+            assert s.page_file_name() == "countries"
+            let _ = sent(mut s, Msg.PageSize { size: "Letter" })
+            assert s.undo_label() == "Page size: Letter" && s.page.stale
+            let _ = sent(mut s, Msg.PageLandscape { on: false })
+            assert s.undo_label() == "Page: portrait"
+            let _ = sent(mut s, Msg.PagePart { part: .Inset, on: true })
+            assert s.undo_label() == "Show the inset map on the page"
+            let _ = sent(mut s, Msg.PagePart { part: .NorthArrow, on: false })
+            assert s.undo_label() == "Hide the north arrow on the page"
+            let _ = sent(mut s, Msg.PageTitle { text: "The World" })
+            let _ = sent(mut s, Msg.PageTitle { text: "The World, 2024" })
+            assert s.undo_label() == "Page title" && s.page_file_name() == "The-World-2024"
+            let _ = sent(mut s, Msg.Undo)
+            assert s.page.setup.title == "" && !s.page.setup.north_arrow && s.page.stale
+            let _ = sent(mut s, Msg.Redo)
+            assert s.page.setup.title == "The World, 2024"
+            // Saved, the page is in the project; closed, it is as a page starts; opened, as saved.
+            assert s.save_project("/work/Atlas.gt") && !s.would_lose()
+            let kept = gtx.project.Project.parse(std.bytes.to_str(std.sys.Fs.read("/work/Atlas.gt/project.json")?) ?? "")?
+            assert kept.page == .Some(gtx.project.PageSetup { size: "Letter", landscape: false, title: "The World, 2024", north_arrow: false, inset: true })
+            s.clear_map("New map")
+            assert s.page.setup == gtx.project.PageSetup {}
+            s.open_project("/work/Atlas.gt")
+            assert s.page.setup.size == "Letter" && !s.page.setup.landscape && s.page.setup.inset && s.page.setup.title == "The World, 2024" && !s.would_lose()
+            let _ = sent(mut s, Msg.PageDpi { dpi: 300 })
+            assert s.would_lose() && s.undo_label() == "Page resolution: 300 dpi"
+            // A page as a page starts is not written.
+            s.clear_map("New map")
+            s.open(["/work/countries.geojson"])
+            assert s.save_project("/work/Plain.gt")
+            let plain = gtx.project.Project.parse(std.bytes.to_str(std.sys.Fs.read("/work/Plain.gt/project.json")?) ?? "")?
+            assert plain.page == .None
+        }
+    }
+}
