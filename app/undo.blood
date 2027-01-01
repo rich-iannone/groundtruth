@@ -215,6 +215,17 @@ priv fn look_label(name: str, id: u64, a: Look, b: Look) -> (str, str) {
     if a.filter != b.filter { return (if b.filter == "" { "Show all of $name" } else { "Filter $name" }, "") }
     if a.size_by != b.size_by { return (if b.size_by == "" { "Stop sizing $name" } else { "Size $name by ${b.size_by}" }, "") }
     if a.largest != b.largest { return ("Largest circle of $name", "") }
+    // A raster's colors.
+    let ra = a.raster
+    let rb = b.raster
+    if ra.rgb != rb.rgb || ra.palette != rb.palette || ra.band != rb.band {
+        return (if rb.palette { "Color $name by its palette" } else if rb.rgb is .Some(_) { "Color $name as red, green and blue" } else { "Color band ${rb.band + 1} of $name" }, "")
+    }
+    if ra.ramp != rb.ramp { return ("Color $name ${rb.ramp}", "") }
+    if ra.stretch != rb.stretch || ra.low != rb.low || ra.high != rb.high || ra.stdevs != rb.stdevs { return ("Stretch $name", "stretch:$id") }
+    if ra.invert != rb.invert { return (if rb.invert { "Invert the colors of $name" } else { "Turn the colors of $name back" }, "") }
+    if ra.shade != rb.shade { return ("Shading of $name", "shade:$id") }
+    if a.smooth != b.smooth { return (if b.smooth { "Smooth $name" } else { "Draw the cells of $name" }, "") }
     ("Restyle $name", "")
 }
 
@@ -423,6 +434,17 @@ priv fn App.prune(mut s: App) {
         if ids.contains(b.file.id) { bank.push(b) }
     }
     s.bank = bank
+    // The rasters' cells, while a file of theirs is open or a step has it.
+    let rasters: Vec<ShownRaster> = []
+    for r in move std.mem.take(mut s.rasters) {
+        let open = for f in s.files {
+            if f.id == r.id { break true }
+        } else {
+            false
+        }
+        if open || ids.contains(r.id) { rasters.push(r) }
+    }
+    s.rasters = rasters
     let wanted: Vec<str> = []
     for f in s.files {
         if f.data != "" { wanted.push(f.data.clone()) }
@@ -492,16 +514,20 @@ pub fn shown_command(e: gtx.ops.Entry, dir: str) -> str {
     let out = e.clone()
     if dir != "" && e.cwd == "" {
         out.input = gtx.project.source_of(dir, e.input)
-        // The other layers its parameters name, as `--mask` does.
+        // The other layers and rasters its parameters name, as `--mask` and `--raster` do.
         if (try { gtx.ops.find(e.op)? }).ok() is .Some(o) {
             for i in 0..out.params.len() {
                 let (name, value) = out.params[i]
-                let layer = for param in o.params {
-                    if param.name == name { break param.kind == .Layer }
+                let named = for param in o.params {
+                    if param.name == name { break param.kind == .Layer || param.kind == .Raster || param.kind == .Rasters }
                 } else {
                     false
                 }
-                if layer && value is .Str { value: path } { out.params[i] = (name.clone(), .Str { value: gtx.project.source_of(dir, path) }) }
+                if named && value is .Str { value: paths } {
+                    let near: Vec<str> = []
+                    for path in std.text.split(paths, ",") { near.push(gtx.project.source_of(dir, path)) }
+                    out.params[i] = (name.clone(), .Str { value: std.text.join(near, ",") })
+                }
             }
         }
     }
