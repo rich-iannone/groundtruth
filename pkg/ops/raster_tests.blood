@@ -1,0 +1,265 @@
+namespace gtx.ops
+
+priv fn tif(name: str) -> gtx.raster.Read needs { std.sys.Fs } fails { std.sys.IoError, gtx.raster.Error } {
+    gtx.raster.read(std.sys.Fs.read("tests/fixtures/raster/$name")?, std.text.replace(name, ".tif", ""), gtx.raster.ReadOptions.defaults())?
+}
+
+priv fn zones() -> gtx.table.Layer needs { std.sys.Fs } fails { gtx.io.geojson.Error, std.sys.IoError } {
+    gtx.io.geojson.read(std.sys.Fs.read("tests/fixtures/raster/zones.geojson")?, "zones")?.layer
+}
+
+priv fn raster_error_of(name: str, r: gtx.raster.Raster, args: [(str, str)]) -> Error {
+    try {
+        let _ = run_raster(name, r.clone(), .None, args, [], [])?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn out_raster(o: Outcome) -> gtx.raster.Raster fails { Error } {
+    o.raster.clone() ?? (fail Error { code: "test", message: "no raster" })
+}
+
+test "raster operations run on rasters, and the rest on layers" {
+    let r = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let e = raster_error_of("buffer", r, [("distance", "1")])
+    assert e.code == "op-input" && e.message == "`buffer` runs on a layer, not a raster"
+    let l = op_error("hillshade", towns(), [])
+    assert l.code == "op-input"
+    let j = std.json.Value.parse(find("hillshade")?.to_json())?
+    assert j.get("input")?.as_str() == .Some("raster") && j.get("output")?.as_str() == .Some("raster")
+    assert std.json.Value.parse(find("zonal-stats")?.to_json())?.get("input")?.as_str() == .Some("layer")
+    assert std.json.Value.parse(find("clip")?.to_json())?.get("input")?.as_str() == .Some("layer")
+    let calc = find("raster-calc")?.schema()
+    assert std.text.contains(calc, "\"with\":{\"description\":")
+    assert std.text.contains(calc, "\"type\":\"array\",\"items\":{\"type\":\"string\"")
+    let stats = find("zonal-stats")?.schema()
+    assert std.text.contains(stats, "\"default\":[\"count\",\"sum\",\"mean\",\"min\",\"max\"]")
+    // The rasters an operation's parameters name are read before it runs.
+    let named = raster_params("raster-calc", [("expr", "A + B + C"), ("with", "b.tif, c.tif")])?
+    assert named.len() == 2 && named[0] == ("with", "b.tif") && named[1] == ("with", "c.tif")
+    assert raster_params("zonal-stats", [("raster", "heights.tif")])? == [("raster", "heights.tif")]
+    assert raster_params("hillshade", [])?.len() == 0
+}
+
+test "raster-info describes a raster and its file" {
+    let got = provide { std.sys.Host } { tif("alps.tif")? }
+    let o = run_raster("raster-info", got.raster.clone(), .Some(got.tiff), [], [], [])?
+    assert o.ok && o.raster == .None && o.layer.len() == 0
+    let j = std.json.Value.parse(o.report)?
+    assert j.get("op")?.as_str() == .Some("raster.info@1")
+    assert num(j, "width") == 180.0 && num(j, "height") == 120.0 && num(j, "nodata") == -99999.0
+    assert j.get("type")?.as_str() == .Some("float32")
+    assert j.get("crs")?.get("code")?.as_str() == .Some("EPSG:4326")
+    assert j.get("geotransform")?.at(0)?.as_f64() == .Some(6.0)
+    let band = j.get("bands")?.at(0)?
+    assert band.get("name")?.as_str() == .Some("elevation") && num(band, "count") == 21600.0
+    let f = j.get("file")?
+    assert f.get("compression")?.as_str() == .Some("deflate") && f.get("cog")? == .Bool(true)
+    assert f.get("overviews")?.len() == 2 && f.get("layout")?.as_str() == .Some("tiles")
+    assert o.text.starts_with("alps\n  cells     180 × 120 cells, 1 band of float32\n  crs       EPSG:4326 (WGS 84), in degrees\n")
+    assert std.text.contains(o.text, "\n  extent    6, 44, 12, 48\n  cell      0.03333333 × 0.03333333 degrees\n  nodata    -99999\n  band 1    elevation: ")
+    assert std.text.contains(o.text, "\n  file      a COG, DEFLATE, 128 × 128 tiles, 2 overviews; ")
+    // A raster that was not read from a file, and one with no place.
+    let plain = provide { std.sys.Host } { tif("plain.tif")?.raster }
+    let p = run_raster("raster-info", plain, .None, [], [], [])?
+    assert std.json.Value.parse(p.report)?.get("crs")? == .Null
+    assert std.text.contains(p.text, "  crs       none: the file does not say where the raster is\n")
+    assert !std.text.contains(p.text, "  file ")
+}
+
+test "raster-convert picks bands, changes the type and sets nodata" {
+    let rgb = provide { std.sys.Host } { tif("rgb.tif")?.raster }
+    let o = run_raster("raster-convert", rgb.clone(), .None, [("bands", "3,1")], [], [])?
+    let r = out_raster(o)?
+    assert r.bands.len() == 2 && r.colors == ["blue", "red"] && r.bands[0] == rgb.bands[2]
+    assert o.report == "{\"op\":\"raster.convert@1\",\"cells_in\":21600,\"width\":180,\"height\":120,\"bands\":2,\"type\":\"uint8\"}"
+    let heights = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let i16 = out_raster(run_raster("raster-convert", heights.clone(), .None, [("type", "int16")], [], [])?)?
+    assert i16.kind == .I16 && i16.nodata == .Some(-32768.0)
+    let none = out_raster(run_raster("raster-convert", heights.clone(), .None, [("nodata", "none")], [], [])?)?
+    assert none.nodata == .None && none.bands == heights.bands
+    // Cells of the new nodata value come to have none, as GDAL marks them.
+    let sea = out_raster(run_raster("raster-convert", i16.clone(), .None, [("nodata", "-1")], [], [])?)?
+    assert sea.nodata == .Some(-1.0) && sea.stats(0).count == 21579
+    assert raster_error_of("raster-convert", heights, [("bands", "2")]).message == "`raster-convert` `bands` is a band from 1, and `alps` has only band 1, so not 2"
+    assert raster_error_of("raster-convert", rgb, [("nodata", "300")]).message == "`raster-convert` `nodata` must be a value uint8 cells hold, and 300 is not"
+    assert raster_error_of("raster-convert", i16, [("type", "int12")]).code == "param-invalid"
+}
+
+test "raster-clip keeps a box, in any CRS, or the cells under a mask" {
+    let r = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let o = run_raster("raster-clip", r.clone(), .None, [("bbox", "8,45,9,46")], [], [])?
+    let c = out_raster(o)?
+    assert c.width == 30 && c.height == 30 && c.bands == r.window(60, 60, 30, 30).bands
+    assert o.text == "kept 30 × 30 cells of 180 × 120 cells\n"
+    // A box in meters, put in the raster's degrees.
+    let m = out_raster(run_raster("raster-clip", r.clone(), .None, [("bbox", "890600,5621600,1001800,5780300"), ("crs", "EPSG:3857")], [], [])?)?
+    assert m.width == 30 && m.height == 30
+    let mask = box_mask(8.0, 45.0, 9.0, 46.0)
+    let k = out_raster(run_raster("raster-clip", r.clone(), .None, [("mask", "box.geojson")], [("mask", mask)], [])?)?
+    assert k.width == 30 && k.height == 30 && k.stats(0).count == 900
+    let kept = out_raster(run_raster("raster-clip", r.clone(), .None, [("mask", "box.geojson"), ("keep-extent", "true")], [("mask", box_mask(8.0, 45.0, 9.0, 46.0))], [])?)?
+    assert kept.width == 180 && kept.stats(0).count == 900
+    let lines = layer_of("paths", gtx.crs.Crs.wgs84(), [.LineString([gtx.geom.xy(7.0, 45.0), gtx.geom.xy(8.0, 46.0)])])
+    let e = try {
+        let _ = run_raster("raster-clip", r.clone(), .None, [("mask", "paths.geojson")], [("mask", lines)], [])?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert e.code == "mask-empty"
+    assert raster_error_of("raster-clip", r, [("bbox", "20,45,21,46")]).code == "raster-empty"
+    // The window a reader needs to read.
+    assert window("raster-clip", [("bbox", "8,45,9,46")], [])? == .Some(Window { bbox: gtx.geom.Bbox.of(8.0, 45.0, 9.0, 46.0), crs: .None })
+}
+
+test "warp puts a raster in another CRS, as GDAL does" {
+    let r = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let o = run_raster("warp", r.clone(), .None, [("to", "EPSG:32632"), ("resolution", "4000"), ("resampling", "bilinear")], [], [])?
+    let w = out_raster(o)?
+    assert w.width == 120 && w.height == 112 && w.crs.code == "EPSG:32632"
+    let j = std.json.Value.parse(o.report)?
+    assert j.get("crs")?.as_str() == .Some("EPSG:32632") && num(j, "cells_in") == 21600.0
+    assert o.text == "warped 180 × 120 cells to 120 × 112 cells, in EPSG:32632 (WGS 84 / UTM zone 32N)\n"
+    // From `ops.json`: what `gdalwarp -tr 4000 4000 -r bilinear` gives.
+    let n: u64 = 0
+    let s = 0.0
+    for i in 0..w.cells() {
+        let v = w.get(0, i)
+        if w.is_nodata(v) { continue }
+        n += 1
+        s += v
+    }
+    assert n == 12908 && about(s, 12303934.283374555, 0.05)
+    let coarse = out_raster(run_raster("warp", r.clone(), .None, [("resolution", "0.1"), ("resampling", "average"), ("type", "int16")], [], [])?)?
+    assert coarse.width == 60 && coarse.height == 40 && coarse.kind == .I16 && coarse.nodata == .Some(-32768.0)
+    let sized = out_raster(run_raster("warp", r.clone(), .None, [("width", "70"), ("height", "40")], [], [])?)?
+    assert sized.width == 70 && sized.height == 40
+    assert raster_error_of("warp", r, [("resolution", "1"), ("width", "10")]).code == "param-conflict"
+    assert raster_error_of("warp", r, [("width", "1.5")]).message == "`warp` `width` is a whole number of at least 1, not 1.5"
+    assert raster_error_of("warp", r, [("resampling", "lanczos")]).code == "param-invalid"
+}
+
+test "hillshade, slope and aspect are gdaldem's" {
+    let r = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let shade = out_raster(run_raster("hillshade", r.clone(), .None, [], [], [])?)?
+    assert shade.kind == .U8 && shade.width == 180
+    assert shade == gtx.raster.terrain(r, 0, .Hillshade, gtx.raster.Surface {})?
+    // From `ops.json`: what `gdaldem hillshade` gives.
+    let lit: u64 = 0
+    let sum = 0.0
+    for i in 0..shade.cells() {
+        let v = shade.get(0, i)
+        if shade.is_nodata(v) { continue }
+        lit += 1
+        sum += v
+    }
+    assert lit == 21004 && about(sum, 3781646.0, 4.0)
+    let zt = out_raster(run_raster("hillshade", r.clone(), .None, [("gradient", "zevenbergen-thorne"), ("z", "2"), ("azimuth", "200"), ("altitude", "30")], [], [])?)?
+    assert zt == gtx.raster.terrain(r, 0, .Hillshade, gtx.raster.Surface { gradient: .ZevenbergenThorne, z: 2.0, azimuth: 200.0, altitude: 30.0 })?
+    let slope = run_raster("slope", r.clone(), .None, [("percent", "true"), ("edges", "true")], [], [])?
+    assert slope.warnings == []
+    assert out_raster(slope)? == gtx.raster.terrain(r, 0, .Slope, gtx.raster.Surface { percent: true, edges: true })?
+    let aspect = out_raster(run_raster("aspect", r.clone(), .None, [("trigonometric", "true"), ("zero-for-flat", "true")], [], [])?)?
+    assert aspect == gtx.raster.terrain(r, 0, .Aspect, gtx.raster.Surface { trigonometric: true, zero_for_flat: true })?
+    assert raster_error_of("slope", r, [("band", "2")]).code == "param-invalid"
+    assert raster_error_of("slope", r, [("scale", "0")]).message == "`slope` `scale` must be above 0"
+    // A grid in degrees that spans much of the globe's latitude is warned about.
+    let tall = gtx.raster.Raster.new("tall", 4, 60, 1, .F32, gtx.raster.Grid.north_up(0.0, 60.0, 1.0, 1.0), gtx.crs.Crs.wgs84())
+    let w = run_raster("slope", tall.clone(), .None, [], [], [])?
+    assert w.warnings.len() == 1 && std.text.contains(w.warnings[0], "its middle latitude, 30°")
+    assert run_raster("slope", tall.clone(), .None, [("scale", "111120")], [], [])?.warnings == []
+    assert run_raster("aspect", tall, .None, [], [], [])?.warnings == []
+}
+
+test "contour draws lines at levels, every so often or as given" {
+    let r = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let o = run_raster("contour", r.clone(), .None, [("interval", "500")], [], [])?
+    assert o.raster == .None && o.layer.fields[0].name == "elev"
+    let thousand: u64 = 0
+    for i in 0..o.layer.len() {
+        if o.layer.get(i, 0).as_f64() == .Some(1000.0) { thousand += 1 }
+    }
+    // From `ops.json`: what `gdal_contour -i 500` gives.
+    assert thousand == 144
+    assert o.text == "drew 647 lines at 11 levels\n"
+    let j = std.json.Value.parse(o.report)?
+    assert num(j, "levels") == 11.0 && num(j, "features_out") == o.layer.len().to_f64()
+    let sea = run_raster("contour", r.clone(), .None, [("levels", "0,1000"), ("field", "height")], [], [])?
+    assert sea.layer.fields[0].name == "height" && std.text.ends_with(sea.text, " at 2 levels\n")
+    assert raster_error_of("contour", r, []).code == "param-missing"
+    assert raster_error_of("contour", r, [("interval", "0")]).message == "`contour` `interval` must be above 0"
+    assert raster_error_of("contour", r, [("interval", "10"), ("levels", "1")]).code == "param-conflict"
+}
+
+test "raster-calc works cell by cell over rasters, and reclassify sorts values into classes" {
+    let r = provide { std.sys.Host } { tif("alps.tif")?.raster }
+    let slope = out_raster(run_raster("slope", r.clone(), .None, [], [], [])?)?
+    let o = run_raster("raster-calc", r.clone(), .None, [("expr", "A > 2000 and B > 10"), ("with", "slope.tif"), ("type", "uint8")], [], [("with", slope)])?
+    let steep = out_raster(o)?
+    assert steep.kind == .U8 && steep.names == ["calc"]
+    let n: u64 = 0
+    for i in 0..steep.cells() {
+        if steep.get(0, i) == 1.0 { n += 1 }
+    }
+    assert n > 0 && n < 21600
+    let land = out_raster(run_raster("raster-calc", r.clone(), .None, [("expr", "if(A > 0, A, null)"), ("name", "land")], [], [])?)?
+    assert land.names == ["land"] && land.stats(0).min > 0.0
+    let e = raster_error_of("raster-calc", r, [("expr", "A +")])
+    assert e.code == "calc-expr"
+    assert raster_error_of("raster-calc", r, [("expr", "B")]).code == "calc-expr"
+    let classes = out_raster(run_raster("reclassify", r.clone(), .None, [("mapping", "[-inf,0)=0;[0,1000)=1;[1000,inf]=2"), ("type", "uint8")], [], [])?)?
+    assert classes.kind == .U8 && classes.stats(0).max == 2.0 && classes.nodata == .Some(255.0)
+    assert raster_error_of("reclassify", r, [("mapping", "nonsense")]).code == "param-invalid"
+}
+
+test "polygonize draws the areas of each value" {
+    let c = provide { std.sys.Host } { tif("classes.tif")?.raster }
+    let o = run_raster("polygonize", c.clone(), .None, [("field", "class")], [], [])?
+    // From `ops.json`: what `gdal_polygonize` gives.
+    assert o.layer.len() == 5 + 86 + 288 + 202 + 101 + 40
+    assert o.layer.fields[0].name == "class" && o.text == "made 722 polygons\n"
+    assert run_raster("polygonize", c, .None, [("eight", "true")], [], [])?.layer.len() == 3 + 41 + 83 + 80 + 49 + 28
+}
+
+test "zonal-stats, sample and rasterize are run on layers, with a raster" {
+    let r = provide { std.sys.Host } { tif("alps-int16.tif")?.raster }
+    let z = provide { std.sys.Host } { zones()? }
+    let o = run_with_rasters("zonal-stats", z.clone(), [("raster", "alps-int16.tif"), ("stats", "count,mean")], [], [("raster", r.clone())])?
+    assert o.layer.len() == 5 && o.layer.geoms == z.geoms
+    assert o.layer.fields[o.layer.fields.len() - 2].name == "count"
+    let count = o.layer.field_index("count") ?? 0
+    assert o.layer.get(1, count) == .Int(2820)
+    let mean = o.layer.field_index("mean") ?? 0
+    assert about(o.layer.get(0, mean).as_f64() ?? 0.0, 1574.76, 1e-9)
+    // In another CRS, put in the raster's to be measured, and given back in its own.
+    let t = gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), gtx.crs.Crs.parse("EPSG:3857")?)?
+    let m = z.clone()
+    m.crs = gtx.crs.Crs.parse("EPSG:3857")?
+    for i in 0..m.geoms.len() { m.geoms[i] = t.apply_geometry(m.geoms[i]) }
+    let mo = run_with_rasters("zonal-stats", m.clone(), [("raster", "alps-int16.tif"), ("stats", "count"), ("prefix", "h_")], [], [("raster", r.clone())])?
+    assert mo.layer.crs == m.crs && mo.layer.geoms == m.geoms
+    assert mo.layer.get(1, mo.layer.field_index("h_count") ?? 0) == .Int(2820)
+    assert o.report == "{\"op\":\"raster.zonal_stats@1\",\"features_in\":5,\"features_out\":5}"
+    let bad = op_error_with("zonal-stats", z, [("raster", "x.tif"), ("stats", "mean,medain")], [])
+    assert bad.message == "`zonal-stats` `stats`: `medain` is not one of count, sum, mean, min, max, stdev, median, range, mode; did you mean `median`?"
+    // Values at points.
+    let pts = layer_of("pts", gtx.crs.Crs.wgs84(), [.Point(gtx.geom.xy(9.02, 45.99)), .Point(gtx.geom.xy(30.0, 45.0))])
+    let s = run_with_rasters("sample", pts.clone(), [("raster", "alps-int16.tif")], [], [("raster", r.clone())])?
+    assert s.layer.fields[0].name == "value" && s.layer.get(0, 0).as_f64() == .Some(810.0) && s.layer.get(1, 0) == .Null
+    // Features burned into a grid.
+    let b = run_with_rasters("rasterize", z.clone(), [("resolution", "0.0333333333333333"), ("bbox", "6,44,12,48"), ("field", "id"), ("type", "int16")], [], [])?
+    let burned = out_raster(b)?
+    assert burned.width == 180 && burned.height == 120 && burned.kind == .I16 && burned.names == ["id"]
+    let ones: u64 = 0
+    for i in 0..burned.cells() {
+        if burned.get(0, i) == 1.0 { ones += 1 }
+    }
+    // From `ops.json`: what `gdal_rasterize -a id` gives.
+    assert ones == 900
+    assert b.text == "burned 5 features into 180 × 120 cells\n"
+    assert op_error_with("rasterize", z, [("resolution", "0")], []).message == "`rasterize` `resolution` must be above 0"
+    assert op_error_with("rasterize", z, [], []).code == "param-missing"
+}
