@@ -57,9 +57,18 @@ the pictures look the same wherever they are shown. The hero moves by SMIL, whic
 in an SVG shown as an image, as GitHub shows it.
 
 Usage: uv run --with uharfbuzz --with fonttools --with playwright python tools/brand/readme.py
-       [--only NAME,...] [--open]
+       [--only NAME,...] [--open] [--check]
 
 `--only` draws only the pictures named; without `why-playground`, Playwright is not needed.
+
+`--check` draws nothing in assets/readme. It takes the screenshots again in a scratch folder,
+and draws there the two "Why GroundTruth" pictures made from them, why-app and why-health. It
+compares each with the one in assets/readme, leaving out the status bar, which says how long
+the map took to draw. Then it says which have changed, and where in the window, and gives the
+`--only` that draws them again. Run it after a change to the app that shows, such as a new
+view in the toolbar. It exits with 1 if any has changed. The screenshots that need the
+network also change when OpenStreetMap's streets do, so it is not run in CI. With `--only`,
+it checks only the pictures named.
 """
 
 from __future__ import annotations
@@ -774,6 +783,92 @@ def screenshots(work: Path, names: list[str]) -> list[Path]:
     return out
 
 
+# Checking the screenshots against the app
+
+
+# Where each part of GroundTruth's window is, in points of the window, which is 1280 wide: the
+# toolbar along the top, the layers panel at the left (view.blood's LAYERS_W), the panel at the
+# right (SIDE_W) and the status bar along the bottom.
+WINDOW_W, TOOLBAR_H, LAYERS_W, SIDE_W, STATUS_H = 1280, 50, 248, 316, 25
+
+# How far apart a pixel's red, green or blue may be in two takes, out of 255, and how many
+# pixels of a part may be further apart than that, before --check says the part has changed:
+# enough that the WebP's own noise passes, and few enough that one icon does not.
+NEAR, FEW = 32, 20
+
+
+def pixels(webp: Path) -> tuple[int, int, bytes]:
+    """A WebP's width and height, and its pixels' red, green and blue, as dwebp decodes them."""
+    ppm = subprocess.run(["dwebp", "-quiet", "-ppm", str(webp), "-o", "-"], check=True, capture_output=True).stdout
+    head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", ppm)
+    if not head:
+        sys.exit(f"dwebp gave no PPM for {webp}")
+    return int(head[1]), int(head[2]), ppm[head.end() :]
+
+
+def changed_parts(old: Path, new: Path, window: bool) -> list[str]:
+    """The parts of a picture that differ between two WebPs of it. Of a `window`, which fills
+    the picture, they are its parts, leaving out the status bar, which says how long the map
+    took to draw, and so differs every time; of anything else, the picture is one part."""
+    (w, h, a), (nw, nh, b) = pixels(old), pixels(new)
+    if (w, h) != (nw, nh):
+        return ["its size"]
+    scale = w / WINDOW_W
+    top, bottom = round(TOOLBAR_H * scale), h - round(STATUS_H * scale) if window else h
+    left, right = round(LAYERS_W * scale), w - round(SIDE_W * scale)
+    parts = {"the toolbar": 0, "the layers panel": 0, "the map": 0, "the panel at the right": 0, "the picture": 0}
+    row = 3 * w
+    for y in range(bottom):
+        ra, rb = a[y * row : (y + 1) * row], b[y * row : (y + 1) * row]
+        if ra == rb:
+            continue
+        for x in range(w):
+            i = 3 * x
+            if abs(ra[i] - rb[i]) > NEAR or abs(ra[i + 1] - rb[i + 1]) > NEAR or abs(ra[i + 2] - rb[i + 2]) > NEAR:
+                if not window:
+                    part = "the picture"
+                else:
+                    part = "the toolbar" if y < top else "the layers panel" if x < left else "the panel at the right" if x >= right else "the map"
+                parts[part] += 1
+    return [part for part, n in parts.items() if n > FEW]
+
+
+def check(work: Path, names: list[str], faces: Faces) -> int:
+    """Takes each screenshot named again, in `work`, and draws each picture of "Why
+    GroundTruth" named that shows the app, and says which differ from assets/readme's, and
+    where, with the `--only` that draws them again; 1 if any differ."""
+    print(f"Taking {len(names)} pictures of the app again, in light and dark, to compare with {OUT.relative_to(ROOT)}:")
+    stale = []
+    for name in names:
+        parts: list[str] = []
+        missing = False
+        for theme in ["light", "dark"]:
+            old, new = OUT / f"{name}.{theme}.webp", work / f"{name}.{theme}.webp"
+            if name in SHOTS:
+                subprocess.run(["cwebp", "-quiet", "-q", "86", "-resize", "1600", "0", str(shot(work, name, theme)), "-o", str(new)], check=True)
+            else:
+                figure, lossless = WHY[name]
+                drawn(work, figure(work, TILE_LIGHT if theme == "light" else TILE_DARK, faces), f"{name}.{theme}", lossless, work)
+            if not old.exists():
+                missing = True
+                continue
+            # Of the two, only why-app shows the whole window; why-health shows a part of it with
+            # no status bar.
+            parts += [p for p in changed_parts(old, new, name in SHOTS or name == "why-app") if p not in parts]
+        said = f"not in {OUT.relative_to(ROOT)} yet" if missing else f"changed in {' and '.join(parts)}" if parts else "the same"
+        print(f"  {name:<16}{said}")
+        if missing or parts:
+            stale.append(name)
+    if not stale:
+        print("All are as the app now draws them.")
+        return 0
+    print(f"\n{len(stale)} of the {len(names)} have changed. To draw them again:\n")
+    print(f"  uv run --with uharfbuzz --with fonttools python tools/brand/readme.py --only {','.join(stale)}\n")
+    print("Then check that what README.md, docs/user_guide/17-the-app.qmd and tools/brand/homepage.qmd.in")
+    print("say of them, in their alt texts too, still holds.")
+    return 1
+
+
 # Why GroundTruth
 
 
@@ -895,14 +990,14 @@ def embed(picture: Path, box: tuple[float, float, float, float], view: tuple[flo
     )
 
 
-def drawn(work: Path, doc: str, name: str, lossless: bool) -> Path:
-    """`doc` drawn at twice its size, as OUT/`name`.webp: lossless for a drawing of flat colors,
-    and not for one with a map or a window in it."""
+def drawn(work: Path, doc: str, name: str, lossless: bool, into: Path = OUT) -> Path:
+    """`doc` drawn at twice its size, as `name`.webp in `into`: lossless for a drawing of flat
+    colors, and not for one with a map or a window in it."""
     source = work / f"{name}.svg"
     source.write_text(doc)
     raster = work / f"{name}.png"
     png(source, raster, width=TILE_W * 2)
-    out = OUT / f"{name}.webp"
+    out = into / f"{name}.webp"
     quality = ["-lossless", "-z", "9"] if lossless else ["-q", "88"]
     subprocess.run(["cwebp", "-quiet", *quality, str(raster), "-o", str(out)], check=True)
     return out
@@ -1016,7 +1111,7 @@ def mebibytes(n: int) -> str:
 
 
 def why_app(work: Path, t: Tile, f: Faces) -> str:
-    picture = shot(work, "app-bookmarks", t.name)
+    picture = shot(work, WHY_SHOTS["why-app"], t.name)
     title = "GroundTruth's window over the globe, turned to Southeast Asia, the last of three bookmarks kept in its Bookmarks view"
     return tile(t, embed(picture, (0, 0, TILE_W, TILE_H)), title)
 
@@ -1107,7 +1202,7 @@ HEALTH_CROP = (0.43125, 0.0625, 0.56875, 0.56875)
 
 
 def why_health(work: Path, t: Tile, f: Faces) -> str:
-    picture = shot(work, "app-health", t.name)
+    picture = shot(work, WHY_SHOTS["why-health"], t.name)
     w, h = png_size(picture)
     x, y, cw, ch = HEALTH_CROP
     title = "GroundTruth's Layer view checking the health of the world's places with their x and y swapped, which it finds, and says how to fix"
@@ -1689,6 +1784,10 @@ WHY = {
     "why-playground": (why_playground, False),
 }
 
+# The pictures of "Why GroundTruth" that show the app, which --check draws again too, and the
+# screenshot each is drawn from.
+WHY_SHOTS = {"why-app": "app-bookmarks", "why-health": "app-health"}
+
 NAMES = ["hero", "projections", "africa", *SHOTS, *WHY]
 
 
@@ -1696,11 +1795,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--open", action="store_true", help="open what was drawn")
     parser.add_argument("--only", metavar="NAME,...", help="draw only these pictures: " + ", ".join(NAMES))
+    parser.add_argument("--check", action="store_true", help="draw nothing, but say which pictures of the app it now draws otherwise")
     args = parser.parse_args()
     names = args.only.split(",") if args.only else NAMES
     unknown = [n for n in names if n not in NAMES]
     if unknown:
         parser.error(f"no picture is named {', '.join(unknown)}; they are {', '.join(NAMES)}")
+    checked = [n for n in names if n in SHOTS or n in WHY_SHOTS]
+    if args.check and not checked:
+        parser.error(f"--check compares only the pictures of the app: {', '.join([*SHOTS, *WHY_SHOTS])}")
     for tool in [GTX, APP]:
         if not tool.exists():
             sys.exit(f"{tool.relative_to(ROOT)} is missing: build it first")
@@ -1712,6 +1815,8 @@ def main() -> int:
         work = Path(tmp)
         for f in NE.glob("*.geojson"):
             shutil.copy(f, work / f.name)
+        if args.check:
+            return check(work, checked, faces)
         if "hero" in names:
             data = hero_data(work)
             for t in [LIGHT, DARK]:
