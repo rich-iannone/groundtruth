@@ -86,7 +86,12 @@ priv fn format_of(path: str, p: Parsed, writing: bool) -> Format fails { Failure
     let lower = std.text.lower(ext)
     let parts: Vec<str> = ["shx", "dbf", "prj", "cpg", "qix", "sbn", "sbx"]
     if parts.contains(lower) { fail usage("`$path` is one of the files of a shapefile; give its .shp") }
-    let known: Vec<str> = ["kml", "kmz", "gml", "gpx", "tif", "tiff"]
+    if lower == "tif" || lower == "tiff" {
+        let made = if writing { "`gtx rasterize` burns a layer into one" } else { "`gtx raster-info` describes it" }
+        let message = "`$path` is a raster, a GeoTIFF, where a layer is needed; $made, and `gtx ops` lists the operations on rasters"
+        fail Failure { code: "format-raster", message, usage: true }
+    }
+    let known: Vec<str> = ["kml", "kmz", "gml", "gpx"]
     let what = if writing { "write" } else { "read" }
     if known.contains(lower) {
         fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far")
@@ -159,7 +164,7 @@ priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fai
     }
 }
 
-priv fn write_bytes(path: str, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
     try {
         if path == "-" || path == "" {
             std.sys.Stdio.write_out(bytes)?
@@ -557,32 +562,36 @@ priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed, wh
             let upper = upper_extension(path)
             let prj: [u8] = w.prj
             let cpg: [u8] = w.cpg
+            let notes = binary_notes(p, "a shapefile", w.warnings.clone())
             let files: Vec<(str, Vec<u8>)> = [
-                (path.clone(), w.shp.clone()),
-                (beside(path, "shx", upper), w.shx.clone()),
-                (beside(path, "dbf", upper), w.dbf.clone()),
+                (path.clone(), move w.shp),
+                (beside(path, "shx", upper), move w.shx),
+                (beside(path, "dbf", upper), move w.dbf),
                 (beside(path, "prj", upper), prj.to_vec()),
                 (beside(path, "cpg", upper), cpg.to_vec()),
             ]
-            return (files, binary_notes(p, "a shapefile", w.warnings.clone()))
+            return (files, notes)
         },
         .FlatGeobuf => {
             let w = try { gtx.io.flatgeobuf.write(l)? } catch {
                 gtx.io.flatgeobuf.Error { code, message } => fail failure(code, "$what: $message"),
             }
-            return ([(path.clone(), w.bytes.clone())], binary_notes(p, "FlatGeobuf", w.warnings.clone()))
+            let notes = binary_notes(p, "FlatGeobuf", w.warnings.clone())
+            return ([(path.clone(), move w.bytes)], notes)
         },
         .GeoParquet => {
             let w = try { gtx.io.geoparquet.write(l)? } catch {
                 gtx.io.geoparquet.Error { code, message } => fail failure(code, "$what: $message"),
             }
-            return ([(path.clone(), w.bytes.clone())], binary_notes(p, "GeoParquet", w.warnings.clone()))
+            let notes = binary_notes(p, "GeoParquet", w.warnings.clone())
+            return ([(path.clone(), move w.bytes)], notes)
         },
         .Arrow(stream) => {
             let w = try { gtx.io.arrow.write(l, gtx.io.arrow.WriteOptions { stream })? } catch {
                 gtx.io.arrow.Error { code, message } => fail failure(code, "$what: $message"),
             }
-            return ([(path.clone(), w.bytes.clone())], binary_notes(p, "Arrow IPC", w.warnings.clone()))
+            let notes = binary_notes(p, "Arrow IPC", w.warnings.clone())
+            return ([(path.clone(), move w.bytes)], notes)
         },
         .GeoPackage => {
             let o = gtx.io.geopackage.WriteOptions.defaults()
@@ -590,7 +599,8 @@ priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed, wh
             let w = try { gtx.io.geopackage.write(l, o)? } catch {
                 gtx.io.geopackage.Error { code, message } => fail failure(code, "$what: $message"),
             }
-            return ([(path.clone(), w.bytes.clone())], binary_notes(p, "a GeoPackage", w.warnings.clone()))
+            let notes = binary_notes(p, "a GeoPackage", w.warnings.clone())
+            return ([(path.clone(), move w.bytes)], notes)
         },
     }
     let bytes: [u8] = text
@@ -684,7 +694,7 @@ priv fn digests_of(files: [(str, Vec<u8>)]) -> Vec<gtx.ops.FileDigest> {
 /// Writes the files of `out`, made from `l` for `path`, and gives what was lost and what a reader
 /// might not know about it.
 priv fn write_out(l: gtx.table.Layer, path: str, out: LayerOut) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
-    for (file, bytes) in out.files { write_bytes(file, bytes.clone())? }
+    for (file, bytes) in out.files { write_bytes(file, bytes)? }
     let warnings = out.warnings.clone()
     if out.format == .Shapefile { remove_indexes(path, mut warnings)? }
     if out.format == .GeoPackage && path != "" && path != "-" { remove_journals(path, mut warnings)? }
@@ -745,7 +755,7 @@ priv fn write_layers(parts: [(str, gtx.table.Layer)], dir: str, format: Format, 
     } catch {
         std.sys.IoError { kind, path } => fail failure("io", "cannot make the directory `$path`: ${kind.message()}"),
     }
-    for (file, bytes) in files { write_bytes(file, bytes.clone())? }
+    for (file, bytes) in files { write_bytes(file, bytes)? }
     let warnings: Vec<str> = []
     for (name, _) in parts {
         let path = layer_file(dir, name, format)
