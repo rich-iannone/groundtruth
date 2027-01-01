@@ -1,0 +1,385 @@
+namespace gtx.app
+
+// Rasters: opened and colored, restyled step by step, pointed at, run through the tools as `gtx`
+// runs them, kept in a project and opened again; and the Earth's elevation, added and run on.
+
+priv const ALPS: str = "tests/fixtures/raster/alps.tif"
+priv const RGB: str = "tests/fixtures/raster/rgb.tif"
+priv const CLASSES: str = "tests/fixtures/raster/classes.tif"
+
+/// The toolbar's tool called `key`, as the window is now.
+priv fn toolbar_tool(s: App, key: str) -> Option<Tool> {
+    for g in toolbar_groups(s) {
+        for t in g.tools {
+            if t.key == key { return .Some(t.clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether the palette, searched for `text`, offers an item called `title`.
+priv fn offers(mut s: App, text: str, title: str) -> bool {
+    let _ = sent(mut s, Msg.Palette { on: true })
+    let _ = sent(mut s, Msg.Query { text: text.clone() })
+    let found = for it in s.items {
+        if it.title == title { break true }
+    } else {
+        false
+    }
+    let _ = sent(mut s, Msg.Palette { on: false })
+    found
+}
+
+/// An Earth in memory, at `/earth`: the fixtures' countries, with the app's own elevation.
+priv fn earth_in_memory(countries: [u8], elevation: [u8]) -> Option<Earth> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/earth")?
+    std.sys.Fs.write("/earth/countries.geojson", countries.to_vec())?
+    std.sys.Fs.write("/earth/elevation.tif", elevation.to_vec())?
+    Earth.load("/earth")
+}
+
+test "a raster opens colored as its file suggests, and has no table" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([COUNTRIES, ALPS, RGB, CLASSES]))
+        assert s.files.len() == 4 && s.rasters.len() == 3 && s.note == ""
+        let c = file_called(s, "countries") ?? 9
+        let a = file_called(s, "alps") ?? 9
+        let rgb = file_called(s, "rgb") ?? 9
+        let classes = file_called(s, "classes") ?? 9
+        assert !s.files[c].is_raster() && s.files[a].is_raster() && s.files[rgb].is_raster() && s.files[classes].is_raster()
+        assert s.files[a].summary == "180 × 120 cells, 1 band of float32" && s.files[a].kinds == [true, false, false]
+        // Heights are colored as heights, shaded; three bytes as red, green and blue; classes by
+        // their palette, cell by cell.
+        let l = s.files[a].look.raster
+        assert l.ramp == "elevation" && l.stretch == .Range && l.low == -11000.0 && l.high == 8800.0 && l.shade == 0.6 && s.files[a].look.smooth
+        assert s.files[rgb].look.raster.rgb == .Some((0, 1, 2)) && s.files[rgb].look.smooth
+        assert s.files[classes].look.raster.palette && !s.files[classes].look.smooth
+        // Each is painted, its picture on the map, with the values its colors run between and
+        // its bands' statistics.
+        let k = s.raster_of(a) ?? 9
+        let sr = s.rasters[k]
+        assert sr.painted == .Some(l.clone()) && sr.low == -11000.0 && sr.high == 8800.0 && sr.level == 0 && sr.full_width == 180
+        assert sr.stats.len() == 1 && sr.stats[0].count > 0 && sr.stats[0].min < sr.stats[0].max
+        assert s.map is .Some(m) && m.has_picture(raster_source(s.files[a].id)) && m.has_picture(raster_source(s.files[classes].id))
+        // Its legend is its ramp's heights.
+        assert s.legends[a].entries.len() > 0
+        // A raster has no table: Table is grayed, saying why, and the palette does not offer it.
+        let _ = sent(mut s, Msg.Activate { file: a })
+        assert s.active_raster()
+        assert toolbar_tool(s, "table") is .Some(t) && !t.enabled && std.text.contains(t.tip, RASTER_NO_TABLE)
+        assert !offers(mut s, "table", "Show the table")
+        let _ = sent(mut s, Msg.Activate { file: c })
+        assert toolbar_tool(s, "table") is .Some(t) && t.enabled
+        assert offers(mut s, "table", "Show the table")
+        // A raster on a URL is not opened: only files on this computer are.
+        let u = framed(args_of(["https://example.com/dem.tif"]))
+        assert u.files.len() == 0 && u.rasters.len() == 0
+    }
+}
+
+test "a raster's colors change a step at a time: its band, ramp, stretch, shading and smoothing" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = framed(args_of([ALPS, RGB]))
+        let a = file_called(s, "alps") ?? 9
+        let rgb = file_called(s, "rgb") ?? 9
+        let _ = sent(mut s, Msg.Activate { file: a })
+        let k = s.raster_of(a) ?? 9
+        let at = s.steps.at
+        // Over another ramp, its values are stretched from their percentiles.
+        let _ = sent(mut s, Msg.RasterRamp { ramp: "viridis" })
+        let l = s.files[a].look.raster
+        assert l.ramp == "viridis" && l.stretch == .Percent && l.low == 2.0 && l.high == 98.0 && s.undo_label() == "Color alps viridis"
+        assert s.rasters[k].painted == .Some(l.clone()) && s.rasters[k].low > s.rasters[k].stats[0].min && s.rasters[k].high < s.rasters[k].stats[0].max
+        // From the lowest to the highest.
+        let _ = sent(mut s, Msg.RasterStretch { stretch: .MinMax })
+        assert s.files[a].look.raster.stretch == .MinMax && s.undo_label() == "Stretch alps"
+        assert s.rasters[k].low == s.rasters[k].stats[0].min && s.rasters[k].high == s.rasters[k].stats[0].max
+        // Over a range written: from what it was, then from the values written.
+        let _ = sent(mut s, Msg.RasterStretch { stretch: .Range })
+        assert s.files[a].look.raster.low == s.rasters[k].stats[0].min
+        let _ = sent(mut s, Msg.RasterLimitText { high: false, text: "500" })
+        let _ = sent(mut s, Msg.RasterLimitText { high: true, text: "abc" })
+        let _ = sent(mut s, Msg.RasterLimits)
+        assert s.note == "write the low and high values as numbers, as 0 and 2500" && s.files[a].look.raster.low != 500.0
+        let _ = sent(mut s, Msg.RasterLimitText { high: true, text: "100" })
+        let _ = sent(mut s, Msg.RasterLimits)
+        assert s.note == "the low value must be under the high one"
+        let _ = sent(mut s, Msg.RasterLimitText { high: true, text: " 3000 " })
+        let _ = sent(mut s, Msg.RasterLimits)
+        assert s.files[a].look.raster.stretch == .Range && s.files[a].look.raster.low == 500.0 && s.files[a].look.raster.high == 3000.0
+        assert s.raster_low == "" && s.raster_high == "" && s.rasters[k].low == 500.0 && s.rasters[k].high == 3000.0
+        // Turned around, shaded, and drawn cell by cell.
+        let _ = sent(mut s, Msg.RasterInvert { on: true })
+        assert s.files[a].look.raster.invert && s.undo_label() == "Invert the colors of alps"
+        let _ = sent(mut s, Msg.RasterShade { shade: 1.5 })
+        assert s.files[a].look.raster.shade == 1.0 && s.undo_label() == "Shading of alps"
+        let _ = sent(mut s, Msg.RasterSmooth { on: false })
+        assert !s.files[a].look.smooth && s.undo_label() == "Draw the cells of alps"
+        // Back to heights: stretched over the Earth's, as they are.
+        let _ = sent(mut s, Msg.RasterRamp { ramp: "elevation" })
+        assert s.files[a].look.raster.stretch == .Range && s.files[a].look.raster.low == -11000.0
+        // Each is a step, undone in turn.
+        assert s.steps.at > at
+        while s.steps.at > at { let _ = sent(mut s, Msg.Undo) }
+        assert s.files[a].look.raster.ramp == "elevation" && s.files[a].look.raster.shade == 0.6 && !s.files[a].look.raster.invert && s.files[a].look.smooth
+        assert s.rasters[k].painted == .Some(s.files[a].look.raster.clone())
+        // Three bands: one of them, and red, green and blue again; one band cannot be.
+        let _ = sent(mut s, Msg.Activate { file: rgb })
+        let _ = sent(mut s, Msg.RasterBand { band: 1 })
+        assert s.files[rgb].look.raster.band == 1 && s.files[rgb].look.raster.rgb == .None && s.undo_label() == "Color band 2 of rgb"
+        let _ = sent(mut s, Msg.RasterRgb)
+        assert s.files[rgb].look.raster.rgb == .Some((0, 1, 2)) && s.undo_label() == "Color rgb as red, green and blue"
+        let _ = sent(mut s, Msg.Activate { file: a })
+        let _ = sent(mut s, Msg.RasterRgb)
+        assert s.note == "`alps` has 1 band(s): red, green and blue need 3" && s.files[a].look.raster.rgb == .None
+    }
+}
+
+test "a raster is pointed at for its cells' values, and its panels are drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gtx.vfs.Net.Off, ui.WindowHost, ui.desktop.Host.Memory } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256, 1280.0, 800.0)
+        let s = framed(args_of([ALPS]))
+        let pics = Pictures.new()
+        let k = s.raster_of(0) ?? 9
+        // Its cells where they are, and none off it.
+        assert cells_at(s.rasters[k], gtx.geom.xy(9.0, 46.0)) is .Some(values) && values.len() == 1 && values[0].is_finite()
+        assert cells_at(s.rasters[k], gtx.geom.xy(0.0, 0.0)) == .None
+        // Clicked, it is locked in the Inspector, which shows the value there.
+        let _ = sent(mut s, Msg.Tab { tab: .Inspect })
+        s.side = true
+        click_at(mut s, 9.0, 46.0)
+        assert s.pinned is .Some(h) && s.file_of(h.source) == .Some(0)
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
+        let body = ui.key("root").child("main").child("body").child("side").child("pane").child("body")
+        assert w.rect_of(body.child("values")) is .Some(_) && w.rect_of(body.child("list").index(0).child("v")) is .Some(_)
+        // The Layer view's Style: its ramps, its stretch, its shading; clicked, they restyle it.
+        let _ = sent(mut s, Msg.Tab { tab: .Layer })
+        let _ = sent(mut s, Msg.LayerPart { part: .Style })
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert w.rect_of(body.child("ramps").index(0)) is .Some(_) && w.rect_of(body.child("shade").child("d")) is .Some(_)
+        assert w.rect_of(body.child("stretch_h")) == .None
+        let ramps = gtx.raster.ramp_names()
+        assert clicked(mut w, mut s, body.child("ramps").index(1))
+        assert s.files[0].look.raster.ramp == ramps[1]
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert clicked(mut w, mut s, body.child("stretch").child("minmax"))
+        assert s.files[0].look.raster.stretch == .MinMax
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert clicked(mut w, mut s, body.child("shade").child("a"))
+        assert s.files[0].look.raster.shade == 0.0
+        // Its Info: its cells, its bands and their values.
+        let _ = sent(mut s, Msg.LayerPart { part: .Info })
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert w.rect_of(body.child("cell")) is .Some(_) && w.rect_of(body.child("list").index(0).child("stats")) is .Some(_)
+        // The Tools view, on a tool of features, says how to run it on one.
+        let _ = sent(mut s, Msg.Tool { at: tool_at("centroid") })
+        w.invalidate()
+        settle(mut s, mut sh, mut w, mut pics)
+        assert w.rect_of(body.child("guide").child("why")) is .Some(_)
+        assert s.tool_command().1 == "it runs on a layer of features, and `alps` is a raster: pick another in the layers"
+    }
+}
+
+test "the terrain tools run on a raster as gtx runs them, and on the Earth's elevation" {
+    let alps = provide { std.sys.Host } { std.sys.Fs.read(ALPS)? }
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    let elevation = provide { std.sys.Host } { std.sys.Fs.read("assets/earth/elevation.tif")? }
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/alps.tif", alps)?
+            std.sys.Fs.write("/work/countries.geojson", countries)?
+            let s = App.new()
+            s.earth = earth_in_memory(countries, elevation)?
+            s.pane_w = 760.0
+            s.pane_h = 520.0
+            s.ratio = 2.0
+            s.open(args_of(["/work/alps.tif", "/work/countries.geojson"]))
+            s.fit()
+            let a = file_called(s, "alps") ?? 9
+            let c = file_called(s, "countries") ?? 9
+            let _ = sent(mut s, Msg.Activate { file: a })
+            // Shaded as `gtx hillshade` shades it, recorded in the op log as made in the project.
+            let _ = sent(mut s, Msg.ToolFor { command: "hillshade", params: [], run: true })
+            assert s.tool_command().0 == "gtx hillshade /work/alps.tif alps-hillshade.tif"
+            s.run_job()
+            assert s.tool_error == "" && s.files.len() == 3 && s.files[s.active].name == "alps-hillshade" && s.files[s.active].is_raster()
+            assert s.files[s.active].data == "data/alps-hillshade.tif" && s.files[s.active].summary == "180 × 120 cells, 1 band of uint8"
+            assert s.held.len() == 1 && s.held[0].0 == "data/alps-hillshade.tif" && s.undo_label() == "Hillshade: alps"
+            assert s.steps.list[s.steps.at - 1].entry is .Some(e) && e.op == "raster.hillshade@1" && e.input == "/work/alps.tif" && e.output == "data/alps-hillshade.tif"
+            // A tool run on what it made reads that from what is held.
+            let _ = sent(mut s, Msg.ToolFor { command: "contour", params: [("interval", "50")], run: true })
+            s.run_job()
+            assert s.tool_error == "" && s.files[s.active].name == "alps-hillshade-contour" && !s.files[s.active].is_raster() && s.rows_in(s.active) > 0
+            assert s.files[s.active].data == "data/alps-hillshade-contour.geojson"
+            assert s.steps.list[s.steps.at - 1].entry is .Some(e) && e.input == "data/alps-hillshade.tif"
+            // A report is shown, and adds no file.
+            let n = s.files.len()
+            let _ = sent(mut s, Msg.Activate { file: a })
+            let _ = sent(mut s, Msg.ToolFor { command: "raster-info", params: [], run: true })
+            s.run_job()
+            assert s.tool_error == "" && s.files.len() == n && std.text.contains(s.tool_text, "180 × 120 cells, 1 band of float32")
+            // The Earth's elevation is a raster tools can name, by its file, without opening it.
+            let choices = s.raster_choices()
+            assert choices.len() == 3 && choices[choices.len() - 1].token == EARTH_ELEVATION && choices[choices.len() - 1].title == "Earth's elevation"
+            let _ = sent(mut s, Msg.Activate { file: c })
+            let _ = sent(mut s, Msg.ToolFor { command: "zonal-stats", params: [("raster", EARTH_ELEVATION), ("stats", "mean,max")], run: true })
+            assert s.tool_command().0 == "gtx zonal-stats /work/countries.geojson countries-zonal-stats.geojson --raster /earth/elevation.tif --stats mean,max"
+            s.run_job()
+            assert s.tool_error == "" && s.files[s.active].name == "countries-zonal-stats" && s.rows_in(s.active) == 177
+            assert s.steps.list[s.steps.at - 1].entry is .Some(e) && e.read.len() == 2 && e.read[1].path == "/earth/elevation.tif"
+            assert s.map is .Some(m) && m.sources[s.src(s.active) ?? 0].layer.field_index("mean") is .Some(_)
+            // Added, it is a layer of its own, which the tools name by its file, and only once.
+            s.add_elevation()
+            let e = file_called(s, "elevation") ?? 99
+            assert e < s.files.len() && s.files[e].path == "/earth/elevation.tif" && s.files[e].summary == "2,160 × 1,080 cells, 1 band of int16"
+            assert s.undo_label() == "Add the elevation" && s.files[e].look.raster.ramp == "elevation"
+            let named = s.raster_choices()
+            assert named.len() == 3 && named[named.len() - 1].token == "elevation"
+            // Every terrain tool runs on it.
+            for command in ["hillshade", "slope", "aspect"] {
+                let _ = sent(mut s, Msg.Activate { file: e })
+                let _ = sent(mut s, Msg.ToolFor { command: command.clone(), params: [], run: true })
+                s.run_job()
+                assert s.tool_error == "" && s.files[s.active].name == "elevation-$command" && s.files[s.active].is_raster()
+                assert s.files[s.active].summary == "2,160 × 1,080 cells, 1 band of ${if command == "hillshade" { "uint8" } else { "float32" }}"
+                // Of other values than heights, it is not colored as heights, though it is named for them.
+                let k = s.raster_of(s.active) ?? 99
+                assert s.files[s.active].look.raster.ramp == "gray" && k < s.rasters.len() && !s.rasters[k].heights
+            }
+            // Nor are the classes of a reclassification, whose band keeps its name; a clip is heights still.
+            for (command, param, value, heights) in [("reclassify", "mapping", "[-inf,0)=0;[0,inf]=1", false), ("raster-clip", "bbox", "5,43,17,49", true)] {
+                let _ = sent(mut s, Msg.Activate { file: e })
+                let _ = sent(mut s, Msg.ToolFor { command: command.clone(), params: [(param.clone(), value.clone())], run: true })
+                s.run_job()
+                let k = s.raster_of(s.active) ?? 99
+                assert s.tool_error == "" && s.files[s.active].name == "elevation-$command" && k < s.rasters.len() && s.rasters[k].heights == heights
+                assert s.files[s.active].look.raster.ramp == (if heights { "elevation" } else { "gray" })
+            }
+            let _ = sent(mut s, Msg.Activate { file: e })
+            let _ = sent(mut s, Msg.ToolFor { command: "contour", params: [("levels", "0")], run: true })
+            s.run_job()
+            assert s.tool_error == "" && s.files[s.active].name == "elevation-contour" && s.rows_in(s.active) > 100
+            // A raster made here is exported as a COG, and is in that file from then on.
+            let made = file_called(s, "elevation-slope") ?? 99
+            assert s.export_raster(made, "/work/slope.tif") == "exported `elevation-slope`, 2,160 × 1,080 cells, to `/work/slope.tif`"
+            assert s.files[made].data == "data/elevation-slope.tif" && s.files[made].path == ""
+            assert gtx.cli.open_raster("/work/slope.tif", 0)?.raster.width == 2160
+            assert s.export_raster(made, "https://example.com/slope.tif").starts_with("cannot export: only files on this computer can be written")
+            // Removed, a raster comes back with its cells when undone.
+            let rasters = s.rasters.len()
+            let _ = sent(mut s, Msg.Remove { file: e })
+            assert file_called(s, "elevation") == .None
+            let _ = sent(mut s, Msg.Undo)
+            let back = file_called(s, "elevation") ?? 99
+            assert back < s.files.len() && s.raster_of(back) is .Some(_) && s.rasters.len() == rasters
+        }
+    }
+}
+
+test "a project keeps how its rasters are colored, the rasters it made, and opens them again" {
+    let alps = provide { std.sys.Host } { std.sys.Fs.read(ALPS)? }
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/alps.tif", alps)?
+            let s = framed(args_of(["/work/alps.tif"]))
+            let _ = sent(mut s, Msg.RasterRamp { ramp: "magma" })
+            let _ = sent(mut s, Msg.RasterStretch { stretch: .StdDev })
+            let _ = sent(mut s, Msg.RasterInvert { on: true })
+            let _ = sent(mut s, Msg.RasterShade { shade: 0.3 })
+            let _ = sent(mut s, Msg.RasterSmooth { on: false })
+            let _ = sent(mut s, Msg.ToolFor { command: "slope", params: [("unit", "percent")], run: true })
+            s.run_job()
+            assert s.tool_error == "" && s.files.len() == 2 && s.files[s.active].data == "data/alps-slope.tif"
+            let _ = sent(mut s, Msg.RasterRamp { ramp: "reds" })
+            // Saved: the raster made goes in `data/` as a GeoTIFF; how each is colored is kept.
+            assert s.save_project("/work/Peaks.gt") && s.note == "saved “Peaks”"
+            let files = gtx.project.files_in("/work/Peaks.gt")?
+            assert files == ["bookmarks.geojson", "data/alps-slope.tif", "measurements.geojson", "oplog.jsonl", "project.json"]
+            let kept = gtx.project.Project.parse(std.bytes.to_str(std.sys.Fs.read("/work/Peaks.gt/project.json")?) ?? "")?
+            assert kept.layers.len() == 2 && kept.layers[1].source == "../alps.tif" && kept.layers[0].source == "data/alps-slope.tif"
+            assert kept.layers[1].style.raster is .Some(r) && r.color == "band" && r.band == 1 && r.ramp == "magma" && r.stretch == "stddev" && r.stdevs == 2.0 && r.invert && r.shade == 0.3 && !r.smooth
+            assert kept.layers[0].style.raster is .Some(r) && r.ramp == "reds" && r.stretch == "percent"
+            assert gtx.cli.open_raster("/work/Peaks.gt/data/alps-slope.tif", 0)?.raster.width == 180
+            // Opened again, as it was.
+            s.clear_map("New map")
+            s.open_project("/work/Peaks.gt")
+            assert s.note == "opened “Peaks”" && s.files.len() == 2 && s.rasters.len() == 2
+            assert s.project is .Some(p) && p.missing.len() == 0
+            let a = file_called(s, "alps") ?? 9
+            let m = file_called(s, "alps-slope") ?? 9
+            let l = s.files[a].look.raster
+            assert s.files[a].is_raster() && l.ramp == "magma" && l.stretch == .StdDev && l.invert && l.shade == 0.3 && !s.files[a].look.smooth
+            assert s.files[m].is_raster() && s.files[m].look.raster.ramp == "reds" && s.files[m].data == "data/alps-slope.tif"
+            assert s.rasters[s.raster_of(a) ?? 9].painted == .Some(l.clone())
+            // A style that names a band the raster does not have is put aside for how it starts.
+            let pj = std.bytes.to_str(std.sys.Fs.read("/work/Peaks.gt/project.json")?) ?? ""
+            std.sys.Fs.write("/work/Peaks.gt/project.json", std.bytes.of_str(std.text.replace(pj, "\"ramp\": \"magma\"", "\"band\": 4, \"ramp\": \"magma\"")))?
+            s.clear_map("New map")
+            s.open_project("/work/Peaks.gt")
+            let again = file_called(s, "alps") ?? 9
+            assert s.files[again].look.raster.band == 0 && s.files[again].look.raster.ramp == "elevation"
+            // A raster that is not there is said, and the rest open.
+            std.sys.Fs.remove("/work/alps.tif")?
+            s.clear_map("New map")
+            s.open_project("/work/Peaks.gt")
+            assert s.files.len() == 1 && s.project is .Some(p) && p.missing.len() == 1 && p.missing[0].name == "alps"
+        }
+    }
+}
+
+test "the Earth's elevation saved in a project is this app's, wherever another had it" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read(COUNTRIES)? }
+    let alps = provide { std.sys.Host } { std.sys.Fs.read(ALPS)? }
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, gtx.vfs.Net.Off } {
+            let s = App.new()
+            // An elevation small enough to test with quickly.
+            s.earth = earth_in_memory(countries, alps)?
+            s.pane_w = 760.0
+            s.pane_h = 520.0
+            s.ratio = 2.0
+            s.rebuild([], true)
+            s.add_elevation()
+            assert s.files.len() == 1 && s.files[0].path == "/earth/elevation.tif"
+            assert s.save_project("/work/Heights.gt")
+            let pj = std.bytes.to_str(std.sys.Fs.read("/work/Heights.gt/project.json")?) ?? ""
+            assert std.text.contains(pj, "\"source\": \"/earth/elevation.tif\"")
+            std.sys.Fs.write("/work/Heights.gt/project.json", std.bytes.of_str(std.text.replace(pj, "/earth/elevation.tif", "/Applications/GroundTruth.app/Contents/Resources/earth/elevation.tif")))?
+            s.clear_map("New map")
+            s.open_project("/work/Heights.gt")
+            assert s.files.len() == 1 && s.files[0].path == "/earth/elevation.tif" && s.files[0].is_raster()
+            assert s.project is .Some(p) && p.missing.len() == 0
+        }
+    }
+}
+
+test "--elevation opens the Earth's elevation over the files, or says why it cannot" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let (o, why) = parsed(args_of([COUNTRIES, "--elevation"]))
+        assert why == "" && o is .Some(x) && x.elevation
+        let s = framed(args_of([COUNTRIES]))
+        s.earth = Earth.load("assets/earth")
+        assert s.elevation_path() == "assets/earth/elevation.tif"
+        assert offers(mut s, "elevation", "Add the Earth's elevation to the layers")
+        if o is .Some(x) { assert start(mut s, x) == "" }
+        assert s.files.len() == 2 && s.files[s.order[0]].name == "elevation" && s.active == s.order[0]
+        // Without an Earth, there is none to open.
+        let (none, said) = started(args_of([COUNTRIES, "--elevation"]))
+        assert said == "`--elevation`: there is no Earth here, so no elevation to open" && none.files.len() == 1
+    }
+}
+
+test "a project names the same ramps and stretches as the rasters' colors" {
+    assert gtx.project.raster_ramps() == gtx.raster.ramp_names()
+    let stretches: Vec<str> = []
+    for st in gtx.raster.Stretch.all() { stretches.push(st.name()) }
+    assert gtx.project.stretches() == stretches
+}
