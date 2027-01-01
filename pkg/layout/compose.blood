@@ -1,0 +1,629 @@
+/// Drawing a layout onto its page. Each element is drawn in its frame, in order, over those
+/// before it: a map with what it shows, its labels, credit and edge, and, for an inset, the frame
+/// of the map it is an inset of; a title and text set in lines that fit their frame's width; a
+/// legend of what its map shows, in columns; a scale bar in lengths easy to read; and a north
+/// arrow pointing to the north at its map's center.
+namespace gtx.layout
+
+/// A layout drawn onto its page.
+pub struct Composed {
+    /// What is drawn on the page, for `Scene.pdf`, `Scene.svg` and `Scene.png` to write.
+    pub scene: gtx.render.Scene
+    /// The view each map is drawn with, in order: its pixels are points on the page.
+    pub views: Vec<gtx.render.Viewport>
+    /// What could not be drawn as the layout has it: text cut off, a legend with nothing in it.
+    pub warnings: Vec<str>
+}
+
+/// The room a map kept clear around its data when it shows all of it, in a style's pixels.
+pub const FIT_PADDING: f64 = 8.0
+
+/// The height of the font's capitals, and how far above the baseline its tallest letters reach,
+/// in ems.
+priv const CAP: f64 = 0.729
+priv const ASCENT: f64 = 0.78
+
+/// The space between lines of text, in ems.
+priv const LEADING: f64 = 1.2
+
+/// The smallest a title and a legend are set, shrunk to fit, in points.
+priv const SMALLEST_TITLE: f64 = 6.0
+priv const SMALLEST_LEGEND: f64 = 4.0
+
+/// Meters to a foot and a mile.
+priv const FOOT: f64 = 0.3048
+priv const MILE: f64 = 1609.344
+
+/// A frame on the page, in points from its top left corner.
+@derive(Copy, Eq, Show)
+priv struct Frame {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv fn frame_of(e: Element) -> Frame { Frame { x: e.x * POINTS_PER_MM, y: e.y * POINTS_PER_MM, w: e.width * POINTS_PER_MM, h: e.height * POINTS_PER_MM } }
+
+priv fn map_failure(id: str, e: gtx.render.Error) -> Error { Error { code: "layout-map", message: "map `$id`: ${e.message}" } }
+
+/// Draws `lay` onto its page, its maps with `maps`, one for each in order, and their rasters as
+/// pictures with `dpi` pixels to the inch, made with `p`.
+pub fn compose(lay: Layout, maps: [gtx.render.LiveMap], dpi: f64, mut p: gtx.render.Painter) -> Composed fails { Error } {
+    let of: Vec<u64> = []
+    for k in 0..maps.len() { of.push(k) }
+    compose_sharing(lay, maps, of, dpi, mut p)?
+}
+
+/// `compose`, drawing map `k` with `maps[of[k]]`: maps with the same style, data and CRS, as an
+/// inset often has, can share one.
+pub fn compose_sharing(lay: Layout, maps: [gtx.render.LiveMap], of: [u64], dpi: f64, mut p: gtx.render.Painter) -> Composed fails { Error } {
+    let at = lay.maps()
+    if of.len() != at.len() { fail Error { code: "layout-map", message: "the layout has ${at.len()} maps, not ${of.len()}" } }
+    for k in of {
+        if k >= maps.len() { fail Error { code: "layout-map", message: "the layout's maps are drawn with ${maps.len()}, not ${k + 1}" } }
+    }
+    let pw = lay.page.width * POINTS_PER_MM
+    let ph = lay.page.height * POINTS_PER_MM
+    let sc = gtx.render.Scene.new(pw, ph)
+    sc.rect(0.0, 0.0, pw, ph, lay.page.background, .None)
+    let views: Vec<gtx.render.Viewport> = []
+    for k in 0..at.len() { views.push(view_of(lay.elements[at[k]], maps[of[k]])?) }
+    let warnings: Vec<str> = []
+    let k: u64 = 0
+    for i in 0..lay.elements.len() {
+        let e = lay.elements[i]
+        let f = frame_of(e)
+        match e.kind {
+            .Map => {
+                let m = maps[of[k]]
+                draw_map(e, m, views[k], f, dpi, mut sc, mut p)?
+                if e.inset_of != "" {
+                    let j = lay.map_index(e.inset_of) ?? k
+                    let main = lay.elements[at[j]]
+                    draw_extent(maps[of[j]], views[j], frame_of(main), m, views[k], f, mut sc)
+                }
+                if e.credit != "" { draw_credit(e.credit, f, mut sc) }
+                if e.border > 0.0 { sc.rect(f.x, f.y, f.w, f.h, clear(), .Some(gtx.render.Pen { color: e.border_color, width: e.border })) }
+                k += 1
+            },
+            .Title => draw_title(e, f, mut sc, mut warnings),
+            .Text => draw_text(e, f, mut sc, mut warnings),
+            .Legend => {
+                let j = lay.map_index(e.map) ?? 0
+                let groups = if e.groups.len() > 0 { e.groups.clone() } else { maps[of[j]].legend(views[j], e.layers) }
+                draw_legend(e, groups, f, mut sc, mut warnings)
+            },
+            .ScaleBar => {
+                let j = lay.map_index(e.map) ?? 0
+                draw_scale_bar(e, maps[of[j]], views[j], f, mut sc, mut warnings)
+            },
+            .NorthArrow => {
+                let j = lay.map_index(e.map) ?? 0
+                draw_north_arrow(e, maps[of[j]], views[j], f, mut sc, mut warnings)
+            },
+            .Box => {
+                let pen: Option<gtx.render.Pen> = if e.border > 0.0 { .Some(gtx.render.Pen { color: e.border_color, width: e.border }) } else { .None }
+                sc.rect(f.x, f.y, f.w, f.h, e.fill, pen)
+            },
+        }
+    }
+    Composed { scene: sc, views, warnings }
+}
+
+// ---- Maps
+
+/// The points to a style's pixel an inset is drawn at: its lines and circles half as wide as the
+/// map's, as an overview of it.
+pub const INSET_RATIO: f64 = 0.375
+
+/// The view map element `e` is drawn with, by `m`: what its `extent` frames, or its `bbox`, or
+/// its `center` and `scale`, or all of its data, at the scale it gives. Its pixels are points.
+priv fn view_of(e: Element, m: gtx.render.LiveMap) -> gtx.render.Viewport fails { Error } {
+    let f = frame_of(e)
+    let w = std.f64.max(std.f64.ceil(f.w), 1.0).to_u64()
+    let h = std.f64.max(std.f64.ceil(f.h), 1.0).to_u64()
+    let ratio = if e.inset_of != "" { INSET_RATIO } else { gtx.render.POINTS_PER_PIXEL }
+    let v = try {
+        if e.extent is .Some(b) {
+            m.fit_extent(b, w, h, 0.0, ratio)?
+        } else if e.bbox is .Some(b) {
+            m.fit_box(b, w, h, 0.0, ratio)?
+        } else {
+            m.fit(w, h, FIT_PADDING, ratio)?
+        }
+    } catch {
+        x => fail map_failure(e.id, x),
+    }
+    if e.center is .Some(c) {
+        let at = m.projected(c) ?? fail Error { code: "layout-map", message: "map `${e.id}`: its center, ${c.x}, ${c.y}, has no place in its CRS" }
+        v.x = at.x
+        v.y = at.y
+    }
+    if e.scale > 0.0 {
+        let k = ground_per_unit(m, v) ?? fail Error { code: "layout-map", message: "map `${e.id}`: its scale cannot be measured at its center" }
+        v.scale = k * 72.0 / (0.0254 * e.scale)
+    }
+    v
+}
+
+/// The meters on the ground a projected unit of `m` spans across view `v`'s center, east to
+/// west; `.None` where that cannot be measured.
+pub fn ground_per_unit(m: gtx.render.LiveMap, v: gtx.render.Viewport) -> Option<f64> {
+    if !(v.scale > 0.0) { return .None }
+    let d = v.width.to_f64() / v.scale / 1000.0
+    let a = m.lonlat(gtx.geom.xy(v.x - d / 2.0, v.y)) ?? return .None
+    let b = m.lonlat(gtx.geom.xy(v.x + d / 2.0, v.y)) ?? return .None
+    let k = gtx.geom.haversine(a, b) / d
+    if k > 0.0 && k.is_finite() { .Some(k) } else { .None }
+}
+
+/// The scale view `v` of `m` is drawn at on paper, as the N of 1:N; `.None` where it cannot be
+/// measured.
+pub fn scale_of(m: gtx.render.LiveMap, v: gtx.render.Viewport) -> Option<f64> {
+    let k = ground_per_unit(m, v) ?? return .None
+    .Some(k * 72.0 / (0.0254 * v.scale))
+}
+
+priv fn draw_map(e: Element, m: gtx.render.LiveMap, v: gtx.render.Viewport, f: Frame, dpi: f64, mut sc: gtx.render.Scene, mut p: gtx.render.Painter) fails { Error } {
+    sc.rect(f.x, f.y, f.w, f.h, e.fill, .None)
+    let _ = try { m.scene(v, f.x, f.y, f.w, f.h, dpi, e.labels, mut sc, mut p)? } catch {
+        x => fail map_failure(e.id, x),
+    }
+}
+
+/// The line of credit `text`, set small in the bottom right corner of frame `f`.
+priv fn draw_credit(text: str, f: Frame, mut sc: gtx.render.Scene) {
+    let size = 6.0
+    let w = gtx.render.text_width(text, size)
+    sc.text(gtx.render.Run {
+        text: text.clone()
+        x: f.x + f.w - 3.0 - w
+        y: f.y + f.h - 3.0
+        size
+        color: ink()
+        halo: gtx.render.Color.rgb(255, 255, 255)
+        halo_width: 1.2
+    })
+}
+
+/// The frame `mf` of the main map `mm`, in view `mv`, outlined in red on the inset `im` in view
+/// `iv`, in frame `f`: filled lightly when its whole edge is in view, and marked with a dot when
+/// it is too small to see.
+priv fn draw_extent(mm: gtx.render.LiveMap, mv: gtx.render.Viewport, mf: Frame, im: gtx.render.LiveMap, iv: gtx.render.Viewport, f: Frame, mut sc: gtx.render.Scene) {
+    let hw = mf.w / 2.0 / mv.scale
+    let hh = mf.h / 2.0 / mv.scale
+    let corners: Vec<gtx.geom.Coord> = [gtx.geom.xy(mv.x - hw, mv.y + hh), gtx.geom.xy(mv.x + hw, mv.y + hh), gtx.geom.xy(mv.x + hw, mv.y - hh), gtx.geom.xy(mv.x - hw, mv.y - hh)]
+    let dx = f.x + f.w / 2.0 - iv.width.to_f64() / 2.0
+    let dy = f.y + f.h / 2.0 - iv.height.to_f64() / 2.0
+    let steps: u64 = 32
+    let runs: Vec<Vec<gtx.geom.Coord>> = []
+    let run: Vec<gtx.geom.Coord> = []
+    let whole = true
+    for side in 0..4 {
+        let a = corners[side]
+        let b = corners[(side + 1) % 4]
+        let from: u64 = if side == 0 { 0 } else { 1 }
+        for s in from..steps + 1 {
+            let t = s.to_f64() / steps.to_f64()
+            let c = gtx.geom.xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            let at = if mm.lonlat(c) is .Some(ll) { im.projected(ll) } else { Option<gtx.geom.Coord>.None }
+            let q = if at is .Some(pq) { Option<gtx.geom.Coord>.Some(iv.to_pixel(pq)) } else { Option<gtx.geom.Coord>.None }
+            if q is .Some(pt) {
+                let here = gtx.geom.xy(pt.x + dx, pt.y + dy)
+                let n = run.len()
+                // A jump across the inset is the edge wrapping around the world: the line breaks.
+                if n > 0 && std.f64.abs(here.x - run[n - 1].x) > f.w / 2.0 {
+                    runs.push(std.mem.take(mut run))
+                    whole = false
+                }
+                run.push(here)
+            } else {
+                if run.len() > 0 {
+                    runs.push(std.mem.take(mut run))
+                }
+                whole = false
+            }
+        }
+    }
+    if run.len() > 0 { runs.push(std.mem.take(mut run)) }
+    let red = gtx.render.Color.rgb(214, 39, 40)
+    let b = gtx.geom.Bbox.empty()
+    for r in runs {
+        for c in r { b = b.union(gtx.geom.Bbox.of(c.x, c.y, c.x, c.y)) }
+    }
+    if b.is_empty() { return }
+    sc.clip(f.x, f.y, f.w, f.h)
+    if b.width() < 4.0 && b.height() < 4.0 {
+        sc.circle((b.minx + b.maxx) / 2.0, (b.miny + b.maxy) / 2.0, 2.5, red, .Some(gtx.render.Pen { color: gtx.render.Color.rgb(255, 255, 255), width: 0.75 }))
+    } else {
+        if whole && runs.len() == 1 { sc.polygon(runs, red.fade(0.12)) }
+        let pen = gtx.render.Pen { color: red, width: 1.2, join: .Round, cap: .Round }
+        for r in runs {
+            if whole && runs.len() == 1 {
+                let ring = r.clone()
+                ring.push(r[0])
+                sc.polyline(ring, pen)
+            } else {
+                sc.polyline(r, pen)
+            }
+        }
+    }
+    sc.unclip()
+}
+
+// ---- Text
+
+/// `text` set in lines no wider than `width` at `size` in `face`: broken at its newlines, and
+/// between words. A word wider than that has a line of its own.
+pub fn wrapped(text: str, size: f64, face: gtx.render.Face, width: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in std.text.split(text, "\n") {
+        let line: str = ""
+        for word in std.text.split_whitespace(para) {
+            let next = if line == "" { word.clone() } else { "$line $word" }
+            if line != "" && gtx.render.face_width(next, size, face) > width {
+                out.push(line.clone())
+                line = word.clone()
+            } else {
+                line = next
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn face_of(e: Element) -> gtx.render.Face { if e.bold { .Bold } else { .Regular } }
+
+priv fn widest(lines: [str], size: f64, face: gtx.render.Face) -> f64 {
+    let w = 0.0
+    for l in lines { w = std.f64.max(w, gtx.render.face_width(l, size, face)) }
+    w
+}
+
+/// Sets `lines` at `size` in frame `f` as `e` aligns them, the first with its baseline at
+/// `baseline`.
+priv fn set_lines(e: Element, lines: [str], size: f64, f: Frame, baseline: f64, mut sc: gtx.render.Scene) {
+    let face = face_of(e)
+    for i in 0..lines.len() {
+        let lw = gtx.render.face_width(lines[i], size, face)
+        let x = match e.align {
+            .Left => f.x,
+            .Center => f.x + (f.w - lw) / 2.0,
+            .Right => f.x + f.w - lw,
+        }
+        sc.text(gtx.render.Run { text: lines[i].clone(), x, y: baseline + i.to_f64() * LEADING * size, size, face, color: e.color })
+    }
+}
+
+/// A title: its lines centered in its frame from top to bottom, made smaller until they fit it.
+priv fn draw_title(e: Element, f: Frame, mut sc: gtx.render.Scene, mut warnings: Vec<str>) {
+    let face = face_of(e)
+    let s = e.size
+    let lines = wrapped(e.text, s, face, f.w)
+    while s > SMALLEST_TITLE {
+        let block = CAP * s + (lines.len() - 1).to_f64() * LEADING * s
+        if widest(lines, s, face) <= f.w + 0.01 && block <= f.h + 0.01 { break }
+        s = std.f64.max(s * 0.92, SMALLEST_TITLE)
+        lines = wrapped(e.text, s, face, f.w)
+    }
+    let block = CAP * s + (lines.len() - 1).to_f64() * LEADING * s
+    if widest(lines, s, face) > f.w + 0.01 || block > f.h + 0.01 { warnings.push("the title “${std.text.trim(e.text)}” does not fit its frame") }
+    set_lines(e, lines, s, f, f.y + (f.h - block) / 2.0 + CAP * s, mut sc)
+}
+
+/// Text: its lines set from the top of its frame, as many as fit in it.
+priv fn draw_text(e: Element, f: Frame, mut sc: gtx.render.Scene, mut warnings: Vec<str>) {
+    let s = e.size
+    let lines = wrapped(e.text, s, face_of(e), f.w)
+    let room = std.f64.floor((f.h - ASCENT * s) / (LEADING * s)) + 1.0
+    let fit = std.f64.max(room, 0.0).to_u64()
+    if fit < lines.len() {
+        let kept: Vec<str> = []
+        for i in 0..fit { kept.push(lines[i].clone()) }
+        lines = kept
+        warnings.push("text is cut off at the bottom of its frame, after ${fit} of its lines")
+    }
+    set_lines(e, lines, s, f, f.y + ASCENT * s, mut sc)
+}
+
+// ---- Legends
+
+/// One row of a legend: its heading, a group's title, or a key.
+@derive(Eq, Show)
+priv struct Row {
+    text: str
+    key: Option<gtx.render.Key>
+    bold: bool
+    /// Its height, and the size of its text, in points.
+    height: f64
+    size: f64
+}
+
+/// The rows of a legend with `groups`, with the heading `heading`, its text `s` points.
+priv fn legend_rows(heading: str, groups: [gtx.render.LegendGroup], s: f64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if std.text.trim(heading) != "" { rows.push(Row { text: std.text.trim(heading), key: .None, bold: true, height: 1.7 * s, size: 1.15 * s }) }
+    for g in groups {
+        if g.title != "" { rows.push(Row { text: g.title.clone(), key: .None, bold: true, height: 1.5 * s, size: s }) }
+        for k in g.keys {
+            let reach = 2.0 * k.radius + k.width + 3.0
+            rows.push(Row { text: k.label.clone(), key: .Some(k.clone()), bold: false, height: std.f64.max(1.45 * s, reach), size: s })
+        }
+    }
+    rows
+}
+
+/// How wide the swatches of `rows` are, as a text `s` points is set beside them.
+priv fn swatch_width(rows: [Row], s: f64) -> f64 {
+    let w = 2.2 * s
+    for r in rows {
+        if r.key is .Some(k) {
+            if k.kind == .Circle { w = std.f64.max(w, 2.0 * k.radius + k.width) }
+        }
+    }
+    w
+}
+
+/// Where each of `rows` goes when they are set in columns no taller than `room`: its column, and
+/// its top within it. A group's title is kept with its first key.
+priv fn columns(rows: [Row], start: u64, room: f64) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    let col: u64 = 0
+    let y: f64 = 0.0
+    for i in 0..rows.len() {
+        if i < start {
+            out.push((0, 0.0))
+            continue
+        }
+        let need = rows[i].height + if rows[i].key == .None && i + 1 < rows.len() { rows[i + 1].height } else { 0.0 }
+        if y > 0.0 && y + need > room + 0.01 {
+            col += 1
+            y = 0.0
+        }
+        out.push((col, y))
+        y += rows[i].height
+    }
+    out
+}
+
+/// A legend: its heading over its keys, set in as many columns as its frame needs, and made
+/// smaller until they fit its width.
+priv fn draw_legend(e: Element, groups: [gtx.render.LegendGroup], f: Frame, mut sc: gtx.render.Scene, mut warnings: Vec<str>) {
+    let pen: Option<gtx.render.Pen> = if e.border > 0.0 { .Some(gtx.render.Pen { color: e.border_color, width: e.border }) } else { .None }
+    sc.rect(f.x, f.y, f.w, f.h, e.fill, pen)
+    let boxed = e.fill.a > 0.0 || e.border > 0.0
+    let s = e.size
+    let pad = if boxed { 0.8 * s } else { 0.0 }
+    if groups.len() == 0 { warnings.push("a legend has nothing to show: its map has no areas, lines or circles in view") }
+    // Set at size `s`: the rows, where they go, and how wide each column is.
+    let rows: Vec<Row> = []
+    let at: Vec<(u64, f64)> = []
+    let widths: Vec<f64> = []
+    let sw = 0.0
+    let top = 0.0
+    let fits = false
+    while true {
+        let inner = Frame { x: f.x + pad, y: f.y + pad, w: f.w - 2.0 * pad, h: f.h - 2.0 * pad }
+        rows = legend_rows(e.text, groups, s)
+        let start: u64 = if rows.len() > 0 && std.text.trim(e.text) != "" { 1 } else { 0 }
+        top = if start == 1 { rows[0].height } else { 0.0 }
+        at = columns(rows, start, inner.h - top)
+        sw = swatch_width(rows, s)
+        widths = []
+        for i in start..rows.len() {
+            let (c, _) = at[i]
+            if c == widths.len() { widths.push(0.0) }
+            let face: gtx.render.Face = if rows[i].bold { .Bold } else { .Regular }
+            let tw = gtx.render.face_width(rows[i].text, rows[i].size, face)
+            let rw = if rows[i].key != .None { sw + 0.6 * s + tw } else { tw }
+            widths[c] = std.f64.max(widths[c], rw)
+        }
+        let total = 0.0
+        for c in 0..widths.len() { total += widths[c] + if c > 0 { 1.5 * s } else { 0.0 } }
+        let head = if start == 1 { gtx.render.face_width(rows[0].text, rows[0].size, .Bold) } else { 0.0 }
+        let tallest = 0.0
+        for i in start..rows.len() { tallest = std.f64.max(tallest, rows[i].height) }
+        fits = std.f64.max(total, head) <= inner.w + 0.01 && top + tallest <= inner.h + 0.01
+        if fits || s <= SMALLEST_LEGEND { break }
+        s = std.f64.max(s * 0.9, SMALLEST_LEGEND)
+        pad = if boxed { 0.8 * s } else { 0.0 }
+    }
+    if !fits && groups.len() > 0 { warnings.push("a legend is cut off at the edge of its frame") }
+    let inner = Frame { x: f.x + pad, y: f.y + pad, w: f.w - 2.0 * pad, h: f.h - 2.0 * pad }
+    sc.clip(f.x, f.y, f.w, f.h)
+    let lefts: Vec<f64> = []
+    let x = inner.x
+    for c in 0..widths.len() {
+        lefts.push(x)
+        x += widths[c] + 1.5 * s
+    }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let face: gtx.render.Face = if r.bold { .Bold } else { .Regular }
+        let heading = i == 0 && top > 0.0
+        let (c, y) = at[i]
+        let rx = if heading { inner.x } else { lefts[c] }
+        let ry = if heading { inner.y } else { inner.y + top + y }
+        let mid = ry + r.height / 2.0
+        let baseline = mid + CAP * r.size / 2.0
+        if r.key is .Some(k) {
+            draw_swatch(k, rx, mid, sw, 1.1 * s, mut sc)
+            sc.text(gtx.render.Run { text: r.text.clone(), x: rx + sw + 0.6 * s, y: baseline, size: r.size, color: e.color })
+        } else {
+            sc.text(gtx.render.Run { text: r.text.clone(), x: rx, y: baseline, size: r.size, face, color: e.color })
+        }
+    }
+    sc.unclip()
+}
+
+/// Key `k`'s swatch, `w` by `h` points, at `x` from the left and centered on `mid` from the top.
+priv fn draw_swatch(k: gtx.render.Key, x: f64, mid: f64, w: f64, h: f64, mut sc: gtx.render.Scene) {
+    match k.kind {
+        .Area => {
+            let edged = k.width > 0.0 && k.stroke.a > 0.0
+            let pen = if edged {
+                gtx.render.Pen { color: k.stroke, width: std.f64.min(k.width, 2.0), dash: k.dash.clone() }
+            } else {
+                gtx.render.Pen { color: gtx.render.Color.rgb(153, 153, 153), width: 0.25 }
+            }
+            sc.rect(x, mid - h / 2.0, w, h, k.fill, .Some(pen))
+        },
+        .Line => {
+            let pts: Vec<gtx.geom.Coord> = [gtx.geom.xy(x, mid), gtx.geom.xy(x + w, mid)]
+            sc.polyline(pts, gtx.render.Pen { color: k.stroke, width: std.f64.min(k.width, h), dash: k.dash.clone() })
+        },
+        .Circle => {
+            let pen: Option<gtx.render.Pen> = if k.width > 0.0 && k.stroke.a > 0.0 { .Some(gtx.render.Pen { color: k.stroke, width: k.width }) } else { .None }
+            sc.circle(x + w / 2.0, mid, k.radius, k.fill, pen)
+        },
+    }
+}
+
+// ---- Scale bars
+
+/// The longest length at most `most` that is easy to read: 1, 2 or 5 times a power of ten.
+pub fn nice_length(most: f64) -> f64 {
+    if !(most > 0.0) || !most.is_finite() { return 0.0 }
+    let base = std.f64.pow(10.0, std.f64.floor(std.f64.log10(most)))
+    let steps: Vec<f64> = [5.0, 2.0, 1.0]
+    for m in steps {
+        // Within a hair, as 10 to a power is not always exact.
+        if m * base <= most * (1.0 + 1e-9) { return m * base }
+    }
+    base
+}
+
+/// `x` as a scale bar labels it: as short as it can be, with no zeros after its point.
+priv fn length_text(x: f64) -> str {
+    let t: str = ""
+    t.push_f64_shortest_compact(gtx.project.rounded(x, 6))
+    t
+}
+
+/// How long the scale bar is on the ground, in its units, when it can be at most `most` meters,
+/// and the meters to one of those units, and their name.
+pub fn scale_length(most: f64, units: str) -> (f64, f64, str) {
+    if units == "imperial" {
+        if most >= MILE { return (nice_length(most / MILE), MILE, "mi") }
+        return (nice_length(most / FOOT), FOOT, "ft")
+    }
+    if most >= 1000.0 { return (nice_length(most / 1000.0), 1000.0, "km") }
+    (nice_length(most), 1.0, "m")
+}
+
+/// A scale bar for view `v` of `m`: four segments, dark and light in turn, as long on the page as
+/// a length easy to read on the ground, with what they measure over them.
+priv fn draw_scale_bar(e: Element, m: gtx.render.LiveMap, v: gtx.render.Viewport, f: Frame, mut sc: gtx.render.Scene, mut warnings: Vec<str>) {
+    let k = ground_per_unit(m, v) ?? {
+        warnings.push("a scale bar cannot be drawn: its map's scale cannot be measured at its center")
+        return
+    }
+    let s = e.size
+    let per_point = k / v.scale
+    let left = gtx.render.text_width("0", s) / 2.0
+    // What room the last label takes past the end of the bar, guessed and then measured.
+    let right = gtx.render.text_width("00 km", s)
+    let (n, unit, name) = scale_length((f.w - left - right) * per_point, e.units)
+    let end = "${length_text(n)} $name"
+    right = gtx.render.text_width(length_text(n), s) / 2.0 + gtx.render.text_width(" $name", s)
+    if left + n * unit / per_point + right > f.w {
+        let (n2, unit2, name2) = scale_length((f.w - left - right) * per_point, e.units)
+        n = n2
+        unit = unit2
+        name = name2
+        end = "${length_text(n)} $name"
+    }
+    let bar = n * unit / per_point
+    if !(n > 0.0) || bar < 8.0 {
+        warnings.push("a scale bar cannot be drawn: its frame is too narrow")
+        return
+    }
+    let bar_h = std.f64.max(2.5, 0.5 * s)
+    let block = CAP * s + 0.45 * s + bar_h
+    let baseline = f.y + (f.h - block) / 2.0 + CAP * s
+    let by = baseline + 0.45 * s
+    let x0 = f.x + left
+    let white = gtx.render.Color.rgb(255, 255, 255)
+    for i in 0..4 {
+        let sx = x0 + i.to_f64() * bar / 4.0
+        sc.rect(sx, by, bar / 4.0, bar_h, if i % 2 == 0 { e.color } else { white }, .None)
+    }
+    sc.rect(x0, by, bar, bar_h, clear(), .Some(gtx.render.Pen { color: e.color, width: 0.5 }))
+    sc.text(centered("0", x0, baseline, s, e.color))
+    let half = length_text(n / 2.0)
+    let hw = gtx.render.text_width(half, s)
+    let ew = gtx.render.text_width(length_text(n), s)
+    // The middle label only where it is clear of the two at the ends.
+    if bar / 2.0 - hw / 2.0 > left + 0.3 * s && bar / 2.0 - hw / 2.0 - ew / 2.0 > 0.3 * s { sc.text(centered(half, x0 + bar / 2.0, baseline, s, e.color)) }
+    sc.text(gtx.render.Run { text: end, x: x0 + bar - ew / 2.0, y: baseline, size: s, color: e.color })
+}
+
+/// `text` at `size`, centered on `x`, with its baseline at `y`.
+priv fn centered(text: str, x: f64, y: f64, size: f64, color: gtx.render.Color) -> gtx.render.Run {
+    gtx.render.Run { text: text.clone(), x: x - gtx.render.text_width(text, size) / 2.0, y, size, color }
+}
+
+// ---- North arrows
+
+/// (`x`, `y`) turned clockwise by the angle with cosine `cos` and sine `sin`, about (`cx`, `cy`).
+priv fn turned(x: f64, y: f64, cx: f64, cy: f64, cos: f64, sin: f64) -> gtx.geom.Coord { gtx.geom.xy(cx + x * cos - y * sin, cy + x * sin + y * cos) }
+
+/// Which way is north at the center of view `v` of `m`, on the page: an angle clockwise from up,
+/// in radians; `.None` where it has none.
+pub fn north_of(m: gtx.render.LiveMap, v: gtx.render.Viewport) -> Option<f64> {
+    let c = gtx.geom.xy(v.x, v.y)
+    let ll = m.lonlat(c) ?? return .None
+    let step = 0.05
+    let (from, to) = if ll.y + step <= 90.0 {
+        (c, m.projected(gtx.geom.xy(ll.x, ll.y + step)) ?? return .None)
+    } else {
+        (m.projected(gtx.geom.xy(ll.x, ll.y - step)) ?? return .None, c)
+    }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    if dx == 0.0 && dy == 0.0 { return .None }
+    .Some(std.f64.atan2(dx, dy))
+}
+
+/// A north arrow for view `v` of `m`: half dark and half light, turned to point north at the
+/// map's center, with an upright N past its tip.
+priv fn draw_north_arrow(e: Element, m: gtx.render.LiveMap, v: gtx.render.Viewport, f: Frame, mut sc: gtx.render.Scene, mut warnings: Vec<str>) {
+    let angle = north_of(m, v) ?? {
+        warnings.push("a north arrow cannot be drawn: its map has no north at its center")
+        return
+    }
+    let (dx, dy) = (std.f64.sin(angle), -std.f64.cos(angle))
+    // As long as the frame has room for it turned: the arrow and its N, and half as wide.
+    let along = 1.0 + 0.08 + 0.38 * CAP
+    let a = std.f64.abs(dx)
+    let b = std.f64.abs(dy)
+    let len = 0.92 * std.f64.min(f.w / (a * along + b * 0.5), f.h / (b * along + a * 0.5))
+    let half = 0.25 * len
+    let ns = 0.38 * len
+    let cap = CAP * ns
+    let gap = 0.08 * len
+    // The arrow and its N together are centered in the frame.
+    let cx = f.x + f.w / 2.0 - dx * (gap + cap) / 2.0
+    let cy = f.y + f.h / 2.0 - dy * (gap + cap) / 2.0
+    let cos = std.f64.cos(angle)
+    let sin = std.f64.sin(angle)
+    let tip = turned(0.0, -len / 2.0, cx, cy, cos, sin)
+    let notch = turned(0.0, len / 2.0 - 0.28 * len, cx, cy, cos, sin)
+    let lower_left = turned(-half, len / 2.0, cx, cy, cos, sin)
+    let lower_right = turned(half, len / 2.0, cx, cy, cos, sin)
+    let left: Vec<gtx.geom.Coord> = [tip, lower_left, notch]
+    let right: Vec<gtx.geom.Coord> = [tip, notch, lower_right]
+    let white = gtx.render.Color.rgb(255, 255, 255)
+    let lefts: Vec<Vec<gtx.geom.Coord>> = [left.clone()]
+    let rights: Vec<Vec<gtx.geom.Coord>> = [right]
+    sc.polygon(rights, white)
+    sc.polygon(lefts, e.color)
+    let outline: Vec<gtx.geom.Coord> = [tip, lower_right, notch, lower_left, tip]
+    sc.polyline(outline, gtx.render.Pen { color: e.color, width: 0.6, join: .Miter, miter: 10.0 })
+    let reach = len / 2.0 + gap + cap / 2.0
+    let nx = cx + dx * reach
+    let ny = cy + dy * reach
+    sc.text(gtx.render.Run { text: "N", x: nx - gtx.render.face_width("N", ns, .Bold) / 2.0, y: ny + cap / 2.0, size: ns, face: .Bold, color: e.color })
+}
