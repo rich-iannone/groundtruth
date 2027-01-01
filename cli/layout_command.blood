@@ -1,0 +1,313 @@
+/// `gtx layout`: a page to print, drawn from a layout file or the standard layout, with maps,
+/// a title, a legend, a scale bar and a north arrow on it.
+namespace gtx.cli
+
+priv fn layout_spec(mut s: cli.Spec) {
+    let cmd = command(mut s, "layout", "Draws a page to print, with maps, a legend and a scale bar, in PDF, SVG or PNG.")
+    operands_arg(mut s, cmd, "INPUT", .Files)
+    output_arg(mut s, cmd, "The page, as .pdf, .svg or .png, or the layout, as .json.")
+    value_arg(mut s, cmd, "style", "STYLE", "A MapLibre style in JSON, for the first map.", .Files)
+    value_arg(mut s, cmd, "crs", "CRS", "The CRS to draw the first map in.", crs_codes())
+    value_arg(mut s, cmd, "bbox", "W,S,E,N", "The box the first map frames, in longitude and latitude.", .Nothing)
+    value_arg(mut s, cmd, "title", "TEXT", "The title across the top of the page.", .Nothing)
+    value_arg(mut s, cmd, "credit", "TEXT", "A line of credit in the first map's corner.", .Nothing)
+    value_arg(mut s, cmd, "size", "SIZE", "The page's size, for the standard layout.", .Words(gtx.layout.page_sizes()))
+    value_arg(mut s, cmd, "orientation", "landscape|portrait", "How the page is turned, for the standard layout.", .Words(["landscape", "portrait"]))
+    flag_arg(mut s, cmd, "inset", "For the standard layout: an inset of all of the data.")
+    value_arg(mut s, cmd, "dpi", "N", "The pixels to the inch of a PNG, and of rasters.", .Nothing)
+    value_arg(mut s, cmd, "text", "text|paths", "SVG text as text, or as outlines.", .Words(["text", "paths"]))
+    input_spec(mut s, cmd)
+    flag_arg(mut s, cmd, "quiet", "Print no warnings or summary on standard error.")
+}
+
+/// The pixels to the inch a page is drawn at, as a PNG and for its rasters, by default.
+priv const LAYOUT_DPI: u64 = 150
+
+/// Whether `path` is a layout file: a file on this computer, not a URL, with a name that ends in
+/// .json and JSON in it that says it is one. A layout file is never fetched.
+priv fn layout_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" || gtx.vfs.is_url(path) || std.text.lower(extension_of(path)) != "json" { return .None }
+    let there = (try { std.sys.Fs.exists(path)? }).ok() ?? false
+    if !there { return .None }
+    let bytes = (try { read_bytes(path)? }).ok() ?? return .None
+    if gtx.layout.is_layout(bytes) { .Some(bytes) } else { .None }
+}
+
+priv fn layout_failure(path: str, e: gtx.layout.Error) -> Failure {
+    let at = if path == "" { "" } else { "$path: " }
+    failure(e.code.clone(), "$at${e.message}")
+}
+
+/// The layout file at `path`, with `bytes` in it, its maps' style and data as paths from here
+/// rather than from the layout.
+priv fn read_layout(path: str, bytes: [u8]) -> gtx.layout.Layout fails { Failure } {
+    let text = (try { std.text.from_utf8(bytes.to_vec())? }).ok() ?? fail failure("layout-invalid", "$path: a layout file is UTF-8 text")
+    let lay = try { gtx.layout.Layout.parse(text)? } catch { e => fail layout_failure(path, e) }
+    let at = gtx.vfs.Place.Local(path.clone())
+    for i in lay.maps() {
+        let e = lay.elements[i].clone()
+        if e.style != "" { lay.elements[i].style = data_path(path, at, "style", e.style)? }
+        let data: Vec<str> = []
+        for d in e.data { data.push(data_path(path, at, stem_of(d), d)?) }
+        lay.elements[i].data = data
+    }
+    lay
+}
+
+/// `path`, from here, as a layout file in the folder `dir`, from here, names it: relative to the
+/// folder when the two are in the same one, as a project names its layers, and else in full.
+priv fn from_layout(dir: str, path: str, here: str) -> str {
+    if path == "" || gtx.vfs.is_url(path) { return path.clone() }
+    let f = std.path.host_flavor()
+    let full = std.path.normalize_in(f, std.path.join_in(f, here, path))
+    let folder = std.path.normalize_in(f, std.path.join_in(f, here, if dir == "" { "." } else { dir }))
+    if std.path.is_abs_in(f, full) { return gtx.project.source_of(folder, full) }
+    // Where the working folder is known only as `.`, both are named from it.
+    let r = std.path.relative_in(f, folder, full)
+    if r == "" { full } else { r }
+}
+
+/// A map that gives no style or data of its own, as an inset of another may not, draws that one's,
+/// in its CRS unless it gives one.
+priv fn with_insets_drawn(mut lay: gtx.layout.Layout) {
+    for i in lay.maps() {
+        let e = lay.elements[i].clone()
+        if e.inset_of == "" || e.style != "" || e.data.len() > 0 { continue }
+        let k = lay.map_index(e.inset_of) ?? continue
+        let main = lay.elements[lay.maps()[k]].clone()
+        lay.elements[i].style = main.style.clone()
+        lay.elements[i].data = main.data.clone()
+        if e.crs == "" { lay.elements[i].crs = main.crs.clone() }
+    }
+}
+
+/// What a map draws, as maps that draw the same can share: its style, data and CRS.
+priv fn drawing_of(e: gtx.layout.Element) -> str { "${e.style}\n${std.text.join(e.data, "\n")}\n${e.crs}" }
+
+/// The name a map goes by in what is said about it.
+priv fn map_name(e: gtx.layout.Element, k: u64) -> str { if e.id != "" { "map `${e.id}`" } else { "map ${k + 1}" } }
+
+priv fn layout_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let output = option(p, "output") ?? "-"
+    let ext = if output == "-" { "svg" } else { std.text.lower(extension_of(output)) }
+    if ext != "pdf" && ext != "svg" && ext != "png" && ext != "json" { fail usage("`gtx layout` draws .pdf, .svg or .png files, or writes its layout as .json, not `$output`") }
+    let mode: gtx.render.TextMode = .Text
+    if option(p, "text") is .Some(t) {
+        if t == "paths" {
+            mode = .Paths
+        } else if t != "text" {
+            fail usage("`--text` is text or paths, not `$t`")
+        }
+    }
+    let dpi = count_option(p, "dpi", LAYOUT_DPI)?
+    if dpi == 0 || dpi > 2400 { fail usage("`--dpi` is from 1 to 2400, not $dpi") }
+    let crs_given = crs_option(p, "crs")?
+    let bbox = bbox_option(p)?
+    // The layout file, when an operand is one; the rest are the first map's layers.
+    let file: Option<(str, Vec<u8>)> = .None
+    let inputs: Vec<str> = []
+    for path in p.positionals {
+        if layout_file(path) is .Some(bytes) {
+            if file is .Some((first, _)) { fail usage("`$first` and `$path` are both layout files; `gtx layout` draws one") }
+            file = .Some((path.clone(), bytes))
+        } else {
+            inputs.push(path.clone())
+        }
+    }
+    let lay = if file is .Some((path, bytes)) {
+        for name in ["size", "orientation"] {
+            if option(p, name) != .None { fail usage("`--$name` is for the standard layout; the layout file `$path` gives its page") }
+        }
+        if has_flag(p, "inset") { fail usage("`--inset` is for the standard layout; the layout file `$path` gives its maps") }
+        read_layout(path, bytes)?
+    } else {
+        let turned = option(p, "orientation") ?? "landscape"
+        if turned != "landscape" && turned != "portrait" { fail usage("`--orientation` is landscape or portrait, not `$turned`") }
+        let page = try { gtx.layout.Page.of(option(p, "size") ?? "A4", turned == "landscape")? } catch {
+            e => fail Failure { code: e.code, message: "`--size`: ${e.message}", usage: true },
+        }
+        gtx.layout.Layout.standard(page, option(p, "title") ?? "", has_flag(p, "inset"))
+    }
+    let where = if file is .Some((path, _)) { path.clone() } else { "" }
+    // What the command line gives the first map, and the title.
+    let maps = lay.maps()
+    let first_given = inputs.len() > 0 || option(p, "style") != .None || crs_given != .None || bbox != .None || option(p, "credit") != .None
+    if maps.len() == 0 && first_given { fail usage("the layout `$where` has no map for INPUTs, `--style`, `--crs`, `--bbox` or `--credit`") }
+    if maps.len() > 0 {
+        let i = maps[0]
+        if inputs.len() > 0 { lay.elements[i].data = inputs }
+        if option(p, "style") is .Some(s) { lay.elements[i].style = s }
+        if crs_given != .None { lay.elements[i].crs = option(p, "crs") ?? "" }
+        if bbox is .Some(b) {
+            lay.elements[i].bbox = .Some(b)
+            lay.elements[i].center = .None
+            lay.elements[i].scale = 0.0
+        }
+        if option(p, "credit") is .Some(c) { lay.elements[i].credit = c }
+    }
+    if file != .None {
+        if option(p, "title") is .Some(t) {
+            let titled = for i in 0..lay.elements.len() {
+                if lay.elements[i].kind == .Title {
+                    lay.elements[i].text = t.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !titled { lay.title = t }
+        }
+    }
+    if ext == "json" {
+        // The layout, its paths as they are from where it is written.
+        let here = working_dir()?
+        let dir = (try { std.path.parent(output)? }).ok() ?? ""
+        for i in lay.maps() {
+            let e = lay.elements[i].clone()
+            lay.elements[i].style = from_layout(dir, e.style, here)
+            let data: Vec<str> = []
+            for d in e.data { data.push(from_layout(dir, d, here)) }
+            lay.elements[i].data = data
+        }
+        write_bytes(output, std.bytes.of_str(lay.to_json()))?
+        tell(p, "wrote $output: ${page_text(lay.page)}, with ${plural(lay.elements.len(), "element", "elements")}")
+        return 0
+    }
+    with_insets_drawn(mut lay)
+    // Each map is read once, and maps that draw the same share it.
+    let noticed = false
+    let notes: Vec<str> = []
+    let at = lay.maps()
+    let drawings: Vec<str> = []
+    let of: Vec<u64> = []
+    let users: Vec<u64> = []
+    for i in at {
+        let d = drawing_of(lay.elements[i])
+        let k = for j in 0..drawings.len() {
+            if drawings[j] == d { break j }
+        } else {
+            drawings.push(d)
+            users.push(0)
+            drawings.len() - 1
+        }
+        of.push(k)
+        users[k] += 1
+    }
+    let live: Vec<gtx.render.LiveMap> = []
+    for k in 0..drawings.len() {
+        let n = for m in 0..at.len() {
+            if of[m] == k { break m }
+        } else {
+            0
+        }
+        let e = lay.elements[at[n]]
+        let name = map_name(e, n)
+        if e.style == "" && e.data.len() == 0 {
+            let hint = if n == 0 { "; give its layers as INPUTs, or a `--style`" } else { "; give it `data` or a `style` in the layout" }
+            fail usage("$name has nothing to draw$hint")
+        }
+        let o = gtx.render.MapOptions.defaults()
+        if e.crs != "" {
+            o.crs = .Some(try { gtx.crs.Crs.parse(e.crs)? } catch { gtx.crs.Error { code, message } => fail failure(code, "$name: $message") })
+        }
+        // A map that frames a box, and shares its data with none, needs only what the box shows.
+        if users[k] == 1 && e.center == .None && !(e.scale > 0.0) {
+            if e.bbox is .Some(b) {
+                o.bbox = .Some(b)
+                o.width = std.f64.max(std.f64.ceil(e.width * gtx.layout.POINTS_PER_MM), 1.0).to_u64()
+                o.height = std.f64.max(std.f64.ceil(e.height * gtx.layout.POINTS_PER_MM), 1.0).to_u64()
+                o.padding = 0.0
+            }
+        }
+        let style: Option<str> = if e.style == "" { .None } else { .Some(e.style.clone()) }
+        let r = read_map(e.data, style, o, p, mut noticed, "$name has nothing to draw")?
+        for x in r.notes { notes.push(x.clone()) }
+        let m = try { gtx.render.LiveMap.open(r.style, r.sources, r.crs)? } catch {
+            gtx.render.Error { code, message } => fail failure(code, "$name: $message"),
+        }
+        for w in m.warnings { notes.push("$name: $w") }
+        live.push(m)
+    }
+    let painter = gtx.render.Painter.new()
+    let c = try { gtx.layout.compose_sharing(lay, live, of, dpi.to_f64(), mut painter)? } catch { e => fail layout_failure(where, e) }
+    let bytes = try {
+        if ext == "pdf" {
+            c.scene.pdf(lay.document_title())
+        } else if ext == "png" {
+            c.scene.png(dpi.to_f64())?
+        } else {
+            std.bytes.of_str(c.scene.svg(lay.document_title(), mode)?)
+        }
+    } catch {
+        gtx.render.Error { code, message } => fail failure(code, message),
+    }
+    for n in notes { tell(p, "warning: $n") }
+    for w in c.warnings { tell(p, "warning: $w") }
+    write_bytes(output, bytes)?
+    if output != "-" {
+        let insets: u64 = 0
+        for i in at {
+            if lay.elements[i].inset_of != "" { insets += 1 }
+        }
+        let with = if insets == 0 { "" } else if insets == 1 { ", with an inset" } else { ", with $insets insets" }
+        let drawn = if live.len() == 0 {
+            ""
+        } else if at.len() - insets <= 1 {
+            ", its map in ${live[0].crs.label()}$with"
+        } else {
+            ", ${plural(at.len() - insets, "map", "maps")}, the first in ${live[0].crs.label()}$with"
+        }
+        let pixels = if ext == "png" { " at $dpi dpi" } else { "" }
+        tell(p, "wrote $output: ${page_text(lay.page)}$pixels$drawn")
+    }
+    0
+}
+
+/// A page's size, for people: `an A4 page on its side, 297 × 210 mm`.
+priv fn page_text(pg: gtx.layout.Page) -> str {
+    let mm = "${mm_of(pg.width)} × ${mm_of(pg.height)} mm"
+    if pg.size == "" { return "a $mm page" }
+    let turned = if pg.landscape() { " on its side" } else { "" }
+    "${article_of(pg.size)} ${pg.size} page$turned, $mm"
+}
+
+priv fn mm_of(x: f64) -> str {
+    let t: str = ""
+    t.push_f64_shortest_compact(gtx.project.rounded(x, 1))
+    t
+}
+
+/// "an" before a size said with a vowel, as A4 and A0 are, and "a" before Letter.
+priv fn article_of(size: str) -> str { if size.starts_with("A") { "an" } else { "a" } }
+
+priv fn layout_help() -> str {
+    let out: str = "Draws a page to print, with maps, a legend and a scale bar, in PDF, SVG or PNG.\n\nUsage: gtx layout [LAYOUT.json] [INPUT]... [-o PAGE.pdf|PAGE.svg|PAGE.png|LAYOUT.json] [OPTIONS]\n\n"
+    out.push(wrapped("A layout is a page and what is placed on it, each in its frame, in millimeters from the page's top left corner: maps, a title, text, legends, scale bars, north arrows and boxes. A layout file gives them, in JSON; without one, the standard layout has the title across the top, the map under it, the legend beside it, or under it on an upright page, and a scale bar and a north arrow. PDF pages embed their fonts, and keep their text as text.", 0, COLUMNS))
+    out.push("\n")
+    let items: Vec<(str, str)> = [
+        ("-o, --output PATH", "The page, as .pdf, .svg or .png, or the layout as a layout file, .json, with its paths from where it is written. SVG goes to standard output when there is none."),
+        ("--style STYLE", "A MapLibre style in JSON for the first map, with GroundTruth's `gtx:` extensions, as `gtx render` takes one. Without a style, the INPUTs are drawn in plain colors."),
+        ("--crs CRS", "The CRS to draw the first map in. The default is the layout's, then the style's `gtx:crs`, then the first layer's CRS."),
+        ("--bbox W,S,E,N", "The box the first map frames, in longitude and latitude, instead of all of its data."),
+        ("--title TEXT", "The title across the top of the page: for a layout file, the text of its first title."),
+        ("--credit TEXT", "A line of credit set in the first map's bottom right corner."),
+        ("--size SIZE", "For the standard layout, the page's size: A5, A4, A3, A2, A1, A0, Letter, Legal or Tabloid, or `WIDTHxHEIGHT` in millimeters. The default is A4."),
+        ("--orientation landscape|portrait", "For the standard layout, whether the page is on its side or upright. The default is landscape."),
+        ("--inset", "For the standard layout, an inset in the map's corner, outlining what it shows on a map of all of its data."),
+        ("--dpi N", "The pixels to the inch of a PNG, and of the rasters drawn on a page. The default is $LAYOUT_DPI."),
+        ("--text text|paths", "SVG text as text, selectable and searchable, or as outlines of the built-in font. The default is text."),
+        ("--quiet", "Print no warnings or summary on standard error."),
+    ]
+    let inputs = input_rows(("[LAYOUT.json] [INPUT]...", "A layout file, and the layers of the first map, each a source named after its file, as `gtx render` draws them; they replace the layers the layout gives. The paths in a layout file are read from the folder it is in. Each layer is ${input_kinds()}"))
+    let w = wider(name_width(items), name_width(inputs))
+    out.push("\nPage:\n")
+    out.push(rows_at(items, w))
+    out.push("\nInput:\n")
+    out.push(rows_at(inputs, w))
+    out.push("\nExamples:\n")
+    out.push("  gtx layout countries.geojson lakes.geojson -o world.pdf --title \"The World\" --inset\n")
+    out.push("  gtx layout countries.geojson -o poster.png --size A3 --orientation portrait\n")
+    out.push("  gtx layout countries.geojson -o world-page.json --title \"The World\"\n")
+    out.push("  gtx layout world-page.json -o world.pdf --credit \"Natural Earth\"\n")
+    out
+}
