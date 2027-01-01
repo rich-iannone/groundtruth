@@ -83,23 +83,33 @@ priv fn map_options(p: Parsed) -> gtx.render.MapOptions fails { Failure } {
     o
 }
 
-priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
-    let output = option(p, "output") ?? "-"
-    let ext = std.text.lower(extension_of(output))
-    let png = output != "-" && ext == "png"
-    if output != "-" && !png && ext != "svg" { fail usage("`gtx render` draws .svg or .png files, not `$output`") }
-    let o = map_options(p)?
-    let noticed = false
+/// A map's style and the sources it draws, read.
+priv struct MapRead {
+    style: gtx.render.Style
+    sources: Vec<gtx.render.Source>
+    /// The CRS to draw in: the one asked for, or else, for a box drawn without a style, that of
+    /// the layer read first to know what the box shows.
+    crs: Option<gtx.crs.Crs>
+    /// What was lost reading them, and what was given but is not drawn.
+    notes: Vec<str>
+}
+
+/// Reads what a map drawn with `o` draws: each of `paths`, a source named after its file, then
+/// the sources that the style at `style_file` draws, from their `data`. Without a style, the
+/// layers are drawn in plain colors. A map of a box needs only what the box shows, so only that
+/// is read of FlatGeobuf and GeoParquet. `nothing` says what to give when there is nothing to
+/// draw.
+priv fn read_map(paths: [str], style_file: Option<str>, o: gtx.render.MapOptions, p: Parsed, mut noticed: bool, nothing: str) -> MapRead needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
     let notes: Vec<str> = []
     // What to read: each INPUT, then the sources the style draws from their `data`.
     let inputs: Vec<(str, str)> = []
-    for path in p.positionals {
+    for path in paths {
         let name = stem_of(path)
         if input_named(inputs, name) < inputs.len() { fail usage("two INPUTs are both called `$name`; a map's sources need different names") }
         inputs.push((name, path.clone()))
     }
     let given: Option<gtx.render.Style> = .None
-    if option(p, "style") is .Some(style_path) {
+    if style_file is .Some(style_path) {
         let at = try { gtx.vfs.place(style_path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
         let style_bytes = read_any(style_path, p, mut noticed)?
         let s = try { gtx.render.Style.parse(style_bytes)? } catch {
@@ -120,7 +130,7 @@ priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.v
         }
         given = .Some(s)
     } else if inputs.len() == 0 {
-        fail usage("`gtx render` needs a layer to draw, or a `--style` whose sources say where their data is")
+        fail usage(nothing.clone())
     }
     // A map of a box needs only what the box shows, which is known once the map's CRS is:
     // `--crs`, the style's `gtx:crs`, or else that of the first source drawn, read first.
@@ -162,13 +172,29 @@ priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.v
     for s in read {
         if s is .Some(x) { sources.push(x.clone()) }
     }
+    let crs: Option<gtx.crs.Crs> = o.crs.clone()
     let style = if given is .Some(s) {
         s.clone()
     } else {
         // The map is drawn in the CRS its box was read for, even if the first layer has nothing in it.
-        if lead < inputs.len() { o.crs = map_crs }
+        if lead < inputs.len() { crs = map_crs }
         gtx.render.Style.default_for(sources, o.bbox)
     }
+    MapRead { style, sources, crs, notes }
+}
+
+priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let output = option(p, "output") ?? "-"
+    let ext = std.text.lower(extension_of(output))
+    let png = output != "-" && ext == "png"
+    if output != "-" && !png && ext != "svg" { fail usage("`gtx render` draws .svg or .png files, not `$output`") }
+    let o = map_options(p)?
+    let noticed = false
+    let m = read_map(p.positionals, option(p, "style"), o, p, mut noticed, "`gtx render` needs a layer to draw, or a `--style` whose sources say where their data is")?
+    o.crs = m.crs
+    let style = m.style
+    let sources = m.sources
+    let notes = m.notes
     let (bytes, width, height, crs, warnings) = try {
         if png {
             let r = gtx.render.render_png(style, sources, o)?
