@@ -73,6 +73,14 @@ priv fn earth_list(s: App, k: Looks, mut v: ui.View<Msg>) {
                     v.button_styled("add", "+ Add", k.chip, Msg.AddEarth { layer: name.clone(), row: .None })
                 }
             }
+            // The heights and depths the terrain tools run on, as a raster of their own.
+            if s.elevation_path() != "" {
+                v.row("elevation", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 1.0) }) { v =>
+                    v.text_box("name", "Elevation", .Fill, .Hug, k.body)
+                    v.button_styled("add", "+ Add", k.chip, Msg.AddElevation)
+                    v.describe_click_label("Add the Earth's elevation, a raster of heights and depths, to the layers")
+                }
+            }
         }
     }
 }
@@ -249,7 +257,8 @@ priv fn legend_lines(s: App, k: Looks, i: u64, most: u64, indent: f32, mut v: ui
     let lg = s.legends[i]
     if lg.entries.len() == 0 { return }
     v.col("legend", ui.Box { gap: 2.0, pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
-        if lg.title != "" { v.text_box("title", "by ${clipped(lg.title, 30)}", .Fill, .Hug, k.dim) }
+        // A raster's legend is of its band's values, or of its bands.
+        if lg.title != "" { v.text_box("title", if i < s.files.len() && s.files[i].is_raster() { clipped(lg.title, 34) } else { "by ${clipped(lg.title, 30)}" }, .Fill, .Hug, k.dim) }
         let n = std.num.min(lg.entries.len(), most)
         for e in 0..n {
             v.row_ix(e, ui.Box { gap: 6.0, align: .Center }) { v =>
@@ -371,7 +380,10 @@ priv fn inspect_view(s: App, k: Looks, mut v: ui.View<Msg>) {
                 v.icon_styled("icon", if locked { "lock.fill" } else { "cursorarrow.rays" }, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: ui.IconKind.Symbol, weight: 1u8, pt_size: 11.0, tint: ui.IconTint.StyleInk }, k.dim)
                 v.text_box("how", if locked { "Locked here; Esc lets it go" } else { "Under the pointer; a click locks it here" }, .Fill, .Hug, k.dim)
             }
-            if s.earth_layer(h.source) != "" {
+            let raster: Option<u64> = if s.file_of(h.source) is .Some(i) { if s.files[i].is_raster() { .Some(i) } else { .None } } else { .None }
+            if raster is .Some(i) {
+                raster_card(s, i, locked, k, mut v)
+            } else if s.earth_layer(h.source) != "" {
                 earth_card(s, m, h, k, mut v)
             } else if s.street_layer(h.source) != "" {
                 street_card(s, m, h, k, mut v)
@@ -380,7 +392,12 @@ priv fn inspect_view(s: App, k: Looks, mut v: ui.View<Msg>) {
             }
         } else {
             let more = if s.files.len() > 0 { " Shift-click adds a file's features to the selection, or takes them out." } else { "" }
-            v.text_box("hint", "Point at a feature to see its fields here, and click it to lock it in place.$more", .Fill, .Hug, k.dim)
+            let cells = for f in s.files {
+                if f.is_raster() { break " Over a raster, its cells' values are shown." }
+            } else {
+                ""
+            }
+            v.text_box("hint", "Point at a feature to see its fields here, and click it to lock it in place.$cells$more", .Fill, .Hug, k.dim)
             // Over a country, a sea or a lake passed over for its size, it says so; not while
             // the view is dragged.
             if s.pointer is .Some(p) {
@@ -661,6 +678,7 @@ priv fn selection_card(s: App, k: Looks, mut v: ui.View<Msg>) {
 
 priv fn file_card(s: App, m: gtx.render.LiveMap, k: Looks, mut v: ui.View<Msg>) {
     if s.active >= s.files.len() { return }
+    if s.raster_of(s.active) is .Some(at) { return raster_file_card(s, s.rasters[at], k, mut v) }
     let f = s.files[s.active]
     let j = s.src(s.active) ?? return
     let l = m.sources[j].layer
@@ -692,6 +710,7 @@ priv fn file_card(s: App, m: gtx.render.LiveMap, k: Looks, mut v: ui.View<Msg>) 
 
 priv fn style_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
     if s.active >= s.files.len() { return }
+    if s.raster_of(s.active) is .Some(at) { return raster_style(s, s.rasters[at], k, mut v) }
     let f = s.files[s.active]
     let look = f.look
     let l_numeric = s.field_is_numeric(s.active, look.by)
@@ -893,6 +912,7 @@ priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
     let o = ops[s.tool]
     heading("tool_h", std.text.upper(tool_title(o)), k, mut v)
     v.text_box("summary", o.summary, .Fill, .Hug, k.body)
+    input_guidance(s, o, k, mut v)
     for p in 0..o.params.len() {
         let param = o.params[p]
         v.col_ix(p, ui.Box { gap: 3.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { v =>
@@ -919,6 +939,7 @@ priv fn tools_tab(s: App, k: Looks, mut v: ui.View<Msg>) {
                     }
                 },
                 .Layer => layer_picker(s, param, p, now, k, mut v),
+                .Raster | .Rasters => raster_picker(s, param, p, now, k, mut v),
                 _ => {
                     // An expression is written as code is.
                     let font: Option<ui.Font> = if param.kind == .Expr { .Some(ui.Font.sized(12.0, ui.FACE_MONO)) } else { .None }
