@@ -1,9 +1,10 @@
 /// A GroundTruth project is a folder, `NAME.gt`, that keeps a map as text a person can read, diff
 /// and keep in git. `project.json` says which layers the map shows, the top first, where each is
-/// read from and how it is drawn; how the map is drawn; and where it looks. `bookmarks.geojson`
-/// and `measurements.geojson` keep its bookmarks and measurements, `oplog.jsonl` is the op log of
-/// the operations that made its layers, and `data/` holds the layers made in it, as GeoJSON, and
-/// the rasters, as GeoTIFFs. A project is shared as a zip of the folder, `NAME.gtz`.
+/// read from and how it is drawn; how the map is drawn; where it looks; and how it is laid out on
+/// a page to print. `bookmarks.geojson` and `measurements.geojson` keep its bookmarks and
+/// measurements, `oplog.jsonl` is the op log of the operations that made its layers, and `data/`
+/// holds the layers made in it, as GeoJSON, and the rasters, as GeoTIFFs. A project is shared as a
+/// zip of the folder, `NAME.gtz`.
 namespace gtx.project
 
 /// What `project.json`'s `format` says, and the version of it this reads and writes.
@@ -137,6 +138,26 @@ pub struct View {
     pub zoom: f64
 }
 
+/// How the map is laid out on a page to print: the page's size, as `gtx layout` takes one, and
+/// whether it is on its side; the title across its top and the line of credit in the map's
+/// corner; which of a legend, a scale bar, a north arrow and an inset it has; and the pixels to
+/// the inch it is exported at, as a PNG and for its rasters.
+@derive(Eq, Show)
+pub struct PageSetup {
+    pub size: str = "A4"
+    pub landscape: bool = true
+    pub title: str = ""
+    pub credit: str = ""
+    pub legend: bool = true
+    pub scale_bar: bool = true
+    pub north_arrow: bool = true
+    pub inset: bool = false
+    pub dpi: u64 = 150
+}
+
+/// The most pixels to the inch a page is exported at.
+pub const MOST_DPI: u64 = 2400
+
 /// What `project.json` keeps.
 @derive(Eq, Show)
 pub struct Project {
@@ -149,6 +170,8 @@ pub struct Project {
     pub map: Settings
     /// Where the map looks; `.None` to frame its layers.
     pub view: Option<View>
+    /// How the map is laid out on a page; `.None` for as a page starts.
+    pub page: Option<PageSetup> = .None
 }
 
 /// A project with nothing in it.
@@ -308,6 +331,20 @@ priv fn settings_json(m: Settings) -> std.json.Value {
     o.finish()
 }
 
+priv fn page_json(pg: PageSetup) -> std.json.Value {
+    let o = std.json.object()
+    o.push("size", str_json(pg.size))
+    o.push("orientation", str_json(if pg.landscape { "landscape" } else { "portrait" }))
+    if pg.title != "" { o.push("title", str_json(pg.title)) }
+    if pg.credit != "" { o.push("credit", str_json(pg.credit)) }
+    o.push("legend", bool_json(pg.legend))
+    o.push("scale_bar", bool_json(pg.scale_bar))
+    o.push("north_arrow", bool_json(pg.north_arrow))
+    o.push("inset", bool_json(pg.inset))
+    o.push("dpi", std.json.Value.from_u64(pg.dpi))
+    o.finish()
+}
+
 /// `x` to `places` decimal places, as far as a double holds them.
 pub fn rounded(x: f64, places: u64) -> f64 {
     let k = std.f64.pow(10.0, places.to_f64())
@@ -333,6 +370,7 @@ pub fn Project.to_json(p: Project) -> str {
         view.push("zoom", number_json(rounded(v.zoom, 2)))
         o.push("view", view.finish())
     }
+    if p.page is .Some(pg) { o.push("page", page_json(pg)) }
     pretty(o.finish())
 }
 
@@ -566,6 +604,29 @@ priv fn view_of(j: std.json.Value) -> View fails { Error } {
     View { lon, lat, zoom }
 }
 
+priv fn page_of(j: std.json.Value) -> PageSetup fails { Error } {
+    let d = PageSetup {}
+    let what = "page's "
+    let size = std.text.trim(text_member(j, "size", .Some(d.size), what)?)
+    if size == "" { fail invalid("page's `size` must not be empty") }
+    let dpi = d.dpi
+    if member(j, "dpi") is .Some(v) {
+        dpi = v.as_u64() ?? fail invalid("page's `dpi` must be a whole number")
+    }
+    if dpi == 0 || dpi > MOST_DPI { fail invalid("page's `dpi` is from 1 to $MOST_DPI, not $dpi") }
+    PageSetup {
+        size
+        landscape: word_member(j, "orientation", ["landscape", "portrait"], "landscape", what)? == "landscape"
+        title: text_member(j, "title", .Some(d.title), what)?
+        credit: text_member(j, "credit", .Some(d.credit), what)?
+        legend: bool_member(j, "legend", d.legend, what)?
+        scale_bar: bool_member(j, "scale_bar", d.scale_bar, what)?
+        north_arrow: bool_member(j, "north_arrow", d.north_arrow, what)?
+        inset: bool_member(j, "inset", d.inset, what)?
+        dpi
+    }
+}
+
 /// The project `project.json` holds as `text`. Fails with `project-version` when a newer
 /// GroundTruth wrote it, and with `project-invalid`, saying why, when it is not one; what it
 /// holds that this does not know is passed over.
@@ -601,6 +662,7 @@ pub fn Project.parse(text: str) -> Project fails { Error } {
         active
         map: if object_member(j, "map", "")? is .Some(m) { settings_of(m)? } else { Settings.default() }
         view: if object_member(j, "view", "")? is .Some(v) { .Some(view_of(v)?) } else { .None }
+        page: if object_member(j, "page", "")? is .Some(pg) { .Some(page_of(pg)?) } else { .None }
     }
     if p.active != "" && p.layer(p.active) == .None { fail invalid("`active` is `${p.active}`, which no layer is called") }
     p
