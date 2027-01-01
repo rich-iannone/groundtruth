@@ -14,6 +14,8 @@
   taller window, to show the tool's form.
 - `app-project`: a project opened, Atlas.gt, with the History view showing the operations its op
   log keeps: the rivers buffered by 50 km and dissolved, by the gtx in build/.
+- `app-layout`: a project opened, Africa.gt, with the Layout view showing the page it sets up:
+  Africa in an equal-area projection centered on it, with a title, a legend and an inset.
 - `app-url`: the United States' counties read from FlatGeobuf's https URL, colored by state, with
   the Layer view's Info naming the URL (so this needs the network).
 - `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
@@ -568,6 +570,7 @@ SHOTS = {
     # The last `--size` given is the one the window takes.
     "app-tools": ["--size", "1280x1000", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
     "app-project": ["--panel", "history", "Atlas.gt"],
+    "app-layout": ["--panel", "layout", "Africa.gt"],
     "app-url": ["--at", "-90,35,4.4", "--color-by", "STATE_FIPS", "--panel", "info", "https://flatgeobuf.org/test/data/UScounties.fgb"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
@@ -658,14 +661,44 @@ def project(work: Path) -> Path:
     return folder
 
 
+# The layers of the project app-layout opens, the top one first, as PROJECT_LAYERS.
+PAGE_LAYERS = [
+    ("places", "../places.geojson", {"color": "red"}),
+    ("rivers", "../rivers.geojson", {"color": "water"}),
+    ("lakes", "../lakes.geojson", {"color": "water"}),
+    ("countries", "../countries.geojson", {"color": "sand", "color_by": "POP_EST"}),
+]
+
+
+def page_project(work: Path) -> Path:
+    """Writes the project app-layout opens, Africa.gt in `work`, as the app saves one: its layers,
+    the map in an equal-area projection centered on Africa, and the page laid out."""
+    folder = work / "Africa.gt"
+    folder.mkdir(parents=True, exist_ok=True)
+    layers = [{"name": name, "source": source, "style": style} for name, source, style in PAGE_LAYERS]
+    doc = {
+        "format": "groundtruth-project",
+        "version": 1,
+        "writer": "GroundTruth 0.1.0",
+        "layers": layers,
+        "active": layers[0]["name"],
+        "map": {"crs": "+proj=laea +lat_0=0 +lon_0=17", "globe": False, "basemap": "map", "labels": True, "graticule": True, "halo": True, "streets": True},
+        "view": {"center": [17, 2], "zoom": 2.2},
+        "page": {"size": "A4", "orientation": "landscape", "title": "Africa", "credit": "Data: Natural Earth", "legend": True, "scale_bar": True, "north_arrow": True, "inset": True, "dpi": 150},
+    }
+    (folder / "project.json").write_text(json.dumps(doc, indent=2) + "\n")
+    return folder
+
+
 def screenshots(work: Path) -> list[Path]:
     out = []
     # A home of its own, so that the window lists no file opened lately on this computer.
     env = {**os.environ, "HOME": str(work)}
     # The file app-health checks.
     gtx(work, "swap-xy", "places.geojson", "swapped.geojson")
-    # The project app-project opens.
+    # The projects app-project and app-layout open.
     project(work)
+    page_project(work)
     for name, args in SHOTS.items():
         # Only app-measure keeps measurements, and only app-bookmarks bookmarks; the others are
         # of a window that has none.
