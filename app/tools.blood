@@ -40,6 +40,20 @@ priv fn titles() -> Vec<(str, str)> {
         ("split", "Split by polygons"),
         ("summarize-within", "Summarize within"),
         ("boundary", "Polygons to lines"),
+        ("raster-info", "Describe the raster"),
+        ("raster-convert", "Copy the raster"),
+        ("raster-clip", "Clip the raster"),
+        ("warp", "Warp"),
+        ("raster-calc", "Raster calculator"),
+        ("reclassify", "Reclassify"),
+        ("polygonize", "Cells to polygons"),
+        ("zonal-stats", "Zonal statistics"),
+        ("sample", "Sample the raster"),
+        ("rasterize", "Features to cells"),
+        ("hillshade", "Hillshade"),
+        ("slope", "Slope"),
+        ("aspect", "Aspect"),
+        ("contour", "Contours"),
     ]
 }
 
@@ -53,6 +67,8 @@ priv fn groups() -> Vec<(str, Vec<str>)> {
         ("Overlay", ["clip", "erase", "intersect", "union", "identity", "symmetric-difference", "split"]),
         ("Proximity", ["buffer", "ring-buffer", "spatial-filter", "spatial-join", "near", "near-table"]),
         ("Shapes", ["dissolve", "hull", "voronoi", "delaunay"]),
+        ("Raster", ["raster-info", "raster-convert", "raster-clip", "warp", "raster-calc", "reclassify", "polygonize", "zonal-stats", "sample", "rasterize"]),
+        ("Terrain", ["hillshade", "slope", "aspect", "contour"]),
     ]
 }
 
@@ -152,6 +168,15 @@ pub fn App.choose_tool(mut s: App, at: u64) {
                 }
             }
         }
+        // A raster that is needed starts as one open, or else the Earth's elevation.
+        if param.kind == .Raster && param.required {
+            for c in s.raster_choices() {
+                if c.file != .Some(s.active) {
+                    s.tool_args[i] = c.token.clone()
+                    break
+                }
+            }
+        }
     }
     s.tool_other = false
     s.tool_text = ""
@@ -178,7 +203,7 @@ pub fn App.layer_choices(s: App, param: gtx.ops.Param) -> Vec<LayerChoice> {
     let out: Vec<LayerChoice> = []
     for i in 0..s.files.len() {
         let f = s.files[i]
-        if areas && !f.kinds[0] { continue }
+        if f.is_raster() || (areas && !f.kinds[0]) { continue }
         out.push(LayerChoice { title: f.name.clone(), token: f.name.clone(), file: .Some(i) })
     }
     if s.earth is .Some(e) {
@@ -187,6 +212,22 @@ pub fn App.layer_choices(s: App, param: gtx.ops.Param) -> Vec<LayerChoice> {
             out.push(LayerChoice { title: capital_first(earth_title(earth_layer_of(src.name))), token: src.name.clone(), file: .None })
         }
     }
+    out
+}
+
+/// The rasters a tool's raster parameter can name: those open, then the Earth's elevation, unless
+/// it is open too.
+pub fn App.raster_choices(s: App) -> Vec<LayerChoice> {
+    let out: Vec<LayerChoice> = []
+    let elevation = s.elevation_path()
+    let open = false
+    for i in 0..s.files.len() {
+        let f = s.files[i]
+        if !f.is_raster() { continue }
+        if elevation != "" && f.path == elevation { open = true }
+        out.push(LayerChoice { title: f.name.clone(), token: f.name.clone(), file: .Some(i) })
+    }
+    if elevation != "" && !open { out.push(LayerChoice { title: "Earth's elevation", token: EARTH_ELEVATION, file: .None }) }
     out
 }
 
@@ -226,16 +267,44 @@ pub fn App.tool_layer(s: App, token: str, selected: bool) -> Option<gtx.table.La
 /// The file the layer `token` names is, as a shell names it: an open file's path, the name it
 /// would be saved as, or the Earth's file.
 priv fn App.layer_path(s: App, token: str) -> str {
-    if s.file_named(token) is .Some(i) {
-        let f = s.files[i]
-        return if f.path != "" { f.path.clone() } else { "${f.name}.geojson" }
-    }
+    if s.file_named(token) is .Some(i) { return shell_path(s.files[i]) }
+    if token == EARTH_ELEVATION && s.elevation_path() != "" { return s.elevation_path() }
     if s.earth is .Some(e) {
         for j in 0..e.layers.len() {
             if e.layers[j].name == token && j < e.paths.len() { return e.paths[j].clone() }
         }
     }
     token.clone()
+}
+
+/// What a shell calls `f`: its path, or the name it would be saved as, a GeoTIFF for a raster.
+priv fn shell_path(f: File) -> str {
+    if f.path != "" { return f.path.clone() }
+    if f.is_raster() { "${f.name}.tif" } else { "${f.name}.geojson" }
+}
+
+/// Whether parameter `p` names a layer or rasters, which a shell names by their files.
+priv fn names_files(p: gtx.ops.Param) -> bool { p.kind == .Layer || p.kind == .Raster || p.kind == .Rasters }
+
+/// Whether `o` reads or makes a raster.
+pub fn uses_rasters(o: gtx.ops.Op) -> bool {
+    if o.input == .Raster || o.output == .Raster { return true }
+    for p in o.params {
+        if p.kind == .Raster || p.kind == .Rasters { return true }
+    }
+    false
+}
+
+/// `value`, of a parameter that names files, split into their names: several, comma-separated,
+/// for rasters.
+priv fn file_tokens(p: gtx.ops.Param, value: str) -> Vec<str> {
+    if p.kind != .Rasters { return [std.text.trim(value)] }
+    let out: Vec<str> = []
+    for part in std.text.split(value, ",") {
+        let t = std.text.trim(part)
+        if t != "" { out.push(t) }
+    }
+    out
 }
 
 /// The file tool `s.tool`'s layer parameter `i` names, when it names one with features selected:
@@ -272,22 +341,33 @@ pub fn App.tool_command(s: App) -> (str, str) {
     if s.active >= s.files.len() { return ("", "open a file first") }
     let o = ops[s.tool]
     let f = s.files[s.active]
-    let input = if f.path != "" { f.path.clone() } else { "${f.name}.geojson" }
+    if o.input == .Raster && !f.is_raster() { return ("", "it runs on a raster, and `${f.name}` is not one: pick a raster in the layers") }
+    if o.input == .Layer && f.is_raster() { return ("", "it runs on a layer of features, and `${f.name}` is a raster: pick another in the layers") }
+    let input = shell_path(f)
     let output = match o.output {
         .Layer => "${f.name}-${o.command}.geojson",
         // Several layers go in a folder.
         .Layers => "${f.name}-${o.command}",
+        .Raster => "${f.name}-${o.command}.tif",
         .Report => "",
     }
-    // A layer is named in a shell by its file.
+    // A layer, or a raster, is named in a shell by its file.
     let params: Vec<(str, str)> = []
     for (name, v) in s.tool_params(o) {
-        let layer = for p in o.params {
-            if p.name == name { break p.kind == .Layer }
+        let named: Option<gtx.ops.Param> = for p in o.params {
+            if p.name == name { break .Some(p.clone()) }
         } else {
-            false
+            .None
         }
-        params.push((name.clone(), if layer { s.layer_path(v) } else { v.clone() }))
+        if named is .Some(p) {
+            if names_files(p) {
+                let paths: Vec<str> = []
+                for t in file_tokens(p, v) { paths.push(s.layer_path(t)) }
+                params.push((name.clone(), std.text.join(paths, ",")))
+                continue
+            }
+        }
+        params.push((name.clone(), v.clone()))
     }
     let x = gtx.ops.Example { about: "", input, output, params }
     let why = try {
@@ -317,6 +397,19 @@ pub fn App.run_tool(mut s: App) {
     let o = ops[s.tool]
     let j = s.src(s.active) ?? return
     let on_selection = s.tool_selected && s.sel_file == s.active && s.sel_rows.len() > 0
+    // A tool that reads or makes a raster is run once the window is drawn, where its rasters can
+    // be read in full: as `gtx` runs it, for the op log, when it can be; or else here, on what the
+    // map holds.
+    if uses_rasters(o) {
+        let logged: Option<ToolJob> = if o.output != .Report && !on_selection { s.tool_job_for(o) } else { .None }
+        if move logged is .Some(job) {
+            s.tool_job = .Some(job)
+        } else {
+            s.tool_job = .Some(ToolJob { op: s.tool, file: s.files[s.active].id, params: s.tool_params(o), layers: [], direct: true, selected: on_selection })
+        }
+        s.tool_error = ""
+        return
+    }
     // A layer made from files is made as `gtx` makes it, for the op log to record, once the
     // window is drawn.
     if o.output == .Layer && o.command != "spatial-filter" && !on_selection {
@@ -432,14 +525,18 @@ pub fn App.param_fields(s: App, p: u64) -> Vec<str> {
 }
 
 /// A tool to run as the op log records it, once the window is drawn: operation `op` of the
-/// registry, on the file `file`, by its id, with `params`, as `tool_params` gives them; the layer
-/// parameters among them, by their names, each with the id of the file it names.
+/// registry, on the file `file`, by its id, with `params`, as `tool_params` gives them; the
+/// parameters among them that name files, by their names, each with the id of a file it names.
 @derive(Eq, Show)
 pub struct ToolJob {
     pub op: u64
     pub file: u64
     pub params: Vec<(str, str)>
     pub layers: Vec<(str, u64)>
+    /// Run here, on what the map holds, rather than as `gtx` runs it: the op log cannot record it.
+    pub direct: bool = false
+    /// Run on the file's features selected only.
+    pub selected: bool = false
 }
 
 /// Whether the op log can record a run of a tool on `f`: it is a file on this computer, or one
@@ -454,13 +551,26 @@ priv fn App.tool_job_for(s: App, o: gtx.ops.Op) -> Option<ToolJob> {
     for i in 0..o.params.len() {
         let param = o.params[i]
         let token = std.text.trim(s.tool_arg(i))
-        if param.kind != .Layer || token == "" { continue }
-        if s.tool_other && s.tool_other_file(i) != .None { return .None }
-        let f = s.file_named(token) ?? return .None
-        if !logged_file(s.files[f]) { return .None }
-        layers.push((param.name.clone(), s.files[f].id))
+        if !names_files(param) || token == "" { continue }
+        if param.kind == .Layer && s.tool_other && s.tool_other_file(i) != .None { return .None }
+        for t in file_tokens(param, token) {
+            // The Earth's elevation is a file on this computer, named by its path.
+            if t == EARTH_ELEVATION && param.kind != .Layer && s.elevation_path() != "" { continue }
+            let f = s.file_named(t) ?? return .None
+            if !logged_file(s.files[f]) { return .None }
+            layers.push((param.name.clone(), s.files[f].id))
+        }
     }
-    .Some(ToolJob { op: s.tool, file: s.files[s.active].id, params: s.tool_params(o), layers })
+    let params: Vec<(str, str)> = []
+    for (name, value) in s.tool_params(o) {
+        let raster = for p in o.params {
+            if p.name == name { break p.kind == .Raster || p.kind == .Rasters }
+        } else {
+            false
+        }
+        params.push((name.clone(), if raster { std.text.replace(value, EARTH_ELEVATION, s.elevation_path()) } else { value.clone() }))
+    }
+    .Some(ToolJob { op: s.tool, file: s.files[s.active].id, params, layers })
 }
 
 /// The file whose id is `id`.
@@ -498,7 +608,10 @@ pub fn App.data_files(s: App, f: File) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs
 
 /// A path in the project's `data/` for a layer called `name` to be kept at, as a GeoJSON file:
 /// one nothing open, banked, held, in the history, in the project's folder or in `also` has.
-pub fn App.data_name(s: App, name: str, also: [str]) -> str needs { std.sys.Fs } {
+pub fn App.data_name(s: App, name: str, also: [str]) -> str needs { std.sys.Fs } { s.data_name_as(name, also, "geojson") }
+
+/// `data_name`, for a file with the extension `ext`: `tif` for a raster.
+pub fn App.data_name_as(s: App, name: str, also: [str], ext: str) -> str needs { std.sys.Fs } {
     let taken: Vec<str> = also.to_vec()
     for (p, _) in s.held { taken.push(p.clone()) }
     for f in s.files { taken.push(f.data.clone()) }
@@ -514,7 +627,7 @@ pub fn App.data_name(s: App, name: str, also: [str]) -> str needs { std.sys.Fs }
     let stem = gtx.project.file_stem(name)
     let n: u64 = 1
     loop {
-        let path = if n == 1 { "${gtx.project.DATA_DIR}/$stem.geojson" } else { "${gtx.project.DATA_DIR}/$stem-$n.geojson" }
+        let path = if n == 1 { "${gtx.project.DATA_DIR}/$stem.$ext" } else { "${gtx.project.DATA_DIR}/$stem-$n.$ext" }
         let there = if s.project is .Some(p) { (try { std.sys.Fs.exists("${p.dir}/$path")? }).ok() ?? false } else { false }
         if !taken.contains(path) && !there { return path }
         n += 1
@@ -546,6 +659,10 @@ pub fn App.run_job(mut s: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     let job = s.tool_job.take() ?? return
     let ops = gtx.ops.registry()
     if job.op >= ops.len() { return }
+    if job.direct {
+        s.run_direct(job)
+        return
+    }
     let o = ops[job.op]
     let i = s.file_of_id(job.file) ?? return
     let f = s.files[i].clone()
@@ -553,20 +670,43 @@ pub fn App.run_job(mut s: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     let input = log_path(f)
     let params: Vec<(str, str)> = []
     let read: Vec<(File, u64)> = [(f.clone(), i)]
+    // Files named by their paths, not open: the Earth's elevation.
+    let outside: Vec<str> = []
     for (key, value) in job.params {
-        let named = for (k, id) in job.layers {
-            if k == key { break s.file_of_id(id) }
+        let param: Option<gtx.ops.Param> = for p in o.params {
+            if p.name == key { break .Some(p.clone()) }
         } else {
             .None
         }
-        if named is .Some(at) {
-            params.push((key.clone(), log_path(s.files[at])))
-            read.push((s.files[at].clone(), at))
-        } else {
+        let p = param ?? continue
+        if !names_files(p) {
             params.push((key.clone(), value.clone()))
+            continue
         }
+        let paths: Vec<str> = []
+        for t in file_tokens(p, value) {
+            let named: Option<u64> = .None
+            for (k, id) in job.layers {
+                if k != key { continue }
+                if s.file_of_id(id) is .Some(at) {
+                    if s.files[at].name == t {
+                        named = .Some(at)
+                        break
+                    }
+                }
+            }
+            if named is .Some(at) {
+                paths.push(log_path(s.files[at]))
+                read.push((s.files[at].clone(), at))
+            } else {
+                let whole = (try { std.sys.Fs.resolve(t)? }).ok() ?? t.clone()
+                paths.push(whole.clone())
+                outside.push(whole)
+            }
+        }
+        params.push((key.clone(), std.text.join(paths, ",")))
     }
-    let output = s.data_name("$name-${o.command}", [])
+    let output = s.data_name_as("$name-${o.command}", [], if o.output == .Raster { "tif" } else { "geojson" })
     let call = gtx.cli.OpCall { command: o.command.clone(), input, output: output.clone(), params, at: to_ms(std.time.format_rfc3339(std.sys.Clock.wall())) }
     // What the project keeps is read from memory, with the files beside it, where the op log
     // says they are.
@@ -579,6 +719,9 @@ pub fn App.run_job(mut s: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     if kept {
         for (r, at) in read {
             for file in move s.files_of(r, at) { planted.push(move file) }
+        }
+        for p in outside {
+            if (try { std.sys.Fs.read(p)? }).ok() is .Some(b) { planted.push((p.clone(), b)) }
         }
     }
     let run = try {
@@ -606,10 +749,19 @@ pub fn App.run_job(mut s: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     }
     s.tool_error = ""
     s.tool_text = if run.warnings.len() > 0 { "${run.text}\n${std.text.join(run.warnings, "\n")}" } else { run.text.clone() }
-    let made = run.layer
-    made.name = "$name-${o.command}"
     let n = s.files.len()
-    s.rebuild([("", made)], false)
+    if o.output == .Raster {
+        let r = run.raster.take() ?? {
+            s.tool_error = "`${o.command}` made no raster"
+            return
+        }
+        r.name = "$name-${o.command}"
+        if !s.show_made(move r, keeps_values(o.command)) { return }
+    } else {
+        let made = run.layer
+        made.name = "$name-${o.command}"
+        s.rebuild([("", made)], false)
+    }
     if s.files.len() > n {
         s.files[s.active].data = output.clone()
         s.held.push((output, run.bytes))
@@ -617,6 +769,163 @@ pub fn App.run_job(mut s: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
         s.sel_rows = []
         s.record_as("${tool_title(o)}: $name", .Some(run.entry))
     }
+}
+
+/// Runs the tool `job` asks for here, on what the map holds, where the op log cannot record it: a
+/// report, a run on the features selected, or one on a layer that is not a file. The rasters it
+/// reads are read in full.
+priv fn App.run_direct(mut s: App, job: ToolJob) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } {
+    let ops = gtx.ops.registry()
+    let o = ops[job.op]
+    let i = s.file_of_id(job.file) ?? return
+    let name = s.files[i].name.clone()
+    let layers: Vec<(str, gtx.table.Layer)> = []
+    let rasters: Vec<(str, gtx.raster.Raster)> = []
+    for p in 0..o.params.len() {
+        let param = o.params[p]
+        let value = for (k, v) in job.params {
+            if k == param.name { break v.clone() }
+        } else {
+            ""
+        }
+        if value == "" || !names_files(param) { continue }
+        if param.kind == .Layer {
+            let other = s.tool_layer(value, s.tool_other && s.tool_other_file(p) != .None) ?? {
+                s.tool_error = "`${param.name}`: no open layer is called `$value`"
+                return
+            }
+            layers.push((param.name.clone(), other))
+            continue
+        }
+        for t in file_tokens(param, value) {
+            let r = try { Option.Some(s.raster_named(t)?) } catch {
+                gtx.cli.OpenError { message, .. } => {
+                    s.tool_error = "`${param.name}`: $message"
+                    .None
+                },
+            }
+            let got = r ?? return
+            rasters.push((param.name.clone(), got))
+        }
+    }
+    let input: Option<gtx.table.Layer> = .None
+    if o.input == .Layer {
+        let j = s.src(i) ?? return
+        if s.map is .Some(m) {
+            let l = m.sources[j].layer
+            input = .Some(if job.selected && s.sel_file == i && s.sel_rows.len() > 0 { l.take(s.sel_rows) } else { l.clone() })
+        }
+    }
+    let out = try {
+        if move input is .Some(l) {
+            gtx.ops.run_with_rasters(o.key(), move l, job.params, layers, rasters)?
+        } else {
+            let (r, tiff) = s.file_raster(i, o.output == .Report)?
+            gtx.ops.run_raster(o.key(), move r, tiff, job.params, layers, rasters)?
+        }
+    } catch {
+        gtx.ops.Error { message, .. } => {
+            s.tool_error = message.clone()
+            return
+        },
+        gtx.cli.OpenError { message, .. } => {
+            s.tool_error = message.clone()
+            return
+        },
+    }
+    s.tool_error = ""
+    s.tool_text = if out.warnings.len() > 0 { "${out.text}\n${std.text.join(out.warnings, "\n")}" } else { out.text.clone() }
+    if o.output == .Report { return }
+    let n = s.files.len()
+    if o.output == .Raster {
+        let r = out.raster.take() ?? {
+            s.tool_error = "`${o.command}` made no raster"
+            return
+        }
+        r.name = "$name-${o.command}"
+        if !s.show_made(move r, keeps_values(o.command)) { return }
+    } else {
+        let made = out.layer
+        made.name = "$name-${o.command}"
+        s.rebuild([("", made)], false)
+    }
+    if s.files.len() > n {
+        s.note = "added `${s.files[s.active].name}`"
+        s.sel_rows = []
+        s.record_as("${tool_title(o)}: $name", .None)
+    }
+}
+
+/// The raster `token` names, in full: an open file's, or the Earth's elevation.
+priv fn App.raster_named(s: App, token: str) -> gtx.raster.Raster needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { gtx.cli.OpenError } {
+    if s.file_named(token) is .Some(i) {
+        if s.files[i].is_raster() {
+            let (r, _) = s.file_raster(i, false)?
+            return r
+        }
+    }
+    if token == EARTH_ELEVATION && s.elevation_path() != "" {
+        let opened = gtx.cli.open_raster(s.elevation_path(), 0)?
+        return opened.raster
+    }
+    fail gtx.cli.OpenError { code: "raster-missing", message: "no open raster is called `$token`" }
+}
+
+/// The cells of raster file `i` in full, and, when `file` asks for it, the GeoTIFF they are read
+/// from: those the map holds, when they are the file's own and its GeoTIFF is not asked for;
+/// or else as read again from its file, or from what the project keeps.
+pub fn App.file_raster(s: App, i: u64, file: bool) -> (gtx.raster.Raster, Option<gtx.raster.Tiff>) needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { gtx.cli.OpenError } {
+    let f = s.files[i]
+    let k = s.raster_of(i) ?? fail gtx.cli.OpenError { code: "raster-missing", message: "`${f.name}` is not a raster" }
+    let sr = s.rasters[k]
+    if sr.level == 0 && !(file && sr.file != "") { return (sr.raster.clone(), .None) }
+    if f.path != "" {
+        let opened = gtx.cli.open_raster(f.path, 0)?
+        return (opened.raster, .Some(opened.tiff))
+    }
+    let kept = if f.data != "" { s.data_files(f) } else { [] }
+    if kept.len() > 0 {
+        let opened = open_kept(kept, f.data)?
+        return (opened.raster, .Some(opened.tiff))
+    }
+    (sr.raster.clone(), .None)
+}
+
+/// The raster at `path` among `files`, each by its path, with its bytes: what the project keeps.
+priv fn open_kept(files: [(str, Vec<u8>)], path: str) -> gtx.cli.OpenedRaster needs { std.sys.Stdio, gtx.vfs.Net } fails { gtx.cli.OpenError } {
+    try {
+        provide { std.sys.MemFs } {
+            for (p, bytes) in files {
+                let dir = (try { std.path.parent(p)? }).ok() ?? ""
+                if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+                std.sys.Fs.write(p, bytes)?
+            }
+            gtx.cli.open_raster(path, 0)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail gtx.cli.OpenError { code: "io", message: "cannot read `$path`: ${kind.message()}" },
+        _ => ?,
+    }
+}
+
+/// Whether the raster tool `command` makes a raster of its input's values, as a clip or a warp
+/// does, rather than of others, as a hillshade or a reclassification does.
+priv fn keeps_values(command: str) -> bool { command == "raster-clip" || command == "warp" || command == "raster-convert" }
+
+/// Puts the raster `r`, made here, on the map, on top, as a file not yet saved, as heights only
+/// if `heights`; or says in the Tools view why it cannot. Whether it did.
+pub fn App.show_made(mut s: App, move r: gtx.raster.Raster, heights: bool) -> bool {
+    let shown = try { Option.Some(shown_made(move r, heights)?) } catch {
+        gtx.raster.Error { message, .. } => {
+            s.tool_error = "cannot draw the raster made: $message"
+            .None
+        },
+    }
+    let sr = shown ?? return false
+    let outline = footprint_of(sr.raster)
+    s.arriving = [.Some(sr)]
+    s.rebuild([("", outline)], false)
+    true
 }
 
 /// `t`, a time in RFC 3339, to the millisecond, as the op log has it: `2026-12-28T09:30:00.25Z`.
