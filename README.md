@@ -33,9 +33,9 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-854_passing-2ea44f" alt="854 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-909_passing-2ea44f" alt="909 tests, all passing"></a>
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/GDAL_oracle-876_checks-5a9b3e" alt="876 checks against GDAL"></a>
+    src="https://img.shields.io/badge/GDAL_oracle-1%2C025_checks-5a9b3e" alt="1,025 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/round_trips_with_GDAL-100%25_agree-5a9b3e"
     alt="Round trips through GDAL agree on 100% of cells"></a>
@@ -52,10 +52,10 @@
 
 <p align="center">
   <a href="#formats"><img
-    src="https://img.shields.io/badge/formats-10%2C_read_and_written-0e7490"
-    alt="Ten formats, read and written"></a>
+    src="https://img.shields.io/badge/formats-11%2C_read_and_written-0e7490"
+    alt="Eleven formats, read and written"></a>
   <a href="#operations"><img
-    src="https://img.shields.io/badge/operations-35-0e7490" alt="Thirty-five operations"></a>
+    src="https://img.shields.io/badge/operations-49-0e7490" alt="Forty-nine operations"></a>
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
     alt="39 named CRSs, the UTM zones and PROJ strings"></a>
@@ -73,7 +73,7 @@
   <a href="https://rich-iannone.github.io/groundtruth/"><img
     src="https://img.shields.io/badge/docs-project_website-blue.svg" alt="Documentation"></a>
   <a href="https://rich-iannone.github.io/groundtruth/user-guide/introduction.html"><img
-    src="https://img.shields.io/badge/User_Guide-16_chapters-blue" alt="User Guide"></a>
+    src="https://img.shields.io/badge/User_Guide-17_chapters-blue" alt="User Guide"></a>
   <a href="https://github.com/rich-iannone/groundtruth/commits/main"><img
     src="https://img.shields.io/github/last-commit/rich-iannone/groundtruth" alt="Last commit"></a>
 </p>
@@ -113,12 +113,18 @@
   a JSON Schema for its parameters, with hints (read-only, destructive, idempotent,
   deterministic). `gtx ops --json` lists them all, `--json` gives any report as data, and every
   error has a code that does not change.
-- **Ten formats, read and written.** GeoJSON and GeoJSON sequences, CSV and TSV, shapefiles,
+- **Eleven formats, read and written.** GeoJSON and GeoJSON sequences, CSV and TSV, shapefiles,
   FlatGeobuf, GeoPackage, GeoParquet, and Arrow IPC files and streams, with Z and M values kept
-  wherever the format has room for them.
+  wherever the format has room for them; and GeoTIFF for rasters, written as COGs.
+- **Rasters and terrain.** `gtx` warps rasters to another CRS or grid, clips them, calculates
+  with their cells, reclassifies them, summarizes them within polygons, samples them at points,
+  and turns them into polygons and back, and draws hillshades, slopes, aspects and contours from
+  heights, each checked against GDAL. The Earth's elevation is built in, so every terrain tool
+  runs with no file of your own, in a shell or in the app.
 - **It reads only what it needs.** A bounding box of a FlatGeobuf file is read through its
   spatial index, and of GeoParquet through its row-group statistics, on disk or over https. A
-  corner of a 14 MB file on the web costs 1.5 MB.
+  corner of a 14 MB file on the web costs 1.5 MB. A COG is read by the tiles a window needs, or
+  from one of its overviews.
 - **Maps in any projection.** `gtx render` draws SVG and PNG, styled with a subset of the
   MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ string of 14
   methods.
@@ -154,9 +160,10 @@ The desktop app, GroundTruth, is built the same way:
 blood build gtx.app.main -o build/GroundTruth
 ```
 
-It opens onto the Earth, which comes with the repository in `assets/earth`: about 8 MB of Natural
-Earth's layers and NASA's Blue Marble, both in the public domain. The app reads it from the disk,
-online or not; only the street map, closer in, is fetched. `tools/earth/make_earth.py` made it,
+It opens onto the Earth, which comes with the repository in `assets/earth`: about 12 MB of
+Natural Earth's layers, NASA's Blue Marble and the heights and depths of NOAA's ETOPO 2022, all in
+the public domain. The app reads it from the disk, online or not; only the street map, closer in,
+is fetched. `tools/earth/make_earth.py` made it,
 downloading each file and checking it against its recorded SHA-256, and makes it again, as from a
 new release of Natural Earth.
 
@@ -208,7 +215,8 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 
 - **The Earth, built in.** Natural Earth's world at 1:50 million, with 7,342 cities and towns,
   airports, peaks, seas, lakes and rivers, under the files, over the Blue Marble or as an
-  atlas's map. About 8 MB, read from the disk, so it is all there offline.
+  atlas's map, and its heights and depths, as a raster to add. About 12 MB, read from the disk,
+  so it is all there offline.
 - **The streets, down to the doorways.** Zoom in on a region and OpenStreetMap's map comes in,
   from [OpenFreeMap](https://openfreemap.org): roads by class with their names, buildings, parks,
   water and rail, then shops, cafés, stations, schools and clinics with their icons, and house
@@ -239,6 +247,10 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   equal or natural breaks, from six ramps, with the legend drawn for it; size circles at the
   middles of its features by a field of numbers, their areas in proportion; set its opacity and
   its labels.
+- **Rasters, colored.** A GeoTIFF opens as a layer too: one band over a color ramp, stretched
+  from its lowest value to its highest, between percentiles, by standard deviations or over a
+  range; three bands as red, green and blue; or the file's own palette; shaded as relief if you
+  like, with its legend. Point at a cell for its values, and export a raster as a COG.
 - **Point, click, select.** Point at a feature to see its fields in the Inspector; click to lock
   it there and select it, shift-click to add more, ⌘-drag a box over some, ⌥⌘-drag a lasso
   around them, or select every feature that meets a condition such as
@@ -255,13 +267,15 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 - **Bookmark a view.** ⌘D keeps the view by name, the globe or the flat map at its place and
   zoom, to go back to from the layers panel, the Map menu or the palette, from one run to the
   next.
-- **Every operation is a tool.** The Tools view runs `gtx`'s thirty-five operations on a layer,
-  in seven groups: overlaying it with another layer, joining by location, buffering it at one
-  distance or several, finding the nearest features, drawing hulls, Voronoi polygons and Delaunay
-  triangles, splitting it by polygons, summarizing what is within them, dissolving, calculating a
-  field and repairing geometry among them. Each has a form for its parameters,
-  with the other layer picked from the files open or the Earth's own, and shows the `gtx` command
-  that does the same from a shell, for a script or an agent to take up.
+- **Every operation is a tool.** The Tools view runs `gtx`'s forty-nine operations on a layer or
+  a raster, in nine groups: overlaying it with another layer, joining by location, buffering it at
+  one distance or several, finding the nearest features, drawing hulls, Voronoi polygons and
+  Delaunay triangles, splitting it by polygons, summarizing what is within them, dissolving,
+  calculating a field and repairing geometry among them, and for rasters, warping, clipping,
+  calculating, zonal statistics, hillshades, slopes and contours. Each has a form for its
+  parameters, with the other layer picked from the files open or the Earth's own, and the raster
+  from those open or the Earth's elevation, and shows the `gtx` command that does the same from a
+  shell, for a script or an agent to take up.
 - **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
   its CRS, as `gtx validate` and `gtx doctor` do, and opens the tool that fixes what it finds,
   such as repairing the geometry or swapping x and y, ready to run.
@@ -275,8 +289,8 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   reads, and check it from a shell with `gtx project`, which can run its op log again.
 - **Change the projection.** On the flat map, pick any of the CRSs GroundTruth knows, or type a
   PROJ string, and the map redraws in it, the Earth too, with the world's edge and graticule.
-- **Export.** Save a layer, or just the selected features, in any of nine formats, or the map as
-  a PNG; or copy the map as a picture with ⌥⌘C.
+- **Export.** Save a layer, or just the selected features, in any of nine formats, a raster as a
+  COG, or the map as a PNG; or copy the map as a picture with ⌥⌘C.
 - **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
   lately, tools, projections, features, the Earth's places, and the streets and places nearby by
   name, and reads coordinates and scales to go to.
@@ -317,7 +331,21 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-tools.dark.webp">
-    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has the Proximity group open, among the names of the seven groups, and Select by location picked among its six tools, with its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. Under Run and Copy command is the same, in a shell: the gtx spatial-filter command for the places, with rivers.geojson and the distance 100 km. The status bar says 17 selected.">
+    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has the Proximity group open, among the names of the nine groups, and Select by location picked among its six tools, with its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. Under Run and Copy command is the same, in a shell: the gtx spatial-filter command for the places, with rivers.geojson and the distance 100 km. The status bar says 17 selected.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-elevation.dark.webp">
+    <img src="assets/readme/app-elevation.light.webp" width="100%" alt="GroundTruth's window with the Earth's elevation open as a raster named elevation, over Central and South Asia at zoom 4, in EPSG:4326: the Tibetan Plateau and the Himalaya in white, the Tarim Basin in tan, the plains of India, Pakistan and Bangladesh in greens, and the Bay of Bengal and the Arabian Sea in blues by their depth, all shaded as the sun would light them from the northwest. The Layer view's Style on the right has Elevation, in meters picked among the nine ramps, with the note that heights are colored as they are, the same on any raster; Shading at 60%; and the legend, from 6,259 m down to -10,082 m, which the layers panel shows too. Under Drawing, Opacity is 100% and Smooth between cells is on.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-terrain.dark.webp">
+    <img src="assets/readme/app-terrain.light.webp" width="100%" alt="GroundTruth's window over the same part of Asia, with two layers: the Earth's elevation, and elevation-contour, the 22,993 lines gtx contour drew on it every 1,000 m over the whole Earth, drawn in blue. They follow the coasts at 0 m, ring the Tibetan Plateau, the Tian Shan and the Tarim Basin, and trace the sea floor of the Bay of Bengal. The Tools view on the right has the Terrain group open, among the names of the nine groups, and Contours picked among its four tools: Hillshade, Slope, Aspect and Contours. Its form gives band 1, interval 1000, no levels, base 0 and the field elev, and over it a note says the tool runs on a raster, while elevation-contour, the layer now active, is a layer of features, with a button to run it on elevation.">
   </picture>
 </p>
 
@@ -406,8 +434,9 @@ options, to start the window so:
   --measurement N (pick the Nth measurement kept), --bookmark N, --shortcuts,
   --toolbar icon-and-text|icon-only|text-only, --large-areas skipped|found,
   --theme light|dark
-A FILE is a layer's file; a project, a .gt folder or the .gtz it is shared as, which is opened
-alone; or the public https URL of a layer, read with no credentials, as Open URL reads it.
+A FILE is a layer's file or a GeoTIFF raster; a project, a .gt folder or the .gtz it is shared
+as, which is opened alone; or the public https URL of a layer, read with no credentials, as Open
+URL reads it.
 ```
 
 The pictures above were taken that way, by `tools/brand/readme.py`:
@@ -426,6 +455,10 @@ GroundTruth --screenshot app-tools.png --size 1280x1120 --at 45,-1,2.0 \
 GroundTruth --screenshot app-project.png --size 1280x800 --panel history Atlas.gt
 GroundTruth --screenshot app-url.png --size 1280x800 --at -90,35,4.4 \
   --color-by STATE_FIPS --panel info https://flatgeobuf.org/test/data/UScounties.fgb
+GroundTruth --screenshot app-elevation.png --size 1280x800 --elevation --at 84,31,4 \
+  --panel style
+GroundTruth --screenshot app-terrain.png --size 1280x800 --elevation --at 84,31,4 \
+  --tool contour --param interval=1000 --run
 ```
 
 For the measurements, `readme.py` first keeps three in the home it gives the app. A screenshot
@@ -729,11 +762,27 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`split`](https://rich-iannone.github.io/groundtruth/operations/split.html) | `vector.split@1` | Splits a layer by the polygons of another, into a layer for each value of a field of theirs |
 | [`summarize-within`](https://rich-iannone.github.io/groundtruth/operations/summarize-within.html) | `vector.summarize_within@1` | Adds to each polygon the number of features of another layer that meet it, their length or area inside it, and summaries of their fields |
 | [`boundary`](https://rich-iannone.github.io/groundtruth/operations/boundary.html) | `vector.boundary@1` | Replaces polygons with their outlines, or makes each edge between them, or theirs alone, a line with the polygons on either side |
+| [`raster-info`](https://rich-iannone.github.io/groundtruth/operations/raster-info.html) | `raster.info@1` | Describes a raster: its size, cell type and bands, CRS, extent and cell size, nodata value, each band's statistics, and how its file is laid out |
+| [`raster-convert`](https://rich-iannone.github.io/groundtruth/operations/raster-convert.html) | `raster.convert@1` | Copies a raster, with its cells as another type, some of its bands, or another nodata value; written as a GeoTIFF, it is a COG |
+| [`raster-clip`](https://rich-iannone.github.io/groundtruth/operations/raster-clip.html) | `raster.clip@1` | Cuts a raster to a bounding box, or to the polygons of a layer, whose outside cells are left with no value |
+| [`warp`](https://rich-iannone.github.io/groundtruth/operations/warp.html) | `raster.warp@1` | Draws a raster again in another CRS, at another cell size or over another box, resampling its cells |
+| [`hillshade`](https://rich-iannone.github.io/groundtruth/operations/hillshade.html) | `raster.hillshade@1` | Shades a raster of heights as the sun would light it, as `uint8` cells from 1, the darkest, to 255; 0 marks cells with no value |
+| [`slope`](https://rich-iannone.github.io/groundtruth/operations/slope.html) | `raster.slope@1` | Finds how steep a raster of heights is at each cell, in degrees from level or as a percent, as `float32`; -9999 marks cells with no value |
+| [`aspect`](https://rich-iannone.github.io/groundtruth/operations/aspect.html) | `raster.aspect@1` | Finds which way a raster of heights faces at each cell, in degrees clockwise from north, as `float32`; -9999 marks cells with no value, and level ones |
+| [`contour`](https://rich-iannone.github.io/groundtruth/operations/contour.html) | `raster.contour@1` | Draws lines along a raster's heights, every interval or at the levels given, each line with its height in a field |
+| [`raster-calc`](https://rich-iannone.github.io/groundtruth/operations/raster-calc.html) | `raster.calculate@1` | Works out each cell's value from an expression of the cells of rasters on one grid: `A`, the input's, and `B`, `C` and so on, those given `with` |
+| [`reclassify`](https://rich-iannone.github.io/groundtruth/operations/reclassify.html) | `raster.reclassify@1` | Gives the cells of a band new values by ranges of their old ones |
+| [`zonal-stats`](https://rich-iannone.github.io/groundtruth/operations/zonal-stats.html) | `raster.zonal_stats@1` | Adds to each feature statistics of a raster's cells under it: those whose centers a polygon holds, or that a line or point passes through |
+| [`sample`](https://rich-iannone.github.io/groundtruth/operations/sample.html) | `raster.sample@1` | Adds to each point the values of a raster's bands there, each a field named for its band |
+| [`polygonize`](https://rich-iannone.github.io/groundtruth/operations/polygonize.html) | `raster.polygonize@1` | Turns each run of cells of one value into a polygon with the value in a field; cells with no value are left out |
+| [`rasterize`](https://rich-iannone.github.io/groundtruth/operations/rasterize.html) | `raster.rasterize@1` | Burns a layer's features into a new raster: each sets the cells it covers to a value or to that of a field, the later over the earlier |
 
 Besides these, `render` draws maps, `log` and `replay` read and check op logs, `ops` lists the
 operations as data, `crs` lists or describes coordinate reference systems, and `help` explains any
 command. `--where`, and `calc`'s `--expr`, take a small SQL-like language: comparisons,
 `and`/`or`/`not`, `in`, `between`, `like`, `is null`, arithmetic and functions of the geometry.
+`raster-calc`'s `--expr` is written as SQL writes an expression too, over the cells of its
+rasters, with `if()`, `null` and the usual functions of numbers.
 
 ## Formats
 
@@ -751,9 +800,10 @@ https URLs.
 | GeoParquet | `.parquet` | Read in every version from 0.1 to 2.0, in WKB and GeoArrow's encodings, and in every Parquet encoding and codec that writers use; a box is read through row-group statistics |
 | Arrow IPC file | `.arrow`, `.feather` | Feather v2, with GeoArrow geometry |
 | Arrow IPC stream | `.arrows` | With GeoArrow geometry |
+| GeoTIFF | `.tif`, `.tiff` | Rasters: classic TIFF or BigTIFF, in strips or tiles, compressed with LZW, DEFLATE, PackBits, ZSTD, JPEG or WebP, or not; read in windows, from overviews, and over https by the tiles needed; written as a COG, with DEFLATE, LZW, ZSTD or no compression |
 
-Z (height) and M (measure) values are kept by every format with a place for them, which is all of
-them but GeoJSON's M. `--format` names the format when a file's name does not say.
+Z (height) and M (measure) values are kept by every vector format with a place for them, which is
+all of them but GeoJSON's M. `--format` names the format when a file's name does not say.
 
 ## Coordinate reference systems
 
@@ -851,22 +901,34 @@ layers and Natural Earth's lakes, by `tools/bench/analysis_bench.py`:
 - The slowest, compared, were the ring buffers, the near table and the borders found with their
   neighbors, at 1.26 to 1.43 times GeoPandas's time.
 
+The raster commands were timed against GDAL's, on 27 jobs with the Earth's elevation, Europe cut
+from ETOPO 2022 at a minute of arc, and the whole of ETOPO at a minute, 21,600 × 10,800 cells, by
+`tools/bench/raster_bench.py`:
+
+- **`gtx` was as fast or faster on 20 of the 27 jobs**, and the geometric mean of its time over
+  GDAL's was 0.76.
+- The slowest, compared, were on the whole of ETOPO: warping it to cells of 10′, at 1.53 times
+  GDAL's time, and its zonal statistics for the countries, at 1.37.
+- Its peak memory was 0.85 of GDAL's as a geometric mean, and within twice GDAL's on 25 jobs; the
+  two over were polygonizing classes and sampling at points, at 134 MB and 152 MB to GDAL's 44 MB
+  and 60 MB.
+
 [How Fast](https://rich-iannone.github.io/groundtruth/user-guide/analysis.html#how-fast) has every
-job. The bench for converting is `tools/bench/bench.py`; the app has its own,
+analysis job. The bench for converting is `tools/bench/bench.py`; the app has its own,
 `tools/bench/app_bench.py`.
 
 ## Tested and validated
 
-- **854 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
-  render, ops and validation packages, the command line and the app, all passing.
+- **909 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+  raster, render, ops and validation packages, the command line and the app, all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
   read back by them, the files they write are read by `gtx`, and GDAL queries the FlatGeobuf
   files `gtx` writes through their spatial index.
 - **Round trips through GDAL 3.13** (`tools/oracle/roundtrip.py`): 294 trips of 14 layers through
-  the 10 formats, written by `gtx` and by GDAL. All 207,441 cells (every geometry, with its Z and
-  M, and every field's value) agree, to the last bit. Four trips were refused, by GDAL or by
-  `gtx`, for reasons the report gives, such as a shapefile's room for one geometry type only.
+  the 10 formats of features, written by `gtx` and by GDAL. All 207,441 cells (every geometry, with
+  its Z and M, and every field's value) agree, to the last bit. Four trips were refused, by GDAL or
+  by `gtx`, for reasons the report gives, such as a shapefile's room for one geometry type only.
 - **Projections against PROJ 9.8.1** (`tools/oracle/crs_grid.py`, through pyproj 3.8.0): 30,575
   of 30,625 forward and 29,699 of 29,958 inverse points agree, and every difference is explained,
   such as the poles of Mercator, where `gtx` refuses and PROJ answers with 171,751 km.
@@ -884,6 +946,15 @@ job. The bench for converting is `tools/bench/bench.py`; the app has its own,
   of two stars 10⁻¹⁵ apart. The other 35 are triangulations, and the Voronoi polygons and concave
   hulls made from them, where the in-circle test worked exactly shows GEOS's has edges that are
   not Delaunay, or where four points on one circle let either diagonal be right.
+- **Rasters against GDAL 3.13.4** (`tools/oracle/raster.py`): 149 cases of the 14 raster
+  commands, on the repository's raster fixtures and the whole of the Earth's elevation, each run
+  by `gtx` and by GDAL and read back by GDAL. 101 agree in every cell, or in every feature, value
+  and point, and the script records why each of the other 48 differs: 26 terrain cases by the
+  last bit of an arctangent, or a hillshade's shade at an exact half; 12 by a nodata value the new
+  type cannot hold, or one GDAL writes unasked; 4 by the order FlatGeobuf's index leaves features
+  at one place in; 5 warps where GDAL takes 180° around to -180°, takes a cell past 180° as the
+  whole row, or rounds an exact half the other way; and 1 read where GDAL gives 1-bit cells a
+  palette the file does not have.
 - **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
 
 ## What's inside
@@ -891,7 +962,7 @@ job. The bench for converting is `tools/bench/bench.py`; the app has its own,
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 25 packages, about 62,000 lines of code and 16,000 of tests.
+GroundTruth is a Blood workspace of 26 packages, about 72,000 lines of code and 18,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -913,6 +984,7 @@ Blood code can use any of the libraries directly; the
 | `gtx.io.geopackage` | GeoPackages: the SQLite database read and written without SQLite |
 | `gtx.io.geoparquet` | GeoParquet, of every version from 0.1 to 2.0 |
 | `gtx.io.arrow` | Arrow IPC files and streams, with GeoArrow geometry |
+| `gtx.raster` | Rasters: GeoTIFF and COG reading and writing, warping, map algebra, zonal statistics, terrain and contours, and the colors they are drawn in |
 | `gtx.ops` | The registry of operations and their JSON Schemas |
 | `gtx.validate` | The checks of `gtx validate`, after Pointblank's, and the CRS doctor |
 | `gtx.render` | Maps from MapLibre styles, as SVG and PNG, with the Maki icons, and the app's live map |
@@ -927,9 +999,10 @@ Blood code can use any of the libraries directly; the
 
 ## Documentation
 
-The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 16
+The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 17
 chapters, from installation and a quickstart through each kind of operation, analysis, coordinate
-reference systems, drawing maps and writing styles, scripting, the op log and the app. There is a page for
+reference systems, rasters and terrain, drawing maps and writing styles, scripting, the op log and
+the app. There is a page for
 every operation, with its parameters and examples, an API reference for every library, and the
 [Playground](https://rich-iannone.github.io/groundtruth/playground/), which runs `gtx` in the
 browser.
@@ -940,7 +1013,7 @@ GroundTruth is at version 0.1.0 and in early development. Its commands, options,
 APIs may change before 1.0. Operations are versioned (`table.filter@1`), so a change to what one
 does will come as a new version, and op logs name the version they ran.
 
-Not there yet: raster data, datum shifts, other vector formats such as KML and GPX, streaming of
+Not there yet: raster formats other than GeoTIFF, datum shifts, other vector formats such as KML and GPX, streaming of
 large files, routing and address search in the app, and the app on Linux and Windows.
 
 ## License
