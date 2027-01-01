@@ -75,11 +75,9 @@ pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
     }
     let kind = layer_geometry_type(l)
     let n = l.len()
-    let features: Vec<Vec<u8>> = Vec.with_capacity(n)
     let ids: u64 = 0
     let empty: u64 = 0
     for i in 0..n {
-        features.push(fb_finish(feature_blob(l, i, types, kind)))
         if l.ids[i] != .Null { ids += 1 }
         if l.geoms[i].is_empty() { empty += 1 }
     }
@@ -89,38 +87,48 @@ pub fn write(l: gtx.table.Layer) -> Written fails { Error } {
         warnings.push("${plural(empty, "feature has", "features have")} no geometry, so the file has no spatial index and keeps the layer's order")
     }
     let order: Vec<u64> = []
-    let index: Vec<u8> = []
+    let boxes: Vec<gtx.geom.Bbox> = []
     if indexed {
-        let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(n)
+        boxes = Vec.with_capacity(n)
         for g in l.geoms {
             boxes.push(g.bbox())
         }
         order = gtx.index.hilbert_order(boxes)
-        let leaves: Vec<gtx.index.Node> = Vec.with_capacity(n)
-        let offset: u64 = 0
-        for i in order {
-            leaves.push(gtx.index.Node { bbox: boxes[i], offset })
-            offset += features[i].len()
-        }
-        index = gtx.index.Tree.build(leaves, gtx.index.NODE_SIZE).to_bytes()
     } else {
         for i in 0..n {
             order.push(i)
         }
     }
     let header = fb_finish(header_blob(l, types, kind, indexed))
-    let size = 8 + header.len() + index.len()
-    for f in features {
-        size += f.len()
-    }
-    let w = std.bytes.Writer.with_capacity(size)
+    let index_size = if indexed { gtx.index.byte_size(n, gtx.index.NODE_SIZE) } else { 0 }
+    // Each feature is encoded straight into the file, after room for the index, which is written
+    // over that room once the features' offsets are known: the file is never held twice.
+    let w = std.bytes.Writer.with_capacity(8 + header.len() + index_size + size_guess(l))
     w.push_bytes(magic())
     w.push_bytes(header)
-    w.push_bytes(index)
+    let at = w.len()
+    w.resize(at + index_size, 0)
+    let start = w.len()
+    let leaves: Vec<gtx.index.Node> = Vec.with_capacity(boxes.len())
     for i in order {
-        w.push_bytes(features[i])
+        if indexed { leaves.push(gtx.index.Node { bbox: boxes[i], offset: w.len() - start }) }
+        w.push_bytes(fb_finish(feature_blob(l, i, types, kind)))
     }
+    if indexed { w.put_bytes(at, gtx.index.Tree.build(leaves, gtx.index.NODE_SIZE).to_bytes()) }
     Written { bytes: w.into_vec(), warnings }
+}
+
+/// A little more than the bytes `l`'s features take as FlatGeobuf, so that the file is seldom
+/// grown as it is written, which would copy it: their coordinates, where their parts end, 16
+/// bytes for each field's value, and 160 for what a feature's tables take besides. Room that is
+/// not written to costs no memory.
+priv fn size_guess(l: gtx.table.Layer) -> u64 {
+    let ordinates: u64 = 2 + (if l.dims.has_z() { 1 } else { 0 }) + (if l.dims.has_m() { 1 } else { 0 })
+    let size: u64 = 0
+    for g in l.geoms {
+        size += 8 * ordinates * g.num_coords() + 4 * g.num_parts() + 160
+    }
+    size + 16 * l.fields.len() * l.len()
 }
 
 priv fn header_blob(l: gtx.table.Layer, types: [u8], kind: u8, indexed: bool) -> Blob {
