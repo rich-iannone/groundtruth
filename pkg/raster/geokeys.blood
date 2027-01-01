@@ -1,0 +1,505 @@
+/// GeoTIFF's keys: how a TIFF says what CRS its cells are in.
+///
+/// A file names its CRS by an EPSG code, or spells it out key by key for the projection methods
+/// GeoTIFF has codes for, or carries ESRI WKT in a citation ("ESRI PE String = ..."). GroundTruth
+/// reads all three, and writes an EPSG code where the CRS has one, keys for the methods GeoTIFF
+/// has codes for, and ESRI WKT for the rest, as GDAL does.
+namespace gtx.raster
+
+/// GeoTIFF's key directory, and the values it points to.
+@derive(Eq, Show)
+pub struct GeoKeys {
+    /// The key directory, as TIFF's tag 34735 holds it.
+    pub shorts: Vec<u16>
+    /// Tag 34736's values.
+    pub doubles: Vec<f64>
+    /// Tag 34737's text, each value ended by `|`.
+    pub ascii: str
+}
+
+/// What a file's keys give.
+@derive(Eq, Show)
+pub struct Located {
+    pub crs: Option<gtx.crs.Crs>
+    /// Whether the values are samples at the cells' centers (PixelIsPoint).
+    pub point: bool
+    pub warnings: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Key {
+    id: u64
+    /// Where the value is: 0 in the directory, 34736 the doubles, 34737 the text.
+    place: u64
+    count: u64
+    value: u64
+}
+
+priv fn keys_of(k: GeoKeys) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let s = k.shorts
+    if s.len() < 4 { return out }
+    let n = s[3].to_u64()
+    for i in 0..n {
+        let at = 4 + 4 * i
+        if at + 3 >= s.len() { break }
+        out.push(Key { id: s[at].to_u64(), place: s[at + 1].to_u64(), count: s[at + 2].to_u64(), value: s[at + 3].to_u64() })
+    }
+    out
+}
+
+priv fn key_short(keys: [Key], id: u64) -> Option<u64> {
+    for k in keys {
+        if k.id == id && k.place == 0 { return .Some(k.value) }
+    }
+    .None
+}
+
+priv fn key_double(keys: [Key], doubles: [f64], id: u64) -> Option<f64> {
+    for k in keys {
+        if k.id == id && k.place == 34736 && k.value < doubles.len() { return .Some(doubles[k.value]) }
+    }
+    .None
+}
+
+priv fn key_text(keys: [Key], ascii: str, id: u64) -> str {
+    for k in keys {
+        if k.id == id && k.place == 34737 {
+            let b = std.bytes.of_str(ascii)
+            let end = std.num.min(k.value + k.count, b.len())
+            if k.value >= end { return "" }
+            let t = std.text.from_utf8_lossy(b[k.value..end])
+            return std.text.trim_matches(t, "|")
+        }
+    }
+    ""
+}
+
+/// GeoTIFF's keys.
+priv const MODEL_TYPE: u64 = 1024
+priv const RASTER_TYPE: u64 = 1025
+priv const CITATION: u64 = 1026
+priv const GEOGRAPHIC_TYPE: u64 = 2048
+priv const GEOG_CITATION: u64 = 2049
+priv const GEOG_DATUM: u64 = 2050
+priv const GEOG_ANGULAR_UNITS: u64 = 2054
+priv const GEOG_ELLIPSOID: u64 = 2056
+priv const GEOG_SEMI_MAJOR: u64 = 2057
+priv const GEOG_SEMI_MINOR: u64 = 2058
+priv const GEOG_INV_FLATTENING: u64 = 2059
+priv const PROJECTED_TYPE: u64 = 3072
+priv const PCS_CITATION: u64 = 3073
+priv const PROJECTION: u64 = 3074
+priv const COORD_TRANS: u64 = 3075
+priv const LINEAR_UNITS: u64 = 3076
+priv const LINEAR_UNIT_SIZE: u64 = 3077
+priv const STD_PARALLEL_1: u64 = 3078
+priv const STD_PARALLEL_2: u64 = 3079
+priv const NAT_ORIGIN_LONG: u64 = 3080
+priv const NAT_ORIGIN_LAT: u64 = 3081
+priv const FALSE_EASTING: u64 = 3082
+priv const FALSE_NORTHING: u64 = 3083
+priv const FALSE_ORIGIN_LONG: u64 = 3084
+priv const FALSE_ORIGIN_LAT: u64 = 3085
+priv const FALSE_ORIGIN_EASTING: u64 = 3086
+priv const FALSE_ORIGIN_NORTHING: u64 = 3087
+priv const CENTER_LONG: u64 = 3088
+priv const CENTER_LAT: u64 = 3089
+priv const SCALE_AT_NAT_ORIGIN: u64 = 3092
+priv const STRAIGHT_VERT_POLE_LONG: u64 = 3095
+priv const VERTICAL_TYPE: u64 = 4096
+
+/// GeoTIFF's codes for "defined by the keys that follow" and for projection methods.
+priv const USER_DEFINED: u64 = 32767
+priv const CT_TRANSVERSE_MERCATOR: u64 = 1
+priv const CT_MERCATOR: u64 = 7
+priv const CT_LCC_2SP: u64 = 8
+priv const CT_LCC_1SP: u64 = 9
+priv const CT_LAEA: u64 = 10
+priv const CT_ALBERS: u64 = 11
+priv const CT_POLAR_STEREOGRAPHIC: u64 = 15
+priv const CT_EQUIRECTANGULAR: u64 = 17
+
+priv const ESRI_PE: str = "ESRI PE String = "
+
+/// The CRS a file's keys give. `None` when it has no keys; an error when they name a CRS
+/// GroundTruth cannot use, so that a raster is never put in the wrong place.
+pub fn read_geokeys(k: GeoKeys) -> Located fails { Error } {
+    let keys = keys_of(k)
+    let warnings: Vec<str> = []
+    let point = key_short(keys, RASTER_TYPE) == .Some(2)
+    if keys.len() == 0 { return Located { crs: .None, point, warnings } }
+    if key_short(keys, VERTICAL_TYPE) is .Some(v) {
+        let name = key_text(keys, k.ascii, CITATION)
+        warnings.push("the file gives heights in a vertical CRS (${if name == "" { "code $v" } else { name }}); GroundTruth keeps the values as they are")
+    }
+    let model = key_short(keys, MODEL_TYPE) ?? 0
+    // An ESRI WKT citation says the most, when there is one.
+    for id in [CITATION, PCS_CITATION, GEOG_CITATION] {
+        let t = key_text(keys, k.ascii, id)
+        if t.starts_with(ESRI_PE) {
+            let wkt = t.strip_prefix(ESRI_PE) ?? ""
+            let c = try { gtx.crs.Crs.from_wkt(wkt)? } catch { gtx.crs.Error { code, message } => fail Error { code, message } }
+            return Located { crs: .Some(c), point, warnings }
+        }
+    }
+    if model == 3 { fail unsupported("the file is in a geocentric CRS, which GroundTruth does not read") }
+    let projected = key_short(keys, PROJECTED_TYPE)
+    if model == 1 || projected.is_some() {
+        let code = projected ?? USER_DEFINED
+        if code != USER_DEFINED && code != 0 {
+            return Located { crs: .Some(crs_code("EPSG:$code")?), point, warnings }
+        }
+        let c = user_projected(keys, k)?
+        return Located { crs: .Some(c), point, warnings }
+    }
+    let geog = key_short(keys, GEOGRAPHIC_TYPE) ?? USER_DEFINED
+    if geog != USER_DEFINED && geog != 0 {
+        return Located { crs: .Some(crs_code("EPSG:$geog")?), point, warnings }
+    }
+    if model == 2 || key_short(keys, GEOG_ELLIPSOID).is_some() || key_double(keys, k.doubles, GEOG_SEMI_MAJOR).is_some() {
+        let base = user_geographic(keys, k)?
+        let u = key_short(keys, GEOG_ANGULAR_UNITS) ?? 9102
+        if u != 9102 && u != 9122 {
+            fail unsupported("the file's longitudes and latitudes are in angular unit $u; GroundTruth reads degrees")
+        }
+        return Located { crs: .Some(base), point, warnings }
+    }
+    Located { crs: .None, point, warnings }
+}
+
+priv fn crs_code(code: str) -> gtx.crs.Crs fails { Error } {
+    try { gtx.crs.Crs.from_code(code)? } catch {
+        gtx.crs.Error { code: c, message } => fail Error { code: c, message: "the file is in $code: $message" },
+    }
+}
+
+/// The geographic CRS the keys spell out: its datum and ellipsoid.
+priv fn user_geographic(keys: [Key], k: GeoKeys) -> gtx.crs.Crs fails { Error } {
+    let geog = key_short(keys, GEOGRAPHIC_TYPE) ?? USER_DEFINED
+    if geog != USER_DEFINED && geog != 0 { return crs_code("EPSG:$geog")? }
+    let c = gtx.crs.Crs.wgs84()
+    c.code = ""
+    c.name = key_text(keys, k.ascii, GEOG_CITATION)
+    let datum = key_short(keys, GEOG_DATUM) ?? 0
+    c.datum = match datum {
+        6326 => "WGS84",
+        6269 => "NAD83",
+        6258 => "ETRS89",
+        6267 => "NAD27",
+        6283 => "GDA94",
+        1168 => "GDA2020",
+        _ => "",
+    }
+    let ell = key_short(keys, GEOG_ELLIPSOID) ?? 0
+    let coded = ellipsoid_of_code(ell)
+    if coded is .Some(e) {
+        c.ellipsoid = e
+    } else if key_double(keys, k.doubles, GEOG_SEMI_MAJOR) is .Some(a) {
+        let e = if key_double(keys, k.doubles, GEOG_INV_FLATTENING) is .Some(rf) {
+            gtx.crs.Ellipsoid { name: "", a, rf }
+        } else if key_double(keys, k.doubles, GEOG_SEMI_MINOR) is .Some(b) {
+            gtx.crs.Ellipsoid.from_axes("", a, b)
+        } else {
+            gtx.crs.Ellipsoid.sphere(a)
+        }
+        // GDAL spells out the ellipsoid of a CRS it has no code for, the one it does have a code
+        // for included: an ellipsoid GroundTruth knows is given its name.
+        let known: Option<gtx.crs.Ellipsoid> = if ellipsoid_code(e) is .Some(code) { ellipsoid_of_code(code) } else { .None }
+        c.ellipsoid = known ?? e
+    } else if datum == 6269 || datum == 6258 || datum == 6283 || datum == 1168 {
+        c.ellipsoid = gtx.crs.Ellipsoid.grs80()
+    } else {
+        c.ellipsoid = gtx.crs.Ellipsoid.wgs84()
+    }
+    c
+}
+
+/// The ellipsoids GeoTIFF names by EPSG code that GroundTruth knows.
+priv fn ellipsoids() -> Vec<(u64, gtx.crs.Ellipsoid)> {
+    let out: Vec<(u64, gtx.crs.Ellipsoid)> = [(7030, gtx.crs.Ellipsoid.wgs84()), (7019, gtx.crs.Ellipsoid.grs80())]
+    let named: Vec<(u64, str)> = [(7008, "clrk66"), (7022, "intl"), (7004, "bessel"), (7001, "airy"), (7024, "krass")]
+    for (code, name) in named {
+        if gtx.crs.Ellipsoid.named(name) is .Some(e) { out.push((code, e)) }
+    }
+    out
+}
+
+priv fn ellipsoid_of_code(code: u64) -> Option<gtx.crs.Ellipsoid> {
+    for (c, e) in ellipsoids() {
+        if c == code { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// The EPSG code of an ellipsoid with the same axes, if GroundTruth knows one.
+priv fn ellipsoid_code(e: gtx.crs.Ellipsoid) -> Option<u64> {
+    for (c, k) in ellipsoids() {
+        if k.a == e.a && (k.rf - e.rf).abs() < 1e-9 { return .Some(c) }
+    }
+    .None
+}
+
+/// The projected CRS the keys spell out, for the methods GroundTruth implements.
+priv fn user_projected(keys: [Key], k: GeoKeys) -> gtx.crs.Crs fails { Error } {
+    let base = user_geographic(keys, k)?
+    let name = key_text(keys, k.ascii, PCS_CITATION)
+    if name == "" { name = key_text(keys, k.ascii, CITATION) }
+    if key_short(keys, PROJECTION) is .Some(p) && p >= 16001 && p <= 16160 && (p <= 16060 || p >= 16101) {
+        let zone = if p > 16100 { p - 16100 } else { p - 16000 }
+        let south = if p > 16100 { " +south" } else { "" }
+        let c = try { gtx.crs.Crs.parse("+proj=utm +zone=$zone$south")? } catch { gtx.crs.Error { code, message } => fail Error { code, message } }
+        c.ellipsoid = base.ellipsoid
+        c.datum = base.datum
+        c.name = name
+        return c
+    }
+    let ct = key_short(keys, COORD_TRANS) ?? (fail unsupported("the file's keys spell out a projected CRS without naming its method"))
+    let p = gtx.crs.Params.defaults()
+    let method: gtx.crs.Method = .LonLat
+    match ct {
+        CT_TRANSVERSE_MERCATOR => {
+            method = .Tmerc
+            p.lat_0 = key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? 0.0
+            p.lon_0 = key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+            p.k_0 = key_double(keys, k.doubles, SCALE_AT_NAT_ORIGIN) ?? 1.0
+        },
+        CT_MERCATOR => {
+            method = .Merc
+            p.lon_0 = key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+            if key_double(keys, k.doubles, STD_PARALLEL_1) is .Some(ts) { p.lat_ts = .Some(ts) } else { p.k_0 = key_double(keys, k.doubles, SCALE_AT_NAT_ORIGIN) ?? 1.0 }
+        },
+        CT_LCC_2SP => {
+            method = .Lcc
+            p.lat_1 = key_double(keys, k.doubles, STD_PARALLEL_1) ?? 0.0
+            p.lat_2 = .Some(key_double(keys, k.doubles, STD_PARALLEL_2) ?? p.lat_1)
+            p.lat_0 = key_double(keys, k.doubles, FALSE_ORIGIN_LAT) ?? key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? 0.0
+            p.lon_0 = key_double(keys, k.doubles, FALSE_ORIGIN_LONG) ?? key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+        },
+        CT_LCC_1SP => {
+            method = .Lcc
+            p.lat_1 = key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? 0.0
+            p.lat_0 = p.lat_1
+            p.lon_0 = key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+            p.k_0 = key_double(keys, k.doubles, SCALE_AT_NAT_ORIGIN) ?? 1.0
+        },
+        CT_LAEA => {
+            method = .Laea
+            p.lat_0 = key_double(keys, k.doubles, CENTER_LAT) ?? key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? 0.0
+            p.lon_0 = key_double(keys, k.doubles, CENTER_LONG) ?? key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+        },
+        CT_ALBERS => {
+            method = .Aea
+            p.lat_1 = key_double(keys, k.doubles, STD_PARALLEL_1) ?? 0.0
+            p.lat_2 = .Some(key_double(keys, k.doubles, STD_PARALLEL_2) ?? p.lat_1)
+            p.lat_0 = key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? key_double(keys, k.doubles, FALSE_ORIGIN_LAT) ?? 0.0
+            p.lon_0 = key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? key_double(keys, k.doubles, FALSE_ORIGIN_LONG) ?? 0.0
+        },
+        CT_POLAR_STEREOGRAPHIC => {
+            method = .Stere
+            let lat = key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? 90.0
+            p.lat_0 = if lat < 0.0 { -90.0 } else { 90.0 }
+            p.lon_0 = key_double(keys, k.doubles, STRAIGHT_VERT_POLE_LONG) ?? key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+            if lat.abs() != 90.0 { p.lat_ts = .Some(lat) } else { p.k_0 = key_double(keys, k.doubles, SCALE_AT_NAT_ORIGIN) ?? 1.0 }
+        },
+        CT_EQUIRECTANGULAR => {
+            method = .Eqc
+            p.lat_0 = key_double(keys, k.doubles, CENTER_LAT) ?? key_double(keys, k.doubles, NAT_ORIGIN_LAT) ?? 0.0
+            p.lon_0 = key_double(keys, k.doubles, CENTER_LONG) ?? key_double(keys, k.doubles, NAT_ORIGIN_LONG) ?? 0.0
+            p.lat_ts = .Some(key_double(keys, k.doubles, STD_PARALLEL_1) ?? 0.0)
+        },
+        _ => fail unsupported("the file's CRS uses GeoTIFF projection method $ct, which GroundTruth does not read; give the CRS with --input-crs"),
+    }
+    if ct == CT_LCC_2SP {
+        p.x_0 = key_double(keys, k.doubles, FALSE_ORIGIN_EASTING) ?? key_double(keys, k.doubles, FALSE_EASTING) ?? 0.0
+        p.y_0 = key_double(keys, k.doubles, FALSE_ORIGIN_NORTHING) ?? key_double(keys, k.doubles, FALSE_NORTHING) ?? 0.0
+    } else {
+        p.x_0 = key_double(keys, k.doubles, FALSE_EASTING) ?? key_double(keys, k.doubles, FALSE_ORIGIN_EASTING) ?? 0.0
+        p.y_0 = key_double(keys, k.doubles, FALSE_NORTHING) ?? key_double(keys, k.doubles, FALSE_ORIGIN_NORTHING) ?? 0.0
+    }
+    let unit = key_short(keys, LINEAR_UNITS) ?? 9001
+    p.to_meter = match unit {
+        9001 => 1.0,
+        9002 => 0.3048,
+        9003 => 1200.0 / 3937.0,
+        9036 => 1000.0,
+        _ => key_double(keys, k.doubles, LINEAR_UNIT_SIZE) ?? (fail unsupported("the file's coordinates are in linear unit $unit, which GroundTruth does not know")),
+    }
+    // GeoTIFF gives false eastings and northings in the CRS's unit; PROJ, in meters.
+    p.x_0 = p.x_0 * p.to_meter
+    p.y_0 = p.y_0 * p.to_meter
+    let c = gtx.crs.Crs { code: "", name, datum: base.datum, ellipsoid: base.ellipsoid, method, params: p, area: gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0) }
+    let _ = try { c.projection()? } catch { gtx.crs.Error { code, message } => fail Error { code, message } }
+    c
+}
+
+/// The keys that say `crs`, and whether the values are samples at the cells' centers.
+pub fn write_geokeys(crs: gtx.crs.Crs, point: bool) -> GeoKeys {
+    let w = KeyWriter { entries: [], doubles: [], ascii: "" }
+    let geographic = crs.is_geographic()
+    let epsg = epsg_number(crs)
+    let keyed = keyed_method(crs)
+    // ESRI WKT goes in the projected CRS's citation under a user-defined model, where GDAL looks
+    // for it; under a projected model, GDAL reads the file as in an engineering CRS.
+    let esri = epsg == .None && !geographic && keyed == .None
+    w.short(MODEL_TYPE, if esri { USER_DEFINED } else if geographic { 2 } else { 1 })
+    w.short(RASTER_TYPE, if point { 2 } else { 1 })
+    if epsg is .Some(n) {
+        if crs.name != "" { w.text(CITATION, crs.name) }
+        if geographic {
+            w.short(GEOGRAPHIC_TYPE, n)
+        } else {
+            w.short(PROJECTED_TYPE, n)
+        }
+    } else if geographic {
+        w.short(GEOGRAPHIC_TYPE, USER_DEFINED)
+        w.text(GEOG_CITATION, if crs.name == "" { "unnamed" } else { crs.name })
+        w.short(GEOG_DATUM, datum_code(crs.datum))
+        w.short(GEOG_ANGULAR_UNITS, 9102)
+        w.ellipsoid(crs.ellipsoid)
+    } else if keyed is .Some(ct) {
+        w.text(CITATION, if crs.name == "" { "unnamed" } else { crs.name })
+        w.short(PROJECTED_TYPE, USER_DEFINED)
+        w.short(PROJECTION, USER_DEFINED)
+        w.short(COORD_TRANS, ct)
+        let e = crs.ellipsoid
+        if crs.datum == "WGS84" || (crs.datum == "" && e == gtx.crs.Ellipsoid.wgs84()) {
+            w.short(GEOGRAPHIC_TYPE, 4326)
+        } else {
+            w.short(GEOGRAPHIC_TYPE, USER_DEFINED)
+            w.short(GEOG_DATUM, datum_code(crs.datum))
+            w.short(GEOG_ANGULAR_UNITS, 9102)
+            w.ellipsoid(e)
+        }
+        let p = crs.params
+        let m = p.to_meter
+        w.short(LINEAR_UNITS, if m == 1.0 { 9001 } else if m == 0.3048 { 9002 } else if m == 1200.0 / 3937.0 { 9003 } else if m == 1000.0 { 9036 } else { USER_DEFINED })
+        if m != 1.0 && m != 0.3048 && m != 1200.0 / 3937.0 && m != 1000.0 { w.double(LINEAR_UNIT_SIZE, m) }
+        match ct {
+            CT_TRANSVERSE_MERCATOR => {
+                w.double(NAT_ORIGIN_LAT, p.lat_0)
+                w.double(NAT_ORIGIN_LONG, p.lon_0)
+                w.double(SCALE_AT_NAT_ORIGIN, p.k_0)
+            },
+            CT_MERCATOR => {
+                w.double(NAT_ORIGIN_LAT, 0.0)
+                w.double(NAT_ORIGIN_LONG, p.lon_0)
+                if p.lat_ts is .Some(ts) { w.double(STD_PARALLEL_1, ts) } else { w.double(SCALE_AT_NAT_ORIGIN, p.k_0) }
+            },
+            CT_LCC_2SP => {
+                w.double(STD_PARALLEL_1, p.lat_1)
+                w.double(STD_PARALLEL_2, p.lat_2 ?? p.lat_1)
+                w.double(FALSE_ORIGIN_LAT, p.lat_0)
+                w.double(FALSE_ORIGIN_LONG, p.lon_0)
+            },
+            CT_LCC_1SP => {
+                w.double(NAT_ORIGIN_LAT, p.lat_1)
+                w.double(NAT_ORIGIN_LONG, p.lon_0)
+                w.double(SCALE_AT_NAT_ORIGIN, p.k_0)
+            },
+            CT_LAEA => {
+                w.double(CENTER_LAT, p.lat_0)
+                w.double(CENTER_LONG, p.lon_0)
+            },
+            CT_ALBERS => {
+                w.double(STD_PARALLEL_1, p.lat_1)
+                w.double(STD_PARALLEL_2, p.lat_2 ?? p.lat_1)
+                w.double(NAT_ORIGIN_LAT, p.lat_0)
+                w.double(NAT_ORIGIN_LONG, p.lon_0)
+            },
+            CT_POLAR_STEREOGRAPHIC => {
+                w.double(NAT_ORIGIN_LAT, p.lat_ts ?? p.lat_0)
+                w.double(STRAIGHT_VERT_POLE_LONG, p.lon_0)
+                w.double(SCALE_AT_NAT_ORIGIN, p.k_0)
+            },
+            _ => {
+                w.double(CENTER_LAT, p.lat_0)
+                w.double(CENTER_LONG, p.lon_0)
+                w.double(STD_PARALLEL_1, p.lat_ts ?? 0.0)
+            },
+        }
+        if ct == CT_LCC_2SP {
+            w.double(FALSE_ORIGIN_EASTING, p.x_0 / m)
+            w.double(FALSE_ORIGIN_NORTHING, p.y_0 / m)
+        } else {
+            w.double(FALSE_EASTING, p.x_0 / m)
+            w.double(FALSE_NORTHING, p.y_0 / m)
+        }
+    } else {
+        w.text(CITATION, if crs.name == "" { "unnamed" } else { crs.name })
+        w.text(PCS_CITATION, "${ESRI_PE}${crs.to_wkt()}")
+    }
+    w.entries.sort_by_key { e => e.id }
+    let shorts: Vec<u16> = [1u16, 1, 0, w.entries.len().to_u16()]
+    for e in w.entries {
+        shorts.push(e.id.to_u16())
+        shorts.push(e.place.to_u16())
+        shorts.push(e.count.to_u16())
+        shorts.push(e.value.to_u16())
+    }
+    GeoKeys { shorts, doubles: w.doubles, ascii: w.ascii }
+}
+
+priv struct KeyWriter {
+    entries: Vec<Key>
+    doubles: Vec<f64>
+    ascii: str
+}
+
+priv fn KeyWriter.short(mut w: KeyWriter, id: u64, v: u64) { w.entries.push(Key { id, place: 0, count: 1, value: v }) }
+
+priv fn KeyWriter.text(mut w: KeyWriter, id: u64, t: str) {
+    let at = w.ascii.len()
+    w.ascii.push(t)
+    w.ascii.push("|")
+    w.entries.push(Key { id, place: 34737, count: t.len() + 1, value: at })
+}
+
+priv fn KeyWriter.double(mut w: KeyWriter, id: u64, v: f64) {
+    w.entries.push(Key { id, place: 34736, count: 1, value: w.doubles.len() })
+    w.doubles.push(v)
+}
+
+/// The ellipsoid's EPSG code, or its axes when GroundTruth knows no code for it.
+priv fn KeyWriter.ellipsoid(mut w: KeyWriter, e: gtx.crs.Ellipsoid) {
+    if ellipsoid_code(e) is .Some(code) {
+        w.short(GEOG_ELLIPSOID, code)
+        return
+    }
+    w.short(GEOG_ELLIPSOID, USER_DEFINED)
+    w.double(GEOG_SEMI_MAJOR, e.a)
+    if e.is_sphere() { w.double(GEOG_SEMI_MINOR, e.a) } else { w.double(GEOG_INV_FLATTENING, e.rf) }
+}
+
+/// The EPSG number of a CRS that has one: its code, or 4326 for OGC:CRS84.
+priv fn epsg_number(crs: gtx.crs.Crs) -> Option<u64> {
+    if crs.code == "OGC:CRS84" { return .Some(4326) }
+    let n = crs.code.strip_prefix("EPSG:") ?? (return .None)
+    (try { std.text.parse_u64(n)? }).ok()
+}
+
+priv fn datum_code(datum: str) -> u64 {
+    match datum {
+        "WGS84" => 6326,
+        "NAD83" => 6269,
+        "ETRS89" => 6258,
+        "NAD27" => 6267,
+        "GDA94" => 6283,
+        "GDA2020" => 1168,
+        _ => USER_DEFINED,
+    }
+}
+
+/// GeoTIFF's code for the CRS's method, where it has one and GroundTruth writes it.
+priv fn keyed_method(crs: gtx.crs.Crs) -> Option<u64> {
+    match crs.method {
+        .Tmerc => .Some(CT_TRANSVERSE_MERCATOR),
+        .Merc => .Some(CT_MERCATOR),
+        .Lcc => .Some(if crs.params.lat_2 is .Some(_) { CT_LCC_2SP } else { CT_LCC_1SP }),
+        .Laea => .Some(CT_LAEA),
+        .Aea => .Some(CT_ALBERS),
+        .Stere => .Some(CT_POLAR_STEREOGRAPHIC),
+        .Eqc => .Some(CT_EQUIRECTANGULAR),
+        _ => .None,
+    }
+}
