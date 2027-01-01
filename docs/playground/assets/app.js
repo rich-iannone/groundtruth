@@ -368,7 +368,8 @@ function formatRow(r, most, least, layer) {
       : el("span", { class: "gp-warn" }, `Read back with changes: ${d.join("; ")}.`);
   }
   const warnings = made.stderr.split("\n").filter(line => line.startsWith("warning"));
-  const pieces = parts.length > 1 ? el("small", {}, parts.map(([p, b]) => `.${extOf(p)} ${size(b.length)}`).join(" · ")) : null;
+  const listed = parts.length > 1 ? parts.map(([p, b]) => `.${extOf(p)} ${size(b.length)}`).join(" · ") : null;
+  const pieces = listed ? el("small", {}, listed) : null;
   const save = () => {
     if (parts.length > 1) download(`${stemOf(r.out)}-${format.ext}.zip`, zip(parts.map(([p, b]) => [baseOf(p), b])));
     else download(baseOf(r.out), parts[0][1]);
@@ -379,7 +380,7 @@ function formatRow(r, most, least, layer) {
       el("code", {}, `.${format.ext}`)),
     el("div", { class: "gp-fmt-bar gp-bar" },
       el("span", { style: `width: ${Math.max(1.5, (bytes / most) * 100)}%` }),
-      el("em", {}, made.ok ? size(bytes) : "failed", pieces)),
+      el("em", { title: made.ok ? listed : null }, made.ok ? size(bytes) : "failed", pieces)),
     el("button", { type: "button", class: "gp-btn gp-fmt-save", disabled: !made.ok, onclick: save }, "Download"),
     el("p", { class: "gp-fmt-about" }, format.about, " ", check,
       warnings.length ? [" ", el("span", { class: "gp-warn" }, warnings.join(" "))] : null));
