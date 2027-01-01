@@ -310,7 +310,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 layers_panel(s, k, mut v)
                 v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
                     map_pane(s, k, mut v)
-                    if s.table && open { table_drawer(s, k, mut v) }
+                    if s.table && open && !s.active_raster() { table_drawer(s, k, mut v) }
                 }
                 if s.side && s.map is .Some(_) { side_panel(s, k, mut v) }
             }
@@ -353,7 +353,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     if s.files.len() > 0 {
         v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, Msg.ExportLayer)
         v.key(ui.KeyIn.Char { ch: 97u32 }, cmd, Msg.SelectAll)
-        v.key(ui.KeyIn.Char { ch: 116u32 }, plain, Msg.Table { on: !s.table })
+        if !s.active_raster() { v.key(ui.KeyIn.Char { ch: 116u32 }, plain, Msg.Table { on: !s.table }) }
     }
     for ch in [101u32, 69u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.ExportMap) }
     for ch in [100u32, 68u32] { v.key(ui.KeyIn.Char { ch }, cmd_shift, Msg.DownloadSheet { on: true }) }
@@ -855,11 +855,18 @@ pub fn App.inspected(s: App) -> Option<gtx.render.Hit> { if s.pinned != .None { 
 
 /// The feature marked on the map: the Earth's or the streets' feature locked in the Inspector, as
 /// its card shows (a file's is marked as selected); or else, on the flat map, the one under the
-/// pointer. The globe, which is for looking about, marks nothing the pointer passes over.
+/// pointer. The globe, which is for looking about, marks nothing the pointer passes over, and a
+/// raster's outline is not marked as it is passed over.
 pub fn App.mark_wanted(s: App) -> Option<gtx.render.Hit> {
     let locked = s.base_pinned()
     if locked != .None { return locked }
-    if s.globe { .None } else { s.hover }
+    if s.globe { return .None }
+    if s.hover is .Some(h) {
+        if s.file_of(h.source) is .Some(i) {
+            if s.files[i].is_raster() { return .None }
+        }
+    }
+    s.hover
 }
 
 priv fn status_bar(s: App, k: Looks, mut v: ui.View<Msg>) {
