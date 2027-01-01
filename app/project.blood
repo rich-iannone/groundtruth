@@ -146,8 +146,27 @@ pub fn App.clear_map(mut s: App, begun: str) needs { std.sys.Fs } {
     s.reset_steps(begun)
 }
 
-/// How `look` draws a layer, as a project keeps it.
-pub fn style_of(look: Look) -> gtx.project.Style {
+/// How `look` colors a raster, as a project keeps it.
+pub fn raster_style_of(look: Look) -> gtx.project.RasterStyle {
+    let r = look.raster
+    let (a, b, c) = r.rgb ?? (0, 1, 2)
+    gtx.project.RasterStyle {
+        color: if r.palette { "palette" } else if r.rgb is .Some(_) { "rgb" } else { "band" }
+        band: r.band + 1
+        rgb: [a + 1, b + 1, c + 1]
+        ramp: r.ramp.clone()
+        stretch: r.stretch.name()
+        low: r.low
+        high: r.high
+        stdevs: r.stdevs
+        invert: r.invert
+        shade: r.shade
+        smooth: look.smooth
+    }
+}
+
+/// How `look` draws a layer, as a project keeps it: a raster's, with how its cells are colored.
+pub fn style_of(look: Look, raster: bool) -> gtx.project.Style {
     let colors = gtx.project.colors()
     let sizes = gtx.project.sizes()
     let ramps = gtx.project.ramps()
@@ -169,6 +188,7 @@ pub fn style_of(look: Look) -> gtx.project.Style {
         filter: look.filter.clone()
         size_by: look.size_by.clone()
         largest: largest[std.num.min(look.largest, largest.len() - 1)].clone()
+        raster: if raster { .Some(raster_style_of(look)) } else { .None }
     }
 }
 
@@ -187,7 +207,34 @@ pub fn look_of(style: gtx.project.Style, base: Look) -> Look {
     look.filter = style.filter.clone()
     look.size_by = style.size_by.clone()
     if gtx.project.index_of(gtx.project.largest_sizes(), style.largest) is .Some(z) { look.largest = z }
+    if style.raster is .Some(rs) {
+        let r = look.raster.clone()
+        r.palette = rs.color == "palette"
+        r.rgb = .None
+        if rs.color == "rgb" && rs.rgb.len() == 3 && rs.rgb[0] > 0 && rs.rgb[1] > 0 && rs.rgb[2] > 0 { r.rgb = .Some((rs.rgb[0] - 1, rs.rgb[1] - 1, rs.rgb[2] - 1)) }
+        r.band = if rs.band > 0 { rs.band - 1 } else { 0 }
+        if gtx.raster.ramp_color(rs.ramp, 0.0) is .Some(_) { r.ramp = rs.ramp.clone() }
+        r.stretch = gtx.raster.Stretch.parse(rs.stretch) ?? r.stretch
+        r.low = rs.low
+        r.high = rs.high
+        r.stdevs = rs.stdevs
+        r.invert = rs.invert
+        r.shade = std.f64.clamp(rs.shade, 0.0, 1.0)
+        look.raster = r
+        look.smooth = rs.smooth
+    }
     look
+}
+
+/// File `i`'s look, colored as it can be: a band it has, three for red, green and blue, and a
+/// palette only when it has one; or else as it starts.
+priv fn App.fit_raster_look(mut s: App, i: u64) {
+    let k = s.raster_of(i) ?? return
+    let r = s.rasters[k].raster
+    let l = s.files[i].look.raster
+    let n = r.bands.len()
+    let fits = if l.palette { r.palette.len() > 0 } else if l.rgb is .Some(bands) { bands.0 < n && bands.1 < n && bands.2 < n } else { l.band < n }
+    if !fits { s.files[i].look.raster = gtx.raster.style_for(r) }
 }
 
 /// Where the map looks, as a project keeps it: the longitude and latitude at the middle of the
@@ -266,13 +313,13 @@ pub fn App.save_project(mut s: App, given: str) -> bool needs { std.sys.Fs } {
         } else if f.path != "" {
             gtx.project.source_of(dir, (try { std.sys.Fs.resolve(f.path)? }).ok() ?? f.path.clone())
         } else {
-            let rel = s.data_name(f.name, taken)
+            let rel = s.data_name_as(f.name, taken, if f.is_raster() { "tif" } else { "geojson" })
             taken.push(rel.clone())
             if s.layer_bytes_of(i) is .Some(b) { put_file(mut written, rel, b) }
             named.push((i, rel.clone()))
             rel
         }
-        p.layers.push(gtx.project.Layer { name: f.name.clone(), source, shown: f.shown, style: style_of(f.look) })
+        p.layers.push(gtx.project.Layer { name: f.name.clone(), source, shown: f.shown, style: style_of(f.look, f.is_raster()) })
     }
     // Those that could not be opened, or are still being read, are kept, at the bottom.
     let kept_missing: Vec<gtx.project.Layer> = []
@@ -375,6 +422,12 @@ priv fn App.keep_own_lists(mut s: App) needs { std.sys.Fs } {
 
 /// File `i`'s layer, as the map has it, written as GeoJSON.
 pub fn App.layer_bytes_of(s: App, i: u64) -> Option<Vec<u8>> {
+    // A raster as a GeoTIFF of the cells it holds: those of its file, unless they are of an
+    // overview.
+    if s.raster_of(i) is .Some(k) {
+        if s.rasters[k].level > 0 { return .None }
+        return (try { Option.Some(gtx.cli.raster_bytes(s.rasters[k].raster)?) }).ok() ?? .None
+    }
     let j = s.src(i) ?? return .None
     if s.map is .Some(m) {
         if j < m.sources.len() { return .Some(gtx.cli.layer_bytes(m.sources[j].layer)) }
@@ -425,6 +478,7 @@ pub fn App.open_project(mut s: App, path: str) needs { std.sys.Fs, std.sys.Stdio
     s.streets.on = m.streets && !s.streets_barred
     // The layers on this computer, the bottom one first, so that the top one is on top.
     let read: Vec<(str, gtx.table.Layer)> = []
+    let arriving: Vec<Option<ShownRaster>> = []
     let missing: Vec<gtx.project.Layer> = []
     let pending: Vec<gtx.project.Layer> = []
     let k = p.layers.len()
@@ -442,11 +496,36 @@ pub fn App.open_project(mut s: App, path: str) needs { std.sys.Fs, std.sys.Stdio
             continue
         }
         let at = gtx.project.source_path(dir, l.source)
+        if gtx.cli.is_raster_file(at) {
+            // The Earth's elevation, saved where another copy of the app had it, is this one's.
+            let here = s.elevation_path()
+            if here != "" && at.ends_with("/earth/elevation.tif") && !((try { std.sys.Fs.exists(at)? }).ok() ?? false) { at = here }
+            let shown = try { Option.Some(shown_of(gtx.cli.open_raster(at, MOST_RASTER_CELLS)?)?) } catch {
+                gtx.cli.OpenError { message, .. } => {
+                    missing.push(l.clone())
+                    notes.push("cannot open “${l.name}”: $message")
+                    .None
+                },
+                gtx.raster.Error { message, .. } => {
+                    missing.push(l.clone())
+                    notes.push("cannot draw “${l.name}”: $message")
+                    .None
+                },
+            }
+            if move shown is .Some(sr) {
+                let outline = footprint_of(sr.raster)
+                outline.name = l.name.clone()
+                read.push((at, outline))
+                arriving.push(.Some(sr))
+            }
+            continue
+        }
         try {
             let r = gtx.cli.open_layer(at)?
             let layer = r.layer
             layer.name = l.name.clone()
             read.push((at, layer))
+            arriving.push(.None)
         } catch {
             gtx.cli.OpenError { message, .. } => {
                 missing.push(l.clone())
@@ -454,12 +533,14 @@ pub fn App.open_project(mut s: App, path: str) needs { std.sys.Fs, std.sys.Stdio
             },
         }
     }
+    s.arriving = arriving
     s.rebuild(move read, true)
     for i in 0..s.files.len() {
         let at = p.layer(s.files[i].name) ?? continue
         let l = p.layers[at]
         s.files[i].shown = l.shown
         s.files[i].look = look_of(l.style, s.files[i].look)
+        s.fit_raster_look(i)
         if gtx.project.is_data(l.source) { s.files[i].data = l.source.clone() }
     }
     // Those the map could not draw are kept too.
