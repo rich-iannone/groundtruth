@@ -1,0 +1,65 @@
+# Tests, lints and builds GroundTruth on each push to main and each pull request: every test,
+# Blood's lint, gtx, the app and its disk image, and the check that the operation pages match the
+# registry. It runs on macOS on Apple silicon, the one platform the app is built for.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Test, lint and build
+    # Skipped while the repository is private, where a macOS minute counts as ten
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood
+        # The version workspace.blood pins. The installer checks the download against the
+        # release's SHA-256 sums before it unpacks anything.
+        run: |
+          version=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' workspace.blood)
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch the packages
+        run: blood pkg fetch
+
+      - name: Test
+        run: blood test
+
+      # After the tests, never beside them: a lint of the same workspace supersedes a test run
+      - name: Lint
+        run: blood lint
+
+      - name: Build gtx
+        run: |
+          blood build gtx.main -o build/gtx
+          build/gtx --version
+
+      - name: Build the app and its disk image
+        run: |
+          blood build gtx.app.main -o build/GroundTruth
+          build/GroundTruth --version
+          app/dmg.sh --no-build
+
+      - name: Check the operation pages
+        run: python3 docs/make-ops.py --check
+
+      - name: Check that nothing tracked changed
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)"
