@@ -292,24 +292,54 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   water and rail, then shops, cafés, stations, schools and clinics with their icons, and house
   numbers up close. Point at any of them for its fields, or add them to the layers. The tiles
   fetched are kept on the disk, and **Work Offline** draws only what is kept.
-- **Download an area.** ⌘⇧D, or a right-click, keeps an area on the computer: the view, a city
-  or country from a list, or a box drawn on the map. It gets the street map as PMTiles, to zoom
-  14, which the map then draws offline, and Overture's places, buildings, roads and addresses as
-  GeoParquet, each ready to open as a layer.
-- **A globe to turn.** G shows the map as the globe, or flat again: drag to turn it, pinch to come
-  closer, with a halo of air if you like. Selecting, measuring, the tools and exporting work on
-  it as on the flat map.
 - **The basemap is data.** Point at a country, a city or a shop to see its fields in the
   Inspector, click to lock it there, and **Add to the layers** opens it, or the whole of its
   layer, as a layer of its own, to style, clip, join or export. Zoomed in, the pointer passes
   over the countries, seas and lakes much larger than the view, so Toronto's empty streets aren't
   "Canada"; small countries such as the Vatican are still found, and the Map menu turns it off.
+- **Download an area.** ⌘⇧D, or a right-click, keeps an area on the computer: the view, a city
+  or country from a list, or a box drawn on the map. It gets the street map as PMTiles, to zoom
+  14, which the map then draws offline, and Overture's places, buildings, roads and addresses as
+  GeoParquet, each ready to open as a layer.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-streets.dark.webp">
+    <img src="assets/readme/app-streets.light.webp" width="49%" alt="GroundTruth's window over downtown Toronto at zoom 16, with OpenStreetMap's street map from OpenFreeMap: buildings, Front Street West and the Gardiner Expressway, the rail lines into Union Station, parks, and shops, restaurants, stations and schools marked with icons and named. The CN Tower is locked in the Inspector by a click, and the Inspector on the right gives its fields from OpenStreetMap, its class, subclass, name and rank, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view. The credit in the map's corner names OpenStreetMap, OpenMapTiles and OpenFreeMap, beside a Work offline switch.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-download.dark.webp">
+    <img src="assets/readme/app-download.light.webp" width="49%" alt="The Download an area sheet over Toronto at zoom 12. The area is the view, about 20 km by 14 km, named Around Toronto. Street map, Places, Buildings, and Roads and paths are switched on, and Addresses off, each with a line saying what it is. The sheet says the street map is about 11.3 MB in 174 tiles, that Overture's data is sized once its catalog is read and is at most 150 MB of each kind, and whose data each is, with the folder the areas go to and the Close and Download buttons.">
+  </picture>
+</p>
+
+- **A globe to turn.** G shows the map as the globe, or flat again: drag to turn it, pinch to come
+  closer, with a halo of air if you like. Selecting, measuring, the tools and exporting work on
+  it as on the flat map.
 - **Move around as on any map.** Drag, pinch, double-click or ⇧-drag a box to zoom, with
   buttons over the map to zoom in, out and to fit, a scale bar, and Back and Forward (⌘[ and ⌘])
   through the views moved to.
 - **Go anywhere.** ⌘L takes a place's name, such as `Nairobi`, `Lake Victoria` or `LHR`, and
   goes there; or a latitude and longitude as people write them, `48.8566, 2.3522` or
   `48°51′24″N 2°21′08″E`, and centers the map there with a pin; or a scale, such as `1:50,000`.
+- **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
+  lately, tools, projections, features, the Earth's places, and the streets and places nearby by
+  name, and reads coordinates and scales to go to.
+- **Bookmark a view.** ⌘D keeps the view by name, the globe or the flat map at its place and
+  zoom, to go back to from the layers panel, the Map menu or the palette, from one run to the
+  next.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-alps.dark.webp">
+    <img src="assets/readme/app-alps.light.webp" width="49%" alt="GroundTruth's window on the flat map, in Equal Earth, over the Alps at zoom 6, the second of three bookmarks kept: the Blue Marble's relief, with the snow of the Alps from Geneva to Carinthia and the Po valley from Milan to Venice, the borders of countries and regions, the main roads of OpenStreetMap's street map in orange, and the names of countries, regions and cities, from Frankfurt and Munich down to Genoa and Florence. The layers panel on the left lists the three bookmarks under Bookmarks: The Great Lakes, on the globe at zoom 5.2, at 44.50, -83.50; The Alps, on the map at zoom 6, at 46.40, 9.50; and Southeast Asia, on the globe at zoom 3.6, at 8.00, 110.00. Each has Go to, Rename and Delete buttons.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-palette.dark.webp">
+    <img src="assets/readme/app-palette.light.webp" width="49%" alt="GroundTruth's window with countries, lakes, rivers and places open over the world in Equal Earth, and the command palette open over the map with lake typed in it. The first result, picked, is Zoom to lakes, the layer of 24 areas. Then come the Earth's places: cities named for lakes, each with its state or province and country, Lakeville in Minnesota, Lake Charles in Louisiana, Lake Havasu City in Arizona, Lake City in Florida, Lake Louise in Alberta and Lake Minchumina in Alaska, and then lakes, Pukaki, Ohau, Tekapo, Taupo and Eyre South. At its foot the palette says the arrow keys choose, Enter runs and Esc closes, and that 32 more are below.">
+  </picture>
+</p>
+
 - **Open files your way.** Pick them, drop them on the window, paste them with ⌘V, open them
   from the Finder, or pick one from **Open Recent** or the list the window starts with. ⌘⇧O
   opens a layer at a public https URL, such as a FlatGeobuf file on the web.
@@ -317,10 +347,34 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   equal or natural breaks, from six ramps, with the legend drawn for it; size circles at the
   middles of its features by a field of numbers, their areas in proportion; set its opacity and
   its labels.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-url.dark.webp">
+    <img src="assets/readme/app-url.light.webp" width="49%" alt="GroundTruth's window with one layer, UScounties, read from FlatGeobuf's test data at https://flatgeobuf.org/test/data/UScounties.fgb, over the southern and central United States at zoom 4.4. The counties are outlined and named, and those of six states are colored by STATE_FIPS: Texas in blue, Kansas in orange, Missouri in light blue, Kentucky in pink, Virginia in green and Georgia in gold, with the rest in gray. The legend in the layers panel lists the six codes and 'and 1 more'. The Layer view's Info on the right gives the layer's URL under its name, its 3,221 areas, its CRS, EPSG:4269 (NAD83), its extent, a Check button for its health, and its six fields.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-sized.dark.webp">
+    <img src="assets/readme/app-sized.light.webp" width="49%" alt="GroundTruth's window with Natural Earth's countries in Equal Earth, drawn in sand, with a circle at the middle of each, colored by its continent and sized by its population estimate: China's and India's are the largest, in orange for Asia, and the United States', Indonesia's, Brazil's, Nigeria's and the rest are smaller. The Layer view's Style on the right has Color by set to CONTINENT, and under SIZE, Size by set to POP_EST and Largest to Medium, with the note that each circle's area is in proportion to the number, and that the areas are drawn in one color under them. The legend, here and in the layers panel, gives the continents' colors and three circles, for 1.4B, 300M and 90M.">
+  </picture>
+</p>
+
 - **Rasters, colored.** A GeoTIFF opens as a layer too: one band over a color ramp, stretched
   from its lowest value to its highest, between percentiles, by standard deviations or over a
   range; three bands as red, green and blue; or the file's own palette; shaded as relief if you
   like, with its legend. Point at a cell for its values, and export a raster as a COG.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-elevation.dark.webp">
+    <img src="assets/readme/app-elevation.light.webp" width="49%" alt="GroundTruth's window with the Earth's elevation open as a raster named elevation, over Central and South Asia at zoom 4, in EPSG:4326: the Tibetan Plateau and the Himalaya in white, the Tarim Basin in tan, the plains of India, Pakistan and Bangladesh in greens, and the Bay of Bengal and the Arabian Sea in blues by their depth, all shaded as the sun would light them from the northwest. The Layer view's Style on the right has Elevation, in meters picked among the nine ramps, with the note that heights are colored as they are, the same on any raster; Shading at 60%; and the legend, from 6,259 m down to -10,082 m, which the layers panel shows too. Under Drawing, Opacity is 100% and Smooth between cells is on.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-terrain.dark.webp">
+    <img src="assets/readme/app-terrain.light.webp" width="49%" alt="GroundTruth's window over the same part of Asia, with two layers: the Earth's elevation, and elevation-contour, the 22,993 lines gtx contour drew on it every 1,000 m over the whole Earth, drawn in blue. They follow the coasts at 0 m, ring the Tibetan Plateau, the Tian Shan and the Tarim Basin, and trace the sea floor of the Bay of Bengal. The Tools view on the right has the Terrain group open, among the names of the nine groups, and Contours picked among its four tools: Hillshade, Slope, Aspect and Contours. Its form gives band 1, interval 1000, no levels, base 0 and the field elev, and over it a note says the tool runs on a raster, while elevation-contour, the layer now active, is a layer of features, with a button to run it on elevation.">
+  </picture>
+</p>
+
 - **Point, click, select.** Point at a feature to see its fields in the Inspector; click to lock
   it there and select it, shift-click to add more, ⌘-drag a box over some, ⌥⌘-drag a lasso
   around them, or select every feature that meets a condition such as
@@ -332,11 +386,20 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   circles, or an area and its perimeter. A double-click on the last point keeps it, as do Return
   and **Done**, or a click on an area's first point; it is named, drawn on the map and shown in the
   Measure view, where its points can be typed in as a latitude and longitude, added to, moved or
-  taken out. Keep as many as you like, then rename, hide, zoom to, copy or delete them, or add one as a layer to
-  export. They are kept between runs, as GeoJSON.
-- **Bookmark a view.** ⌘D keeps the view by name, the globe or the flat map at its place and
-  zoom, to go back to from the layers panel, the Map menu or the palette, from one run to the
-  next.
+  taken out. Keep as many as you like, then rename, hide, zoom to, copy or delete them, or add
+  one as a layer to export. They are kept between runs, as GeoJSON.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-table.dark.webp">
+    <img src="assets/readme/app-table.light.webp" width="49%" alt="GroundTruth with Africa's 51 countries selected by the condition CONTINENT = 'Africa' and drawn in blue on the map. The attribute table under the map lists all 177 countries, with the selected rows highlighted. The Inspector on the right says how to inspect a feature, and shows the selection, with buttons to zoom to it, show it in the table, copy, export, run a tool on it or clear it.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-measure.dark.webp">
+    <img src="assets/readme/app-measure.light.webp" width="49%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labeled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The Measure view on the right, picked at the toolbar's far right, shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
+  </picture>
+</p>
+
 - **Every operation is a tool.** The Tools view runs `gtx`'s forty-nine operations on a layer or
   a raster, in nine groups: overlaying it with another layer, joining by location, buffering it at
   one distance or several, finding the nearest features, drawing hulls, Voronoi polygons and
@@ -346,6 +409,14 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   parameters, with the other layer picked from the files open or the Earth's own, and the raster
   from those open or the Earth's elevation, and shows the `gtx` command that does the same from a
   shell, for a script or an agent to take up.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-tools.dark.webp">
+    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has the Proximity group open, among the names of the nine groups, and Select by location picked among its six tools, with its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. Under Run and Copy command is the same, in a shell: the gtx spatial-filter command for the places, with rivers.geojson and the distance 100 km. The status bar says 17 selected.">
+  </picture>
+</p>
+
 - **Check a layer's health.** A layer's info checks its geometry and whether its coordinates fit
   its CRS, as `gtx validate` and `gtx doctor` do, and opens the tool that fixes what it finds,
   such as repairing the geometry or swapping x and y, ready to run.
@@ -357,6 +428,18 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   by their paths, each with its style, those the tools made in its `data/` with the op log of
   how, and its view, bookmarks and measurements. Share it as a `.gtz`, a zip with the files it
   reads, and check it from a shell with `gtx project`, which can run its op log again.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-health.dark.webp">
+    <img src="assets/readme/app-health.light.webp" width="49%" alt="GroundTruth's window with a layer named swapped: Natural Earth's 243 places with x and y swapped by gtx swap-xy, so that they are drawn in a tall strip from the Arctic to Antarctica, with New York and Chicago down by the Weddell Sea. The Layer view on the right shows its Info: 243 points in OGC:CRS84, x from -41.29 to 64.14 and y from -175.22 to 179.22. Under Health, Geometry says all 243 are valid, Warnings says 50 have out-of-range, and CRS says, in red, that x and y look swapped, as every x is within -90..90, as latitudes are, and y runs from -175.22 to 179.22, as only longitudes do, with a Swap x and y button under it. Under them are the Check again, Geometry report and CRS report buttons, and then the layer's 13 fields.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-project.dark.webp">
+    <img src="assets/readme/app-project.light.webp" width="49%" alt="GroundTruth's window with a project, Atlas, opened over Africa in Equal Earth: the countries colored by population estimate in Viridis, the rivers, lakes and their buffers, which are hidden, and the rivers' buffers of 50 km dissolved into one area, which is the active layer. A measurement kept, Cairo to Cape Town, 7,239 km, is drawn in violet, and the layers panel lists the bookmark kept, Africa. The History view on the right, picked at the toolbar's far right, has Undo and Redo at its top, and lists how the map began, Open “Atlas”, picked, with the note that nothing has been done to it since. Under OPERATIONS 2 are the two commands of the project's op log, gtx buffer ../rivers.geojson data/rivers-buffer.geojson --distance '50 km' and gtx dissolve data/rivers-buffer.geojson data/rivers-buffer-dissolve.geojson, with a Copy as Script button, and the hint that ⌘Z undoes the last step and ⌘⇧Z redoes it. The status bar says opened “Atlas”.">
+  </picture>
+</p>
+
 - **Change the projection.** On the flat map, pick any of the CRSs GroundTruth knows, or type a
   PROJ string, and the map redraws in it, the Earth too, with the world's edge and graticule.
 - **Export.** Save a layer, or just the selected features, in any of nine formats, a raster as a
@@ -365,83 +448,33 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   Tabloid, with a title, a credit, a legend, a scale bar, a north arrow and an inset map, shows a
   preview of it, and exports it as a PDF with its fonts in it, an SVG or a PNG, as `gtx layout`
   draws its standard page.
-- **Search everything.** ⌘K or `/` opens a palette that finds commands, layers, files opened
-  lately, tools, projections, features, the Earth's places, and the streets and places nearby by
-  name, and reads coordinates and scales to go to.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-projection.dark.webp">
+    <img src="assets/readme/app-projection.light.webp" width="49%" alt="GroundTruth's window with no file open, showing the Earth on the flat map in a Lambert azimuthal equal-area projection centered on Europe, typed as the PROJ string +proj=laea +lat_0=52 +lon_0=10: the Blue Marble from Greenland and the Barents Sea down to the Sahara, with Scandinavia, the Mediterranean and the Black Sea, the borders of the countries, the graticule curving over it, and the names of countries, cities and seas. The foot of the layers panel and the status bar give the projection, and a card in the lower left corner offers to open a file or to go to a place.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-layout.dark.webp">
+    <img src="assets/readme/app-layout.light.webp" width="49%" alt="GroundTruth's window with a project, Africa, opened over Africa in an equal-area projection centered on it: the countries colored by population estimate in Viridis, with the rivers, lakes and places over them. A frame over the map holds Africa, from the Mediterranean to the Cape, and the map outside it is dimmed. The Layout view on the right, picked at the toolbar's far right, shows a preview of the page: 'Africa' in bold across its top, the map of the frame under it, with an inset of the whole hemisphere in its top right corner, and to its right the legend, of Places, Rivers, Lakes and the five classes of Countries by POP_EST, with a scale bar and a north arrow under it. Under the preview it says 1:54,600,000 at the map's center · 297 × 210 mm. Under PAGE, A4 and Landscape are picked; under TEXT, the title is Africa and the credit Data: Natural Earth; under ON THE PAGE, Legend, Scale bar, North arrow and Inset map are all on; and under EXPORT, 150 dpi is picked, over the buttons Export PDF…, SVG… and PNG….">
+  </picture>
+</p>
+
 - **A Mac app.** Its own menus in the menu bar, a menu at the pointer on a right-click, pinch and
   smart zoom on the trackpad, and **Open With** from the Finder. The toolbar shows its tools as
   SF Symbols with their names under them, or as icons alone in rounded groups, or as text. A
   right-click on it picks which, and a tooltip names each tool and its key, or, for one grayed
-  out, says why it can't be used yet. At its far right,
-  **Inspector**, **Measure**, **Layer**, **Tools**, **History** and **Layout** pick what the
-  panel at the right shows;
-  picking the one shown, or ⌥⌘I, hides the panel.
+  out, says why it can't be used yet. At its far right, **Inspector**, **Measure**, **Layer**,
+  **Tools**, **History** and **Layout** pick what the panel at the right shows; picking the one
+  shown, or ⌥⌘I, hides the panel.
 - **Light and dark.** The window opens in the system's appearance, or as `--theme` says, and a
   button switches it. The map stays paper-white either way, as a printed map would.
 - **Smooth with big layers.** The map is drawn a strip at a time, the strips of a slice in
   parallel, between events, so the window keeps answering while a large layer draws.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-streets.dark.webp">
-    <img src="assets/readme/app-streets.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 16, with OpenStreetMap's street map from OpenFreeMap: buildings, Front Street West and the Gardiner Expressway, the rail lines into Union Station, parks, and shops, restaurants, stations and schools marked with icons and named. The CN Tower is locked in the Inspector by a click, and the Inspector on the right gives its fields from OpenStreetMap, its class, subclass, name and rank, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view. The credit in the map's corner names OpenStreetMap, OpenMapTiles and OpenFreeMap, beside a Work offline switch.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-measure.dark.webp">
-    <img src="assets/readme/app-measure.light.webp" width="100%" alt="GroundTruth's window over downtown Toronto at zoom 14, on OpenStreetMap's street map, with three measurements kept and drawn in violet, each labeled with its name and what it measures: Yonge Street from Front Street to Bloor Street, 2.78 km; the CN Tower to Union Station, 600 m; and Queen's Park, an area of 12.1 ha, which is picked and drawn bolder, with its points marked. The Measure view on the right, picked at the toolbar's far right, shows Queen's Park: its name to edit, whether it measures a line or an area, its area and perimeter, and its six points as latitudes and longitudes to edit, each with a button to take it out, and a field to add another. Under them are buttons to zoom to it, hide it, add points, copy it, add it as a layer or delete it, and the list of the three measurements kept, each with a button to hide it.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-table.dark.webp">
-    <img src="assets/readme/app-table.light.webp" width="100%" alt="GroundTruth with Africa's 51 countries selected by the condition CONTINENT = 'Africa' and drawn in blue on the map. The attribute table under the map lists all 177 countries, with the selected rows highlighted. The Inspector on the right says how to inspect a feature, and shows the selection, with buttons to zoom to it, show it in the table, copy, export, run a tool on it or clear it.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-tools.dark.webp">
-    <img src="assets/readme/app-tools.light.webp" width="100%" alt="GroundTruth's window, taller than the others here, with places, rivers and countries open, over Europe, Africa and Asia. Seventeen of the 243 places are selected, those within 100 km of a river, and those in view are ringed in blue: Vienna, Bratislava, Budapest, Belgrade and Bucharest on the Danube, Cairo, Khartoum, Juba and Kampala on the Nile, Kinshasa and Brazzaville on the Congo, Dhaka on the Brahmaputra, and Vientiane and Phnom Penh on the Mekong, with the rivers drawn in blue under them. The Tools view on the right has the Proximity group open, among the names of the nine groups, and Select by location picked among its six tools, with its form under them: with set to rivers, picked from the three files open or, under Natural Earth, the Earth's own layers; the relation intersects, among the ten; and the distance 100 km. Under Run and Copy command is the same, in a shell: the gtx spatial-filter command for the places, with rivers.geojson and the distance 100 km. The status bar says 17 selected.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-elevation.dark.webp">
-    <img src="assets/readme/app-elevation.light.webp" width="100%" alt="GroundTruth's window with the Earth's elevation open as a raster named elevation, over Central and South Asia at zoom 4, in EPSG:4326: the Tibetan Plateau and the Himalaya in white, the Tarim Basin in tan, the plains of India, Pakistan and Bangladesh in greens, and the Bay of Bengal and the Arabian Sea in blues by their depth, all shaded as the sun would light them from the northwest. The Layer view's Style on the right has Elevation, in meters picked among the nine ramps, with the note that heights are colored as they are, the same on any raster; Shading at 60%; and the legend, from 6,259 m down to -10,082 m, which the layers panel shows too. Under Drawing, Opacity is 100% and Smooth between cells is on.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-terrain.dark.webp">
-    <img src="assets/readme/app-terrain.light.webp" width="100%" alt="GroundTruth's window over the same part of Asia, with two layers: the Earth's elevation, and elevation-contour, the 22,993 lines gtx contour drew on it every 1,000 m over the whole Earth, drawn in blue. They follow the coasts at 0 m, ring the Tibetan Plateau, the Tian Shan and the Tarim Basin, and trace the sea floor of the Bay of Bengal. The Tools view on the right has the Terrain group open, among the names of the nine groups, and Contours picked among its four tools: Hillshade, Slope, Aspect and Contours. Its form gives band 1, interval 1000, no levels, base 0 and the field elev, and over it a note says the tool runs on a raster, while elevation-contour, the layer now active, is a layer of features, with a button to run it on elevation.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-project.dark.webp">
-    <img src="assets/readme/app-project.light.webp" width="100%" alt="GroundTruth's window with a project, Atlas, opened over Africa in Equal Earth: the countries colored by population estimate in Viridis, the rivers, lakes and their buffers, which are hidden, and the rivers' buffers of 50 km dissolved into one area, which is the active layer. A measurement kept, Cairo to Cape Town, 7,239 km, is drawn in violet, and the layers panel lists the bookmark kept, Africa. The History view on the right, picked at the toolbar's far right, has Undo and Redo at its top, and lists how the map began, Open “Atlas”, picked, with the note that nothing has been done to it since. Under OPERATIONS 2 are the two commands of the project's op log, gtx buffer ../rivers.geojson data/rivers-buffer.geojson --distance '50 km' and gtx dissolve data/rivers-buffer.geojson data/rivers-buffer-dissolve.geojson, with a Copy as Script button, and the hint that ⌘Z undoes the last step and ⌘⇧Z redoes it. The status bar says opened “Atlas”.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-layout.dark.webp">
-    <img src="assets/readme/app-layout.light.webp" width="100%" alt="GroundTruth's window with a project, Africa, opened over Africa in an equal-area projection centered on it: the countries colored by population estimate in Viridis, with the rivers, lakes and places over them. A frame over the map holds Africa, from the Mediterranean to the Cape, and the map outside it is dimmed. The Layout view on the right, picked at the toolbar's far right, shows a preview of the page: 'Africa' in bold across its top, the map of the frame under it, with an inset of the whole hemisphere in its top right corner, and to its right the legend, of Places, Rivers, Lakes and the five classes of Countries by POP_EST, with a scale bar and a north arrow under it. Under the preview it says 1:54,600,000 at the map's center · 297 × 210 mm. Under PAGE, A4 and Landscape are picked; under TEXT, the title is Africa and the credit Data: Natural Earth; under ON THE PAGE, Legend, Scale bar, North arrow and Inset map are all on; and under EXPORT, 150 dpi is picked, over the buttons Export PDF…, SVG… and PNG….">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/app-url.dark.webp">
-    <img src="assets/readme/app-url.light.webp" width="100%" alt="GroundTruth's window with one layer, UScounties, read from FlatGeobuf's test data at https://flatgeobuf.org/test/data/UScounties.fgb, over the southern and central United States at zoom 4.4. The counties are outlined and named, and those of six states are colored by STATE_FIPS: Texas in blue, Kansas in orange, Missouri in light blue, Kentucky in pink, Virginia in green and Georgia in gold, with the rest in gray. The legend in the layers panel lists the six codes and 'and 1 more'. The Layer view's Info on the right gives the layer's URL under its name, its 3,221 areas, its CRS, EPSG:4269 (NAD83), its extent, a Check button for its health, and its six fields.">
-  </picture>
+  <img src="assets/readme/app-theme.light.webp" width="49%" alt="GroundTruth's window in the light theme, with the toolbar's tools as icons alone in rounded groups, over Paris at zoom 15.6 on OpenStreetMap's street map: the Louvre, the Tuileries, the Palais Royal and the Seine, with its quays and bridges, and the places of interest marked with icons and named. The Louvre Pyramid is locked in the Inspector on the right, an attraction among OpenStreetMap's points of interest, with buttons to zoom to it, to add it to the layers, or to add the points of interest in view, and its fields: class, subclass, name, Pyramide du Louvre, name_en, rank and layer.">
+  <img src="assets/readme/app-theme.dark.webp" width="49%" alt="The same window in the dark theme: the toolbar, the panels and the status bar are dark, and the street map of Paris is drawn just as it is in the light theme.">
 </p>
 
 <details>
@@ -522,7 +555,8 @@ as, which is opened alone; or the public https URL of a layer, read with no cred
 URL reads it.
 ```
 
-The pictures above were taken that way, by `tools/brand/readme.py`:
+The pictures above were taken that way, by `tools/brand/readme.py`, each twice, with
+`--theme light` and `--theme dark`:
 
 ```bash
 GroundTruth --screenshot app-globe.png --size 1280x800 --globe --pin 30,26
@@ -530,25 +564,40 @@ GroundTruth --screenshot app-map.png --size 1280x800 --crs EPSG:8857 --color-by 
   --panel style places.geojson rivers.geojson lakes.geojson countries.geojson
 GroundTruth --screenshot app-streets.png --size 1280x800 --basemap map \
   --at -79.3862,43.6436,16.3 --pin -79.38709,43.64256
-GroundTruth --screenshot app-measure.png --size 1280x800 --basemap map \
-  --at -79.3860,43.6560,13.9 --measurement 2
-GroundTruth --screenshot app-tools.png --size 1280x1120 --at 45,-1,2.0 \
-  --tool spatial-filter --param with=rivers --param "distance=100 km" --run \
-  countries.geojson rivers.geojson places.geojson
-GroundTruth --screenshot app-project.png --size 1280x800 --panel history Atlas.gt
-GroundTruth --screenshot app-layout.png --size 1280x800 --panel layout Africa.gt
+GroundTruth --screenshot app-download.png --size 1280x800 --at -79.38,43.66,12 \
+  --panel hidden --download
+GroundTruth --screenshot app-alps.png --size 1280x800 --bookmark 2
+GroundTruth --screenshot app-palette.png --size 1280x800 --crs EPSG:8857 --palette lake \
+  places.geojson rivers.geojson lakes.geojson countries.geojson
 GroundTruth --screenshot app-url.png --size 1280x800 --at -90,35,4.4 \
   --color-by STATE_FIPS --panel info https://flatgeobuf.org/test/data/UScounties.fgb
+GroundTruth --screenshot app-sized.png --size 1280x800 --crs EPSG:8857 \
+  --color-by CONTINENT --size-by POP_EST --panel style countries.geojson
 GroundTruth --screenshot app-elevation.png --size 1280x800 --elevation --at 84,31,4 \
   --panel style
 GroundTruth --screenshot app-terrain.png --size 1280x800 --elevation --at 84,31,4 \
   --tool contour --param interval=1000 --run
+GroundTruth --screenshot app-table.png --size 1280x800 --where "CONTINENT = 'Africa'" \
+  --table places.geojson lakes.geojson countries.geojson
+GroundTruth --screenshot app-measure.png --size 1280x800 --basemap map \
+  --at -79.3860,43.6560,13.9 --measurement 2
+GroundTruth --screenshot app-tools.png --size 1280x1000 --at 45,-1,2.0 \
+  --tool spatial-filter --param with=rivers --param "distance=100 km" --run \
+  countries.geojson rivers.geojson places.geojson
+GroundTruth --screenshot app-health.png --size 1280x800 --health swapped.geojson
+GroundTruth --screenshot app-project.png --size 1280x800 --panel history Atlas.gt
+GroundTruth --screenshot app-projection.png --size 1280x800 --flat \
+  --crs "+proj=laea +lat_0=52 +lon_0=10" --at 15,53,3.3
+GroundTruth --screenshot app-layout.png --size 1280x800 --panel layout Africa.gt
+GroundTruth --screenshot app-theme.png --size 1280x800 --toolbar icon-only --basemap map \
+  --at 2.3370,48.8610,15.6 --pin 2.33585,48.86100
 ```
 
-For the measurements, `readme.py` first keeps three in the home it gives the app. A screenshot
-reads the measurements kept but never writes them. For the project, it runs `gtx buffer` and
-`gtx dissolve` into `Atlas.gt/data` with the project's op log, and writes its `project.json`;
-for the page, it writes `Africa.gt/project.json`, with the page set up.
+For the measurements and the bookmarks, `readme.py` first keeps three of each in the home it
+gives the app. A screenshot reads the measurements and bookmarks kept but never writes them. For
+the health check, it runs `gtx swap-xy places.geojson swapped.geojson`. For the project, it runs
+`gtx buffer` and `gtx dissolve` into `Atlas.gt/data` with the project's op log, and writes its
+`project.json`; for the page, it writes `Africa.gt/project.json`, with the page set up.
 
 </details>
 
@@ -691,8 +740,15 @@ ops.jsonl: 4 operations
    wrote africa.fgb: 54.9 kB, blake3 c3faba28
 ```
 
+The times will be your own, and so will `africa.gpkg`'s hash, since a GeoPackage records when its
+table last changed, which is when the operation ran; the other hashes are the same on any
+computer. (The op log pictured under [Why GroundTruth](#why-groundtruth) was kept in
+deterministic mode, with `GTX_DETERMINISTIC=1`, which dates every step 1970-01-01T00:00:00Z, so
+its `africa.gpkg` is `069a6b0e`.)
+
 A month from now, replay it to show that the work still holds: each step reads the same bytes,
-and makes the same bytes.
+and makes the same bytes, the GeoPackage too, since a replay gives each step the time its line
+says.
 
 ```bash
 gtx replay ops.jsonl --check
