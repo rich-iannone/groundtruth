@@ -1,0 +1,330 @@
+/// Colors for rasters: a band's values stretched over a color ramp, three bands as red, green
+/// and blue, or a paletted raster's own colors, with cells that have no value left clear, and
+/// heights shaded by their hillshade if wanted.
+namespace gtx.raster
+
+/// How a band's values are spread over a ramp: which value is its first color and which its last.
+@derive(Copy, Eq, Show)
+pub enum Stretch {
+    /// From the lowest value to the highest.
+    MinMax
+    /// From one percentile to another, `low` and `high` (2 and 98 by default): a few outliers do
+    /// not wash the rest out.
+    Percent
+    /// `stdevs` standard deviations either side of the mean.
+    StdDev
+    /// From `low` to `high`, as given.
+    Range
+}
+
+pub fn Stretch.all() -> Vec<Stretch> { [.MinMax, .Percent, .StdDev, .Range] }
+
+pub fn Stretch.name(s: Stretch) -> str {
+    match s {
+        .MinMax => "minmax",
+        .Percent => "percent",
+        .StdDev => "stddev",
+        .Range => "range",
+    }
+}
+
+pub fn Stretch.parse(text: str) -> Option<Stretch> {
+    let t = std.text.ascii_lower_str(std.text.trim(text))
+    if t == "stdev" { return .Some(.StdDev) }
+    for s in Stretch.all() {
+        if s.name() == t { return .Some(s) }
+    }
+    .None
+}
+
+/// How a raster is colored.
+@derive(Eq, Show)
+pub struct Style {
+    /// The band to color, for a ramp.
+    pub band: u64 = 0
+    pub stretch: Stretch = .Percent
+    /// The percentiles for `Percent`, or the values for `Range`.
+    pub low: f64 = 2.0
+    pub high: f64 = 98.0
+    pub stdevs: f64 = 2.0
+    /// The ramp's name (see `ramp_names`).
+    pub ramp: str = "gray"
+    /// The ramp turned around.
+    pub invert: bool = false
+    /// Three bands as red, green and blue, rather than one band over a ramp.
+    pub rgb: Option<(u64, u64, u64)> = .None
+    /// The raster's own colors, for a paletted raster.
+    pub palette: bool = false
+    /// How much to shade the colors by the band's hillshade, from 0 (not at all) to 1.
+    pub shade: f64 = 0.0
+}
+
+pub fn Style.defaults() -> Style { Style {} }
+
+/// The style a raster is first shown with: its palette, or its red, green and blue bands, or
+/// heights over the elevation ramp, shaded, or the first band in gray.
+pub fn style_for(r: Raster) -> Style {
+    if r.palette.len() > 0 { return Style { palette: true } }
+    let red = band_colored(r, "red")
+    let green = band_colored(r, "green")
+    let blue = band_colored(r, "blue")
+    if red is .Some(a) && green is .Some(b) && blue is .Some(c) {
+        let s = Style { rgb: .Some((a, b, c)) }
+        if r.kind == .U8 {
+            s.stretch = .Range
+            s.low = 0.0
+            s.high = 255.0
+        }
+        return s
+    }
+    if r.bands.len() >= 3 && r.kind == .U8 && r.colors.len() == 0 { return Style { rgb: .Some((0, 1, 2)), stretch: .Range, low: 0.0, high: 255.0 } }
+    if is_elevation(r) { return Style { ramp: "elevation", stretch: .Range, low: -11000.0, high: 8800.0, shade: 0.6 } }
+    Style {}
+}
+
+priv fn band_colored(r: Raster, color: str) -> Option<u64> {
+    for i in 0..r.colors.len() {
+        if r.colors[i] == color { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the raster's first band seems to be heights: by its name, or the raster's when it has
+/// none, so that a hillshade or a slope of `elevation` is not. `dem`, `dtm` and `dsm` must be
+/// words of their own, as in `srtm_dem`, and the others may be parts of one, as in `heights`.
+pub fn is_elevation(r: Raster) -> bool {
+    let n = std.text.ascii_lower_str(if r.names.len() > 0 && r.names[0] != "" { r.names[0] } else { r.name })
+    for word in ["elevation", "height", "topo", "relief", "bathymetry", "altitude"] {
+        if std.text.contains(n, word) { return true }
+    }
+    for w in words_of(n) {
+        if w == "dem" || w == "dtm" || w == "dsm" { return true }
+    }
+    false
+}
+
+/// `s`'s words: its runs of ASCII letters.
+priv fn words_of(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i == b.len() || !((b[i] >= 0x41u8 && b[i] <= 0x5au8) || (b[i] >= 0x61u8 && b[i] <= 0x7au8)) {
+            if i > start { out.push(text_between(s, start, i)) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// A ramp: colors at points along it, from 0 to 1, or at values for a ramp of heights.
+priv struct Ramp {
+    stops: Vec<(f64, u32)>
+    /// Whether the stops are values, not fractions: the heights' ramp is the same for any raster.
+    absolute: bool = false
+}
+
+/// The ramps there are.
+pub fn ramp_names() -> Vec<str> { ["gray", "viridis", "magma", "spectral", "blues", "greens", "reds", "terrain", "elevation"] }
+
+priv fn spaced(colors: [u32]) -> Vec<(f64, u32)> {
+    let out: Vec<(f64, u32)> = []
+    let n = colors.len()
+    for i in 0..n { out.push((i.to_f64() / (n - 1).to_f64(), colors[i])) }
+    out
+}
+
+priv fn ramp_of(name: str) -> Option<Ramp> {
+    let n = std.text.ascii_lower_str(name)
+    if n == "gray" { return .Some(Ramp { stops: spaced([0x000000ffu32, 0xffffffffu32]) }) }
+    if n == "viridis" { return .Some(Ramp { stops: spaced([0x440154ffu32, 0x482878ffu32, 0x3e4989ffu32, 0x31688effu32, 0x26828effu32, 0x1f9e89ffu32, 0x35b779ffu32, 0x6ece58ffu32, 0xb5de2bffu32, 0xfde725ffu32]) }) }
+    if n == "magma" { return .Some(Ramp { stops: spaced([0x000004ffu32, 0x180f3dffu32, 0x440f76ffu32, 0x721f81ffu32, 0x9e2f7fffu32, 0xcd4071ffu32, 0xf1605dffu32, 0xfd9668ffu32, 0xfeca8dffu32, 0xfcfdbfffu32]) }) }
+    if n == "spectral" { return .Some(Ramp { stops: spaced([0x9e0142ffu32, 0xd53e4fffu32, 0xf46d43ffu32, 0xfdae61ffu32, 0xfee08bffu32, 0xffffbfffu32, 0xe6f598ffu32, 0xabdda4ffu32, 0x66c2a5ffu32, 0x3288bdffu32, 0x5e4fa2ffu32]) }) }
+    if n == "blues" { return .Some(Ramp { stops: spaced([0xf7fbffffu32, 0xdeebf7ffu32, 0xc6dbefffu32, 0x9ecae1ffu32, 0x6baed6ffu32, 0x4292c6ffu32, 0x2171b5ffu32, 0x08519cffu32, 0x08306bffu32]) }) }
+    if n == "greens" { return .Some(Ramp { stops: spaced([0xf7fcf5ffu32, 0xe5f5e0ffu32, 0xc7e9c0ffu32, 0xa1d99bffu32, 0x74c476ffu32, 0x41ab5dffu32, 0x238b45ffu32, 0x006d2cffu32, 0x00441bffu32]) }) }
+    if n == "reds" { return .Some(Ramp { stops: spaced([0xfff5f0ffu32, 0xfee0d2ffu32, 0xfcbba1ffu32, 0xfc9272ffu32, 0xfb6a4affu32, 0xef3b2cffu32, 0xcb181dffu32, 0xa50f15ffu32, 0x67000dffu32]) }) }
+    if n == "terrain" { return .Some(Ramp { stops: spaced([0x2f7d4fffu32, 0x7fb069ffu32, 0xd6d68fffu32, 0xe2c48effu32, 0xb08b62ffu32, 0x8f7a6dffu32, 0xffffffffu32]) }) }
+    if n == "elevation" {
+        let stops: Vec<(f64, u32)> = [
+            (-11000.0, 0x0b1d3affu32), (-6000.0, 0x12335fffu32), (-3000.0, 0x1f5590ffu32), (-200.0, 0x3f7fbfffu32),
+            (-0.5, 0x8fc1e3ffu32), (0.0, 0x57a05affu32), (200.0, 0x8cbf6effu32), (500.0, 0xc9d88fffu32),
+            (1000.0, 0xe6d49affu32), (1500.0, 0xd2b07affu32), (2000.0, 0xb88a5affu32), (3000.0, 0x9c7b6affu32),
+            (4000.0, 0xcfc6c0ffu32), (5500.0, 0xffffffffu32),
+        ]
+        return .Some(Ramp { stops, absolute: true })
+    }
+    .None
+}
+
+/// The color of the ramp at `t` (0 to 1, or a value for a ramp of heights), as `0xRRGGBBAA`.
+priv fn Ramp.at(r: Ramp, t: f64) -> u32 {
+    let n = r.stops.len()
+    if t <= r.stops[0].0 { return r.stops[0].1 }
+    if t >= r.stops[n - 1].0 { return r.stops[n - 1].1 }
+    for i in 1..n {
+        let (b, cb) = r.stops[i]
+        if t <= b {
+            let (a, ca) = r.stops[i - 1]
+            return mix(ca, cb, (t - a) / (b - a))
+        }
+    }
+    r.stops[n - 1].1
+}
+
+/// The color of ramp `name` at `t`, from 0 to 1, as `0xRRGGBBAA`: for a swatch of it. The ramp of
+/// heights is given with its stops spread evenly, so that the sea's few colors are not most of it.
+pub fn ramp_color(name: str, t: f64) -> Option<u32> {
+    let ramp = ramp_of(name)?
+    if !ramp.absolute { return .Some(ramp.at(t)) }
+    let n = ramp.stops.len()
+    let at = std.f64.clamp(t, 0.0, 1.0) * (n - 1).to_f64()
+    let i = std.num.min(at.floor().to_u64(), n - 2)
+    .Some(mix(ramp.stops[i].1, ramp.stops[i + 1].1, at - i.to_f64()))
+}
+
+/// Whether ramp `name` colors values as they are, the same for any raster, so that a stretch and
+/// turning it around do nothing.
+pub fn is_absolute_ramp(name: str) -> bool {
+    if ramp_of(name) is .Some(r) { return r.absolute }
+    false
+}
+
+priv fn channel(c: u32, shift: u32) -> f64 { ((c >> shift) & 0xff).to_f64() }
+
+priv fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [24u32, 16u32, 8u32, 0u32] {
+        let v = channel(a, shift) + (channel(b, shift) - channel(a, shift)) * t
+        out = out | (std.f64.clamp(v + 0.5, 0.0, 255.0).to_u32() << shift)
+    }
+    out
+}
+
+/// The values the stretch puts at the ramp's ends, for band `band`.
+pub fn stretch_range(r: Raster, band: u64, s: Style) -> (f64, f64) {
+    if s.stretch == .Range { return (s.low, s.high) }
+    let st = r.stats(band)
+    if st.count == 0 { return (0.0, 1.0) }
+    match s.stretch {
+        .MinMax => (st.min, st.max),
+        .StdDev => (std.num.max(st.mean - s.stdevs * st.std, st.min), std.num.min(st.mean + s.stdevs * st.std, st.max)),
+        _ => {
+            // Percentiles of up to a quarter of a million cells, spread evenly.
+            let n = r.cells()
+            let step = std.num.max(n / 250_000, 1)
+            let sample: Vec<f64> = []
+            let i: u64 = 0
+            while i < n {
+                let v = r.get(band, i)
+                if !r.is_nodata(v) { sample.push(v) }
+                i += step
+            }
+            if sample.len() == 0 { return (st.min, st.max) }
+            sample.sort_by_key { v => v }
+            let m = sample.len() - 1
+            let lo = sample[(std.f64.clamp(s.low, 0.0, 100.0) / 100.0 * m.to_f64()).round().to_u64()]
+            let hi = sample[(std.f64.clamp(s.high, 0.0, 100.0) / 100.0 * m.to_f64()).round().to_u64()]
+            (lo, hi)
+        },
+    }
+}
+
+/// A key to a style: colors at values from the low end to the high, for a legend.
+pub fn legend(r: Raster, s: Style, steps: u64) -> Vec<(f64, u32)> fails { Error } {
+    let out: Vec<(f64, u32)> = []
+    if s.palette || s.rgb.is_some() { return out }
+    let ramp = ramp_of(s.ramp) ?? (fail unknown_ramp(s.ramp))
+    let (lo, hi) = stretch_range(r, s.band, s)
+    let n = std.num.max(steps, 2)
+    for i in 0..n {
+        let f = i.to_f64() / (n - 1).to_f64()
+        let v = lo + (hi - lo) * f
+        out.push((v, color_of(ramp, v, lo, hi, s.invert)))
+    }
+    out
+}
+
+priv fn unknown_ramp(name: str) -> Error {
+    let hint = if gtx.table.closest(name, ramp_names()) is .Some(c) { "; did you mean `$c`?" } else { "" }
+    bad_param("there is no ramp `$name`$hint; the ramps are ${std.text.join(ramp_names(), ", ")}")
+}
+
+priv fn color_of(ramp: Ramp, v: f64, lo: f64, hi: f64, invert: bool) -> u32 {
+    if ramp.absolute { return ramp.at(v) }
+    let t = if hi > lo { (v - lo) / (hi - lo) } else { 0.5 }
+    ramp.at(if invert { 1.0 - t } else { t })
+}
+
+/// The raster colored by `s`, as RGBA bytes row by row: cells with no value are clear.
+pub fn colorize(r: Raster, s: Style) -> Vec<u8> fails { Error } {
+    let n = r.cells()
+    let out: Vec<u8> = Vec.filled(n * 4, 0u8)
+    let alpha = band_colored(r, "alpha")
+    if s.palette {
+        if r.palette.len() == 0 { fail bad_param("the raster has no palette") }
+        for i in 0..n {
+            let v = r.get(0, i)
+            if r.is_nodata(v) || v < 0.0 || v >= r.palette.len().to_f64() { continue }
+            put_color(mut out, i, r.palette[v.to_u64()])
+        }
+    } else if s.rgb is .Some(bands) {
+        let (a, b, c) = bands
+        for k in [a, b, c] {
+            if k >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${k + 1}") }
+        }
+        let ranges: Vec<(f64, f64)> = [stretch_range(r, a, s), stretch_range(r, b, s), stretch_range(r, c, s)]
+        let picks: Vec<u64> = [a, b, c]
+        for i in 0..n {
+            let clear = for j in 0..3 {
+                let v = r.get(picks[j], i)
+                if r.is_nodata(v) { break true }
+                let (lo, hi) = ranges[j]
+                let t = if hi > lo { (v - lo) / (hi - lo) } else { 0.5 }
+                out[i * 4 + j] = std.f64.clamp(t * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            } else { false }
+            out[i * 4 + 3] = if clear { 0u8 } else { 255u8 }
+            if clear {
+                for j in 0..3 { out[i * 4 + j] = 0u8 }
+            }
+        }
+    } else {
+        if s.band >= r.bands.len() { fail bad_param("the raster has ${r.bands.len()} band(s); there is no band ${s.band + 1}") }
+        let ramp = ramp_of(s.ramp) ?? (fail unknown_ramp(s.ramp))
+        let (lo, hi) = stretch_range(r, s.band, s)
+        for i in 0..n {
+            let v = r.get(s.band, i)
+            if r.is_nodata(v) { continue }
+            put_color(mut out, i, color_of(ramp, v, lo, hi, s.invert))
+        }
+    }
+    if alpha is .Some(k) && !s.palette {
+        for i in 0..n {
+            if out[i * 4 + 3] != 0u8 { out[i * 4 + 3] = std.f64.clamp(r.get(k, i), 0.0, 255.0).to_u8() }
+        }
+    }
+    if s.shade > 0.0 && r.grid.is_north_up() && r.width >= 2 && r.height >= 2 {
+        let band = if s.rgb is .Some(bands) { bands.0 } else { s.band }
+        let hs = terrain(r, band, .Hillshade, Surface { edges: true })?
+        let k = std.f64.clamp(s.shade, 0.0, 1.0)
+        for i in 0..n {
+            if out[i * 4 + 3] == 0u8 { continue }
+            let h = hs.get(0, i)
+            if h == 0.0 { continue }
+            // Lit slopes a little brighter, shadowed ones darker; flat ground (about 181) much as
+            // it was.
+            let f = (1.0 - k) + k * h / 181.0
+            for j in 0..3 {
+                let v = out[i * 4 + j].to_f64() * f
+                out[i * 4 + j] = std.f64.clamp(v + 0.5, 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn put_color(mut out: Vec<u8>, i: u64, c: u32) {
+    out[i * 4] = ((c >> 24) & 0xff).to_u8()
+    out[i * 4 + 1] = ((c >> 16) & 0xff).to_u8()
+    out[i * 4 + 2] = ((c >> 8) & 0xff).to_u8()
+    out[i * 4 + 3] = (c & 0xff).to_u8()
+}
