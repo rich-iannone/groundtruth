@@ -1,0 +1,265 @@
+namespace gtx.layout
+
+priv fn ne(name: str) -> gtx.render.Source needs { std.sys.Fs } fails { gtx.io.geojson.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read("tests/fixtures/ne/$name.geojson")?
+    let r = gtx.io.geojson.read(bytes, name.clone())?
+    gtx.render.Source { name: name.clone(), layer: r.layer }
+}
+
+/// The world of the Natural Earth fixtures, drawn in plain colors in `crs`, or in longitude and
+/// latitude.
+priv fn world_map(crs: Option<gtx.crs.Crs>) -> gtx.render.LiveMap needs { std.sys.Fs } fails { gtx.io.geojson.Error, std.sys.IoError, gtx.render.Error } {
+    let world: Vec<gtx.render.Source> = [ne("countries")?, ne("lakes")?, ne("rivers")?, ne("places")?]
+    gtx.render.LiveMap.open(gtx.render.Style.default_for(world, .None), world, crs)?
+}
+
+priv fn failure_of(text: str) -> Error {
+    try {
+        let _ = Layout.parse(text)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+/// A layout file with `elements`, on an A4 page on its side.
+priv fn with_elements(elements: str) -> str { "{\"page\": {\"size\": \"A4\"}, \"elements\": [$elements]}" }
+
+test "a layout file is read, and written back as it was" {
+    let text = """
+    {
+      "format": "groundtruth-layout",
+      "version": 1,
+      "title": "Lakes",
+      "page": {"size": "a3", "orientation": "portrait", "margin": 12, "background": "#fffdf5"},
+      "elements": [
+        {"type": "title", "frame": [12, 12, 273, 14], "text": "Lakes of the World", "align": "center", "size": 24},
+        {"type": "map", "id": "main", "frame": [12, 30, 273, 300], "data": ["countries.geojson", "lakes.geojson"], "crs": "EPSG:8857", "bbox": [-30, 20, 60, 75], "credit": "Natural Earth", "border": 1},
+        {"type": "map", "id": "world", "frame": [200, 34, 80, 44], "data": "countries.geojson", "inset-of": "main", "labels": false, "background": "white"},
+        {"type": "legend", "frame": [12, 340, 180, 60], "map": "main", "title": "Key", "layers": ["lakes-fill"], "fill": "rgba(255, 255, 255, 0.8)"},
+        {"type": "scale-bar", "frame": [200, 380, 60, 12], "units": "imperial"},
+        {"type": "north-arrow", "frame": [270, 360, 14, 24], "color": "navy"},
+        {"type": "text", "frame": [12, 404, 273, 10], "text": "Drawn with GroundTruth.\\nNatural Earth data.", "size": 7, "align": "right"},
+        {"type": "box", "frame": [5, 5, 287, 410], "fill": "none", "border": 0.5, "border-color": "#999999"}
+      ]
+    }
+    """
+    let lay = Layout.parse(text)?
+    assert lay.title == "Lakes" && lay.document_title() == "Lakes"
+    assert lay.page.size == "A3" && lay.page.width == 297.0 && lay.page.height == 420.0 && lay.page.margin == 12.0
+    assert lay.elements.len() == 8 && lay.maps() == [1, 2]
+    let main = lay.elements[1]
+    assert main.kind == .Map && main.id == "main" && main.data == ["countries.geojson", "lakes.geojson"] && main.border == 1.0
+    assert main.bbox == .Some(gtx.geom.Bbox.of(-30.0, 20.0, 60.0, 75.0))
+    let inset = lay.elements[2]
+    assert inset.data == ["countries.geojson"] && inset.inset_of == "main" && !inset.labels && inset.fill == gtx.render.Color.rgb(255, 255, 255)
+    assert lay.elements[3].text == "Key" && lay.elements[3].layers == ["lakes-fill"] && lay.elements[3].fill.a == 0.8
+    assert lay.elements[4].units == "imperial" && lay.elements[5].color == gtx.render.Color.rgb(0, 0, 128)
+    assert lay.elements[6].align == .Right && lay.elements[7].fill.a == 0.0
+    assert lay.map_index("world") == .Some(1) && lay.map_index("") == .Some(0) && lay.map_index("nope") == .None
+    let json = lay.to_json()
+    assert std.text.starts_with(json, "{\n  \"format\": \"groundtruth-layout\",\n  \"version\": 1,")
+    assert Layout.parse(json)? == lay
+    // What an element is when it says no more is left out.
+    assert !std.text.contains(json, "\"labels\": true") && !std.text.contains(json, "\"units\": \"metric\"")
+}
+
+test "a layout's mistakes are named, with what was meant" {
+    let e = failure_of(with_elements("{\"type\": \"legnd\", \"frame\": [1, 1, 10, 10]}"))
+    assert e.code == "layout-unknown" && std.text.contains(e.message, "did you mean `legend`?")
+    let e2 = failure_of(with_elements("{\"type\": \"map\", \"fram\": [1, 1, 10, 10]}"))
+    assert e2.code == "layout-unknown" && std.text.contains(e2.message, "did you mean `frame`?")
+    let e3 = failure_of("{\"page\": {\"size\": \"A44\"}, \"elements\": []}")
+    assert e3.code == "layout-unknown" && std.text.contains(e3.message, "did you mean `A4`?")
+    let e4 = failure_of(with_elements("{\"type\": \"map\", \"frame\": [1, 1, 10]}"))
+    assert e4.code == "layout-invalid" && std.text.contains(e4.message, "[x, y, width, height]")
+    assert failure_of(with_elements("{\"type\": \"map\", \"frame\": [1, 1, 0, 10]}")).code == "layout-size"
+    assert failure_of(with_elements("{\"type\": \"map\", \"frame\": [400, 1, 10, 10]}")).code == "layout-size"
+    assert failure_of(with_elements("{\"type\": \"legend\", \"frame\": [1, 1, 10, 10]}")).code == "layout-map"
+    let e5 = failure_of(with_elements("{\"type\": \"map\", \"id\": \"main\", \"frame\": [1, 1, 10, 10]}, {\"type\": \"scale-bar\", \"map\": \"mian\", \"frame\": [1, 1, 10, 10]}"))
+    assert e5.code == "layout-map" && std.text.contains(e5.message, "did you mean `main`?")
+    assert failure_of(with_elements("{\"type\": \"map\", \"frame\": [1, 1, 10, 10]}, {\"type\": \"map\", \"id\": \"map\", \"frame\": [1, 1, 10, 10]}")).code == "layout-invalid"
+    assert failure_of(with_elements("{\"type\": \"map\", \"frame\": [1, 1, 10, 10], \"bbox\": [0, 60, 10, 50]}")).code == "layout-invalid"
+    assert failure_of(with_elements("{\"type\": \"text\", \"frame\": [1, 1, 10, 10], \"color\": \"#zzzzzz\"}")).code == "layout-invalid"
+    assert failure_of(with_elements("{\"type\": \"text\", \"frame\": [1, 1, 10, 10], \"align\": \"centre\"}")).message == "element 1 (text): `align` is `left`, `center` or `right`, not `centre`; did you mean `center`?"
+    assert failure_of("{\"version\": 2, \"elements\": []}").code == "layout-version"
+    assert failure_of("{\"format\": \"something-else\", \"elements\": []}").code == "layout-invalid"
+    assert failure_of("{\"elements\": [}").code == "layout-invalid"
+    assert failure_of("{\"elements\": [], \"pages\": {}}").message == "a layout has no `pages`; did you mean `page`?"
+}
+
+test "a page is a size by name, or in millimeters, on its side or upright" {
+    let a4 = Page.of("a4", true)?
+    assert a4.size == "A4" && a4.width == 297.0 && a4.height == 210.0 && a4.landscape()
+    let letter = Page.of("Letter", false)?
+    assert letter.width == 215.9 && letter.height == 279.4 && !letter.landscape()
+    let mine = Page.of("300x200", false)?
+    assert mine.size == "" && mine.width == 200.0 && mine.height == 300.0
+    let code = try {
+        let _ = Page.of("9000x200", true)?
+        "none"
+    } catch {
+        e => e.code,
+    }
+    assert code == "layout-size"
+    let hint = try {
+        let _ = Page.of("Leter", true)?
+        ""
+    } catch {
+        e => e.message,
+    }
+    assert std.text.contains(hint, "did you mean `Letter`?")
+    // In millimeters in a file, the page is as it is given unless its orientation says otherwise.
+    let lay = Layout.parse("{\"page\": {\"size\": [100, 150]}, \"elements\": []}")?
+    assert lay.page.width == 100.0 && lay.page.height == 150.0
+    let turned = Layout.parse("{\"page\": {\"size\": [100, 150], \"orientation\": \"landscape\"}, \"elements\": []}")?
+    assert turned.page.width == 150.0 && turned.page.height == 100.0
+    assert Layout.parse(turned.to_json())?.page == turned.page
+}
+
+test "the standard layout puts the legend beside the map on its side, and under it upright" {
+    let wide = Layout.standard(Page.of("A4", true)?, "The World", true)
+    let kinds: Vec<Kind> = []
+    for e in wide.elements { kinds.push(e.kind) }
+    assert kinds == [.Title, .Map, .Map, .Legend, .ScaleBar, .NorthArrow]
+    let map = wide.elements[1]
+    let inset = wide.elements[2]
+    let legend = wide.elements[3]
+    assert map.x == 10.0 && map.y == 26.0 && legend.x > map.x + map.width && legend.x + legend.width == 287.0
+    assert inset.inset_of == "map" && inset.x + inset.width < map.x + map.width && inset.y > map.y && !inset.labels
+    assert wide.document_title() == "The World"
+    for e in wide.elements { assert e.x >= 10.0 && e.y >= 10.0 && e.x + e.width <= 287.01 && e.y + e.height <= 200.01 }
+    assert Layout.parse(wide.to_json())? == wide
+    let tall = Layout.standard(Page.of("Letter", false)?, "", false)
+    assert tall.elements.len() == 4 && tall.elements[0].kind == .Map && tall.elements[0].y == 10.0
+    assert tall.elements[1].kind == .Legend && tall.elements[1].y > tall.elements[0].y + tall.elements[0].height
+    assert tall.document_title() == "Map"
+    assert Layout.parse(tall.to_json())? == tall
+}
+
+test "the standard layout leaves out the parts it is told to, and its map takes their room" {
+    let page = Page.of("A4", true)?
+    assert Layout.with_parts(page, "The World", Parts {}) == Layout.standard(page, "The World", false)
+    let bare = Layout.with_parts(page, "", Parts { legend: false, scale_bar: false, north_arrow: false })
+    assert bare.elements.len() == 1 && bare.elements[0].width == 277.0 && bare.elements[0].height == 190.0
+    let marks = Layout.with_parts(page, "", Parts { legend: false })
+    let kinds: Vec<Kind> = []
+    for e in marks.elements { kinds.push(e.kind) }
+    assert kinds == [.Map, .ScaleBar, .NorthArrow]
+    let map = marks.elements[0]
+    assert map.width == 277.0 && map.y + map.height < marks.elements[2].y && marks.elements[1].x == 10.0
+    let key = Layout.with_parts(page, "", Parts { scale_bar: false, north_arrow: false })
+    assert key.elements.len() == 2 && key.elements[1].kind == .Legend && key.elements[1].height == 190.0
+    let tall = Layout.with_parts(Page.of("A4", false)?, "", Parts { scale_bar: false, north_arrow: false, inset: true })
+    assert tall.elements.len() == 3 && tall.elements[2].kind == .Legend && tall.elements[2].width == 190.0
+    for lay in [bare, marks, key, tall] {
+        for e in lay.elements { assert e.x >= 10.0 && e.y >= 10.0 && e.x + e.width <= lay.page.width - 9.99 && e.y + e.height <= lay.page.height - 9.99 }
+    }
+}
+
+test "a layout file is told from a layer or a style" {
+    assert is_layout(std.bytes.of_str("{\"elements\": []}"))
+    assert is_layout(std.bytes.of_str("{\"format\": \"groundtruth-layout\"}"))
+    assert !is_layout(std.bytes.of_str("{\"type\": \"FeatureCollection\", \"features\": []}"))
+    assert !is_layout(std.bytes.of_str("{\"version\": 8, \"sources\": {}, \"layers\": []}"))
+    assert !is_layout(std.bytes.of_str("[1, 2]"))
+    assert !is_layout(std.bytes.of_str("{\"elements\": "))
+}
+
+test "a scale bar is as long as a length easy to read" {
+    assert nice_length(7.3) == 5.0
+    assert nice_length(1999.0) == 1000.0
+    assert nice_length(0.037) == 0.02
+    assert nice_length(100.0) == 100.0
+    assert nice_length(0.0) == 0.0
+    assert scale_length(12000.0, "metric") == (10.0, 1000.0, "km")
+    assert scale_length(740.0, "metric") == (500.0, 1.0, "m")
+    assert scale_length(12000.0, "imperial") == (5.0, MILE, "mi")
+    assert scale_length(1000.0, "imperial") == (2000.0, FOOT, "ft")
+}
+
+test "text is set in lines that fit its frame" {
+    let lines = wrapped("The quick brown fox jumps over the lazy dog", 10.0, .Regular, 90.0)
+    assert lines.len() > 1
+    for l in lines { assert gtx.render.text_width(l, 10.0) <= 90.0 }
+    assert wrapped("one\ntwo three", 10.0, .Regular, 1000.0) == ["one", "two three"]
+    provide { std.sys.Host } {
+        let lay = Layout.parse(with_elements("{\"type\": \"text\", \"frame\": [10, 10, 30, 6], \"text\": \"A long note that runs on past the bottom of its little frame\"}, {\"type\": \"title\", \"frame\": [10, 50, 60, 12], \"text\": \"A title far too long to fit\"}"))?
+        let maps: Vec<gtx.render.LiveMap> = []
+        let p = gtx.render.Painter.new()
+        let c = compose(lay, maps, 150.0, mut p)?
+        assert c.warnings.len() == 1 && std.text.contains(c.warnings[0], "text is cut off")
+        let svg = c.scene.svg("Text", .Text)?
+        std.sys.Fs.write("/tmp/gtx-layout-text.svg", std.bytes.of_str(svg))?
+        // The title is made smaller, down from 20 points, until its lines fit.
+        assert std.text.contains(svg, ">A title far too<") && std.text.contains(svg, ">long to fit<") && std.text.contains(svg, "font-size=\"16.93\"")
+    }
+}
+
+test "a world map page is drawn with its title, inset, legend, scale bar and north arrow" {
+    provide { std.sys.Host } {
+        let m = world_map(.None)?
+        let lay = Layout.standard(Page.of("A4", true)?, "The World", true)
+        lay.elements[1].credit = "Natural Earth"
+        let p = gtx.render.Painter.new()
+        let maps: Vec<gtx.render.LiveMap> = [m]
+        let c = compose_sharing(lay, maps, [0, 0], 150.0, mut p)?
+        assert c.warnings == []
+        assert c.views.len() == 2 && c.views[0].ratio == gtx.render.POINTS_PER_PIXEL && c.views[1].ratio == INSET_RATIO
+        assert north_of(maps[0], c.views[0]) == .Some(0.0)
+        let svg = c.scene.svg("The World", .Text)?
+        assert std.text.contains(svg, ">The World<") && std.text.contains(svg, ">Countries<") && std.text.contains(svg, ">Natural Earth<")
+        assert std.text.contains(svg, " km<") && std.text.contains(svg, ">N<")
+        let pdf = c.scene.pdf(lay.document_title())
+        assert pdf.len() > 1000 && pdf[0] == 37 && pdf[1] == 80
+        std.sys.Fs.write("/tmp/gtx-layout-world.pdf", pdf)?
+        std.sys.Fs.write("/tmp/gtx-layout-world.svg", std.bytes.of_str(svg))?
+        std.sys.Fs.write("/tmp/gtx-layout-world.png", c.scene.png(96.0)?)?
+        std.sys.Fs.write("/tmp/gtx-layout-world.json", std.bytes.of_str(lay.to_json()))?
+    }
+}
+
+test "a map is drawn at the scale it gives, and its north arrow points north" {
+    provide { std.sys.Host } {
+        let m = world_map(.None)?
+        let lay = Layout.parse(with_elements("{\"type\": \"map\", \"frame\": [10, 10, 200, 150], \"center\": [10, 45], \"scale\": 20000000}, {\"type\": \"scale-bar\", \"frame\": [220, 10, 60, 12]}"))?
+        let p = gtx.render.Painter.new()
+        let maps: Vec<gtx.render.LiveMap> = [m]
+        let c = compose(lay, maps, 150.0, mut p)?
+        let v = c.views[0]
+        assert v.x == 10.0 && v.y == 45.0
+        let n = scale_of(maps[0], v) ?? 0.0
+        assert std.f64.abs(n / 20000000.0 - 1.0) < 1e-6
+        // About the south pole, north is away from it: to the right at 90° east.
+        let south = world_map(.Some(gtx.crs.Crs.parse("EPSG:3031")?))?
+        let polar = Layout.parse(with_elements("{\"type\": \"map\", \"frame\": [10, 10, 200, 150], \"center\": [90, -70], \"scale\": 30000000}, {\"type\": \"north-arrow\", \"frame\": [220, 10, 14, 24]}"))?
+        let more: Vec<gtx.render.LiveMap> = [south]
+        let c2 = compose(polar, more, 150.0, mut p)?
+        let angle = north_of(more[0], c2.views[0]) ?? 0.0
+        assert std.f64.abs(angle - std.f64.PI / 2.0) < 1e-6
+        std.sys.Fs.write("/tmp/gtx-layout-polar.pdf", c2.scene.pdf("South"))?
+    }
+}
+
+test "a legend is drawn from the groups it is given, in columns when it needs them" {
+    let keys: Vec<gtx.render.Key> = []
+    for i in 0..12 {
+        keys.push(gtx.render.Key { label: "Class $i", kind: .Area, fill: gtx.render.Color.rgb(20 * i.to_u8(), 100, 150), stroke: gtx.render.Color.black(), width: 0.5 })
+    }
+    let groups: Vec<gtx.render.LegendGroup> = [gtx.render.LegendGroup { title: "Classes", keys }]
+    let lay = Layout.parse(with_elements("{\"type\": \"map\", \"frame\": [10, 10, 50, 50]}, {\"type\": \"legend\", \"frame\": [100, 10, 90, 40]}"))?
+    lay.elements[1].groups = groups
+    let maps: Vec<gtx.render.LiveMap> = [gtx.render.LiveMap.open(gtx.render.Style.default_for([], .None), [], .None)?]
+    let p = gtx.render.Painter.new()
+    let c = try { compose(lay, maps, 150.0, mut p)? } catch {
+        e => {
+            // A map of nothing cannot be framed, so it is given a box to show.
+            assert e.code == "layout-map"
+            lay.elements[0].bbox = .Some(gtx.geom.Bbox.of(-10.0, -10.0, 10.0, 10.0))
+            compose(lay, maps, 150.0, mut p)?
+        },
+    }
+    assert c.warnings == []
+    let svg = c.scene.svg("Legend", .Text)?
+    assert std.text.contains(svg, ">Legend<") && std.text.contains(svg, ">Classes<") && std.text.contains(svg, ">Class 11<")
+}
