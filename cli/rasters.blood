@@ -1,0 +1,231 @@
+/// Reading and writing rasters, as GeoTIFFs: read in place, in only the cells an operation needs,
+/// and written as COGs.
+namespace gtx.cli
+
+/// Whether `path`, a path or an https URL, names a GeoTIFF by its extension.
+priv fn is_raster_path(path: str) -> bool {
+    let at = if gtx.vfs.is_url(path) { gtx.vfs.url_path(path) } else { path.clone() }
+    let ext = std.text.lower(extension_of(at))
+    ext == "tif" || ext == "tiff"
+}
+
+/// Whether `o` is one of the operations on rasters: one that reads or writes them.
+priv fn is_raster_op(o: gtx.ops.Op) -> bool { o.id.starts_with("raster.") }
+
+/// The options for reading INPUT as a raster, on `cmd`.
+priv fn raster_input_spec(mut s: cli.Spec, cmd: cli.CmdId) {
+    value_arg(mut s, cmd, "input-crs", "CRS", "The CRS of INPUT's cells, when the file does not say.", crs_codes())
+    value_arg(mut s, cmd, "overview", "N", "Read INPUT's overview N, from 1, instead of its full cells.", .Nothing)
+}
+
+/// The ways `--compression` can compress cells.
+priv fn compression_words() -> Vec<str> { ["deflate", "lzw", "zstd", "none"] }
+
+/// The options for writing a raster, on `cmd`.
+priv fn raster_output_spec(mut s: cli.Spec, cmd: cli.CmdId) {
+    output_arg(mut s, cmd, "Where to write the result, as a GeoTIFF.")
+    value_arg(mut s, cmd, "compression", "METHOD", "How the cells are compressed.", .Words(compression_words()))
+    value_arg(mut s, cmd, "tile", "N", "The width and height of a tile, in cells.", .Nothing)
+    flag_arg(mut s, cmd, "no-overviews", "Write no overviews.")
+}
+
+/// How a raster is written, as `--compression`, `--tile` and `--no-overviews` say.
+priv fn raster_writing(p: Parsed) -> gtx.raster.WriteOptions fails { Failure } {
+    let o = gtx.raster.WriteOptions.defaults()
+    if option(p, "compression") is .Some(c) {
+        o.compression = gtx.raster.Compression.parse(c) ?? fail usage("`--compression` is deflate, lzw, zstd or none, not `$c`")
+    }
+    if option(p, "tile") != .None {
+        let n = count_option(p, "tile", 512)?
+        if n < 16 || n > 4096 || n % 16 != 0 { fail usage("`--tile` is a multiple of 16 from 16 to 4096, not $n") }
+        o.tile = n
+    }
+    o.overviews = !has_flag(p, "no-overviews")
+    o
+}
+
+/// Fails unless the raster `gtx cmd` makes can be written to `path`: a .tif or .tiff file, or
+/// standard output when it is not a terminal.
+priv fn raster_output(cmd: str, path: str) needs { std.sys.Stdio } fails { Failure } {
+    if path == "" || path == "-" {
+        if std.sys.Stdio.is_tty(1i32) { fail usage("a GeoTIFF is binary, so it is not written to a terminal; give an OUTPUT .tif, or pipe it to another command") }
+        return
+    }
+    if gtx.vfs.is_url(path) { fail usage("OUTPUT is a file on this computer, not `$path`") }
+    if !is_raster_path(path) { fail usage("`gtx $cmd` makes a raster, which is written as a GeoTIFF; give an OUTPUT .tif, not `$path`") }
+}
+
+/// Fails when `path`, given for `what`, names a layer where a raster is needed.
+priv fn raster_path(what: str, path: str) fails { Failure } {
+    if path == "-" || is_raster_path(path) { return }
+    let at = if gtx.vfs.is_url(path) { gtx.vfs.url_path(path) } else { path.clone() }
+    if format_named(extension_of(at)) != .None {
+        fail usage("$what is a raster, a GeoTIFF (.tif), and `$path` is a layer; `gtx rasterize` burns a layer into a raster")
+    }
+}
+
+/// How much of a raster a command needs.
+priv struct RasterWant {
+    /// Only the cells that meet this window, as many more on every side as `pad` says; all of
+    /// them when it is `None`.
+    window: Option<gtx.ops.Window> = .None
+    pad: u64 = 0
+    /// The overview to read, from 1, or 0 for the full cells.
+    level: u64 = 0
+    /// The CRS to take the cells to be in, instead of the file's.
+    crs: Option<gtx.crs.Crs> = .None
+    /// The most cells to read, when it is not 0 and no overview is named: the full cells, or else
+    /// the largest overview that has no more, or else the smallest.
+    most: u64 = 0
+}
+
+/// A raster read, with what was lost reading it and what reading it took.
+priv struct RasterRead {
+    raster: gtx.raster.Raster
+    /// What the file holds, as it was read.
+    tiff: gtx.raster.Tiff
+    warnings: Vec<str>
+    /// The overview read, from 1, or 0 for the full cells.
+    level: u64
+    /// Whether only the cells that meet a window were read.
+    part: bool
+    /// What reading it took, how many of the file's bytes were read, and how many it has.
+    traffic: gtx.vfs.Traffic
+    read: u64
+    size: u64
+    remote: bool
+    /// The file read, with a hash of the bytes read, when it was asked for.
+    files: Vec<gtx.ops.FileDigest>
+}
+
+/// The overview `--overview` names, or 0 for the full cells.
+priv fn overview_option(p: Parsed) -> u64 fails { Failure } {
+    if option(p, "overview") == .None { return 0 }
+    count_option(p, "overview", 0)?
+}
+
+/// A raster read from `path`, a path, `-` for standard input, or an https URL, in only the cells
+/// `want` needs: a tiled GeoTIFF is read in the tiles they are in, and over https only those are
+/// fetched. With `hash`, the file is hashed, in the parts that were read.
+priv fn read_raster(path: str, name: str, want: RasterWant, hash: bool) -> RasterRead needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let place = try { gtx.vfs.place(path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
+    try {
+        match place {
+            .Remote(url) => provide { gtx.vfs.Source.Remote(url.clone()) } { raster_from(path, name, want, true, hash)? },
+            .Local(file) => {
+                if file != "-" { return provide { gtx.vfs.Source.File(file.clone()) } { raster_from(path, name, want, false, hash)? } }
+                // Standard input is read whole, and hashed whole.
+                let bytes = read_bytes("-")?
+                if !gtx.raster.is_tiff(bytes) { fail failure("raster-invalid", "standard input is not a GeoTIFF") }
+                let files: Vec<gtx.ops.FileDigest> = if hash { [gtx.ops.FileDigest.of("-", bytes)] } else { [] }
+                let r = provide { gtx.vfs.Source.Memory(bytes) } { raster_from(path, name, want, false, false)? }
+                r.files = files
+                r
+            },
+        }
+    } catch {
+        gtx.vfs.Error { code, message } => fail failure(code, message),
+        _ => ?,
+    }
+}
+
+/// The raster `gtx.vfs.Source` holds, in the cells `want` needs.
+priv fn raster_from(path: str, name: str, want: RasterWant, remote: bool, hash: bool) -> RasterRead needs { gtx.vfs.Source } fails { Failure } {
+    let t = try { gtx.raster.Tiff.open()? } catch { gtx.raster.Error { code, message } => fail read_failure(path, code, message) }
+    let warnings = t.warnings.clone()
+    if want.crs is .Some(c) {
+        t.crs = c.clone()
+        if !t.located { warnings.push("the file does not say where its cells are, so `--input-crs` has nothing to place") }
+    }
+    let level = want.level
+    if want.most > 0 && level == 0 {
+        while level + 1 < t.images.len() && t.images[level].width * t.images[level].height > want.most { level += 1 }
+    }
+    if level >= t.images.len() {
+        let have = t.images.len() - 1
+        let has = if have == 0 { "has no overviews" } else { "has ${plural(have, "overview", "overviews")}, so there is no overview $level" }
+        fail usage("`--overview $level`: `$path` $has")
+    }
+    let img = t.images[level]
+    let all = gtx.raster.Window { col: 0, row: 0, width: img.width, height: img.height }
+    let w = all
+    if want.window is .Some(win) && t.located {
+        if (try { win.in_crs(t.crs)? }).ok() is .Some(b) {
+            let finite = b.minx.is_finite() && b.miny.is_finite() && b.maxx.is_finite() && b.maxy.is_finite()
+            if finite && !b.is_empty() {
+                let (rx, ry) = t.grid_at(level).resolution()
+                let pad = want.pad.to_f64()
+                let around = gtx.geom.Bbox.of(b.minx - pad * rx, b.miny - pad * ry, b.maxx + pad * rx, b.maxy + pad * ry)
+                // A window that meets none of the raster needs none of it, but for one cell, to
+                // have a raster to give.
+                w = t.window_for(level, around) ?? gtx.raster.Window { col: 0, row: 0, width: 1, height: 1 }
+            }
+        }
+    }
+    let bands: Vec<u64> = []
+    for b in 0..t.bands { bands.push(b) }
+    let r = try { t.read(level, w, bands)? } catch { gtx.raster.Error { code, message } => fail read_failure(path, code, message) }
+    r.name = name.clone()
+    let traffic = gtx.vfs.Source.traffic()
+    let size = gtx.vfs.Source.size()
+    // A byte read twice, as the first tiles are, in the part read first, counts once.
+    let read: u64 = 0
+    for s in gtx.vfs.Source.spans() { read += s.len }
+    let files: Vec<gtx.ops.FileDigest> = []
+    if hash {
+        let (digest, read) = try { gtx.vfs.digest_read()? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
+        files.push(gtx.ops.FileDigest { path: path.clone(), size, read, blake3: std.enc.hex_32(digest) })
+    }
+    RasterRead { raster: r, tiff: t, warnings, level, part: w != all, traffic, read, size, remote, files }
+}
+
+/// `width × height cells`.
+priv fn cells_of(width: u64, height: u64) -> str { "$width × $height cells" }
+
+/// A raster as `wrote` lines describe it: `180 × 120 cells, 1 band of float32`.
+priv fn raster_text(r: gtx.raster.Raster) -> str {
+    "${cells_of(r.width, r.height)}, ${plural(r.bands.len(), "band", "bands")} of ${r.kind.name()}"
+}
+
+/// What reading the raster at `path` took, when it says something: when only part of it was read,
+/// the part `what` says, or an overview, or it was fetched.
+priv fn raster_reading_line(path: str, r: RasterRead, what: str) -> Option<str> {
+    if !r.part && !r.remote && r.level == 0 { return .None }
+    let img = r.tiff.images[r.level]
+    let whole = if r.level == 0 { cells_of(img.width, img.height) } else { "overview ${r.level}'s ${cells_of(img.width, img.height)}" }
+    let cells = if r.part { "the ${r.raster.width} × ${r.raster.height} of $whole $what" } else { whole }
+    if r.remote {
+        let of = if r.traffic.bytes < r.size { " of ${bytes_text(r.size)}" } else { "" }
+        return .Some("read $path: $cells, fetching ${bytes_text(r.traffic.bytes)}$of in ${plural(r.traffic.requests, "request", "requests")}")
+    }
+    if r.read >= r.size { return .Some("read $path: $cells, all ${bytes_text(r.size)} of it") }
+    .Some("read $path: $cells, ${bytes_text(r.read)} of its ${bytes_text(r.size)}")
+}
+
+/// Says what reading the raster at `path` took, after the network notice when it was fetched.
+priv fn tell_raster_read(p: Parsed, path: str, r: RasterRead, what: str, mut noticed: bool) needs { std.sys.Stdio } {
+    if r.remote { notice_net(p, mut noticed) }
+    if raster_reading_line(path, r, what) is .Some(line) { tell(p, line) }
+}
+
+/// The rasters the parameters of `o` name, as `--with` and `--raster` do, each read as it is,
+/// with none of the options for reading INPUT: around `near`, a window of what INPUT covers, or
+/// whole. Their files go in `files`, and what was lost reading them in `warnings`.
+priv fn read_named_rasters(o: gtx.ops.Op, p: Parsed, params: [(str, str)], near: Option<gtx.ops.Window>, input: str, hash: bool, mut noticed: bool, mut files: Vec<gtx.ops.FileDigest>, mut warnings: Vec<str>) -> Vec<(str, gtx.raster.Raster)> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let named = try { gtx.ops.raster_params(o.key(), params)? } catch { gtx.ops.Error { code, message } => fail op_failure(code, message) }
+    let out: Vec<(str, gtx.raster.Raster)> = []
+    for (name, path) in named {
+        if path == "-" { fail usage("`--$name` names a file; standard input can only be INPUT") }
+        raster_path("`--$name`", path)?
+        let what = "around `$input`"
+        // Two cells more on every side, for blending a point's value from the cells around it.
+        let r = read_raster(path, stem_of(path), RasterWant { window: near.clone(), pad: 2 }, hash)?
+        tell_raster_read(p, path, r, what, mut noticed)
+        for w in r.warnings { warnings.push("$path: $w") }
+        for f in r.files {
+            if digest_at(files, f.path) == .None { files.push(f.clone()) }
+        }
+        out.push((name.clone(), r.raster))
+    }
+    out
+}
