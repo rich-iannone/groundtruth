@@ -19,8 +19,8 @@ pub struct DocFile {
 }
 
 /// The map as a step of the history keeps it: its files, and their ids from the top of the map
-/// down; how it is drawn; and the measurements and bookmarks kept. Not where it looks, which
-/// undoing leaves as it is.
+/// down; how it is drawn; the measurements and bookmarks kept; and the page it is laid out on to
+/// print. Not where it looks, which undoing leaves as it is.
 @derive(Eq, Show)
 pub struct Doc {
     pub files: Vec<DocFile>
@@ -34,11 +34,12 @@ pub struct Doc {
     pub streets: bool
     pub measures: Vec<Measurement>
     pub bookmarks: Vec<Bookmark>
+    pub page: gtx.project.PageSetup
 }
 
 /// A map with nothing on it, as a window opens: the globe, as `App.new` has it.
 pub fn Doc.empty() -> Doc {
-    Doc { files: [], order: [], crs: .None, globe: true, basemap: .Imagery, labels: true, graticule: true, halo: true, streets: true, measures: [], bookmarks: [] }
+    Doc { files: [], order: [], crs: .None, globe: true, basemap: .Imagery, labels: true, graticule: true, halo: true, streets: true, measures: [], bookmarks: [], page: gtx.project.PageSetup {} }
 }
 
 /// A step of the history: what the History view and the menus call it; what a change that goes
@@ -105,6 +106,7 @@ pub fn App.doc(s: App) -> Doc {
         streets: s.streets.on
         measures: s.measures.kept.clone()
         bookmarks: s.bookmarks.kept.clone()
+        page: s.page.setup.clone()
     }
 }
 
@@ -196,6 +198,7 @@ pub fn step_label(was: Doc, now: Doc) -> (str, str) {
     }
     if was.measures != now.measures { return measures_label(was.measures, now.measures) }
     if was.bookmarks != now.bookmarks { return bookmarks_label(was.bookmarks, now.bookmarks) }
+    if was.page != now.page { return page_label(was.page, now.page) }
     ("Change the map", "")
 }
 
@@ -259,9 +262,23 @@ priv fn bookmarks_label(was: [Bookmark], now: [Bookmark]) -> (str, str) {
     ("Change the bookmarks", "")
 }
 
+/// What a step that changed the page to print from `a` to `b` is called, as `step_label` says.
+priv fn page_label(a: gtx.project.PageSetup, b: gtx.project.PageSetup) -> (str, str) {
+    if a.size != b.size { return ("Page size: ${b.size}", "") }
+    if a.landscape != b.landscape { return (if b.landscape { "Page: landscape" } else { "Page: portrait" }, "") }
+    if a.title != b.title { return ("Page title", "page-title") }
+    if a.credit != b.credit { return ("Page credit", "page-credit") }
+    for (x, y, what) in [(a.legend, b.legend, "legend"), (a.scale_bar, b.scale_bar, "scale bar"), (a.north_arrow, b.north_arrow, "north arrow"), (a.inset, b.inset, "inset map")] {
+        if x != y { return (if y { "Show the $what on the page" } else { "Hide the $what on the page" }, "") }
+    }
+    if a.dpi != b.dpi { return ("Page resolution: ${b.dpi} dpi", "") }
+    ("Change the page", "")
+}
+
 /// Puts the map as `d` has it: its files, from those open and those banked, with their layers,
 /// named, shown and drawn as then, in its order; drawn as then, in its CRS, as the globe or flat;
-/// with the measurements and bookmarks kept then. The view stays where it is, as far as it can.
+/// with the measurements and bookmarks kept then, on the page set up then. The view stays where
+/// it is, as far as it can.
 priv fn App.restore(mut s: App, d: Doc) {
     let active = if s.active < s.files.len() { s.files[s.active].id } else { 0 }
     // The files open, with their layers out of the map, and those banked.
@@ -357,6 +374,10 @@ priv fn App.restore(mut s: App, d: Doc) {
         s.bookmarks.dirty = true
         s.bookmarks.renaming = .None
         s.bookmarks.deleting = .None
+    }
+    if s.page.setup != d.page {
+        s.page.setup = d.page.clone()
+        s.page.changed()
     }
     s.draft = if s.active < s.files.len() { s.files[s.active].look.filter.clone() } else { "" }
     s.draft_error = ""
