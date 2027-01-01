@@ -1,0 +1,496 @@
+namespace gtx.raster
+
+// What GDAL makes of the Alps, from `tests/fixtures/raster/ops.json`, which
+// `tools/fixtures/make_raster_fixtures.py` writes.
+
+priv fn heights() -> Raster needs { std.sys.Fs } fails { std.sys.IoError, Error } { open_fixture("alps.tif")?.raster }
+
+priv fn whole_heights() -> Raster needs { std.sys.Fs } fails { std.sys.IoError, Error } { open_fixture("alps-int16.tif")?.raster }
+
+/// The cells the terrain's values are given at, as (column, row).
+priv fn terrain_cells() -> Vec<(u64, u64)> { [(1, 1), (179, 119), (90, 60), (37, 101), (150, 12), (0, 50)] }
+
+/// The cells of band 0 that have a value, and their sum.
+priv fn tally(r: Raster) -> (u64, f64) {
+    let n: u64 = 0
+    let s = 0.0
+    for i in 0..r.cells() {
+        let v = r.get(0, i)
+        if r.is_nodata(v) { continue }
+        n += 1
+        s += v
+    }
+    (n, s)
+}
+
+/// The CRC-32 of every feature in order: its value in field 0 and each line's or ring's points, as
+/// the bits of their doubles, as `make_raster_fixtures.py` takes it of GDAL's features.
+priv fn digest(l: gtx.table.Layer) -> u64 {
+    let parts: Vec<str> = []
+    for i in 0..l.len() {
+        parts.push("${std.f64.to_bits(l.get(i, 0).as_f64() ?? 0.0)}")
+        let lines: Vec<Vec<gtx.geom.Coord>> = match l.geoms[i] {
+            .LineString(pts) => [pts.clone()],
+            .Polygon(rings) => rings.clone(),
+            _ => [],
+        }
+        for line in lines {
+            let pts: Vec<str> = []
+            for p in line { pts.push("${std.f64.to_bits(p.x)},${std.f64.to_bits(p.y)}") }
+            parts.push(";${std.text.join(pts, " ")}")
+        }
+        parts.push("\n")
+    }
+    std.hash.crc32(std.bytes.of_str(std.text.join(parts, ""))).to_u64()
+}
+
+priv fn ring(pts: [(f64, f64)]) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = []
+    for (x, y) in pts { out.push(gtx.geom.xy(x, y)) }
+    out
+}
+
+/// `zones.geojson`: a box on the cells' edges, a triangle, a ring with a hole, two squares as one
+/// feature, and a sliver thinner than a cell.
+priv fn zones() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("zones", gtx.crs.Crs.wgs84())
+    b.declare("id", .Int)
+    b.declare("name", .Str)
+    let geoms: Vec<gtx.geom.Geometry> = [
+        .Polygon([ring([(7.0, 45.0), (8.0, 45.0), (8.0, 46.0), (7.0, 46.0), (7.0, 45.0)])]),
+        .Polygon([ring([(9.0, 44.5), (11.5, 45.0), (10.0, 47.2), (9.0, 44.5)])]),
+        .Polygon([ring([(6.5, 46.5), (8.5, 46.5), (8.5, 47.8), (6.5, 47.8), (6.5, 46.5)]), ring([(7.0, 47.0), (7.0, 47.5), (8.0, 47.5), (8.0, 47.0), (7.0, 47.0)])]),
+        .MultiPolygon([
+            [ring([(10.5, 46.0), (11.0, 46.0), (11.0, 46.5), (10.5, 46.5), (10.5, 46.0)])],
+            [ring([(11.21, 47.01), (11.83, 47.04), (11.79, 47.61), (11.2, 47.58), (11.21, 47.01)])],
+        ]),
+        .Polygon([ring([(6.1, 44.1), (11.9, 44.12), (11.9, 44.13), (6.1, 44.11), (6.1, 44.1)])]),
+    ]
+    let names = ["box", "triangle", "ring", "pair", "sliver"]
+    let i: i64 = 1
+    for g in move geoms {
+        b.push(g, .Null, [gtx.table.Prop { key: "id", value: .Int(i) }, gtx.table.Prop { key: "name", value: .Str(names[(i - 1).to_u64()].clone()) }])
+        i += 1
+    }
+    b.finish()
+}
+
+/// `paths.geojson`: steep and shallow lines both ways, and points.
+priv fn paths() -> gtx.table.Layer {
+    let b = gtx.table.Builder.new("paths", gtx.crs.Crs.wgs84())
+    b.declare("id", .Int)
+    let geoms: Vec<gtx.geom.Geometry> = [
+        .LineString(ring([(6.2, 44.3), (11.7, 47.9)])),
+        .LineString(ring([(11.5, 44.2), (6.4, 45.1), (6.9, 47.6)])),
+        .MultiLineString([ring([(8.01, 44.01), (8.02, 47.99)]), ring([(6.05, 46.0), (11.95, 46.03)])]),
+        .Point(gtx.geom.xy(9.5, 46.5)),
+        .MultiPoint(ring([(7.3, 45.3), (10.1, 44.9)])),
+    ]
+    let i: i64 = 1
+    for g in move geoms {
+        b.push(g, .Null, [gtx.table.Prop { key: "id", value: .Int(i) }])
+        i += 1
+    }
+    b.finish()
+}
+
+/// How many cells have each value from 1 to `n`.
+priv fn counts(r: Raster, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..r.cells() {
+        let v = r.get(0, i)
+        if v >= 1.0 && v <= n.to_f64() { out[v.to_u64() - 1] += 1 }
+    }
+    out
+}
+
+priv fn check_terrain(r: Raster, m: Measure, s: Surface, count: u64, sum: f64, want: [f64]) fails { Error } {
+    let t = terrain(r, 0, m, s)?
+    let (n, total) = tally(t)
+    assert n == count
+    // Hillshade is bytes, and a cell or two may round the other way.
+    let tolerance = if m == .Hillshade { 4.0 } else { 1e-6 * total.abs() + 1e-3 }
+    assert near(total, sum, tolerance)
+    let cs = terrain_cells()
+    for k in 0..cs.len() {
+        let (c, row) = cs[k]
+        let v = t.get(0, row * t.width + c)
+        assert near(v, want[k], if m == .Hillshade { 0.0 } else { 1e-4 })
+    }
+}
+
+test "hillshade, slope and aspect are gdaldem's, with edges and without" {
+    let r = provide { std.sys.Host } { heights()? }
+    check_terrain(r, .Hillshade, Surface {}, 21004, 3781646.0, [181.0, 0.0, 194.0, 165.0, 183.0, 0.0])?
+    check_terrain(r, .Hillshade, Surface { edges: true }, 21600, 3889129.0, [181.0, 181.0, 194.0, 165.0, 183.0, 151.0])?
+    check_terrain(r, .Hillshade, Surface { gradient: .ZevenbergenThorne, z: 2.0, azimuth: 200.0, altitude: 30.0 }, 21004, 2654425.0, [128.0, 0.0, 110.0, 105.0, 98.0, 0.0])?
+    check_terrain(r, .Slope, Surface {}, 21004, 63233.47895868021, [0.2692191004753113, -9999.0, 4.4548163414001465, 6.225744247436523, 2.837226152420044, -9999.0])?
+    check_terrain(r, .Slope, Surface { percent: true, edges: true }, 21600, 113565.4904466783, [0.4698794484138489, 0.2751949429512024, 7.790826320648193, 10.908941268920898, 4.9559454917907715, 15.936565399169922])?
+    check_terrain(r, .Slope, Surface { gradient: .ZevenbergenThorne }, 21004, 74668.55545082374, [0.13348795473575592, -9999.0, 5.297482013702393, 7.751124382019043, 4.155595779418945, -9999.0])?
+    check_terrain(r, .Aspect, Surface {}, 21004, 3732403.775947571, [238.47486877441406, -9999.0, 325.3154602050781, 97.07395935058594, 21.44519805908203, -9999.0])?
+    check_terrain(r, .Aspect, Surface { trigonometric: true, zero_for_flat: true, edges: true }, 21600, 3923315.403209718, [211.52513122558594, 73.87690734863281, 124.68453216552734, 352.926025390625, 68.55480194091797, 318.294677734375])?
+    let hs = terrain(r, 0, .Hillshade, Surface {})?
+    assert hs.kind == .U8 && hs.nodata == .Some(0.0) && hs.names == ["hillshade"] && hs.grid == r.grid
+    let e = try {
+        let _ = terrain(r, 0, .Hillshade, Surface { altitude: 95.0 })?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert e.code == "param-invalid"
+}
+
+test "contours every 500 meters are gdal_contour's, point for point" {
+    let r = provide { std.sys.Host } { heights()? }
+    let l = contour(r, 0, ContourOptions.every(500.0))?
+    assert l.fields.len() == 1 && l.fields[0].name == "elev"
+    // GDAL's lines at each level: how many, and how long they are all together, in degrees.
+    let want: Vec<(f64, u64, f64)> = [
+        (-1500.0, 1, 0.6909511621427427), (-1000.0, 1, 1.5176881763502634), (-500.0, 1, 1.6418888348811898),
+        (0.0, 4, 3.507805241918661), (500.0, 84, 59.44086243512112), (1000.0, 144, 79.21275104126994),
+        (1500.0, 144, 80.92385371167394), (2000.0, 110, 74.09807030242528), (2500.0, 118, 41.050457379137164),
+        (3000.0, 36, 7.281736009533268), (3500.0, 4, 0.7135162622582325),
+    ]
+    for (level, lines, length) in want {
+        let n: u64 = 0
+        let total = 0.0
+        for i in 0..l.len() {
+            if l.get(i, 0).as_f64() != .Some(level) { continue }
+            n += 1
+            total += l.geoms[i].length()
+        }
+        assert n == lines
+        assert near(total, length, 1e-6 * length)
+    }
+    // And point for point, in GDAL's order.
+    assert digest(l) == 3514765751
+    let levels = contour(r, 0, ContourOptions { levels: [1000.0, 2000.0] })?
+    let n1000: u64 = 0
+    for i in 0..levels.len() {
+        if levels.get(i, 0).as_f64() == .Some(1000.0) { n1000 += 1 }
+    }
+    assert n1000 == 144 && levels.len() == 254
+}
+
+test "zonal statistics are GDAL's, by cells' centers and every cell touched" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let z = zones()
+    let stats: Vec<Stat> = [.Count, .Sum, .Mean, .Min, .Max, .Stdev, .Mode]
+    // count, sum, mean, min, max, stdev and mode of each zone, as `gdal raster zonal-stats` gives them.
+    let centers: Vec<Vec<f64>> = [
+        [900.0, 1417284.0, 1574.76, 168.0, 3923.0, 951.372680896165, 271.0],
+        [2820.0, 2122015.0, 752.487588652482, 6.0, 3320.0, 867.391589597289, 18.0],
+        [1890.0, 1581363.0, 836.7, 221.0, 3491.0, 564.518280806812, 429.0],
+        [539.0, 916351.0, 1700.09461966605, 309.0, 3297.0, 584.824433598937, 1043.0],
+        [87.0, -7429.0, -85.3908045977011, -1735.0, 1618.0, 951.346442768521, 1618.0],
+    ]
+    let touched: Vec<Vec<f64>> = [
+        [900.0, 1417284.0, 1574.76, 168.0, 3923.0, 951.372680896165, 271.0],
+        [2959.0, 2272166.0, 767.883068604258, 5.0, 3320.0, 874.539650164559, 20.0],
+        [1890.0, 1581363.0, 836.7, 221.0, 3491.0, 564.518280806812, 429.0],
+        [568.0, 959927.0, 1690.01232394366, 309.0, 3297.0, 584.706247593508, 1043.0],
+        [174.0, 100504.0, 577.609195402299, -1735.0, 2562.0, 1035.26541498095, 773.0],
+    ]
+    for all in [false, true] {
+        let got = zonal_stats(r, 0, z, stats, "", all)?
+        assert got.fields.len() == 2 + stats.len()
+        assert got.fields[2].name == "count" && got.fields[2].kind == .Int && got.fields[7].name == "stdev"
+        let want = if all { touched } else { centers }
+        for i in 0..5 {
+            for k in 0..stats.len() {
+                let v = got.get(i, 2 + k).as_f64() ?? std.f64.NAN
+                assert near(v, want[i][k], 1e-9 * want[i][k].abs() + 1e-9)
+            }
+        }
+    }
+    // A prefix, the median and range, and a zone off the raster.
+    let off = z.clone()
+    off.geoms[0] = .Polygon([ring([(20.0, 45.0), (21.0, 45.0), (21.0, 46.0), (20.0, 45.0)])])
+    let more = zonal_stats(r, 0, off, [.Count, .Median, .Range], "h_", false)?
+    assert more.fields[2].name == "h_count" && more.fields[3].name == "h_median"
+    assert more.get(0, 2) == .Int(0) && more.get(0, 3) == .Null
+    assert more.get(1, 4).as_f64() == .Some(3314.0)
+}
+
+test "a zonal statistic that is already a field asks for a prefix" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let once = zonal_stats(r, 0, zones(), [.Count], "", false)?
+    let e = try {
+        let _ = zonal_stats(r, 0, once, [.Count], "", false)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert std.text.contains(e.message, "give the statistics a prefix")
+    assert Stat.parse("STD") == .Some(.Stdev) && Stat.parse("majority") == .Some(.Mode) && Stat.parse("nope") == .None
+}
+
+test "features burned onto a grid are gdal_rasterize's, cell for cell" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let z = zones()
+    let layers: Vec<gtx.table.Layer> = [z.clone(), paths()]
+    let cases: Vec<(bool, bool, Vec<u64>)> = [
+        (false, false, [900, 2754, 1890, 539, 87]),
+        (false, true, [900, 2882, 1890, 568, 175]),
+        (true, false, [162, 227, 297, 1, 2]),
+        (true, true, [266, 253, 298, 1, 2]),
+    ]
+    for (lines, all, want) in cases {
+        let got = rasterize(layers[if lines { 1 } else { 0 }], r.grid, r.width, r.height, Burn { field: "id", kind: .I16, all_touched: all })?
+        assert got.kind == .I16 && got.names == ["id"]
+        assert counts(got, 5) == want
+    }
+    // A value for every feature, and a grid for a box.
+    let ones = rasterize(z, r.grid, r.width, r.height, Burn {})?
+    assert ones.kind == .F64 && ones.names == ["burned"]
+    assert counts(ones, 1) == [900u64 + 2754 + 1890 + 539 + 87]
+    let (g, w, h) = grid_for(gtx.geom.Bbox.of(6.0, 44.0, 12.0, 48.0), 1.0 / 30.0, 1.0 / 30.0, false)?
+    assert w == 180 && h == 120 && near(g.x0, 6.0, 1e-12) && near(g.y0, 48.0, 1e-12)
+    let (ga, wa, ha) = grid_for(gtx.geom.Bbox.of(6.05, 44.05, 6.95, 44.95), 0.25, 0.25, true)?
+    assert wa == 4 && ha == 4 && ga.x0 == 6.0 && ga.y0 == 45.0
+}
+
+test "polygons from cells are gdal_polygonize's point for point, side by side and corner to corner" {
+    let c = provide { std.sys.Host } { open_fixture("classes.tif")? }.raster
+    // Each class's polygons and their area in cells, and the holes in all of them.
+    // And the digest of them all, point for point in GDAL's order.
+    let cases: Vec<(bool, u64, Vec<(u64, f64)>, u64)> = [
+        (false, 329, [(5, 460.0), (86, 7215.0), (288, 5444.0), (202, 5348.0), (101, 2995.0), (40, 138.0)], 2155726086),
+        (true, 385, [(3, 460.0), (41, 7215.0), (83, 5444.0), (80, 5348.0), (49, 2995.0), (28, 138.0)], 3492093352),
+    ]
+    for (eight, holes, want, crc) in cases {
+        let l = polygonize(c, 0, "value", eight)?
+        assert l.fields[0].name == "value" && l.fields[0].kind == .Int
+        let got: Vec<(u64, f64)> = []
+        for _ in 0..6 { got.push((0, 0.0)) }
+        let hole_count: u64 = 0
+        for i in 0..l.len() {
+            let v = (l.get(i, 0).as_f64() ?? -1.0).to_u64()
+            let (n, a) = got[v]
+            got[v] = (n + 1, a + l.geoms[i].area() * 900.0)
+            if l.geoms[i] is .Polygon(rings) { hole_count += rings.len() - 1 }
+        }
+        assert hole_count == holes
+        for k in 0..6 {
+            assert got[k].0 == want[k].0
+            assert near(got[k].1, want[k].1, 1e-6)
+        }
+        assert digest(l) == crc
+    }
+    // Back to cells, the polygons are the raster again.
+    let l = polygonize(c, 0, "value", false)?
+    let back = rasterize(l, c.grid, c.width, c.height, Burn { field: "value", kind: .U8, init: 255.0 })?
+    for i in 0..c.cells() { assert back.get(0, i) == c.get(0, i) }
+}
+
+test "values at points are sampled, nearest and bilinear" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let b = gtx.table.Builder.new("p", gtx.crs.Crs.wgs84())
+    b.push(.Point(r.grid.center(90, 60)), .Null, [])
+    b.push(.Point(gtx.geom.xy(20.0, 45.0)), .Null, [])
+    b.push(.LineString(ring([(7.0, 45.0), (8.0, 46.0)])), .Null, [])
+    b.push(.Point(r.grid.at(91.0, 61.0)), .Null, [])
+    let points = b.finish()
+    let got = sample(r, points, [0], false)?
+    assert got.fields[0].name == "value" && got.fields[0].kind == .Int
+    assert got.get(0, 0) == .Int(810) && got.get(1, 0) == .Null && got.get(2, 0) == .Null
+    let smooth = sample(r, points, [0], true)?
+    assert smooth.fields[0].kind == .Float
+    // Where four centers meet, bilinear is their mean.
+    let mean = (r.get(0, 60 * 180 + 90) + r.get(0, 60 * 180 + 91) + r.get(0, 61 * 180 + 90) + r.get(0, 61 * 180 + 91)) / 4.0
+    assert near(smooth.get(3, 0).as_f64() ?? 0.0, mean, 1e-9)
+    // On the raster's last corner, as GDAL has it, the corner cell is taken again past the edges;
+    // beside a cell with no value, there is none.
+    let corner = r.grid.at(r.width.to_f64(), r.height.to_f64())
+    assert value_at(r, 0, corner, true) == r.get(0, r.cells() - 1) && value_at(r, 0, corner, false).is_nan()
+    r.nodata = .Some(-32768.0)
+    r.set(0, 61 * 180 + 91, -32768.0)
+    assert value_at(r, 0, r.grid.at(91.0, 61.0), true).is_nan() && value_at(r, 0, r.grid.center(90, 60), false) == 810.0
+}
+
+/// Warps `r` as GDAL did and checks the grid, the cells with a value and their sum.
+priv fn check_warp(r: Raster, o: WarpOptions, w: u64, h: u64, gt: [f64], count: u64, sum: f64, tolerance: f64) fails { Error } {
+    let got = warp(r, o)?
+    assert got.width == w && got.height == h
+    let g = got.grid
+    assert near(g.x0, gt[0], 1e-6 * gt[1].abs()) && near(g.dx, gt[1], 1e-9 * gt[1].abs())
+    assert near(g.y0, gt[3], 1e-6 * gt[1].abs()) && near(g.dy, gt[5], 1e-9 * gt[1].abs())
+    let (n, total) = tally(got)
+    assert n == count
+    assert near(total, sum, tolerance * sum.abs())
+}
+
+test "warps are gdalwarp's: the grid it lays out and the cells it gives" {
+    let r = provide { std.sys.Host } { heights()? }
+    let whole = provide { std.sys.Host } { whole_heights()? }
+    let classes = provide { std.sys.Host } { open_fixture("classes.tif")? }.raster
+    let utm = gtx.crs.Crs.parse("EPSG:32632")?
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    check_warp(r, WarpOptions { crs: .Some(utm.clone()) }, 162, 151, [259473.6789475095, 2970.919769684482, 0.0, 5320655.789191568, 0.0, -2970.919769684482], 23443, 22362832.94054851, 1e-9)?
+    check_warp(r, WarpOptions { crs: .Some(utm.clone()), resolution: .Some((4000.0, 4000.0)), resampling: .Bilinear }, 120, 112, [259473.6789475095, 4000.0, 0.0, 5320655.789191568, 0.0, -4000.0], 12908, 12303934.283374555, 1e-9)?
+    check_warp(r, WarpOptions { crs: .Some(utm.clone()), resolution: .Some((3000.0, 3000.0)), resampling: .Cubic }, 160, 150, [259473.6789475095, 3000.0, 0.0, 5320655.789191568, 0.0, -3000.0], 22982, 21861328.260519553, 1e-9)?
+    check_warp(r, WarpOptions { crs: .Some(merc), resolution: .Some((10000.0, 10000.0)), resampling: .Average }, 67, 64, [667916.9447596414, 10000.0, 0.0, 6106854.834885073, 0.0, -10000.0], 4288, 4114844.665014576, 1e-9)?
+    check_warp(r, WarpOptions { resolution: .Some((0.1, 0.1)), resampling: .Average }, 60, 40, [6.0, 0.1, 0.0, 48.0, 0.0, -0.1], 2400, 2293937.7394074053, 1e-9)?
+    check_warp(whole, WarpOptions { resolution: .Some((0.1, 0.1)), resampling: .Max }, 60, 40, [6.0, 0.1, 0.0, 48.0, 0.0, -0.1], 2400, 2955343.0, 0.0)?
+    check_warp(classes, WarpOptions { resolution: .Some((0.25, 0.25)), resampling: .Mode }, 24, 16, [6.0, 0.25, 0.0, 48.0, 0.0, -0.25], 384, 842.0, 0.0)?
+    check_warp(r, WarpOptions { width: 70, height: 40, resampling: .Bilinear }, 70, 40, [6.0, 0.08571428571428572, 0.0, 48.0, 0.0, -0.1], 2800, 2677062.3706322983, 1e-9)?
+    check_warp(r, WarpOptions { crs: .Some(utm.clone()), bbox: .Some(gtx.geom.Bbox.of(300000.0, 4900000.0, 700000.0, 5300000.0)), resolution: .Some((5000.0, 5000.0)) }, 80, 80, [300000.0, 5000.0, 0.0, 5300000.0, 0.0, -5000.0], 6400, 6446600.943024635, 1e-9)?
+    // Warped as GDAL warped the fixture, to the meter.
+    let fixture = provide { std.sys.Host } { open_fixture("alps-utm.tif")? }.raster
+    let mine = warp(r, WarpOptions { crs: .Some(utm), resolution: .Some((4000.0, 4000.0)), resampling: .Bilinear, nodata: .Some(-32768.0) })?.converted(.I16)
+    assert mine.bands == fixture.bands
+}
+
+test "clipping takes the cells a box touches, or a mask's" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let box = clip(r, ClipOptions { bbox: .Some(gtx.geom.Bbox.of(7.0, 45.0, 8.0, 46.0)) })?
+    assert box.width == 30 && box.height == 30 && box.bands == r.window(30, 60, 30, 30).bands
+    let z = zones()
+    let ringed = clip(r, ClipOptions { mask: .Some(z.geoms[2].clone()) })?
+    assert ringed.width == 60 && ringed.height == 39
+    assert ringed.nodata == .Some(-32768.0)
+    let (n, s) = tally(ringed)
+    assert n == 1890 && s == 1581363.0
+    let kept = clip(r, ClipOptions { mask: .Some(z.geoms[1].clone()), crop: false, all_touched: true })?
+    assert kept.width == 180 && tally(kept).0 == 2959
+    let e = try {
+        let _ = clip(r, ClipOptions { bbox: .Some(gtx.geom.Bbox.of(20.0, 45.0, 21.0, 46.0)) })?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert e.code == "raster-empty"
+}
+
+/// The first error `calc` gives, or none.
+priv fn calc_error(inputs: [Raster], expr: str) -> Error {
+    try {
+        let _ = calc(inputs, expr, CalcOptions {})?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "raster calc works cell by cell, with SQL's nulls" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let f = provide { std.sys.Host } { heights()? }
+    let up = calc([r.clone()], "A * 2 + 1", CalcOptions {})?
+    assert up.kind == .F32 && up.names == ["calc"] && up.grid == r.grid
+    for i in [0u64, 777, 21599] { assert up.get(0, i) == r.get(0, i) * 2.0 + 1.0 }
+    // Land only: the sea is null, and null stays null.
+    let land = calc([r.clone()], "if(A > 0, A, null)", CalcOptions { kind: .I16, nodata: .Some(-1.0) })?
+    assert land.nodata == .Some(-1.0)
+    for i in 0..r.cells() {
+        let v = r.get(0, i)
+        assert land.get(0, i) == (if v > 0.0 { v } else { -1.0 })
+    }
+    let diff = calc([r.clone(), f], "abs(A - B) <= 0.5", CalcOptions { kind: .U8 })?
+    assert tally(diff).1 == r.cells().to_f64()
+    let trig = calc([r.clone()], "round(sin(90) + cos(0) + 2 ^ 3 ^ 2 / 512 + -2 ^ 2 + 7 % 4 + pi - pi)", CalcOptions {})?
+    assert trig.get(0, 0) == 2.0
+    let bands = provide { std.sys.Host } { open_fixture("rgb.tif")? }.raster
+    let gray = calc([bands.clone()], "(A[1] + A[2] + A[3]) / 3", CalcOptions {})?
+    assert near(gray.get(0, 0), (64.0 + 108.0 + 57.0) / 3.0, 1e-4)
+    assert calc_error([r.clone()], "A +").code == "expr-syntax"
+    assert calc_error([r.clone()], "B * 2").code == "expr-field"
+    assert calc_error([r.clone()], "sqr(A)").code == "expr-function"
+    assert std.text.contains(calc_error([r.clone()], "sqr(A)").message, "sqrt")
+    assert calc_error([r.clone(), bands.window(0, 0, 10, 10)], "A + B").code == "raster-grid"
+}
+
+test "reclassify maps ranges as gdal raster reclassify does" {
+    let r = provide { std.sys.Host } { whole_heights()? }
+    let classes = provide { std.sys.Host } { open_fixture("classes.tif")? }.raster
+    // The classes were made from the heights by these breaks.
+    let got = reclassify(r, 0, "[-inf,0)=0; [0,500)=1; [500,1000)=2; [1000,2000)=3; [2000,3000)=4; DEFAULT=5", .Some(.U8))?
+    assert got.kind == .U8
+    let f = provide { std.sys.Host } { heights()? }
+    let from_floats = reclassify(f, 0, "[-inf,0)=0; [0,500)=1; [500,1000)=2; [1000,2000)=3; [2000,3000)=4; DEFAULT=5", .Some(.U8))?
+    assert from_floats.bands == classes.bands
+    assert got.get(0, 0) == 1.0
+    let pass = reclassify(classes, 0, "0=10; 5=NO_DATA; DEFAULT=PASS_THROUGH", .None)?
+    assert pass.kind == .U8 && pass.nodata == .Some(255.0)
+    for i in 0..classes.cells() {
+        let v = classes.get(0, i)
+        assert pass.get(0, i) == (if v == 0.0 { 10.0 } else if v == 5.0 { 255.0 } else { v })
+    }
+    let e = try {
+        let _ = reclassify(classes, 0, "0=1; [1,3]=2", .None)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert std.text.contains(e.message, "no rule takes the value")
+    let overlap = try {
+        let _ = reclassify(classes, 0, "[0,2]=1; [2,5]=2", .None)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert std.text.contains(overlap.message, "overlap")
+}
+
+test "a raster is taken for heights by its band's name, or its own when its band has none" {
+    let r = Raster.new("elevation-hillshade", 2, 2, 1, .U8, Grid.north_up(0.0, 2.0, 1.0, 1.0), gtx.crs.Crs.wgs84())
+    r.names = ["hillshade"]
+    assert !is_elevation(r)
+    assert style_for(r).ramp == "gray"
+    r.names = [""]
+    assert is_elevation(r)
+    r.names = []
+    r.name = "academy"
+    assert !is_elevation(r)
+    r.name = "N45E006_DEM"
+    assert is_elevation(r)
+    r.name = "dsm2"
+    assert is_elevation(r)
+    r.names = ["Heights"]
+    r.name = "x"
+    assert is_elevation(r)
+}
+
+test "rasters are colored by their palette, their bands, or a ramp" {
+    let classes = provide { std.sys.Host } { open_fixture("classes.tif")? }.raster
+    let s = style_for(classes)
+    assert s.palette
+    let px = colorize(classes, s)?
+    let c = classes.palette[classes.get(0, 0).to_u64()]
+    assert px[0] == ((c >> 24) & 0xff).to_u8() && px[3] == 255u8
+    let rgb = provide { std.sys.Host } { open_fixture("rgb.tif")? }.raster
+    let rs = style_for(rgb)
+    assert rs.rgb == .Some((0, 1, 2)) && rs.stretch == .Range
+    let rp = colorize(rgb, rs)?
+    assert rp[0] == 64u8 && rp[1] == 108u8 && rp[2] == 57u8
+    let h = provide { std.sys.Host } { heights()? }
+    let hs = style_for(h)
+    assert hs.ramp == "elevation" && hs.shade > 0.0
+    let hp = colorize(h, hs)?
+    assert hp.len() == h.cells() * 4 && hp[3] == 255u8
+    let gray = colorize(h, Style { stretch: .MinMax, ramp: "gray" })?
+    let st = h.stats(0)
+    for i in 0..h.cells() {
+        if h.get(0, i) == st.min { assert gray[i * 4] == 0u8 }
+        if h.get(0, i) == st.max { assert gray[i * 4] == 255u8 }
+    }
+    let key = legend(h, Style { stretch: .MinMax, ramp: "viridis" }, 5)?
+    assert key.len() == 5 && key[0].0 == st.min && key[4].0 == st.max && key[0].1 == 0x440154ffu32
+    let e = try {
+        let _ = colorize(h, Style { ramp: "virdis" })?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert std.text.contains(e.message, "did you mean `viridis`?")
+    let e2 = try {
+        let _ = colorize(h, Style { ramp: "grey" })?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert std.text.contains(e2.message, "did you mean `gray`?")
+    // Cells with no value are clear.
+    let holes = clip(h, ClipOptions { mask: .Some(zones().geoms[2].clone()), crop: false })?
+    let hp2 = colorize(holes, Style {})?
+    assert hp2[3] == 0u8
+}
