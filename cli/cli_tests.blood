@@ -71,7 +71,7 @@ test "help, the version, and unknown commands" {
         // Every help fits in the terminal, but for usage lines.
         assert lines_fit(top.out)
         for o in gtx.ops.registry() { assert lines_fit(ran(["help", o.command.clone()])?.out) }
-        for t in ["render", "crs", "ops", "log", "replay"] { assert lines_fit(ran(["help", t.clone()])?.out) }
+        for t in ["render", "layout", "crs", "ops", "log", "replay"] { assert lines_fit(ran(["help", t.clone()])?.out) }
         assert ran(["help", "nope"])?.err.starts_with("error[command-unknown]: there is no command `nope`")
     }
 }
@@ -96,7 +96,7 @@ test "help is laid out as the docs' CLI reference reads it" {
         let none: Vec<str> = []
         let top = ran(none)?.out
         assert rows_headed(top) && std.text.contains(top, "\nOptions:\n  -h, --help  ")
-        let topics: Vec<str> = ["render", "crs", "ops", "log", "replay"]
+        let topics: Vec<str> = ["render", "layout", "crs", "ops", "log", "replay"]
         for o in gtx.ops.registry() { topics.push(o.command.clone()) }
         // Each page begins with its summary, which the reference takes as its subject.
         for t in topics {
@@ -108,6 +108,7 @@ test "help is laid out as the docs' CLI reference reads it" {
         assert std.text.contains(clip, "\nOutput:\n  [OUTPUT]  ") && std.text.contains(clip, "\n  -o, --output PATH  ")
         assert std.text.contains(clip, "\n  --x FIELD  ") && std.text.contains(clip, "\n  --y FIELD  ")
         assert std.text.contains(ran(["help", "render"])?.out, "\nInput:\n  [INPUT]...  ")
+        assert std.text.contains(ran(["help", "layout"])?.out, "\nInput:\n  [LAYOUT.json] [INPUT]...  ")
         assert std.text.contains(ran(["help", "crs"])?.out, "\nArguments:\n  [CRS]  ")
         assert std.text.contains(ran(["help", "ops"])?.out, "\nArguments:\n  [OP]  ")
         assert std.text.contains(ran(["help", "replay"])?.out, "\nArguments:\n  LOG  ")
@@ -671,6 +672,47 @@ test "render draws SVG and PNG, with a style or without" {
         assert ran(["render", "-o", "map.jpg", "lakes.geojson"])?.err.starts_with("error[usage]: `gtx render` draws .svg or .png files, not `map.jpg`")
         assert ran(["render"])?.code == 2
         assert ran(["render", "lakes.geojson", "--width", "0"])?.err.starts_with("error[render-size]: the width must be from 1 to 16384 pixels, not 0")
+    }
+}
+
+test "layout draws a page from a layout file or the standard layout, in PDF, SVG and PNG" {
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let lakes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/lakes.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.Fs.write("data/countries.geojson", countries)?
+        std.sys.Fs.write("data/lakes.geojson", lakes)?
+        let pdf = ran(["layout", "data/countries.geojson", "data/lakes.geojson", "-o", "world.pdf", "--title", "The World", "--inset", "--crs", "EPSG:8857"])?
+        assert pdf.code == 0 && pdf.out == ""
+        assert pdf.err == "wrote world.pdf: an A4 page on its side, 297 × 210 mm, its map in EPSG:8857 (WGS 84 / Equal Earth Greenwich), with an inset\n"
+        let bytes = std.sys.Fs.read("world.pdf")?
+        assert text_of(bytes[0..8].to_vec()) == "%PDF-1.7" && std.text.contains(text_of(bytes), "/Title <FEFF005400680065")
+        // The standard layout written as a layout file, its paths from where it is, and drawn.
+        let json = ran(["layout", "data/countries.geojson", "data/lakes.geojson", "-o", "pages/world.json", "--title", "The World", "--size", "letter", "--orientation", "portrait"])?
+        assert json.err == "wrote pages/world.json: a Letter page, 215.9 × 279.4 mm, with 5 elements\n"
+        let file = text_of(std.sys.Fs.read("pages/world.json")?)
+        assert std.text.contains(file, "\"data\": [\"../data/countries.geojson\", \"../data/lakes.geojson\"]") && std.text.contains(file, "\"orientation\": \"portrait\"")
+        let png = ran(["layout", "pages/world.json", "-o", "world.png", "--dpi", "50", "--credit", "Natural Earth"])?
+        assert png.err == "wrote world.png: a Letter page, 215.9 × 279.4 mm at 50 dpi, its map in OGC:CRS84 (WGS 84 (CRS84))\n"
+        let shot = std.sys.Fs.read("world.png")?
+        assert shot[1] == 'P' && shot[16] == 0 && shot[17] == 0 && shot[18] == 1 && shot[19] == 169
+        // Its layers can be given instead, and its title; SVG goes to standard output.
+        let svg = ran(["layout", "pages/world.json", "data/lakes.geojson", "--title", "Lakes", "--bbox", "-100,30,-60,55"])?
+        assert svg.code == 0 && svg.err == "" && svg.out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"215.9mm\" height=\"279.4mm\"")
+        assert std.text.contains(svg.out, "<title>Lakes</title>") && std.text.contains(svg.out, ">Lakes<") && !std.text.contains(svg.out, ">Countries<")
+        // What does not fit says so, and mistakes are named.
+        std.sys.Fs.write("note.json", std.bytes.of_str("{\"page\": {\"size\": \"A5\"}, \"elements\": [{\"type\": \"text\", \"frame\": [10, 10, 20, 5], \"text\": \"A note far too long for the little frame it is in\"}]}"))?
+        let cut = ran(["layout", "note.json", "-o", "note.svg"])?
+        assert cut.code == 0 && std.text.starts_with(cut.err, "warning: text is cut off at the bottom of its frame, after 1 of its ")
+        assert ran(["layout", "note.json", "data/lakes.geojson", "-o", "note.svg"])?.err.starts_with("error[usage]: the layout `note.json` has no map for INPUTs")
+        assert ran(["layout", "pages/world.json", "-o", "x.pdf", "--size", "A3"])?.err.starts_with("error[usage]: `--size` is for the standard layout; the layout file `pages/world.json` gives its page")
+        assert ran(["layout", "pages/world.json", "note.json", "-o", "x.pdf"])?.err.starts_with("error[usage]: `pages/world.json` and `note.json` are both layout files")
+        assert ran(["layout", "-o", "x.pdf"])?.err.starts_with("error[usage]: map `map` has nothing to draw; give its layers as INPUTs, or a `--style`")
+        assert ran(["layout", "data/lakes.geojson", "-o", "x.jpg"])?.err.starts_with("error[usage]: `gtx layout` draws .pdf, .svg or .png files, or writes its layout as .json, not `x.jpg`")
+        assert ran(["layout", "data/lakes.geojson", "-o", "x.pdf", "--size", "A44"])?.err.starts_with("error[layout-unknown]: `--size`: a page is `A5`, `A4`, `A3`, `A2`, `A1`, `A0`, `Letter`, `Legal` or `Tabloid`, or `WIDTHxHEIGHT` in millimeters, not `A44`; did you mean `A4`?")
+        std.sys.Fs.write("bad.json", std.bytes.of_str("{\"elements\": [{\"type\": \"legnd\", \"frame\": [1, 1, 10, 10]}]}"))?
+        let bad = ran(["layout", "bad.json", "-o", "x.pdf"])?
+        assert bad.code == 1 && bad.err.starts_with("error[layout-unknown]: bad.json: ") && std.text.contains(bad.err, "did you mean `legend`?")
     }
 }
 
