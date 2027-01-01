@@ -4,7 +4,8 @@ namespace gtx.ops
 /// What an operation gave back.
 @derive(Eq, Show)
 pub struct Outcome {
-    /// The new layer; the input, unchanged, for reports.
+    /// The new layer; the input, unchanged, for reports; and an empty layer for an operation that
+    /// runs on a raster but gives none.
     pub layer: gtx.table.Layer
     /// What was done or found, as a JSON object.
     pub report: str
@@ -18,6 +19,8 @@ pub struct Outcome {
     /// The layers an operation that makes several made, each with its name, in order; `layer` is
     /// then the input, unchanged.
     pub parts: Vec<(str, gtx.table.Layer)> = []
+    /// The new raster, of an operation that makes one.
+    pub raster: Option<gtx.raster.Raster> = .None
 }
 
 /// A parameter's value.
@@ -36,6 +39,10 @@ priv enum Arg {
     Distance(f64, str)
     /// Distances, each with its unit, as `Distance` has it.
     Distances(Vec<(f64, str)>)
+    /// The path of a raster, which the operation is given read.
+    Raster(str)
+    Rasters(Vec<str>)
+    Numbers(Vec<f64>)
 }
 
 /// An operation's parameters, by name.
@@ -196,6 +203,46 @@ priv fn read_arg(o: Op, p: Param, text: str) -> Arg fails { Error } {
             if items.len() == 0 { fail bad("$what needs at least one summary, such as `POP_EST:sum`") }
             .Fields(items)
         },
+        .Words(words) => {
+            let names: Vec<str> = []
+            for part in std.text.split(text, ",") {
+                let n = std.text.lower(std.text.trim(part))
+                if n == "" { continue }
+                if !words.contains(n) {
+                    let hint = if gtx.table.closest(n, words) is .Some(c) { "; did you mean `$c`?" } else { "" }
+                    fail bad("$what: `$n` is not one of ${std.text.join(words, ", ")}$hint")
+                }
+                if !names.contains(n) { names.push(n) }
+            }
+            if names.len() == 0 { fail bad("$what needs at least one of ${std.text.join(words, ", ")}") }
+            .Fields(names)
+        },
+        .Numbers => {
+            let xs: Vec<f64> = []
+            for part in std.text.split(text, ",") {
+                let t = std.text.trim(part)
+                if t == "" { continue }
+                let x = number_of(t) ?? fail bad("$what are numbers separated by commas, and `$t` is not a number")
+                if !x.is_finite() { fail bad("$what are finite numbers, and `$t` is not") }
+                xs.push(x)
+            }
+            if xs.len() == 0 { fail bad("$what needs at least one number") }
+            .Numbers(xs)
+        },
+        .Raster => {
+            let t = std.text.trim(text)
+            if t == "" { fail bad("$what needs a file") }
+            .Raster(t)
+        },
+        .Rasters => {
+            let paths: Vec<str> = []
+            for part in std.text.split(text, ",") {
+                let t = std.text.trim(part)
+                if t != "" { paths.push(t) }
+            }
+            if paths.len() == 0 { fail bad("$what needs at least one file") }
+            .Rasters(paths)
+        },
     }
 }
 
@@ -272,6 +319,24 @@ pub fn layer_params(name: str, args: [(str, str)]) -> Vec<(str, str)> fails { Er
     out
 }
 
+/// The parameters of `o` that name rasters, and the paths given for them, as `layer_params`
+/// gives layers: a parameter that takes several is given once for each, in order.
+pub fn raster_params(name: str, args: [(str, str)]) -> Vec<(str, str)> fails { Error } {
+    let o = find(name)?
+    let a = bind(o, args)?
+    let out: Vec<(str, str)> = []
+    for i in 0..a.names.len() {
+        match a.values[i] {
+            .Raster(path) => out.push((a.names[i].clone(), path.clone())),
+            .Rasters(paths) => {
+                for path in paths { out.push((a.names[i].clone(), path.clone())) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
 /// A number for JSON: null when it is not finite.
 priv fn push_json_num(mut out: str, x: f64) {
     if x.is_finite() { out.push_f64_shortest_compact(x) } else { out.push("null") }
@@ -310,9 +375,19 @@ pub fn run(name: str, move input: gtx.table.Layer, args: [(str, str)]) -> Outcom
 /// `run`, for an operation whose parameters name other layers: `layers` holds them, read, each
 /// with the name of its parameter, as `layer_params` gives them.
 pub fn run_with(name: str, move input: gtx.table.Layer, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    run_with_rasters(name, move input, args, layers, [])?
+}
+
+/// `run_with`, for an operation on a layer whose parameters name rasters too: `rasters` holds
+/// them, read, each with the name of its parameter, as `raster_params` gives them.
+pub fn run_with_rasters(name: str, move input: gtx.table.Layer, args: [(str, str)], layers: [(str, gtx.table.Layer)], rasters: [(str, gtx.raster.Raster)]) -> Outcome fails { Error } {
     let o = find(name)?
     let a = bind(o, args)?
+    if o.input == .Raster { fail Error { code: "op-input", message: "`${o.command}` runs on a raster, not a layer" } }
     let c = o.command
+    if c == "zonal-stats" { return zonal_stats(o, input, a, rasters)? }
+    if c == "sample" { return sample(o, input, a, rasters)? }
+    if c == "rasterize" { return rasterize(o, input, a)? }
     if c == "info" { return info(o, input) }
     if c == "convert" { return converted(o, move input) }
     if c == "reproject" { return reproject(o, move input, a)? }
@@ -545,9 +620,11 @@ pub struct Window {
 pub fn window(name: str, args: [(str, str)], layers: [(str, gtx.table.Layer)]) -> Option<Window> fails { Error } {
     let o = find(name)?
     let a = bind(o, args)?
-    if o.command == "clip" {
+    if o.command == "clip" || o.command == "raster-clip" {
+        // A raster kept whole needs all of its cells.
+        if o.command == "raster-clip" && flag_arg(a, "keep-extent") { return .None }
         if arg(a, "mask") is .Layer(_) {
-            if crs_arg(a, "crs") != .None { fail bad("`clip` `crs` is the CRS of `bbox`; a mask is in its own CRS") }
+            if crs_arg(a, "crs") != .None { fail bad("`${o.command}` `crs` is the CRS of `bbox`; a mask is in its own CRS") }
             let m = given_layer(o, layers, "mask")?
             return .Some(Window { bbox: m.bbox(), crs: .Some(m.crs.clone()) })
         }
