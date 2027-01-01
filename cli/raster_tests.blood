@@ -1,0 +1,181 @@
+namespace gtx.cli
+
+/// The raster fixture `name`, from `tests/fixtures/raster`.
+priv fn raster_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("tests/fixtures/raster/$name")?
+}
+
+/// The raster in the GeoTIFF at `path`.
+priv fn tif_at(path: str) -> gtx.raster.Raster needs { std.sys.Fs } fails { std.sys.IoError, gtx.raster.Error } {
+    gtx.raster.read(std.sys.Fs.read(path)?, "r", gtx.raster.ReadOptions.defaults())?.raster
+}
+
+test "help lists the operations on rasters, and says how they read and write" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        let none: Vec<str> = []
+        let top = ran(none)?.out
+        assert top.starts_with("gtx is the GroundTruth command line: it reads and writes vector layers and rasters.")
+        assert std.text.contains(top, "\nOperations on rasters:\n  raster-info           Describes a raster:")
+        assert std.text.contains(top, "\n  zonal-stats           Adds to each feature statistics of a raster's cells under it:")
+        assert std.text.contains(top, "\nRasters are read from GeoTIFFs (.tif, .tiff), striped or tiled, and written as COGs")
+        assert lines_fit(top)
+        let shade = ran(["help", "hillshade"])?.out
+        assert std.text.contains(shade, "\nUsage: gtx hillshade INPUT [OUTPUT] [--band N] [--azimuth N]")
+        assert std.text.contains(shade, "\n  INPUT                 The raster: a GeoTIFF (.tif or .tiff), striped or tiled")
+        assert std.text.contains(shade, "\n  --overview N          Read INPUT's overview N, from 1,")
+        assert std.text.contains(shade, "\n  --compression METHOD  How the cells are compressed: `deflate`, `lzw`, `zstd` or `none`.")
+        assert std.text.contains(shade, "as `gdaldem` finds it")
+        // A layer operation that reads a raster too reads its INPUT as a layer.
+        let stats = ran(["help", "zonal-stats"])?.out
+        assert std.text.contains(stats, " The layer: a .geojson,") && std.text.contains(stats, "\n  --raster FILE ")
+        let calc = ran(["help", "raster-calc"])?.out
+        assert std.text.contains(calc, "\nExpressions:\n  rasters") && std.text.contains(calc, "coalesce(x, ...)")
+        assert !std.text.contains(calc, "ilike")
+        for o in gtx.ops.registry() {
+            if is_raster_op(o) { assert lines_fit(ran(["help", o.command.clone()])?.out) }
+        }
+        let ops = ran(["ops"])?.out
+        assert std.text.contains(ops, " raster.hillshade@1, writes a raster\n") && std.text.contains(ops, " raster.info@1, reports on its input\n")
+        assert lines_fit(ops)
+    }
+}
+
+test "rasters are read in only the tiles an operation needs" {
+    let alps = provide { std.sys.Host } { raster_fixture("alps.tif")? }
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("alps.tif", alps)?
+        std.sys.Fs.write("countries.geojson", countries)?
+        std.sys.Fs.write("places.csv", places)?
+        let clip = ran(["raster-clip", "alps.tif", "small.tif", "--bbox", "8,45,9,46"])?
+        assert clip.code == 0 && clip.out == ""
+        assert clip.err.starts_with("read alps.tif: the 32 × 32 of 180 × 120 cells that meet the box, ") && std.text.contains(clip.err, " of its 94.8 kB\n")
+        assert clip.err.ends_with("\nkept 30 × 30 cells of 32 × 32 cells\nwrote small.tif (30 × 30 cells, 1 band of float32)\n")
+        // What is cut from the part read is what is cut from the whole.
+        let whole = tif_at("alps.tif")?
+        let small = tif_at("small.tif")?
+        assert small.width == 30 && small.bands == whole.window(60, 60, 30, 30).bands
+        // Kept to its whole extent, the raster is read whole.
+        assert !std.text.contains(ran(["raster-clip", "alps.tif", "kept.tif", "--mask", "countries.geojson", "--keep-extent"])?.err, "read alps.tif")
+        // A raster a layer operation names is read around the layer.
+        let s = ran(["filter", "places.csv", "swiss.geojson", "--where", "NAME = 'Zurich' or NAME = 'Geneva'", "--quiet"])?
+        assert s.code == 0
+        let sample = ran(["sample", "swiss.geojson", "heights.csv", "--raster", "alps.tif"])?
+        assert sample.code == 0 && sample.err.starts_with("read alps.tif: the ") && std.text.contains(sample.err, " cells around `swiss.geojson`, ")
+        // An overview, from 1.
+        let info = ran(["raster-info", "alps.tif", "--overview", "1"])?
+        assert info.code == 0 && std.text.contains(info.out, "\n  cells     90 × 60 cells, 1 band of float32\n")
+        assert info.err == "read alps.tif: overview 1's 90 × 60 cells, all 94.8 kB of it\n" || std.text.contains(info.err, "read alps.tif: overview 1's 90 × 60 cells, ")
+        assert ran(["raster-info", "alps.tif", "--overview", "3"])?.err.starts_with("error[usage]: `--overview 3`: `alps.tif` has 2 overviews, so there is no overview 3\n")
+        // Standard input is read whole.
+        std.sys.Stdio.Capture.feed(alps)
+        let piped = ran(["raster-info", "-", "--json"])?
+        assert piped.code == 0 && piped.err == "" && std.json.Value.parse(piped.out)?.get("width")?.as_f64() == .Some(180.0)
+    }
+}
+
+test "rasters are written as COGs, and refused where a layer goes" {
+    let alps = provide { std.sys.Host } { raster_fixture("alps.tif")? }
+    let countries = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/countries.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("alps.tif", alps)?
+        std.sys.Fs.write("countries.geojson", countries)?
+        let lzw = ran(["hillshade", "alps.tif", "shaded.tif", "--compression", "lzw", "--tile", "64", "--quiet"])?
+        assert lzw == Ran { code: 0, out: "", err: "" }
+        let info = std.json.Value.parse(ran(["raster-info", "shaded.tif", "--json"])?.out)?
+        let file = info.get("file")?
+        assert file.get("compression")?.as_str() == .Some("lzw") && file.get("cog")? == .Bool(true) && file.get("block")?.at(0)?.as_f64() == .Some(64.0)
+        assert ran(["slope", "alps.tif", "flat.tif", "--no-overviews", "--quiet"])?.code == 0
+        assert std.json.Value.parse(ran(["raster-info", "flat.tif", "--json"])?.out)?.get("file")?.get("overviews")?.len() == 0
+        // What OUTPUT can be is found before INPUT is read.
+        assert ran(["hillshade", "nope.tif", "x.tif", "--tile", "100"])?.err.starts_with("error[usage]: `--tile` is a multiple of 16 from 16 to 4096, not 100\n")
+        assert ran(["hillshade", "nope.tif", "x.tif", "--compression", "jpeg"])?.code == 2
+        assert ran(["hillshade", "nope.tif", "x.geojson"])?.err.starts_with("error[usage]: `gtx hillshade` makes a raster, which is written as a GeoTIFF; give an OUTPUT .tif, not `x.geojson`\n")
+        assert ran(["hillshade", "countries.geojson", "x.tif"])?.err.starts_with("error[usage]: INPUT is a raster, a GeoTIFF (.tif), and `countries.geojson` is a layer; `gtx rasterize` burns a layer into a raster\n")
+        assert ran(["hillshade", "alps.tif", "--json"])?.err.starts_with("error[usage]: `--json` prints the report on standard output, where the raster would go; give an OUTPUT file\n")
+        let info_tif = ran(["info", "alps.tif"])?
+        assert info_tif.code == 2 && info_tif.err.starts_with("error[format-raster]: `alps.tif` is a raster, a GeoTIFF, where a layer is needed; `gtx raster-info` describes it, and `gtx ops` lists the operations on rasters\n")
+        assert ran(["convert", "countries.geojson", "x.tif"])?.err.starts_with("error[format-raster]: `x.tif` is a raster, a GeoTIFF, where a layer is needed; `gtx rasterize` burns a layer into one, ")
+        assert ran(["sample", "countries.geojson", "x.csv", "--raster", "-"])?.err.starts_with("error[usage]: `--raster` names a file; standard input can only be INPUT\n")
+        // To a terminal, a GeoTIFF is refused; through a pipe, it is written.
+        std.sys.Stdio.Capture.set_tty(true)
+        assert ran(["hillshade", "alps.tif"])?.err.starts_with("error[usage]: a GeoTIFF is binary, so it is not written to a terminal; ")
+        std.sys.Stdio.Capture.set_tty(false)
+        assert run_bare(["hillshade", "alps.tif", "--quiet"]) == 0
+        let piped = std.sys.Stdio.Capture.stdout_bytes()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert gtx.raster.is_tiff(piped)
+        let back = gtx.raster.read(piped, "p", gtx.raster.ReadOptions.defaults())?.raster
+        assert back.width == 180 && back.kind == .U8
+    }
+}
+
+test "an operation on rasters is logged and replayed, with the files it read in part" {
+    let alps = provide { std.sys.Host } { raster_fixture("alps.tif")? }
+    let places = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/places.csv")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("alps.tif", alps)?
+        std.sys.Fs.write("places.csv", places)?
+        let log: Vec<(str, str)> = [("GTX_LOG", "ops.jsonl")]
+        assert ran_with(["slope", "alps.tif", "slope.tif", "--compression", "zstd", "--quiet"], log)?.code == 0
+        assert ran_with(["raster-calc", "alps.tif", "steep.tif", "--expr", "A > 2000 and B > 20", "--with", "slope.tif", "--type", "uint8", "--quiet"], log)?.code == 0
+        assert ran_with(["raster-clip", "alps.tif", "part.tif", "--bbox", "8,45,9,46", "--quiet"], log)?.code == 0
+        assert ran_with(["sample", "places.csv", "heights.csv", "--raster", "alps.tif", "--quiet"], log)?.code == 0
+        let lines = log_lines("ops.jsonl")?
+        assert lines.len() == 4
+        let slope = gtx.ops.Entry.parse(lines[0])?
+        // The overviews of INPUT are not read, nor hashed.
+        assert slope.op == "raster.slope@1" && slope.read.len() == 1 && slope.read[0].size == alps.len() && slope.read[0].read < alps.len()
+        assert std.text.contains(lines[0].clone(), ",\"options\":{\"compression\":\"zstd\"},")
+        assert slope.wrote == [gtx.ops.FileDigest.of("slope.tif", std.sys.Fs.read("slope.tif")?)]
+        // The rasters `--with` names are read too.
+        let calc = gtx.ops.Entry.parse(lines[1])?
+        assert calc.read.len() == 2 && calc.read[1].path == "slope.tif"
+        // A raster read in part is hashed in the part read.
+        let part = gtx.ops.Entry.parse(lines[2])?
+        assert part.read[0].read < part.read[0].size
+        let check = ran(["replay", "ops.jsonl", "--check", "--quiet"])?
+        assert check == Ran { code: 0, out: "", err: "" }
+        let said = ran(["log", "ops.jsonl", "--script"])?.out
+        assert std.text.contains(said, "\ngtx raster.slope@1 alps.tif slope.tif --compression zstd\n")
+        // A raster that an operation before made is read as it made it, and one changed since it
+        // was read is found.
+        std.sys.Fs.write("slope.tif", raster_fixture_bytes_changed(std.sys.Fs.read("slope.tif")?))?
+        assert ran(["replay", "ops.jsonl", "--check", "--quiet"])?.err == ""
+        std.sys.Fs.write("alps.tif", raster_fixture_bytes_changed(alps))?
+        assert ran(["replay", "ops.jsonl", "--check", "--quiet"])?.err.starts_with("error[replay-input]: entry 1: `alps.tif` has changed since it was read: ")
+    }
+}
+
+/// `bytes` with one more byte at the end.
+priv fn raster_fixture_bytes_changed(bytes: Vec<u8>) -> Vec<u8> {
+    let out = bytes.clone()
+    out.push(0u8)
+    out
+}
+
+test "the app opens, runs and saves rasters as gtx does" {
+    let alps = provide { std.sys.Host } { raster_fixture("alps.tif")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("alps.tif", alps)?
+        assert is_raster_file("alps.tif") && is_raster_file("https://example.com/A.TIFF") && !is_raster_file("alps.geojson")
+        let o = open_raster("alps.tif", 0)?
+        assert o.raster.name == "alps" && o.raster.width == 180 && o.level == 0 && o.tiff.images.len() == 3
+        // A raster with more cells than are asked for is read from an overview.
+        let small = open_raster("alps.tif", 6000)?
+        assert small.level == 1 && small.raster.width == 90
+        assert open_raster("alps.tif", 10)?.level == 2
+        let refused = try { let _ = open_raster("https://example.com/alps.tif", 0)?; "" } catch { OpenError { code, .. } => code }
+        assert refused == "open-local"
+        let call = OpCall { command: "hillshade", input: "alps.tif", output: "shaded.tif", params: [("z", "2")], at: "2026-12-31T00:00:00Z" }
+        let r = run_for_log(call)?
+        let shade = r.raster ?? gtx.raster.Raster.new("", 1, 1, 1, .U8, gtx.raster.Grid.north_up(0.0, 0.0, 1.0, 1.0), gtx.crs.Crs.wgs84())
+        assert shade.width == 180 && shade.kind == .U8 && gtx.raster.is_tiff(r.bytes)
+        assert r.entry.op == "raster.hillshade@1" && r.entry.output == "shaded.tif" && !std.sys.Fs.exists("shaded.tif")?
+        save_raster(shade, "shaded.tif")?
+        assert std.sys.Fs.read("shaded.tif")? == r.bytes
+        let wrong = try { save_raster(shade, "shaded.geojson")?; "" } catch { OpenError { code, .. } => code }
+        assert wrong == "format-raster"
+    }
+}
