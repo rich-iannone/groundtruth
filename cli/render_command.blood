@@ -86,6 +86,8 @@ priv fn map_options(p: Parsed) -> gtx.render.MapOptions fails { Failure } {
 /// A map's style and the sources it draws, read.
 priv struct MapRead {
     style: gtx.render.Style
+    /// The style's text, as it was read; empty when none was given.
+    style_text: str
     sources: Vec<gtx.render.Source>
     /// The CRS to draw in: the one asked for, or else, for a box drawn without a style, that of
     /// the layer read first to know what the box shows.
@@ -109,12 +111,14 @@ priv fn read_map(paths: [str], style_file: Option<str>, o: gtx.render.MapOptions
         inputs.push((name, path.clone()))
     }
     let given: Option<gtx.render.Style> = .None
+    let style_text: str = ""
     if style_file is .Some(style_path) {
         let at = try { gtx.vfs.place(style_path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
         let style_bytes = read_any(style_path, p, mut noticed)?
         let s = try { gtx.render.Style.parse(style_bytes)? } catch {
             gtx.render.Error { code, message } => fail failure(code, "$style_path: $message"),
         }
+        style_text = std.text.from_utf8_lossy(style_bytes)
         for spec in s.sources {
             if spec.kind != .GeoJson || spec.inline || input_named(inputs, spec.name) < inputs.len() || !drawn(s, spec.name) { continue }
             if spec.data == "" { fail failure("render-source", "$style_path: source `${spec.name}` has no `data`; give a file of that name as an INPUT") }
@@ -180,7 +184,7 @@ priv fn read_map(paths: [str], style_file: Option<str>, o: gtx.render.MapOptions
         if lead < inputs.len() { crs = map_crs }
         gtx.render.Style.default_for(sources, o.bbox)
     }
-    MapRead { style, sources, crs, notes }
+    MapRead { style, style_text, sources, crs, notes }
 }
 
 priv fn render_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
