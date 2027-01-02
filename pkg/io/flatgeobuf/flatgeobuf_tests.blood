@@ -95,6 +95,29 @@ test "a box read through the index finds what reading every feature finds" {
     assert kinds.len() == 8
 }
 
+test "features read a window of the file at a time read as they do all at once" {
+    let bytes = provide { std.sys.Host } { fixture("countries")? }
+    let all = read(bytes, "countries", ReadOptions.defaults())?
+    // Windows smaller than a feature, about as big as one, and holding many.
+    for window in [1u64, 4, 5000, 100000] {
+        let got = provide { gtx.vfs.Source.Memory(bytes) } { read_in_windows(open_from(.None)?, "countries", .None, window)? }
+        assert got == all
+    }
+    // A file cut short fails the same way, whatever the window.
+    for cut in [2000u64, bytes.len() / 2, bytes.len() - 1] {
+        let want = error_of(bytes[..cut], ReadOptions.defaults())
+        for window in [1u64, 5000] {
+            let got = try {
+                provide { gtx.vfs.Source.Memory(bytes[..cut]) } { let _ = read_in_windows(open_from(.None)?, "t", .None, window)? }
+                Error { code: "none", message: "" }
+            } catch {
+                e => e,
+            }
+            assert got == want
+        }
+    }
+}
+
 test "a box is read in part from a server, through the index" {
     let bytes = provide { std.sys.Host } { fixture("countries")? }
     let url = "https://example.com/countries.fgb"
