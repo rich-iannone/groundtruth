@@ -1,0 +1,175 @@
+/// `gtx publish`: layers made a web map, to put on any web server: their tiles, their style for
+/// MapLibre GL JS and a page, in a folder or in one HTML file, or the tiles alone.
+namespace gtx.cli
+
+priv fn publish_spec(mut s: cli.Spec) {
+    let cmd = command(mut s, "publish", "Makes a web map for any web server: tiles, a style and a page, in a folder or one HTML file.")
+    operands_arg(mut s, cmd, "INPUT", .Files)
+    output_arg(mut s, cmd, "The web map: a folder, one page as .html, or the tiles alone as .pmtiles.")
+    value_arg(mut s, cmd, "style", "STYLE", "A MapLibre style in JSON.", .Files)
+    value_arg(mut s, cmd, "title", "TEXT", "The title shown over the map.", .Nothing)
+    value_arg(mut s, cmd, "credit", "TEXT", "The credit for the data, shown under the map.", .Nothing)
+    value_arg(mut s, cmd, "min-zoom", "N", "The first zoom to cut tiles for.", .Nothing)
+    value_arg(mut s, cmd, "max-zoom", "N", "The last zoom to cut tiles for.", .Nothing)
+    flag_arg(mut s, cmd, "globe", "Show the map on a globe.")
+    input_spec(mut s, cmd)
+    flag_arg(mut s, cmd, "quiet", "Print no warnings or summary on standard error.")
+}
+
+/// What `gtx publish` writes.
+@derive(Copy, Eq)
+priv enum Published {
+    /// A folder: the page, the style, the tiles, MapLibre, the fonts and the pictures.
+    Folder
+    /// One page that holds all of them.
+    Page
+    /// The tiles alone, as a PMTiles archive.
+    Archive
+}
+
+/// What `gtx publish` writes at `output`: a page for a name that ends in .html, the tiles for
+/// one that ends in .pmtiles, and a folder for one with no extension, or one that is a folder.
+priv fn published_kind(output: str) -> Published needs { std.sys.Fs } fails { Failure } {
+    if output == "" || output == "-" || gtx.vfs.is_url(output) { fail usage("`gtx publish` writes files on this computer, not `$output`") }
+    let ext = std.text.lower(extension_of(output))
+    if ext == "html" || ext == "htm" { return .Page }
+    if ext == "pmtiles" { return .Archive }
+    if ext == "" || output.ends_with("/") { return .Folder }
+    if (try { std.sys.Fs.stat(output)? }).ok() is .Some(st) {
+        if st.kind == .Dir { return .Folder }
+    }
+    fail usage("`gtx publish` writes a folder, one page as .html, or the tiles alone as .pmtiles, not `$output`")
+}
+
+/// What the page of every site GroundTruth publishes says made it.
+priv const MADE_BY: str = "<meta name=\"generator\" content=\"GroundTruth\">"
+
+/// Fails unless folder `dir` can take a site: it is new, or has no page, or has one GroundTruth
+/// published. No one else's page is written over.
+priv fn check_folder(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let page = std.path.join(dir, "index.html")
+    if !((try { std.sys.Fs.exists(page)? }).ok() ?? false) { return }
+    if !std.text.contains(std.text.from_utf8_lossy(read_bytes(page)?), MADE_BY) {
+        fail failure("publish-exists", "`$page` is a page GroundTruth did not publish; publish to a new folder, or move it out of the way")
+    }
+}
+
+/// Fails unless a site can be written at `output`: one page (`single`) where there is no folder,
+/// or a folder where there is no file, and that `check_folder` lets it write in.
+priv fn check_site(output: str, single: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if (try { std.sys.Fs.stat(output)? }).ok() is .Some(st) {
+        if single && st.kind == .Dir { fail failure("publish-exists", "`$output` is a folder, not a page") }
+        if !single && st.kind != .Dir { fail failure("publish-exists", "`$output` is a file, not a folder") }
+    }
+    if !single { check_folder(output)? }
+}
+
+/// Writes `site` at `output`: its page alone for one page, else each of its files and its tiles
+/// in folder `output`, as `check_site` lets it. Gives the bytes written.
+priv fn write_site(output: str, site: gtx.publish.Site, single: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    check_site(output, single)?
+    if single {
+        let page = site.files[0].1
+        write_bytes(output, page)?
+        return page.len()
+    }
+    let total: u64 = 0
+    for (rel, bytes) in site.files {
+        write_bytes(std.path.join(output, rel), bytes)?
+        total += bytes.len()
+    }
+    write_parts(std.path.join(output, gtx.publish.ARCHIVE_FILE), site.archive)?
+    for b in site.archive { total += b.len() }
+    total
+}
+
+/// The pictures style `text`, read from `style_path`, draws, each by the name of its source:
+/// read from beside the style, or fetched with it. A plain http picture is left for the web map
+/// to fetch.
+priv fn read_pictures(style_path: str, text: str, p: Parsed, mut noticed: bool) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let at = try { gtx.vfs.place(style_path)? } catch { gtx.vfs.Error { code, message } => fail failure(code, message) }
+    let wanted = try { gtx.publish.picture_urls(text)? } catch { gtx.publish.Error { code, message } => fail failure(code, "$style_path: $message") }
+    let out: Vec<(str, Vec<u8>)> = []
+    for (name, url) in wanted {
+        let path = data_path(style_path, at, name, url)?
+        if std.text.lower(path).starts_with("http://") { continue }
+        out.push((name.clone(), read_any(path, p, mut noticed)?))
+    }
+    out
+}
+
+/// A failure to publish, as `gtx` reports it: zooms out of range are a mistake in the arguments.
+priv fn publish_failure(e: gtx.publish.Error) -> Failure {
+    Failure { code: e.code.clone(), message: e.message.clone(), usage: e.code == "publish-zoom" }
+}
+
+/// The zooms from `first` to `last`, for people: `zoom 4`, or `zooms 0–9`.
+priv fn zooms_text(first: u64, last: u64) -> str { if first == last { "zoom $first" } else { "zooms $first–$last" } }
+
+priv fn publish_command(p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Stdio, gtx.vfs.Net } fails { Failure } {
+    let output = option(p, "output") ?? fail usage("`gtx publish` needs `-o`: a folder for the web map, one page as .html, or the tiles alone as .pmtiles")
+    let kind = published_kind(output)?
+    let o = gtx.publish.Options {}
+    o.title = option(p, "title") ?? ""
+    o.attribution = option(p, "credit") ?? ""
+    o.min_zoom = count_option(p, "min-zoom", 0)?
+    if option(p, "max-zoom") != .None { o.max_zoom = .Some(count_option(p, "max-zoom", 0)?) }
+    o.globe = has_flag(p, "globe")
+    o.single = kind == .Page
+    if kind == .Archive && o.globe { fail usage("`--globe` is for a web map, not its tiles alone") }
+    if kind != .Archive { check_site(output, kind == .Page)? }
+    let noticed = false
+    let style_file = option(p, "style")
+    let m = read_map(p.positionals, style_file, gtx.render.MapOptions.defaults(), p, mut noticed, "`gtx publish` needs a layer to publish, or a `--style` whose sources say where their data is")?
+    for n in m.notes { tell(p, "warning: $n") }
+
+    if kind == .Archive {
+        let t = try { gtx.publish.archive(std.mem.take(mut m.sources), o)? } catch { e => fail publish_failure(e) }
+        for n in t.notes { tell(p, "warning: $n") }
+        write_parts(output, t.parts)?
+        tell(p, "wrote $output: ${plural(t.tiles, "tile", "tiles")}, ${bytes_text(t.size)}, ${zooms_text(t.min_zoom, t.max_zoom)}")
+        return 0
+    }
+
+    let text = if m.style_text != "" { m.style_text.clone() } else { gtx.render.default_style_json(m.sources, .None) }
+    let pictures: Vec<(str, Vec<u8>)> = if style_file is .Some(path) { read_pictures(path, text, p, mut noticed)? } else { [] }
+    let site = try { gtx.publish.publish(text, m.sources, pictures, o)? } catch { e => fail publish_failure(e) }
+    for n in site.notes { tell(p, "warning: $n") }
+    let tiles = "${plural(site.tiles, "tile", "tiles")} (${bytes_text(site.tile_bytes)}), ${zooms_text(site.min_zoom, site.max_zoom)}"
+    let total = write_site(output, site, kind == .Page)?
+    if kind == .Page {
+        tell(p, "wrote $output: a web map in one page of ${bytes_text(total)}, with $tiles")
+    } else {
+        tell(p, "wrote $output: a web map of ${plural(site.files.len() + 1, "file", "files")} (${bytes_text(total)}), with $tiles")
+    }
+    0
+}
+
+priv fn publish_help() -> str {
+    let out: str = "Makes a web map for any web server: tiles, a style and a page, in a folder or one HTML file.\n\nUsage: gtx publish [INPUT]... -o SITE|MAP.html|TILES.pmtiles [OPTIONS]\n\n"
+    out.push(wrapped("The layers are cut into vector tiles, in one PMTiles archive, and the style is rewritten for MapLibre GL JS, which draws the map in the browser: conditions (`gtx:where`) and where labels go are worked out as a static map works them out, icons are drawn from Maki's, and labels are set in the built-in font. The page shows the map's title and legend, and a feature's fields when it is clicked. No program runs behind it: any web server sends it as it is, GitHub Pages or object storage among them.", 0, COLUMNS))
+    out.push("\n")
+    let items: Vec<(str, str)> = [
+        ("-o, --output PATH", "Where to write the web map. A folder gets the page (index.html), the style (style.json), the tiles (data.pmtiles), MapLibre GL JS, the fonts and the pictures, to put on a web server as they are. A name that ends in .html gets one page that holds all of them, to open from the disk or send as a file. A name that ends in .pmtiles gets the tiles alone, a layer to each INPUT and source, for a map of one's own."),
+        ("--style STYLE", "A MapLibre style in JSON, with GroundTruth's `gtx:` extensions, as `gtx render` takes one. Its GeoJSON sources are cut into the tiles, and its pictures are made over for Web Mercator. Without a style each INPUT is drawn in plain colors, labeled from a name-like field."),
+        ("--title TEXT", "The title shown over the map, and the page's."),
+        ("--credit TEXT", "The credit for the data, shown under the map, before the sources' own `attribution`."),
+        ("--min-zoom N", "The first zoom to cut tiles for. The default is 0."),
+        ("--max-zoom N", "The last zoom to cut tiles for, at most ${gtx.publish.MAX_ZOOM}. The default is guessed from the detail of the data; past it the last zoom's tiles are drawn bigger."),
+        ("--globe", "Show the map on a globe, which flattens to Web Mercator as it is zoomed in."),
+        ("--quiet", "Print no warnings or summary on standard error."),
+    ]
+    let inputs = input_rows(("[INPUT]...", "The layers to publish, each a source named after its file: `lakes.geojson` is `lakes`. Each is ${input_kinds()}"))
+    let w = wider(name_width(items), name_width(inputs))
+    out.push("\nWeb map:\n")
+    out.push(rows_at(items, w))
+    out.push("\nInput:\n")
+    out.push(rows_at(inputs, w))
+    out.push("\n")
+    out.push(wrapped("A browser does not let a page opened from the disk read the files beside it, so a folder's map is drawn only when a web server sends it. To look at one here, open a terminal in its folder, run `python3 -m http.server` and open http://localhost:8000. A page that holds all of it opens from the disk. No folder with a page GroundTruth did not publish is written in.", 0, COLUMNS))
+    out.push("\n\nExamples:\n")
+    out.push("  gtx publish countries.geojson lakes.geojson -o world --title \"The World\"\n")
+    out.push("  gtx publish --style world/style.json -o world.html --globe\n")
+    out.push("  gtx publish countries.geojson -o countries.pmtiles --max-zoom 6\n")
+    out
+}
