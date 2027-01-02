@@ -1,6 +1,6 @@
 /// The analysis toolbox: overlays of two layers, joins by where features lie, rings round them,
-/// the nearest features, triangulations and Voronoi polygons, hulls, and splitting and summarizing
-/// by polygons.
+/// the nearest features, triangulations and Voronoi polygons, hulls, and splitting, summarizing
+/// and tabulating by polygons.
 namespace gtx.ops
 
 /// No row: a piece of an overlay that is outside the other layer, or an edge with no polygon on
@@ -1053,6 +1053,184 @@ priv fn summarize_within(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.
     let adding = if dim == 1 { ", and the length of them inside it in $unit" } else if dim == 2 { ", and the area of them inside it in square $unit" } else { "" }
     let text = "counted the features of `${other.name}` that meet each of ${plural(l.len(), "polygon", "polygons")}$adding; $with_some ${if with_some == 1 { "has" } else { "have" }} some\n"
     let extra: str = ",\"with_some\":$with_some,\"measured\":"
+    gtx.table.push_json_str(mut extra, measured)
+    extra.push(",\"unit\":")
+    gtx.table.push_json_str(mut extra, unit)
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+// ---- tabulate-intersection
+
+/// The rows of `l` grouped by the values of `cols`, the groups in the order their first rows come:
+/// each row alone when there are no fields, or every row in one group when `one` is set. Rows
+/// without geometry are left out.
+priv fn grouped_rows(l: gtx.table.Layer, cols: [u64], one: bool) -> Vec<Vec<u64>> {
+    let index: std.Map<str, u64> = std.Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for row in 0..l.len() {
+        if l.geoms[row].is_empty() { continue }
+        if cols.len() == 0 && !one {
+            groups.push([row])
+            continue
+        }
+        let key: str = ""
+        for c in cols {
+            l.columns[c][row].push_json(mut key)
+            key.push(",")
+        }
+        if index.lookup(key) is .Some(g) {
+            groups[g].push(row)
+        } else {
+            index.insert(key, groups.len())
+            groups.push([row])
+        }
+    }
+    groups
+}
+
+/// The area of `g` when `dim` is 2, or its length: on the sphere, in square meters or meters, for a
+/// longitude and latitude layer, or in the plane.
+priv fn measure_of(g: gtx.geom.Geometry, dim: i64, geographic: bool) -> f64 {
+    if dim == 2 {
+        if geographic { g.sphere_area() } else { g.area() }
+    } else if geographic {
+        g.sphere_length()
+    } else {
+        g.length()
+    }
+}
+
+priv fn field_cols(o: Op, l: gtx.table.Layer, names: [str]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for name in names {
+        out.push(try { l.require_field(name)? } catch { gtx.table.Error { message, .. } => fail Error { code: "tabulate-field", message } })
+    }
+    out
+}
+
+priv fn tabulate_intersection(o: Op, l: gtx.table.Layer, a: Args, layers: [(str, gtx.table.Layer)]) -> Outcome fails { Error } {
+    need_polygons(o, l, "tabulates what is within polygons")?
+    let warnings: Vec<str> = []
+    let other = planar(other_layer(o, layers, "with", l.crs, mut warnings)?, mut warnings)
+    let zone_names: Vec<str> = if arg(a, "zone") is .Fields(f) { f } else { [] }
+    let class_names: Vec<str> = if arg(a, "class") is .Fields(f) { f } else { [] }
+    let zone_cols = field_cols(o, l, zone_names)?
+    let class_cols = field_cols(o, other, class_names)?
+    let unit = text_arg(a, "unit")
+    // What is measured: the area of polygons, the length of lines, or the number of points.
+    let dim: i64 = -1
+    for g in other.geoms { dim = std.num.max(dim, g.dimension()) }
+    let lower: u64 = 0
+    for g in other.geoms {
+        if !g.is_empty() && g.dimension() < dim { lower += 1 }
+    }
+    let measured = if dim == 2 { "area" } else if dim == 1 { "length" } else { "count" }
+    if lower > 0 { warnings.push("${plural(lower, "feature", "features")} of `${other.name}` ${if lower == 1 { "is" } else { "are" }} not of its ${if dim == 2 { "polygons" } else { "lines" }}, so ${if lower == 1 { "it is" } else { "they are" }} left out") }
+    let geographic = l.crs.is_geographic()
+    let per = if geographic { 1.0 } else { l.crs.params.to_meter } / unit_meters(unit)
+    let scale = if dim == 2 { per * per } else { per }
+    let zones = grouped_rows(l, zone_cols, false)
+    let classes = grouped_rows(other, class_cols, true)
+    let class_of: Vec<u64> = Vec.filled(other.len(), NO_ROW)
+    for k in 0..classes.len() {
+        for r in classes[k] { class_of[r] = k }
+    }
+    let boxes: Vec<gtx.geom.Bbox> = Vec.with_capacity(other.len())
+    for g in other.geoms { boxes.push(if g.dimension() == dim { g.bbox() } else { gtx.geom.Bbox.empty() }) }
+    let tree = gtx.index.Tree.of(boxes, gtx.index.NODE_SIZE)
+    // Each row: the zone, the class, the amount and its percent.
+    let rows: Vec<(u64, u64, f64, f64)> = []
+    let zones_with: u64 = 0
+    for z in 0..zones.len() {
+        let parts: Vec<gtx.geom.Geometry> = []
+        for r in zones[z] { parts.push(l.geoms[r].clone()) }
+        let zone = if parts.len() == 1 { parts[0].clone() } else { gtx.geom.union_all(parts) }
+        let zb = zone.bbox()
+        if zb.is_empty() { continue }
+        let p = zone.prepare()
+        // The features of each class that meet the zone.
+        let meeting: Vec<Vec<u64>> = Vec.filled(classes.len(), [])
+        for j in tree.search(zb) {
+            if class_of[j] == NO_ROW || other.geoms[j].dimension() != dim { continue }
+            if p.related(other.geoms[j], .Intersects) { meeting[class_of[j]].push(j) }
+        }
+        let amounts: Vec<f64> = Vec.filled(classes.len(), 0.0)
+        let total = 0.0
+        for k in 0..classes.len() {
+            if meeting[k].len() == 0 { continue }
+            let amount: f64 = 0.0
+            if dim == 0 {
+                for j in meeting[k] {
+                    other.geoms[j].each_coord { c => if p.related(.Point(gtx.geom.xy(c.x, c.y)), .CoveredBy) { amount += 1.0 } }
+                }
+            } else if dim == 1 {
+                for j in meeting[k] {
+                    let h = other.geoms[j]
+                    let piece = if p.related(h, .CoveredBy) { h.clone() } else { h.intersection(zone).parts_like(h) }
+                    amount += measure_of(piece, dim, geographic) * scale
+                }
+            } else {
+                // The class's polygons merged first, so that where they overlap is counted once.
+                let shapes: Vec<gtx.geom.Geometry> = []
+                for j in meeting[k] { shapes.push(other.geoms[j].clone()) }
+                let merged = if shapes.len() == 1 { shapes[0].clone() } else { gtx.geom.union_all(shapes) }
+                let piece = if p.related(merged, .CoveredBy) { merged } else { merged.intersection(zone).parts_like(merged) }
+                amount = measure_of(piece, dim, geographic) * scale
+            }
+            amounts[k] = amount
+            total += amount
+        }
+        let whole = if dim == 2 { measure_of(zone, dim, geographic) * scale } else { total }
+        let any = false
+        for k in 0..classes.len() {
+            if amounts[k] <= 0.0 { continue }
+            any = true
+            rows.push((z, k, amounts[k], if whole > 0.0 { amounts[k] / whole * 100.0 } else { 0.0 }))
+        }
+        if any { zones_with += 1 }
+    }
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let taken: Vec<str> = []
+    if zone_cols.len() == 0 {
+        let col: Vec<gtx.table.Value> = []
+        for (z, _, _, _) in rows { col.push(.Int(zones[z][0].to_i64())) }
+        push_column(mut out, "zone_row", .Int, move col, mut taken)
+    }
+    for c in zone_cols {
+        let col: Vec<gtx.table.Value> = []
+        for (z, _, _, _) in rows { col.push(l.columns[c][zones[z][0]].clone()) }
+        push_column(mut out, l.fields[c].name, l.fields[c].kind, move col, mut taken)
+    }
+    for c in class_cols {
+        let col: Vec<gtx.table.Value> = []
+        for (_, k, _, _) in rows { col.push(other.columns[c][classes[k][0]].clone()) }
+        push_column(mut out, other.fields[c].name, other.fields[c].kind, move col, mut taken)
+    }
+    let amounts: Vec<gtx.table.Value> = []
+    let percents: Vec<gtx.table.Value> = []
+    for (_, _, x, pc) in rows {
+        amounts.push(if dim == 0 { .Int(x.to_i64()) } else { .Float(x) })
+        percents.push(.Float(pc))
+    }
+    push_column(mut out, measured, if dim == 0 { .Int } else { .Float }, move amounts, mut taken)
+    push_column(mut out, "percent", .Float, move percents, mut taken)
+    for _ in 0..rows.len() {
+        out.geoms.push(.Empty)
+        out.ids.push(.Null)
+    }
+    let what = if dim == 2 { "the area, in square $unit," } else if dim == 1 { "the length, in $unit," } else { "the number" }
+    let of = if class_cols.len() == 0 { "of `${other.name}`" } else {
+        let fields: Vec<str> = []
+        for name in class_names { fields.push("`$name`") }
+        "of each ${std.text.join(fields, ", ")} of `${other.name}`"
+    }
+    let zoned = if zone_cols.len() == 0 { plural(zones.len(), "polygon", "polygons") } else {
+        let fields: Vec<str> = []
+        for name in zone_names { fields.push("`$name`") }
+        "${plural(zones.len(), "zone", "zones")} by ${std.text.join(fields, ", ")}"
+    }
+    let text = "tabulated $what $of in each of $zoned: ${plural(rows.len(), "row", "rows")}, $zones_with of the zones with some\n"
+    let extra: str = ",\"rows\":${rows.len()},\"zones\":${zones.len()},\"zones_with\":$zones_with,\"measured\":"
     gtx.table.push_json_str(mut extra, measured)
     extra.push(",\"unit\":")
     gtx.table.push_json_str(mut extra, unit)
