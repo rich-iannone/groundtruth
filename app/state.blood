@@ -199,6 +199,8 @@ pub enum Saving {
     Map
     /// The page the Layout view sets up, in `App.page.format`.
     Page
+    /// The map, as a web map, as the sheet to publish it asks.
+    Site
 }
 
 /// What the window is asked to do. Pointer positions are in points from the map pane's top left
@@ -541,6 +543,21 @@ pub enum Msg {
     OpenUrl
     /// Makes dragging the map draw a loop to select by, as ⌥⌘ does, or move it again.
     Lasso { on: bool }
+
+    // Publishing.
+    /// Shows the sheet to publish the map as a web map, or closes it; publishes it as one page,
+    /// or as a folder; the title and credit written; whether the Earth is published under the
+    /// files, and whether the web map opens on a globe; the last zoom written; publishes it,
+    /// asking where; shows what was published in the Finder.
+    PublishSheet { on: bool }
+    PublishSingle { on: bool }
+    PublishTitle { text: str }
+    PublishCredit { text: str }
+    PublishEarth { on: bool }
+    PublishGlobe { on: bool }
+    PublishZoom { text: str }
+    Publish
+    ShowPublished
 }
 
 /// What closing a map with changes not saved is to go on to, once they are saved or not.
@@ -826,6 +843,8 @@ pub struct App {
     pub raster_high: str
     /// The page to print, as the Layout view sets it up and shows it.
     pub page: PageView
+    /// The sheet to publish the map as a web map, and what publishing it last came to.
+    pub publishing: Publishing
 }
 
 /// A view to go back to: with the CRS it was in, since a view of one is none of another, and the
@@ -997,6 +1016,7 @@ pub fn App.new() -> App {
         raster_low: ""
         raster_high: ""
         page: PageView.new()
+        publishing: Publishing {}
     }
 }
 
@@ -1360,36 +1380,38 @@ pub fn App.restyle(mut s: App) {
     s.show()
 }
 
+/// Whether the map shows style layer `sl`, as the files and toggles ask, with the map on a globe
+/// or not (`globe`), over `basemap`, and the streets covering the Earth or not (`covering`).
+priv fn layer_on(s: App, sl: gtx.render.StyleLayer, globe: bool, basemap: Basemap, covering: bool) -> bool {
+    // The world's outline goes with the graticule over files alone, drawn flat.
+    if sl.source == "gtx-graticule" {
+        s.graticule
+    } else if sl.id.starts_with("gtx-halo") {
+        s.halo
+    } else if sl.source == "gtx-sphere" {
+        s.graticule || globe || basemap != .Off
+    } else if sl.kind == .Background {
+        true
+    } else if is_street(sl.source) {
+        sl.kind != .Symbol || s.labels
+    } else if is_earth(sl.source) {
+        // Once the streets cover the Earth, theirs are the names and the dots of places.
+        (sl.kind != .Symbol || s.labels) && !(covering && (sl.kind == .Symbol || sl.kind == .Circle))
+    } else {
+        let shown = for f in s.files {
+            if f.name == sl.source || (f.is_raster() && raster_source(f.id) == sl.source) { break f.shown }
+        } else {
+            true
+        }
+        shown && (sl.kind != .Symbol || s.labels)
+    }
+}
+
 /// Shows and hides the style's layers as the files and toggles ask.
 pub fn App.show(mut s: App) {
     let taken = s.map.take()
     if move taken is .Some(m) {
-        for i in 0..m.style.layers.len() {
-            let sl = m.style.layers[i]
-            // The world's outline goes with the graticule over files alone, drawn flat.
-            let on = if sl.source == "gtx-graticule" {
-                s.graticule
-            } else if sl.id.starts_with("gtx-halo") {
-                s.halo
-            } else if sl.source == "gtx-sphere" {
-                s.graticule || s.globe || s.base.basemap != .Off
-            } else if sl.kind == .Background {
-                true
-            } else if is_street(sl.source) {
-                sl.kind != .Symbol || s.labels
-            } else if is_earth(sl.source) {
-                // Once the streets cover the Earth, theirs are the names and the dots of places.
-                (sl.kind != .Symbol || s.labels) && !(s.streets.covering && (sl.kind == .Symbol || sl.kind == .Circle))
-            } else {
-                let shown = for f in s.files {
-                    if f.name == sl.source || (f.is_raster() && raster_source(f.id) == sl.source) { break f.shown }
-                } else {
-                    true
-                }
-                shown && (sl.kind != .Symbol || s.labels)
-            }
-            m.style.layers[i].visible = on
-        }
+        for i in 0..m.style.layers.len() { m.style.layers[i].visible = layer_on(s, m.style.layers[i], s.globe, s.base.basemap, s.streets.covering) }
         s.map = .Some(m)
     }
     if s.pinned is .Some(h) { if !s.drawn(h) { s.pinned = .None } }
@@ -2026,6 +2048,8 @@ priv fn App.escape(mut s: App) {
         s.bookmarks.renaming = .None
     } else if s.downloads.sheet {
         s.download_sheet(false)
+    } else if s.publishing.sheet {
+        s.publishing.sheet = false
     } else if s.help {
         s.help = false
     } else if s.crs_picker {
@@ -2728,6 +2752,18 @@ priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.lassoing = on
             if on { s.note = "drag around the features to select; ⇧ adds them to the selection" }
         },
+        .PublishSheet { on } => s.publish_sheet(on),
+        .PublishSingle { on } => s.publishing.single = on,
+        .PublishTitle { text } => s.publishing.title = text,
+        .PublishCredit { text } => s.publishing.credit = text,
+        .PublishEarth { on } => s.publishing.earth = on,
+        .PublishGlobe { on } => s.publishing.globe = on,
+        .PublishZoom { text } => {
+            s.publishing.max_zoom = text
+            s.publishing.error = ""
+        },
+        .Publish => s.ask_publish(),
+        .ShowPublished => s.publishing.reveal = s.publishing.done.clone(),
 
         .Theme { light } => s.light = light,
         .Toolbar { mode } => {
