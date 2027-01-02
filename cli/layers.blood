@@ -169,14 +169,7 @@ priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } 
         if path == "-" || path == "" {
             std.sys.Stdio.write_out(bytes)?
         } else {
-            let dir = (try { std.path.parent(path)? }).ok() ?? ""
-            if dir != "" && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
-            // Staged beside the target and renamed over it, so a failed write leaves the old file.
-            // A file replaced keeps its permissions and a new one gets 0644, less the umask
-            // either way; `Fs.write` would make new files 0600.
-            let old = (try { std.sys.Fs.stat(path)? }).ok()
-            let mode: u32 = if old is .Some(st) && st.kind == .File && st.mode != 0 { st.mode.to_u32() & 511 } else { 420 }
-            let f = std.sys.AtomicFile.create(path, mode)?
+            let f = staged_file(path)?
             if (try { std.sys.AtomicFile.write_all(f, bytes)? }).err() is .Some(e) {
                 std.sys.AtomicFile.abort(move f)
                 fail e
@@ -186,6 +179,40 @@ priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } 
     } catch {
         std.sys.IoError { kind, path: p } => fail failure("io", "cannot write `$p`: ${kind.message()}"),
     }
+}
+
+/// Writes `parts`, one after another, as the file at `path`, as `write_bytes` writes one: for a
+/// file too big to put together in memory first.
+priv fn write_parts(path: str, parts: [Vec<u8>]) needs { std.sys.Fs } fails { Failure } {
+    try {
+        let f = staged_file(path)?
+        let bad: Option<std.sys.IoError> = .None
+        for b in parts {
+            if (try { std.sys.AtomicFile.write_all(f, b)? }).err() is .Some(e) {
+                bad = .Some(e)
+                break
+            }
+        }
+        if bad is .Some(e) {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        }
+        std.sys.AtomicFile.commit(move f)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail failure("io", "cannot write `$p`: ${kind.message()}"),
+    }
+}
+
+/// A new file for `path`, its folder made when there is none: staged beside it and renamed over
+/// it when committed, so a failed write leaves the old file. A file replaced keeps its
+/// permissions and a new one gets 0644, less the umask either way; `Fs.write` would make new
+/// files 0600.
+priv fn staged_file(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = (try { std.path.parent(path)? }).ok() ?? ""
+    if dir != "" && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+    let old = (try { std.sys.Fs.stat(path)? }).ok()
+    let mode: u32 = if old is .Some(st) && st.kind == .File && st.mode != 0 { st.mode.to_u32() & 511 } else { 420 }
+    std.sys.AtomicFile.create(path, mode)?
 }
 
 /// All of the file at `url`, and what fetching it took.
