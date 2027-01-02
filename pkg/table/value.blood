@@ -195,6 +195,57 @@ pub fn Value.infer(text: str) -> Value {
     .Str(text.clone())
 }
 
+/// `text` as a value of type `kind`, as XML Schema writes them, or `.None` when it is not one:
+/// an int, a finite float, a bool as `true`, `false`, `1` or `0`, or a string. Empty is null.
+pub fn Value.read_as(text: str, kind: FieldType) -> Option<Value> {
+    let t = std.text.trim(text)
+    if t == "" { return .Some(.Null) }
+    match kind {
+        .Int => {
+            let i = (try { std.num.parse_i64(t)? }).ok() ?? (return .None)
+            .Some(.Int(i))
+        },
+        .Float => {
+            let x = (try { std.num.parse_f64(t)? }).ok() ?? (return .None)
+            if x.is_finite() { .Some(.Float(x)) } else { .None }
+        },
+        .Bool => {
+            let l = std.text.ascii_lower_str(t)
+            if l == "1" || l == "true" { .Some(.Bool(true)) } else if l == "0" || l == "false" { .Some(.Bool(false)) } else { .None }
+        },
+        _ => .Some(.Str(text.clone())),
+    }
+}
+
+/// `texts` as a column of type `kind` (see `Value.read_as`), or `.None` when one is not of it.
+pub fn read_column(texts: [str], kind: FieldType) -> Option<Vec<Value>> {
+    let values: Vec<Value> = Vec.with_capacity(texts.len())
+    for t in texts { values.push(Value.read_as(t, kind) ?? (return .None)) }
+    .Some(values)
+}
+
+/// `texts` as a column typed as CSV's are: the widest type of their values (see `Value.infer`),
+/// with the ints in a float column as floats, and each text as it is in a string column. Empty is
+/// null.
+pub fn infer_column(texts: [str]) -> (FieldType, Vec<Value>) {
+    let kind: FieldType = .Null
+    for t in texts { kind = kind.widen(Value.infer(t).kind()) }
+    let values: Vec<Value> = Vec.with_capacity(texts.len())
+    for t in texts {
+        let v = Value.infer(t)
+        if v.is_null() {
+            values.push(.Null)
+        } else if kind == .Str {
+            values.push(.Str(t.clone()))
+        } else if kind == .Float && v.as_f64() is .Some(x) {
+            values.push(.Float(x))
+        } else {
+            values.push(v)
+        }
+    }
+    (kind, values)
+}
+
 test "field types widen" {
     assert FieldType.widen(.Null, .Int) == .Int
     assert FieldType.widen(.Int, .Float) == .Float
@@ -238,4 +289,19 @@ test "values infer from text" {
     assert Value.infer("") == .Null
     assert Value.infer("nan") == .Str("nan")
     assert Value.infer("Paris") == .Str("Paris")
+}
+
+test "text is read as a type, or typed as CSV's cells are" {
+    assert Value.read_as(" 12 ", .Int) == .Some(.Int(12))
+    assert Value.read_as("1", .Bool) == .Some(.Bool(true))
+    assert Value.read_as("NaN", .Float) == .None
+    assert Value.read_as("", .Int) == .Some(.Null)
+    let texts: Vec<str> = ["1", "", "2.5"]
+    assert read_column(texts, .Int) == .None
+    assert read_column(texts, .Float) == .Some([.Float(1.0), .Null, .Float(2.5)])
+    let (kind, values) = infer_column(texts)
+    assert kind == .Float && values == [.Float(1.0), .Null, .Float(2.5)]
+    let mixed: Vec<str> = ["007", "8"]
+    let (k2, v2) = infer_column(mixed)
+    assert k2 == .Str && v2 == [.Str("007"), .Str("8")]
 }
