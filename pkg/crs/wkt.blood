@@ -203,13 +203,149 @@ priv fn esri_name(name: str) -> str {
 /// and a bound CRS its source CRS. Geocentric, vertical and engineering CRSs are
 /// `crs-unsupported`.
 ///
+/// A CRS that gives its own way to WGS 84 (a WKT 1 `TOWGS84` or `EXTENSION["PROJ4_GRIDS"]`, or a
+/// bound CRS's transformation) is read as the PROJ string with `+towgs84` or `+nadgrids` would be,
+/// unless the WKT names a code with the same definition, which is then kept.
+///
 /// Axis order is ignored, as it is for codes: x is always east (longitude) and y north
 /// (latitude).
 pub fn Crs.from_wkt(text: str) -> Crs fails { Error } {
     let root = wkt_parse(text)?
     let n = wkt_horizontal(root)?
     let c = wkt_crs(n)?
-    wkt_identify(n, c)
+    wkt_resolve(root, n, c)
+}
+
+/// The CRS that `root` gives, `n` being its horizontal CRS, which reads as `c`: a legacy CRS when
+/// it gives its own way to WGS 84 and names no code of the same definition, and otherwise the
+/// registry's, if it has one. A shift of nothing from WGS84 is ignored.
+priv fn wkt_resolve(root: Wkt, n: Wkt, c: Crs) -> Crs {
+    let shift = wkt_shift(root)
+    if shift == "" || (c.datum == "WGS84" && is_zero_shift(shift)) { return wkt_identify(n, c) }
+    if wkt_own_code(n, c) is .Some(k) { return k }
+    let out = c.clone()
+    out.datum = shift
+    out
+}
+
+/// Whether a `+towgs84=` datum shifts by nothing.
+priv fn is_zero_shift(shift: str) -> bool {
+    let values = shift.strip_prefix("+towgs84=") ?? (return false)
+    for v in std.text.split(values, ",") {
+        if (std.num.parse_f64(v) ?? 1.0) != 0.0 { return false }
+    }
+    true
+}
+
+/// A `+towgs84=` datum, with the numbers as PROJ writes them.
+priv fn towgs84_datum(v: Vec<f64>) -> str {
+    let nums: Vec<str> = [proj_fmt(x) for x in v]
+    "+towgs84=${std.text.join(nums, ",")}"
+}
+
+/// A `+towgs84=` datum read from a file. Seven numbers that only translate read as the three,
+/// since GDAL writes seven for either and PROJ moves the points the same way by both.
+priv fn towgs84_read(v: Vec<f64>) -> str {
+    if v.len() == 7 && v[3] == 0.0 && v[4] == 0.0 && v[5] == 0.0 && v[6] == 0.0 { return towgs84_datum([v[0], v[1], v[2]]) }
+    towgs84_datum(v)
+}
+
+/// The way to WGS 84 that a WKT CRS gives its datum, as a legacy datum (`+towgs84=...` or
+/// `+nadgrids=...`), or empty: a bound CRS's transformation, or in WKT 1 the datum's `TOWGS84`,
+/// taken before its `EXTENSION["PROJ4_GRIDS"]`, as PROJ takes them.
+priv fn wkt_shift(n: Wkt) -> str {
+    if n.key == "COMPD_CS" || n.key == "COMPOUNDCRS" {
+        return if wkt_first_keyword(n) is .Some(first) { wkt_shift(first) } else { "" }
+    }
+    if n.key == "BOUNDCRS" {
+        let s = wkt_bound_shift(n)
+        if s != "" { return s }
+        let source = wkt_child(n, ["SOURCECRS"]) ?? (return "")
+        return if wkt_first_keyword(source) is .Some(inner) { wkt_shift(inner) } else { "" }
+    }
+    let geog = if n.key == "PROJCS" { wkt_child(n, ["GEOGCS"]) ?? (return "") } else if n.key == "PROJCRS" || n.key == "PROJECTEDCRS" {
+        wkt_child(n, ["BASEGEOGCRS", "BASEGEODCRS"]) ?? (return "")
+    } else {
+        n.clone()
+    }
+    let d = wkt_child(geog, ["DATUM", "GEODETICDATUM", "TRF"]) ?? (return "")
+    if wkt_child(d, ["TOWGS84"]) is .Some(t) {
+        if t.kids.len() == 3 || t.kids.len() == 7 {
+            let v: Vec<f64> = []
+            for i in 0..t.kids.len() { v.push((try { wkt_num(t, i)? }).ok() ?? (return "")) }
+            return towgs84_read(v)
+        }
+    }
+    for x in d.kids {
+        if x.key == "EXTENSION" && wkt_norm(wkt_value(x, 0)) == "proj4_grids" && wkt_value(x, 1) != "" { return "+nadgrids=${wkt_value(x, 1)}" }
+    }
+    ""
+}
+
+/// The EPSG code of a node's `ID` or `AUTHORITY`, or 0.
+priv fn wkt_epsg(n: Wkt) -> u64 {
+    let id = wkt_child(n, ["ID", "AUTHORITY"]) ?? (return 0)
+    if wkt_norm(wkt_value(id, 0)) != "epsg" { return 0 }
+    std.text.parse_u64(wkt_value(id, 1)) ?? 0
+}
+
+/// The way to WGS 84 of a bound CRS whose target is WGS 84, as a legacy datum, or empty: the
+/// methods PROJ writes for `+towgs84` and `+nadgrids`, and Coordinate Frame, whose rotations
+/// turn the other way. WKT 2 abridges the parameters: translations in meters, rotations in
+/// arc-seconds and the scale as a factor, whatever units they are given in. PROJJSON's, which
+/// carry their own units, come as a `TRANSFORMATION` already in meters, arc-seconds and parts per
+/// million.
+priv fn wkt_bound_shift(n: Wkt) -> str {
+    let t = wkt_child(n, ["TARGETCRS"]) ?? (return "")
+    let target = wkt_first_keyword(t) ?? (return "")
+    let to = (try { wkt_crs(target)? }).ok() ?? (return "")
+    if to.datum != "WGS84" || !to.is_geographic() { return "" }
+    let found = wkt_child(n, ["ABRIDGEDTRANSFORMATION"])
+    let abridged = found.is_some()
+    let x = if found is .Some(a) { a.clone() } else { wkt_child(n, ["TRANSFORMATION"]) ?? (return "") }
+    let m = wkt_child(x, ["METHOD"]) ?? (return "")
+    let code = wkt_epsg(m)
+    let name = wkt_norm(wkt_name(m))
+    if code == 9615 || name == "ntv2" {
+        let f = wkt_child(x, ["PARAMETERFILE"]) ?? (return "")
+        let file = wkt_value(f, 1)
+        return if file == "" { "" } else { "+nadgrids=$file" }
+    }
+    let translations = code == 9603 || code == 1031 || code == 1035 || name.starts_with("geocentric_translation")
+    let frame = code == 9607 || code == 1032 || code == 1038 || name.starts_with("coordinate_frame")
+    let vector = code == 9606 || code == 1033 || code == 1037 || name.starts_with("position_vector")
+    if !translations && !frame && !vector { return "" }
+    let count: u64 = if translations { 3 } else { 7 }
+    let names: Vec<str> = ["x_axis_translation", "y_axis_translation", "z_axis_translation", "x_axis_rotation", "y_axis_rotation", "z_axis_rotation", "scale_difference"]
+    let v: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let seen: Vec<bool> = [false, false, false, false, false, false, false]
+    for p in x.kids {
+        if p.key != "PARAMETER" { continue }
+        let pc = wkt_epsg(p)
+        let pn = wkt_norm(wkt_name(p))
+        let i: u64 = if pc >= 8605 && pc <= 8611 { pc - 8605 } else { 7 }
+        for j in 0..7 {
+            if i == 7 && names[j] == pn { i = j }
+        }
+        if i == 7 { continue }
+        let val = (try { wkt_num(p, 1)? }).ok() ?? (return "")
+        if i == 6 && abridged { val = (val - 1.0) * 1e6 }
+        if i >= 3 && i < 6 && frame { val = -val }
+        v[i] = val
+        seen[i] = true
+    }
+    for i in 0..count {
+        if !seen[i] { return "" }
+    }
+    towgs84_read([v[i] for i in 0..count])
+}
+
+/// The registry's CRS for the code the WKT names, if it has the same definition as `c`.
+priv fn wkt_own_code(n: Wkt, c: Crs) -> Option<Crs> {
+    let id = wkt_child(n, ["ID", "AUTHORITY"]) ?? (return .None)
+    let code = "${wkt_value(id, 0)}:${wkt_value(id, 1)}"
+    let k = (try { Crs.from_code(normalize_code(code)?)? }).ok() ?? (return .None)
+    if same_definition(k, c) { .Some(k) } else { .None }
 }
 
 /// The horizontal CRS within a compound or bound CRS, or `n` itself.
@@ -324,11 +460,12 @@ priv fn wkt_ellipsoid(a: f64, rf: f64) -> Ellipsoid {
 priv fn wkt_datum(name: str) -> str {
     let n = wkt_norm(name)
     let key = n.strip_prefix("d_") ?? n.clone()
-    if key == "" || key == "unknown" || key.starts_with("unknown_based_on_") || key.starts_with("not_specified") { return "" }
+    if key == "" || key == "unknown" || key.starts_with("unknown_based_on_") || key.starts_with("unknown_using_") || key.starts_with("not_specified") { return "" }
     // The short name, then the spellings of the datum's name, folded.
     let table: Vec<str> = [
         "WGS84 wgs84 wgs_84 wgs_1984 world_geodetic_system_1984",
-        "ETRS89 etrs89 etrs_1989 european_terrestrial_reference_system_1989 euref_fin",
+        "ETRS89 etrs89 etrs_1989 european_terrestrial_reference_system_1989",
+        "EUREF-FIN euref_fin",
         "NAD83 nad83 nad_1983 north_american_1983 north_american_datum_1983",
         "NAD27 nad27 nad_1927 north_american_1927 north_american_datum_1927",
         "RGF93 rgf93 rgf93_v1 rgf_1993 reseau_geodesique_francais_1993 reseau_geodesique_francais_1993_v1",
@@ -337,7 +474,18 @@ priv fn wkt_datum(name: str) -> str {
         "NZGD2000 nzgd2000 nzgd_2000 new_zealand_geodetic_datum_2000",
         "SWEREF99 sweref99 sweref_99 swedish_reference_frame_1999",
         "OSGB36 osgb36 osgb_1936 ordnance_survey_of_great_britain_1936",
-        "potsdam dhdn deutsches_hauptdreiecksnetz",
+        "DHDN dhdn deutsches_hauptdreiecksnetz",
+        "ED50 ed50 european_1950 european_datum_1950",
+        "MGI mgi militar_geographische_institut",
+        "BD72 bd72 belge_1972 reseau_national_belge_1972",
+        "Amersfoort amersfoort",
+        "CH1903 ch1903",
+        "Pulkovo1942 pulkovo_1942",
+        "Tokyo tokyo",
+        "AGD66 agd66 australian_1966 australian_geodetic_datum_1966",
+        "AGD84 agd84 australian_1984 australian_geodetic_datum_1984",
+        "NZGD49 nzgd49 new_zealand_1949 new_zealand_geodetic_datum_1949",
+        "SAD69 sad69 south_american_1969 south_american_datum_1969",
     ]
     for row in table {
         let words = std.text.split_whitespace(row)
@@ -589,12 +737,7 @@ priv fn wkt_method(name: str, ps: WktParams, g: WktGeog, to_meter: f64) -> Crs f
 /// definition; else a CRS with the same name and definition; else the first with the same
 /// definition. Otherwise `c` itself.
 priv fn wkt_identify(n: Wkt, c: Crs) -> Crs {
-    if wkt_child(n, ["ID", "AUTHORITY"]) is .Some(id) {
-        let code = "${wkt_value(id, 0)}:${wkt_value(id, 1)}"
-        if (try { Crs.from_code(normalize_code(code)?)? }).ok() is .Some(k) {
-            if same_definition(k, c) { return k }
-        }
-    }
+    if wkt_own_code(n, c) is .Some(k) { return k }
     let candidates = wkt_candidates(c)
     for k in candidates {
         if (k.name == c.name || esri_crs_name(k) == c.name) && same_definition(k, c) { return k.clone() }
@@ -616,7 +759,7 @@ priv fn wkt_candidates(c: Crs) -> Vec<Crs> {
     if c.method == .Tmerc {
         for zone in 1..61 {
             if 6.0 * zone.to_f64() - 183.0 != c.params.lon_0 { continue }
-            for base in [32600u64, 32700, 25800, 26900] {
+            for base in [32600u64, 32700, 25800, 26900, 26700, 23000] {
                 if (try { Crs.from_code("EPSG:${base + zone}")? }).ok() is .Some(k) { out.push(k) }
             }
         }
@@ -651,7 +794,7 @@ priv fn esri_crs_name(c: Crs) -> str {
     }
     if utm_entry(c.code) is .Some(e) {
         let zone = (std.text.split_once(e.name, "UTM zone ") ?? std.text.Pair { before: "", after: "" }).after
-        let datum = if c.datum == "ETRS89" { "ETRS_1989" } else if c.datum == "NAD83" { "NAD_1983" } else { "WGS_1984" }
+        let datum = if c.datum == "ETRS89" { "ETRS_1989" } else if c.datum == "NAD83" { "NAD_1983" } else if c.datum == "NAD27" { "NAD_1927" } else if c.datum == "ED50" { "ED_1950" } else { "WGS_1984" }
         return "${datum}_UTM_Zone_$zone"
     }
     let n = esri_name(c.name)
@@ -673,15 +816,37 @@ priv fn esri_datum(datum: str) -> str {
     } else if datum == "GDA94" {
         "D_GDA_1994"
     } else if datum == "GDA2020" {
-        "D_GDA2020"
+        "GDA2020"
     } else if datum == "NZGD2000" {
         "D_NZGD_2000"
     } else if datum == "SWEREF99" {
         "D_SWEREF99"
     } else if datum == "OSGB36" {
         "D_OSGB_1936"
-    } else if datum == "potsdam" {
+    } else if datum == "DHDN" {
         "D_Deutsches_Hauptdreiecksnetz"
+    } else if datum == "ED50" {
+        "D_European_1950"
+    } else if datum == "MGI" {
+        "D_MGI"
+    } else if datum == "BD72" {
+        "D_Belge_1972"
+    } else if datum == "Amersfoort" {
+        "D_Amersfoort"
+    } else if datum == "CH1903" {
+        "D_CH1903"
+    } else if datum == "Pulkovo1942" {
+        "D_Pulkovo_1942"
+    } else if datum == "Tokyo" {
+        "D_Tokyo"
+    } else if datum == "AGD66" {
+        "D_Australian_1966"
+    } else if datum == "AGD84" {
+        "D_Australian_1984"
+    } else if datum == "NZGD49" {
+        "D_New_Zealand_1949"
+    } else if datum == "SAD69" {
+        "D_South_American_1969"
     } else {
         ""
     }
@@ -703,6 +868,8 @@ priv fn esri_spheroid(name: str) -> str {
         "Bessel_1841"
     } else if name == "krass" {
         "Krassovsky_1942"
+    } else if name == "aust_SA" {
+        "Australian_Natl_S_Amer_1969"
     } else if name == "sphere" {
         "Normal_Sphere_r_6370997"
     } else {
@@ -711,7 +878,8 @@ priv fn esri_spheroid(name: str) -> str {
 }
 
 /// The ESRI name of the datum of `c`, whose ellipsoid ESRI calls `sph` (empty if it has no
-/// name): PROJ's `D_Unknown_based_on_..._ellipsoid` for a CRS that names no datum.
+/// name): PROJ's `D_Unknown_based_on_..._ellipsoid` for a CRS that names no datum, and for a
+/// legacy CRS the same, `_using_` its way to WGS 84: `D_unknown_using_towgs84_10_-20_30`.
 priv fn esri_datum_name(c: Crs, sph: str) -> str {
     let known = esri_datum(c.datum)
     if known != "" { return known }
@@ -719,7 +887,10 @@ priv fn esri_datum_name(c: Crs, sph: str) -> str {
         let n = esri_name(c.datum)
         if n != "" { return "D_$n" }
     }
-    if sph != "" { "D_Unknown_based_on_${sph}_ellipsoid" } else { "D_unknown" }
+    let using = if c.datum.starts_with("+") { "_using_${esri_name(c.datum.strip_prefix("+") ?? "")}" } else { "" }
+    // PROJ names the datum after its own name for the ellipsoid, which is ESRI's but for WGS 84.
+    let based = if sph == "WGS_1984" { "WGS_84" } else { sph.clone() }
+    if sph != "" { "D_Unknown_based_on_${based}_ellipsoid$using" } else { "D_unknown$using" }
 }
 
 /// Appends `s` as a WKT string, in quotes, with any quote in it doubled.
@@ -729,7 +900,9 @@ priv fn wkt_quote(mut out: str, s: str) {
     out.push("\"")
 }
 
-priv fn esri_geogcs(mut out: str, name: str, datum: str, sph: str, e: Ellipsoid) {
+/// A `GEOGCS`, with a legacy datum's way to WGS 84 after its spheroid: grids as PROJ writes
+/// them, and a `TOWGS84`, which PROJ's ESRI WKT leaves out and GroundTruth and PROJ read.
+priv fn esri_geogcs(mut out: str, name: str, datum: str, sph: str, e: Ellipsoid, shift: str) {
     out.push("GEOGCS[")
     wkt_quote(mut out, name)
     out.push(",DATUM[")
@@ -740,7 +913,17 @@ priv fn esri_geogcs(mut out: str, name: str, datum: str, sph: str, e: Ellipsoid)
     out.push(wkt_number(e.a))
     out.push(",")
     out.push(wkt_number(e.rf))
-    out.push("]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]")
+    out.push("]")
+    if shift.starts_with("+towgs84=") {
+        out.push(",TOWGS84[")
+        out.push(shift.strip_prefix("+towgs84=") ?? "")
+        out.push("]")
+    } else if shift.starts_with("+nadgrids=") {
+        out.push(",EXTENSION[\"PROJ4_GRIDS\",")
+        wkt_quote(mut out, shift.strip_prefix("+nadgrids=") ?? "")
+        out.push("]")
+    }
+    out.push("],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]")
 }
 
 priv fn esri_param(mut out: str, name: str, v: f64) {
@@ -774,9 +957,11 @@ priv fn esri_parallel_of_scale(k: f64, es: f64) -> f64 {
 /// ESRI WKT built from the definition of `c`, for a CRS with no listed code.
 priv fn esri_compose(c: Crs) -> str {
     let e = c.ellipsoid
-    let sph = esri_spheroid(e.name)
+    // EPSG's CRSs on ED50 name its ellipsoid as EPSG does, and PROJ keeps that name.
+    let sph = if c.datum == "ED50" && e.name == "intl" { "International_1924" } else { esri_spheroid(e.name) }
     let datum = esri_datum_name(c, sph)
-    let datum_named = datum != "D_unknown" && !datum.starts_with("D_Unknown_based_on_")
+    let datum_named = datum != "D_unknown" && !datum.starts_with("D_Unknown_based_on_") && !datum.starts_with("D_unknown_using_")
+    let shift = if c.datum.starts_with("+") { c.datum.clone() } else { "" }
     let bare = datum.strip_prefix("D_") ?? datum.clone()
     let geog: str = if datum_named { "GCS_$bare" } else { "GCS_unknown" }
     let out: str = ""
@@ -787,7 +972,7 @@ priv fn esri_compose(c: Crs) -> str {
             let n = esri_name(c.name)
             if n != "" { geog = "GCS_$n" }
         }
-        esri_geogcs(mut out, geog, datum, sph, e)
+        esri_geogcs(mut out, geog, datum, sph, e, shift)
         return out
     }
     let p = c.params
@@ -797,9 +982,9 @@ priv fn esri_compose(c: Crs) -> str {
     wkt_quote(mut out, esri_crs_name(c))
     out.push(",")
     if aux {
-        esri_geogcs(mut out, "GCS_WGS_1984", "D_WGS_1984", "WGS_1984", Ellipsoid.wgs84())
+        esri_geogcs(mut out, "GCS_WGS_1984", "D_WGS_1984", "WGS_1984", Ellipsoid.wgs84(), "")
     } else {
-        esri_geogcs(mut out, geog, datum, sph, e)
+        esri_geogcs(mut out, geog, datum, sph, e, shift)
     }
     let unit = p.to_meter
     let fe = esri_length(p.x_0, unit)
@@ -1111,19 +1296,23 @@ test "compound and bound crss give their horizontal crs" {
 test "wkt is read in any case with brackets or parentheses and escaped quotes" {
     let lower = "geogcs(\"WGS 84\",datum(\"WGS_1984\",spheroid(\"WGS 84\",6378137,298.257223563)),primem(\"Greenwich\",0),unit(\"degree\",0.0174532925199433))"
     assert (wkt_or_none(lower) ?? Crs.wgs84()).code == "EPSG:4326"
-    let tokyo = "GEOGCS[\"My \"\"best\"\" GCS\",DATUM[\"D_Tokyo\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
-    let c = wkt_or_none(tokyo) ?? Crs.wgs84()
-    assert c.code == "" && c.name == "My \"best\" GCS" && c.datum == "Tokyo"
-    assert c.ellipsoid == (Ellipsoid.named("bessel") ?? Ellipsoid.wgs84())
-    assert c.label() == "My \"best\" GCS (+proj=longlat +ellps=bessel)"
-    assert c.to_wkt() == "GEOGCS[\"GCS_Tokyo\",DATUM[\"D_Tokyo\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+    let hong_kong = "GEOGCS[\"My \"\"best\"\" GCS\",DATUM[\"D_Hong_Kong_1980\",SPHEROID[\"International_1924\",6378388,297]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+    let c = wkt_or_none(hong_kong) ?? Crs.wgs84()
+    assert c.code == "" && c.name == "My \"best\" GCS" && c.datum == "Hong_Kong_1980"
+    assert c.ellipsoid == (Ellipsoid.named("intl") ?? Ellipsoid.wgs84())
+    assert c.label() == "My \"best\" GCS (+proj=longlat +ellps=intl)"
+    assert c.to_wkt() == "GEOGCS[\"GCS_Hong_Kong_1980\",DATUM[\"D_Hong_Kong_1980\",SPHEROID[\"International_1924_Hayford_1909_1910\",6378388.0,297.0]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+    // A listed datum, by another name, is the listed CRS.
+    let tokyo = "GEOGCS[\"My GCS\",DATUM[\"D_Tokyo\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+    assert (wkt_or_none(tokyo) ?? Crs.wgs84()).code == "EPSG:4301"
 }
 
 test "datum names are folded to the short names" {
     assert wkt_datum("D_WGS_1984") == "WGS84"
     assert wkt_datum("World Geodetic System 1984 ensemble") == "WGS84"
     assert wkt_datum("North_American_Datum_1983") == "NAD83"
-    assert wkt_datum("EUREF-FIN") == "ETRS89"
+    assert wkt_datum("EUREF-FIN") == "EUREF-FIN"
+    assert wkt_datum("Militar-Geographische Institut") == "MGI"
     assert wkt_datum("Reseau Geodesique Francais 1993 v1") == "RGF93"
     assert wkt_datum("D_Unknown_based_on_GRS_1980_ellipsoid") == ""
     assert wkt_datum("unknown") == ""
