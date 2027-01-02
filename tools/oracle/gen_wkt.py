@@ -15,6 +15,7 @@ pyproj 3.8.0 has PROJ 9.8.1. The generated files record the PROJ version they co
 """
 
 import pathlib
+import re
 import sys
 import warnings
 
@@ -33,11 +34,10 @@ DIALECTS = [("ESRI", WktVersion.WKT1_ESRI), ("GDAL", WktVersion.WKT1_GDAL), ("WK
 
 # UTM zones, built in Blood rather than listed: reading their WKT finds the zone's code, and
 # writing a zone gives PROJ's ESRI WKT for it.
-UTM = ["EPSG:32631", "EPSG:32733", "EPSG:25832", "EPSG:26915"]
+UTM = ["EPSG:32631", "EPSG:32733", "EPSG:25832", "EPSG:26915", "EPSG:26717", "EPSG:23032"]
 
 # CRSs GroundTruth has no code for, with the PROJ string it must read their WKT as.
 UNLISTED = {
-    "EPSG:27700": "+proj=tmerc +lat_0=49 +lon_0=-2 +k_0=0.9996012717 +x_0=400000 +y_0=-100000 +datum=OSGB36 +units=m",
     "EPSG:2263": "+proj=lcc +lat_0=40.1666666666667 +lon_0=-74 +lat_1=41.0333333333333 +lat_2=40.6666666666667"
     " +k_0=1 +x_0=300000 +y_0=0 +datum=NAD83 +units=us-ft",
 }
@@ -84,6 +84,31 @@ DEFINITIONS = [
 # GroundTruth cannot do for a CRS that has lost its code.
 NAMED_BY_PROJ = {"EPSG:3857", "ESRI:102100"}
 
+# Legacy CRSs, whose datum is their own way to WGS 84, with the numbers as PROJ writes them back.
+# PROJ's ESRI WKT drops the +towgs84 numbers, so it reads as the CRS without them; the ESRI WKT
+# GroundTruth writes keeps them in a TOWGS84.
+LEGACY = [
+    "+proj=longlat +ellps=bessel +towgs84=598.1,73.7,418.2",
+    "+proj=longlat +ellps=bessel +towgs84=598.1,73.7,418.2,0.202,0.045,-2.455,6.7",
+    "+proj=longlat +ellps=clrk66 +nadgrids=conus",
+    "+proj=longlat +ellps=clrk66 +nadgrids=@conus,@alaska",
+    "+proj=longlat +ellps=bessel +nadgrids=@null",
+    "+proj=longlat +ellps=WGS84 +towgs84=1,2,3",
+    "+proj=longlat +ellps=sphere +towgs84=1,2,3",
+    "+proj=longlat +R=6371000 +towgs84=0,0,0",
+    "+proj=longlat +a=6378300 +rf=296.5 +towgs84=10,-20,30",
+    "+proj=tmerc +lon_0=9 +ellps=bessel +towgs84=598.1,73.7,418.2",
+    "+proj=utm +zone=33 +ellps=intl +towgs84=-87,-98,-121",
+    "+proj=lcc +lat_1=33 +lat_2=45 +lon_0=-96 +ellps=clrk66 +nadgrids=@conus",
+]
+
+# Spherical Mercators with the null grid, which PROJ reads as the Pseudo-Mercator: the first as
+# GDAL writes EPSG:3857, which PROJ reads as that.
+PSEUDO_MERCATOR = [
+    "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs",
+    "+proj=merc +a=6378137 +b=6378137 +lon_0=10 +k=1 +nadgrids=@null",
+]
+
 
 def header(what: str):
     return [
@@ -122,6 +147,17 @@ def esri_expected(spec: str) -> str:
         datum = text[at + len(marker):text.index('"', at + len(marker))]
         if not datum.lower().startswith("unknown"):
             text = text.replace(marker, f'GEOGCS["GCS_{datum}",DATUM["D_', 1)
+    return text
+
+
+def legacy_expected(spec: str) -> str:
+    """PROJ's ESRI WKT for a legacy CRS, with the TOWGS84 that GroundTruth writes after the
+    spheroid."""
+    text = esri(spec)
+    m = re.search(r"\+towgs84=(\S+)", spec)
+    if m:
+        end = text.index("]", text.index("SPHEROID[")) + 1
+        text = f"{text[:end]},TOWGS84[{m.group(1)}]{text[end:]}"
     return text
 
 
@@ -201,6 +237,19 @@ def write_tests() -> None:
         body = [f"check_wkt_same({blood_str(spec)}, {blood_str(text)})" for _, text in wkts(spec)]
         body.append(f"check_to_wkt({blood_str(spec)}, {blood_str(esri_expected(spec))})")
         test(f"reads and writes PROJ's WKT for {spec}", body)
+    for spec in LEGACY:
+        base = re.sub(r" \+towgs84=\S+", "", spec)
+        body = []
+        for dialect, text in wkts(spec):
+            lost = dialect == "ESRI" and base != spec
+            body.append(f"check_wkt_same({blood_str(base if lost else spec)}, {blood_str(text)})")
+        mine = legacy_expected(spec)
+        body.append(f"check_to_wkt({blood_str(spec)}, {blood_str(mine)})")
+        body.append(f"check_wkt_same({blood_str(spec)}, {blood_str(mine)})")
+        test(f"reads and writes PROJ's WKT for the legacy CRS {spec}", body)
+    for spec in PSEUDO_MERCATOR:
+        body = [f"check_wkt_same({blood_str(spec)}, {blood_str(text)})" for _, text in wkts(spec)]
+        test(f"reads PROJ's WKT for {spec}", body)
     (ROOT / "pkg" / "crs" / "wkt_oracle_tests.blood").write_text("\n".join(lines))
 
 
