@@ -1,0 +1,314 @@
+/// Horizontal shift grids read as PROJ reads them (grids.cpp in PROJ 9.8): GeoTIFF grids of
+/// latitude and longitude offsets, as PROJ's CDN serves them, and NTv2 `.gsb` files.
+/// `gtx.crs.hgridshift` applies what they give.
+namespace gtx.raster
+
+/// PROJ's degrees-to-radians factor.
+priv const GRID_DEG_TO_RAD: f64 = 0.017453292519943296
+
+/// The shifts a grid file holds, from `gtx.vfs.Source`, named `name` as a grid list names it.
+pub fn read_shift_grid(name: str) -> gtx.crs.ShiftGrids needs { gtx.vfs.Source } fails { Error } {
+    let size = gtx.vfs.Source.size()
+    if size < 16 { fail invalid("$name is too short to be a shift grid") }
+    let head = grid_bytes(name, 0, 8)?
+    if head == std.bytes.of_str("NUM_OREC") { return ntv2_grids(name)? }
+    if (head[0] == 'I' && head[1] == 'I') || (head[0] == 'M' && head[1] == 'M') { return tiff_grids(name)? }
+    fail unsupported("$name is not a shift grid GroundTruth reads: it reads GeoTIFF and NTv2 grids")
+}
+
+/// A grid's place in the file's nesting: PROJ nests each grid in the first grid it falls
+/// within, searching down from the top.
+priv fn nest(mut s: gtx.crs.ShiftGrids, i: u64) {
+    let e = s.grids[i].extent
+    for t in s.top {
+        if extent_contains(s.grids[t].extent, e) {
+            nest_under(mut s, t, i)
+            return
+        }
+    }
+    s.top.push(i)
+}
+
+priv fn nest_under(mut s: gtx.crs.ShiftGrids, parent: u64, i: u64) {
+    let e = s.grids[i].extent
+    for c in s.grids[parent].children.clone() {
+        if extent_contains(s.grids[c].extent, e) {
+            nest_under(mut s, c, i)
+            return
+        }
+    }
+    s.grids[parent].children.push(i)
+}
+
+priv fn extent_contains(a: gtx.crs.GridExtent, b: gtx.crs.GridExtent) -> bool {
+    b.west >= a.west && b.east <= a.east && b.south >= a.south && b.north <= a.north
+}
+
+priv fn grid_checked(name: str, e: gtx.crs.GridExtent) fails { Error } {
+    let pi = std.f64.PI
+    let near = !e.geographic || (e.west.abs() <= 4.0 * pi && e.east.abs() <= 4.0 * pi && e.north.abs() <= pi + 1e-5 && e.south.abs() <= pi + 1e-5)
+    if !(near && e.west < e.east && e.south < e.north && e.res_x > 1e-10 && e.res_y > 1e-10) {
+        fail invalid("$name gives a grid with an impossible extent")
+    }
+}
+
+/// Bytes of the file.
+priv fn grid_bytes(name: str, at: u64, len: u64) -> Vec<u8> needs { gtx.vfs.Source } fails { Error } {
+    let got = try { gtx.vfs.Source.read([gtx.vfs.Span { at, len }])? } catch {
+        gtx.vfs.Error { code, message } => fail if code == "vfs-range" { invalid("$name is shorter than it says: it is damaged, or was cut short") } else { Error { code, message } },
+    }
+    got[0].clone()
+}
+
+// ---- GeoTIFF
+
+/// The grids of a GeoTIFF: each full image (directory) is one, nested by its `grid_name` and
+/// `parent_grid_name`, or else by where it lies.
+priv fn tiff_grids(name: str) -> gtx.crs.ShiftGrids needs { gtx.vfs.Source } fails { Error } {
+    let (c, first) = tiff_start()?
+    let le = c.le
+    let out = gtx.crs.ShiftGrids { name: name.clone(), grids: [], top: [] }
+    let names: Vec<str> = []
+    let at = first
+    let seen: Vec<u64> = []
+    let lat_i: u64 = 0
+    let lon_i: u64 = 1
+    let conv = GRID_DEG_TO_RAD / 3600.0
+    let east = true
+    while at != 0 && seen.len() < 512 {
+        if seen.contains(at) { break }
+        seen.push(at)
+        let (es, next) = read_ifd(mut c, at)?
+        at = next
+        let ifd = seen.len() - 1
+        let subfile = int_tag(es, TAG_SUBFILE, le, 0)
+        if subfile != 0 && subfile != 2 {
+            if ifd == 0 { fail invalid("$name's first image is not a full image") }
+            continue
+        }
+        let img = image_of(es, le)?
+        if img.samples < 2 {
+            if ifd == 0 { fail invalid("$name has fewer than 2 bands, so it is no horizontal shift grid") }
+            continue
+        }
+        let items = if find_entry(es, TAG_GDAL_METADATA) is .Some(e) { metadata_items(text_of(e)) } else { [] }
+        let described = false
+        let lat_found = false
+        let lon_found = false
+        for m in items {
+            if m.name != "DESCRIPTION" { continue }
+            let .Some(b) = m.band else { continue }
+            if m.value != "" { described = true }
+            if m.value == "latitude_offset" {
+                lat_i = b
+                lat_found = true
+            } else if m.value == "longitude_offset" {
+                lon_i = b
+                lon_found = true
+            }
+        }
+        if described && !lat_found && !lon_found {
+            if ifd == 0 { fail invalid("$name has no longitude_offset and latitude_offset bands") }
+            continue
+        }
+        if lat_found != lon_found { fail invalid("$name has one of its longitude_offset and latitude_offset bands but not the other") }
+        if lat_i >= img.samples || lon_i >= img.samples { fail invalid("$name names a band it does not have") }
+        if lon_found {
+            let pv = item_of(items, "positive_value", .Some(lon_i))
+            if pv == "west" {
+                east = false
+            } else if pv == "east" {
+                east = true
+            } else if pv != "" {
+                fail unsupported("$name's longitude offsets are positive `$pv`, which GroundTruth does not read")
+            }
+        }
+        let unit = item_of(items, "UNITTYPE", .Some(lat_i))
+        if unit != item_of(items, "UNITTYPE", .Some(lon_i)) { fail invalid("$name gives its longitude and latitude offsets in different units") }
+        if unit == "arc-second" || unit == "arc-seconds per year" {
+            conv = GRID_DEG_TO_RAD / 3600.0
+        } else if unit == "radian" {
+            conv = 1.0
+        } else if unit == "degree" {
+            conv = std.f64.PI / 180.0
+        } else if unit != "" {
+            fail unsupported("$name gives its offsets in `$unit`, which GroundTruth does not read")
+        }
+        let (extent, bottom_up) = tiff_extent(name, es, le, img)?
+        // The two bands' cells, as one raster of the image alone.
+        let t = Tiff {
+            images: [img.clone()], kind: kind_of(img)?, bands: img.samples, grid: Grid.pixels(), crs: gtx.crs.Crs.wgs84(), located: false
+            point: false, nodata: .None, palette: [], names: [], colors: [], metadata: [], warnings: [], size: c.size, big: c.big
+            little_endian: le, cog: false
+        }
+        check_layout(img)?
+        let r = t.read(0, Window { col: 0, row: 0, width: img.width, height: img.height }, [lat_i, lon_i])?
+        let n = img.width * img.height
+        let lon: Vec<f32> = Vec.with_capacity(n)
+        let lat: Vec<f32> = Vec.with_capacity(n)
+        for iy in 0..img.height {
+            let row = if bottom_up { iy } else { img.height - 1 - iy }
+            for ix in 0..img.width {
+                let k = row * img.width + ix
+                let dl = (r.get(1, k).to_f32().to_f64() * conv).to_f32()
+                lat.push((r.get(0, k).to_f32().to_f64() * conv).to_f32())
+                lon.push(if east { dl } else { -dl })
+            }
+        }
+        out.grids.push(gtx.crs.ShiftGrid { name: name.clone(), extent, width: img.width, height: img.height, lon, lat, children: [] })
+        let i = out.grids.len() - 1
+        let gname = item_of(items, "grid_name", .None)
+        let parent = item_of(items, "parent_grid_name", .None)
+        names.push(gname.clone())
+        if parent != "" {
+            let p = index_of(names, parent)
+            if p is .Some(k) && extent_contains(out.grids[k].extent, extent) {
+                out.grids[k].children.push(i)
+                continue
+            }
+        } else if gname != "" {
+            out.top.push(i)
+            continue
+        }
+        nest(mut out, i)
+    }
+    if out.grids.is_empty() { fail invalid("$name has no image") }
+    out
+}
+
+/// A metadata item's value, for the file (`band` none) or a band, or empty.
+priv fn item_of(items: [Item], name: str, band: Option<u64>) -> str {
+    for m in items {
+        if m.name == name && m.band == band { return m.value.clone() }
+    }
+    ""
+}
+
+/// The first grid named `name`.
+priv fn index_of(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Where a GeoTIFF grid's nodes lie, as PROJ finds it, and whether its rows go up from the
+/// south.
+priv fn tiff_extent(name: str, es: [Entry], le: bool, img: Image) -> (gtx.crs.GridExtent, bool) fails { Error } {
+    let geographic = true
+    let area = false
+    if find_entry(es, TAG_GEOKEYS) is .Some(e) {
+        let k = ints(e, le)
+        if k.len() < 4 || k.len() % 4 != 0 || k[0] != 1 { fail invalid("$name's GeoTIFF keys are damaged") }
+        let i: u64 = 4
+        while i + 3 < k.len() {
+            if k[i] == 1024 {
+                if k[i + 3] == 1 {
+                    geographic = false
+                } else if k[i + 3] != 2 {
+                    fail unsupported("$name is in neither a geographic nor a projected CRS")
+                }
+            } else if k[i] == 1025 && k[i + 3] == 1 {
+                area = true
+            }
+            i += 4
+        }
+    }
+    let h_res = 0.0
+    let v_res = 0.0
+    let west = 0.0
+    let north = 0.0
+    let m = if find_entry(es, TAG_TRANSFORMATION) is .Some(e) { reals(e, le) } else { [] }
+    if m.len() == 16 {
+        if m[1] != 0.0 || m[4] != 0.0 { fail unsupported("$name's grid is rotated") }
+        west = m[3]
+        h_res = m[0]
+        north = m[7]
+        v_res = -m[5]
+    } else {
+        let s = if find_entry(es, TAG_PIXEL_SCALE) is .Some(e) { reals(e, le) } else { [] }
+        let p = if find_entry(es, TAG_TIEPOINT) is .Some(e) { reals(e, le) } else { [] }
+        if s.len() != 3 || p.len() != 6 { fail invalid("$name does not say where its grid lies") }
+        h_res = s[0]
+        v_res = s[1]
+        west = p[3] - p[0] * h_res
+        north = p[4] + p[1] * v_res
+    }
+    if area {
+        west += 0.5 * h_res
+        north -= 0.5 * v_res
+    }
+    let f = if geographic { GRID_DEG_TO_RAD } else { 1.0 }
+    let e = gtx.crs.GridExtent {
+        west: west * f, south: (north - v_res * (img.height - 1).to_f64()) * f, east: (west + h_res * (img.width - 1).to_f64()) * f
+        north: north * f, res_x: h_res * f, res_y: v_res.abs() * f, geographic
+    }
+    if v_res < 0.0 {
+        let n = e.north
+        e.north = e.south
+        e.south = n
+    }
+    grid_checked(name, e)?
+    (e, v_res < 0.0)
+}
+
+// ---- NTv2
+
+/// The grids of an NTv2 file: its subfiles, each nested in the one it names as its parent.
+priv fn ntv2_grids(name: str) -> gtx.crs.ShiftGrids needs { gtx.vfs.Source } fails { Error } {
+    let size = gtx.vfs.Source.size()
+    if size < 176 { fail invalid("$name is too short to be an NTv2 grid") }
+    let h = grid_bytes(name, 0, 176)?
+    if std.text.from_utf8_lossy(h.view_of()[56..63]) != "SECONDS" { fail unsupported("$name is an NTv2 grid not in seconds of arc, which GroundTruth does not read") }
+    let le = h[8] == 11
+    let count = ntv2_int(h, 32, le)
+    let out = gtx.crs.ShiftGrids { name: name.clone(), grids: [], top: [] }
+    let names: Vec<str> = []
+    let at: u64 = 176
+    let sec = GRID_DEG_TO_RAD / 3600.0
+    for _ in 0..count {
+        if at + 176 > size { fail invalid("$name is shorter than its header says") }
+        let s = grid_bytes(name, at, 176)?
+        if std.text.from_utf8_lossy(s.view_of()[0..8]) != "SUB_NAME" { fail invalid("$name's subfile header is damaged") }
+        let gname = std.text.from_utf8_lossy(s.view_of()[8..16])
+        let parent = std.text.from_utf8_lossy(s.view_of()[24..32])
+        // Longitudes are positive west in NTv2.
+        let e = gtx.crs.GridExtent {
+            west: -ntv2_f64(s, 112, le) * GRID_DEG_TO_RAD / 3600.0, south: ntv2_f64(s, 64, le) * GRID_DEG_TO_RAD / 3600.0
+            east: -ntv2_f64(s, 96, le) * GRID_DEG_TO_RAD / 3600.0, north: ntv2_f64(s, 80, le) * GRID_DEG_TO_RAD / 3600.0
+            res_x: ntv2_f64(s, 144, le) * GRID_DEG_TO_RAD / 3600.0, res_y: ntv2_f64(s, 128, le) * GRID_DEG_TO_RAD / 3600.0, geographic: true
+        }
+        grid_checked(name, e)?
+        let width = std.f64.floor(((e.east - e.west) * (1.0 / e.res_x) + 0.5).abs() + 1.0).to_u64()
+        let height = std.f64.floor(((e.north - e.south) * (1.0 / e.res_y) + 0.5).abs() + 1.0).to_u64()
+        let cells = ntv2_int(s, 160, le)
+        if cells / width != height { fail invalid("$name's subfile $gname has ${cells} nodes, not the ${width} by ${height} its extent gives") }
+        at += 176
+        if at + cells * 16 > size { fail invalid("$name is shorter than its subfiles say") }
+        let data = grid_bytes(name, at, cells * 16)?
+        at += cells * 16
+        let lon: Vec<f32> = Vec.with_capacity(width * height)
+        let lat: Vec<f32> = Vec.with_capacity(width * height)
+        for iy in 0..height {
+            // Each row runs from east to west.
+            for ix in 0..width {
+                let k = (iy * width + (width - 1 - ix)) * 16
+                lat.push((ntv2_f32(data, k, le).to_f64() * sec).to_f32())
+                lon.push(-(ntv2_f32(data, k + 4, le).to_f64() * sec).to_f32())
+            }
+        }
+        out.grids.push(gtx.crs.ShiftGrid { name: "$name, ${std.text.trim(gname)}", extent: e, width, height, lon, lat, children: [] })
+        let i = out.grids.len() - 1
+        if index_of(names, parent) is .Some(p) { out.grids[p].children.push(i) } else { out.top.push(i) }
+        names.push(gname)
+    }
+    if out.grids.is_empty() { fail invalid("$name has no subfile") }
+    out
+}
+
+/// NTv2 numbers sit 8 bytes into their 16-byte record.
+priv fn ntv2_int(b: [u8], at: u64, le: bool) -> u64 { rd32(b, at + 8, le) }
+
+priv fn ntv2_f64(b: [u8], at: u64, le: bool) -> f64 { std.f64.from_bits(rd64(b, at + 8, le)) }
+
+priv fn ntv2_f32(b: [u8], at: u64, le: bool) -> f32 { std.f32.from_bits(rd32(b, at, le).to_u32()) }
