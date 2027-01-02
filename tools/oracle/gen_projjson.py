@@ -25,7 +25,7 @@ from pyproj import CRS
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gen_crs import REGISTRY, ROOT, blood_str, proj_def  # noqa: E402
-from gen_wkt import DEFINITIONS, NAMED_BY_PROJ, UNLISTED, UTM  # noqa: E402
+from gen_wkt import DEFINITIONS, LEGACY, NAMED_BY_PROJ, PSEUDO_MERCATOR, UNLISTED, UTM  # noqa: E402
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -48,18 +48,19 @@ EXTRA = [
     "+proj=longlat +ellps=airy",
 ]
 
-# CRSs whose horizontal part GroundTruth reads: a compound CRS, and a CRS bound to WGS 84.
-WRAPPED = {
-    "EPSG:7405": "+proj=tmerc +lat_0=49 +lon_0=-2 +k_0=0.9996012717 +x_0=400000 +y_0=-100000 +datum=OSGB36 +units=m",
-}
-BOUND = ["+proj=longlat +datum=WGS84 +towgs84=1,2,3", "+proj=tmerc +lon_0=9 +ellps=bessel +towgs84=598.1,73.7,418.2"]
+# CRSs whose horizontal part GroundTruth reads: a compound CRS, by the code of its horizontal
+# part, and a CRS bound to WGS 84 that GroundTruth reads but writes as the legacy CRSs are written,
+# with the datum named after the ellipsoid.
+WRAPPED = {"EPSG:7405": "EPSG:27700"}
+BOUND = ["+proj=longlat +datum=WGS84 +towgs84=1,2,3", "+proj=tmerc +lon_0=9 +datum=potsdam +towgs84=598.1,73.7,418.2"]
 
 # CRSs GroundTruth reads no part of.
 UNSUPPORTED = ["EPSG:4978", "EPSG:5773"]
 
 # The geographic CRS each family of UTM zones is built on, by GroundTruth's datum name, with a
 # zone to take PROJ's PROJJSON for it from.
-UTM_BASES = {"WGS84": "EPSG:32631", "ETRS89": "EPSG:25832", "NAD83": "EPSG:26915"}
+UTM_BASES = {"WGS84": "EPSG:32631", "ETRS89": "EPSG:25832", "NAD83": "EPSG:26915", "NAD27": "EPSG:26717",
+             "ED50": "EPSG:23032"}
 
 
 def compact(d) -> str:
@@ -135,13 +136,27 @@ def write_tests() -> None:
             f"check_projjson_code({blood_str(code)}, {blood_str(projjson(code))})",
             f"check_to_projjson({blood_str(code)}, {blood_str(utm_expected(code))})",
         ])
-    for code, proj in {**UNLISTED, **WRAPPED}.items():
+    for code, proj in UNLISTED.items():
         test(f"reads PROJ's PROJJSON for {code}, which is not listed", [
             f"check_projjson_proj({blood_str(proj)}, {blood_str(projjson(code))})",
         ])
+    for code, horizontal in WRAPPED.items():
+        test(f"reads PROJ's PROJJSON for {code} as {horizontal}", [
+            f"check_projjson_code({blood_str(horizontal)}, {blood_str(projjson(code))})",
+        ])
     for spec in BOUND:
         test(f"reads PROJ's bound PROJJSON for {spec}", [
-            f"check_projjson_same({blood_str(spec.split(' +towgs84')[0])}, {blood_str(projjson(spec))})",
+            f"check_projjson_same({blood_str(spec)}, {blood_str(projjson(spec))})",
+        ])
+    for spec in LEGACY:
+        text = projjson(spec)
+        test(f"reads and writes PROJ's PROJJSON for the legacy CRS {spec}", [
+            f"check_projjson_same({blood_str(spec)}, {blood_str(text)})",
+            f"check_to_projjson({blood_str(spec)}, {blood_str(text)})",
+        ])
+    for spec in PSEUDO_MERCATOR:
+        test(f"reads PROJ's PROJJSON for {spec}", [
+            f"check_projjson_same({blood_str(spec)}, {blood_str(projjson(spec))})",
         ])
     for code in UNSUPPORTED:
         test(f"reads PROJ's PROJJSON for {code} as unsupported", [
