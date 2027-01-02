@@ -1,0 +1,411 @@
+/// Writing GPX 1.1: points as waypoints, lines as tracks, or as routes when their `kind` is
+/// `route`, and multilinestrings as tracks with a segment for each line. A multipoint is a
+/// waypoint for each of its points, with the feature's fields each time. GPX has no polygons, so a
+/// layer with one is not written.
+///
+/// The fields GPX has, from `name` to `dgpsid`, are written as them, where the element has them
+/// and the value is of their type; the rest are in each element's `extensions`, in GroundTruth's
+/// namespace, which `read` reads back as fields. Elevations are Z, and times are M, in seconds
+/// since 1970-01-01 UTC, or a waypoint's `time` field. GPX is always longitude and latitude on
+/// WGS 84, so a layer in another CRS is reprojected; a warning says so. Longitudes are written
+/// from -180 up to 180, as GPX's schema has them, so 180° is written as -180°, the same meridian;
+/// a feature with a latitude beyond 90°, or a coordinate that is not a number, is left out.
+namespace gtx.io.gpx
+
+/// How to write GPX.
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    /// Coordinate digits. Six decimal places of a degree are about 10 cm.
+    pub digits: gtx.geom.Digits
+}
+
+pub fn WriteOptions.defaults() -> WriteOptions { WriteOptions { digits: .Shortest } }
+
+/// GPX written, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+}
+
+/// The namespace of the extensions GroundTruth writes a layer's other fields in.
+pub const NAMESPACE: str = "https://github.com/rich-iannone/groundtruth"
+
+/// The fields of GPX's that a waypoint has after its elevation and time, in the order GPX 1.1
+/// gives them, and a route's and a track's.
+priv fn waypoint_order() -> Vec<u64> { [14, 15, 0, 1, 2, 3, 4, 7, 6, 9, 10, 11, 12, 13, 16, 17] }
+priv fn line_order() -> Vec<u64> { [0, 1, 2, 3, 4, 5, 6] }
+
+/// What the features are written from.
+priv struct Plan {
+    /// The field for each of GPX's own, when the layer has one.
+    own: Vec<Option<u64>>
+    kind: Option<u64>
+    /// Each field's name as an extension's.
+    tags: Vec<str>
+    z: bool
+    m: bool
+    digits: gtx.geom.Digits
+    reprojected: bool
+}
+
+/// What was lost or moved writing the features.
+priv struct Tally {
+    /// GPX's own fields whose values are not of their type, so are extensions.
+    moved: Vec<str>
+    moved_values: u64
+    no_geometry: u64
+    /// Features with a position GPX cannot hold.
+    outside: u64
+}
+
+/// `names` as code, listed: `a`, `a` and `b`, or `a`, `b` and `c`.
+priv fn listed(names: [str]) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// Notes a value of field `f` that is not of the type GPX gives it, so is an extension.
+priv fn moved(mut tally: Tally, l: gtx.table.Layer, f: u64, count: bool) {
+    if !count { return }
+    tally.moved_values += 1
+    let name = l.fields[f].name.clone()
+    if !tally.moved.contains(name) { tally.moved.push(name) }
+}
+
+/// The text value `v` of field `k`, one of GPX's own, is written as, or `.None` when it is not of
+/// the type GPX gives it.
+priv fn own_text(k: u64, v: gtx.table.Value) -> Option<str> {
+    let t = std.text.trim(v.to_text())
+    if k == 5 || k == 10 || k == 17 {
+        let x = number_of(v, t) ?? (return .None)
+        if x < 0.0 || x != x.floor() || x > 9007199254740992.0 || (k == 17 && x > 1023.0) { return .None }
+        return .Some("${x.to_u64()}")
+    }
+    if k >= 11 && k <= 16 {
+        let x = number_of(v, t) ?? (return .None)
+        if !x.is_finite() || (k == 14 && (x < 0.0 || x >= 360.0)) { return .None }
+        let out: str = ""
+        gtx.geom.push_num(mut out, x, .Shortest)
+        return .Some(out)
+    }
+    if k == 9 { return if t == "none" || t == "2d" || t == "3d" || t == "dgps" || t == "pps" { .Some(t) } else { .None } }
+    if k == TIME { return if seconds(t) is .Some(_) { .Some(t) } else { .None } }
+    .Some(t)
+}
+
+/// The number `v` is, or its text `t` reads as.
+priv fn number_of(v: gtx.table.Value, t: str) -> Option<f64> {
+    if v is .Bool(_) { return .None }
+    if v.as_f64() is .Some(x) { return .Some(x) }
+    (try { std.num.parse_f64(t)? }).ok()
+}
+
+/// `m`, seconds since 1970-01-01 UTC, as an RFC 3339 time in UTC, to the microsecond.
+priv fn time_text(m: f64) -> str {
+    let us = (m * 1e6).round()
+    std.time.format_rfc3339(std.time.Timestamp { ns: us.to_i64() * 1000i64 })
+}
+
+/// `l`'s geometries in longitude and latitude on WGS 84, with a warning that they were
+/// reprojected, or `.None` when they are already (see `gtx.table.Layer.lonlat_geoms`).
+priv fn lonlat(l: gtx.table.Layer, mut warnings: Vec<str>) -> Option<Vec<gtx.geom.Geometry>> fails { Error } {
+    if l.crs.is_wgs84_lonlat() { return .None }
+    warnings.push("GPX is always longitude and latitude on WGS 84, so the layer was reprojected from ${l.crs.label()}")
+    try { l.lonlat_geoms(mut warnings)? } catch {
+        gtx.crs.Error { code, message } => fail Error { code, message: "the layer cannot be reprojected to longitude and latitude, as GPX is: $message" },
+    }
+}
+
+/// Longitude `x` as GPX's schema has longitudes, from -180 up to but not including 180: the same
+/// meridian.
+priv fn wrapped(x: f64) -> f64 {
+    if x >= -180.0 && x < 180.0 { return x }
+    let w = x - 360.0 * ((x + 180.0) / 360.0).floor()
+    if w >= 180.0 { w - 360.0 } else { w }
+}
+
+/// Whether each of `g`'s positions is one GPX holds: finite, with a latitude from -90 to 90.
+priv fn fits(g: gtx.geom.Geometry) -> bool {
+    let ok = true
+    g.each_coord { c =>
+        if !(c.x.is_finite() && c.y >= -90.0 && c.y <= 90.0) { ok = false }
+    }
+    ok
+}
+
+priv fn has_polygon(g: gtx.geom.Geometry) -> bool {
+    match g {
+        .Polygon(_) | .MultiPolygon(_) => !g.is_empty(),
+        .Collection(parts) => for p in parts {
+            if has_polygon(p) { break true }
+        } else {
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The layer as GPX 1.1 text, and what was lost writing it. Fails with `gpx-geometry` when a
+/// feature has a polygon.
+pub fn write(l: gtx.table.Layer, options: WriteOptions) -> Written fails { Error } {
+    let warnings: Vec<str> = []
+    let projected = lonlat(l, mut warnings)?
+    let reprojected = projected != .None
+    let geoms: Vec<gtx.geom.Geometry> = projected ?? []
+    for i in 0..l.len() {
+        if has_polygon(l.geoms[i]) {
+            fail Error { code: "gpx-geometry", message: "GPX holds points, routes and tracks, not polygons, and feature ${i + 1} is one; `gtx boundary` makes polygons lines" }
+        }
+    }
+    let own: Vec<Option<u64>> = Vec.filled(FIELD_COUNT, Option<u64>.None)
+    let kind: Option<u64> = .None
+    let tags: Vec<str> = []
+    let renamed: Vec<str> = []
+    let renamed_as: Vec<str> = []
+    for f in 0..l.fields.len() {
+        let name = l.fields[f].name
+        let lower = std.text.ascii_lower_str(name)
+        let b: [u8] = lower
+        if lower == "kind" && kind == .None { kind = .Some(f) }
+        if field_of(b) is .Some(k) {
+            if own[k] == .None { own[k] = .Some(f) }
+        }
+        let tag = gtx.io.markup.name_of(name, "field")
+        if tag != name {
+            renamed.push(name.clone())
+            renamed_as.push(tag.clone())
+        }
+        tags.push(tag)
+    }
+    let plan = Plan { own, kind, tags, z: l.dims.has_z(), m: l.dims.has_m(), digits: options.digits, reprojected }
+    let tally = Tally { moved: [], moved_values: 0, no_geometry: 0, outside: 0 }
+    let usable: Vec<bool> = Vec.with_capacity(l.len())
+    for i in 0..l.len() {
+        let g = if plan.reprojected { geoms[i] } else { l.geoms[i] }
+        let ok = fits(g)
+        if !ok { tally.outside += 1 }
+        usable.push(ok)
+    }
+
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"GroundTruth\" xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:gt=\"$NAMESPACE\">\n"
+    if l.name != "" {
+        out.push("<metadata><name>")
+        gtx.io.markup.push_text(mut out, l.name)
+        out.push("</name></metadata>\n")
+    }
+    // GPX 1.1 has the waypoints first, then the routes, then the tracks.
+    for i in 0..l.len() {
+        let g = if plan.reprojected { geoms[i] } else { l.geoms[i] }
+        if g.is_empty() {
+            tally.no_geometry += 1
+            continue
+        }
+        if !usable[i] { continue }
+        let points = points_of(g)
+        for j in 0..points.len() { push_waypoint(mut out, l, plan, i, points[j], j == 0, mut tally) }
+    }
+    for i in 0..l.len() {
+        let g = if plan.reprojected { geoms[i] } else { l.geoms[i] }
+        if !usable[i] { continue }
+        if g is .LineString(cs) {
+            if cs.len() > 0 && is_route(l, plan, i) { push_line(mut out, l, plan, i, [cs.clone()], ROUTE, mut tally) }
+        }
+    }
+    for i in 0..l.len() {
+        let g = if plan.reprojected { geoms[i] } else { l.geoms[i] }
+        if !usable[i] || (g is .LineString(_) && is_route(l, plan, i)) { continue }
+        let lines = lines_of(g)
+        if lines.len() > 0 { push_line(mut out, l, plan, i, lines, TRACK, mut tally) }
+    }
+    out.push("</gpx>\n")
+
+    if tally.no_geometry > 0 { warnings.push("${plural(tally.no_geometry, "feature has", "features have")} no geometry, and ${if tally.no_geometry == 1 { "was" } else { "were" }} left out") }
+    if tally.outside > 0 {
+        warnings.push("${plural(tally.outside, "feature has", "features have")} a position GPX cannot hold, with a latitude beyond 90° or a coordinate that is not a number, and ${if tally.outside == 1 { "was" } else { "were" }} left out")
+    }
+    if renamed.len() > 0 {
+        let one = renamed.len() == 1
+        warnings.push("an extension is named as an XML element is, so ${if one { "field" } else { "fields" }} ${listed(renamed)} ${if one { "was" } else { "were" }} written as ${listed(renamed_as)}")
+    }
+    if tally.moved_values > 0 {
+        let one = tally.moved_values == 1
+        let types = if tally.moved.len() == 1 { "type GPX gives it" } else { "types GPX gives them" }
+        warnings.push("${plural(tally.moved_values, "value", "values")} of ${listed(tally.moved)} ${if one { "is" } else { "are" }} not of the $types, so ${if one { "it was written as an extension" } else { "they were written as extensions" }}")
+    }
+    Written { bytes: std.bytes.of_str(out), warnings }
+}
+
+priv fn is_route(l: gtx.table.Layer, plan: Plan, i: u64) -> bool {
+    let f = plan.kind ?? (return false)
+    std.text.ascii_lower_str(l.columns[f][i].to_text()) == "route"
+}
+
+priv fn points_of(g: gtx.geom.Geometry) -> Vec<gtx.geom.Coord> {
+    match g {
+        .Point(c) => [c],
+        .MultiPoint(cs) => cs.clone(),
+        .Collection(parts) => {
+            let out: Vec<gtx.geom.Coord> = []
+            for p in parts {
+                for c in points_of(p) { out.push(c) }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn lines_of(g: gtx.geom.Geometry) -> Vec<Vec<gtx.geom.Coord>> {
+    let out: Vec<Vec<gtx.geom.Coord>> = []
+    match g {
+        .LineString(cs) => if cs.len() > 0 { out.push(cs.clone()) },
+        .MultiLineString(ls) => for cs in ls {
+            if cs.len() > 0 { out.push(cs.clone()) }
+        },
+        .Collection(parts) => for p in parts {
+            for cs in move lines_of(p) { out.push(cs) }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Appends `<wpt>` or a route or track point, `<rtept>` or `<trkpt>`, at `c`, without closing it.
+priv fn push_point_start(mut out: str, tag: str, c: gtx.geom.Coord, plan: Plan) {
+    out.push("<$tag lat=\"")
+    gtx.geom.push_num(mut out, c.y, plan.digits)
+    out.push("\" lon=\"")
+    // A longitude just under 180 may round to it.
+    let lon: str = ""
+    gtx.geom.push_num(mut lon, wrapped(c.x), plan.digits)
+    out.push(if lon == "180" { "-180" } else { lon })
+    out.push("\">")
+    if plan.z && c.z.is_finite() {
+        out.push("<ele>")
+        gtx.geom.push_num(mut out, c.z, plan.digits)
+        out.push("</ele>")
+    }
+}
+
+priv fn push_element(mut out: str, tag: str, text: str) {
+    out.push("<$tag>")
+    gtx.io.markup.push_text(mut out, text)
+    out.push("</$tag>")
+}
+
+/// Appends field `k` of GPX's own for row `i`, when the layer has it and its value is of its
+/// type; a value that is not goes in `ext`, as the field's extension.
+priv fn push_own(mut out: str, l: gtx.table.Layer, plan: Plan, i: u64, k: u64, mut ext: Vec<u64>, count: bool, mut tally: Tally) {
+    let f = plan.own[k] ?? return
+    let v = l.columns[f][i]
+    if v.is_null() { return }
+    match own_text(k, v) {
+        .Some(text) => {
+            if k == LINK {
+                out.push("<link href=\"")
+                gtx.io.markup.push_attr(mut out, text)
+                out.push("\"/>")
+            } else {
+                push_element(mut out, field_name(k), text)
+            }
+        },
+        .None => {
+            ext.push(f)
+            moved(mut tally, l, f, count)
+        },
+    }
+}
+
+/// Appends the extensions of row `i`: each of `fields` with a value.
+priv fn push_extensions(mut out: str, l: gtx.table.Layer, plan: Plan, i: u64, fields: [u64]) {
+    let body: str = ""
+    for f in fields {
+        let v = l.columns[f][i]
+        if v.is_null() { continue }
+        if v is .Float(x) {
+            if !x.is_finite() { continue }
+        }
+        let tag = plan.tags[f]
+        body.push("<gt:$tag>")
+        gtx.io.markup.push_text(mut body, v.to_text())
+        body.push("</gt:$tag>")
+    }
+    if body != "" {
+        out.push("<extensions>")
+        out.push(body)
+        out.push("</extensions>")
+    }
+}
+
+/// The fields that are extensions for an element with GPX's own fields `order` (and `time` when
+/// `timed`): all but those and `kind`.
+priv fn others(l: gtx.table.Layer, plan: Plan, order: [u64], timed: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in 0..l.fields.len() {
+        if plan.kind == .Some(f) { continue }
+        let mine = for k in order {
+            if plan.own[k] == .Some(f) { break true }
+        } else {
+            timed && plan.own[TIME] == .Some(f)
+        }
+        if !mine { out.push(f) }
+    }
+    out
+}
+
+/// Appends a waypoint at `c` for row `i`; `count` is whether values moved to its extensions are
+/// counted, which they are once for a feature.
+priv fn push_waypoint(mut out: str, l: gtx.table.Layer, plan: Plan, i: u64, c: gtx.geom.Coord, count: bool, mut tally: Tally) {
+    push_point_start(mut out, "wpt", c, plan)
+    let order = waypoint_order()
+    let ext = others(l, plan, order, true)
+    // The `time` field, when it is a time, and else the point's M.
+    let time: Option<str> = match plan.own[TIME] {
+        .Some(f) => {
+            let v = l.columns[f][i]
+            if v.is_null() {
+                .None
+            } else if own_text(TIME, v) is .Some(t) {
+                .Some(t)
+            } else {
+                ext.push(f)
+                moved(mut tally, l, f, count)
+                .None
+            }
+        },
+        .None => .None,
+    }
+    if time is .Some(t) {
+        push_element(mut out, "time", t)
+    } else if plan.m && c.m.is_finite() {
+        push_element(mut out, "time", time_text(c.m))
+    }
+    for k in order { push_own(mut out, l, plan, i, k, mut ext, count, mut tally) }
+    push_extensions(mut out, l, plan, i, ext)
+    out.push("</wpt>\n")
+}
+
+priv fn push_line(mut out: str, l: gtx.table.Layer, plan: Plan, i: u64, lines: [Vec<gtx.geom.Coord>], kind: u64, mut tally: Tally) {
+    let route = kind == ROUTE
+    out.push(if route { "<rte>" } else { "<trk>" })
+    let order = line_order()
+    let ext = others(l, plan, order, false)
+    for k in order { push_own(mut out, l, plan, i, k, mut ext, true, mut tally) }
+    push_extensions(mut out, l, plan, i, ext)
+    out.push("\n")
+    for cs in lines {
+        if !route { out.push("<trkseg>\n") }
+        for c in cs {
+            push_point_start(mut out, if route { "rtept" } else { "trkpt" }, c, plan)
+            if plan.m && c.m.is_finite() { push_element(mut out, "time", time_text(c.m)) }
+            out.push(if route { "</rtept>\n" } else { "</trkpt>\n" })
+        }
+        if !route { out.push("</trkseg>\n") }
+    }
+    out.push(if route { "</rte>\n" } else { "</trk>\n" })
+}
