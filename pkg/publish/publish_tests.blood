@@ -1,0 +1,473 @@
+namespace gtx.publish
+
+/// JSON text `text`, decoded.
+priv fn json_of(text: str) -> std.json.Value fails { std.json.Bad } {
+    let b: [u8] = text
+    std.json.decode_value_bytes(b, 64)?
+}
+
+/// Whether JSON `v` is what `text` says.
+priv fn same_json(v: std.json.Value, text: str) -> bool fails { std.json.Bad } { v.encode() == json_of(text)?.encode() }
+
+/// A source named `name` of GeoJSON `text`.
+priv fn geojson_source(name: str, text: str) -> gtx.render.Source fails { gtx.io.geojson.Error } {
+    let b: [u8] = text
+    gtx.render.Source { name: name.clone(), layer: gtx.io.geojson.read(b, name.clone())?.layer }
+}
+
+/// Member `key` of `j`; null when it has none.
+priv fn at(j: std.json.Value, key: str) -> std.json.Value { member(j, key) ?? .Null }
+
+/// Whether `j` has member `key`.
+priv fn has(j: std.json.Value, key: str) -> bool { member(j, key) is .Some(_) }
+
+/// The file at `path` in `site`, its archive put together; none when it has no such file.
+priv fn site_file(site: Site, path: str) -> Option<Vec<u8>> {
+    if path == ARCHIVE_FILE && site.archive.len() > 0 { return .Some(archive_bytes(site.archive)) }
+    for (p, b) in site.files {
+        if p == path { return .Some(b.clone()) }
+    }
+    .None
+}
+
+/// The text of the file at `path` in `site`; empty when it has no such file.
+priv fn site_text(site: Site, path: str) -> str { if site_file(site, path) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+/// The paths of `site`'s files, in order, then its archive's, as `gtx publish` writes them.
+priv fn site_paths(site: Site) -> Vec<str> {
+    let out: Vec<str> = []
+    for (p, _) in site.files { out.push(p.clone()) }
+    if site.archive.len() > 0 { out.push(ARCHIVE_FILE.clone()) }
+    out
+}
+
+/// The layer of style `style` with id `id`; an empty object when it has none.
+priv fn style_layer(style: std.json.Value, id: str) -> std.json.Value {
+    for l in items_of(member(style, "layers") ?? list_json([])) {
+        if member_str(l, "id") == id { return l.clone() }
+    }
+    object_json([])
+}
+
+/// The ids of style `style`'s layers, in order.
+priv fn layer_ids(style: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in items_of(member(style, "layers") ?? list_json([])) { out.push(member_str(l, "id")) }
+    out
+}
+
+/// The text of `page` between `from` and the next `to`; empty when `page` has no `from`.
+priv fn between(page: str, from: str, to: str) -> str {
+    let parts = std.text.split(page, from)
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[1], to)[0].clone()
+}
+
+/// The map's settings in `page`, as JSON.
+priv fn page_config(page: str) -> std.json.Value fails { std.json.Bad } { json_of(between(page, "<script type=\"application/json\" id=\"gtx-config\">", "</script>"))? }
+
+/// Whether some note of `notes` says `text`.
+priv fn noted(notes: [str], text: str) -> bool {
+    for n in notes {
+        if std.text.contains(n, text) { return true }
+    }
+    false
+}
+
+/// Three parks in Toronto, two of them areas and one a point.
+priv const PARKS: str = r##"{"type": "FeatureCollection", "features": [
+  {"type": "Feature", "properties": {"name": "High Park", "acres": 400, "kind": "park"},
+   "geometry": {"type": "Polygon", "coordinates": [[[-79.44, 43.64], [-79.42, 43.64], [-79.42, 43.66], [-79.44, 43.66], [-79.44, 43.64]]]}},
+  {"type": "Feature", "properties": {"name": "Trinity Bellwoods", "acres": 37, "kind": "garden"},
+   "geometry": {"type": "Polygon", "coordinates": [[[-79.39, 43.645], [-79.385, 43.645], [-79.385, 43.649], [-79.39, 43.649], [-79.39, 43.645]]]}},
+  {"type": "Feature", "properties": {"name": "Kiosk", "acres": 0, "kind": "park"},
+   "geometry": {"type": "Point", "coordinates": [-79.37, 43.65]}}
+]}"##
+
+/// A style of the parks with a layer of each kind the web map draws otherwise than the style
+/// has it: a condition, circles at the middles, labels at points (with a filter of old by
+/// `$type`) and icons colored as the static map colors them.
+priv const PARKS_STYLE: str = r##"{
+  "version": 8, "name": "Parks",
+  "center": [-79.43, 43.65], "zoom": 11,
+  "sprite": "https://example.com/sprite",
+  "sources": {"parks": {"type": "geojson", "data": "parks.geojson", "attribution": "City of Toronto"}},
+  "layers": [
+    {"id": "background", "type": "background", "paint": {"background-color": "#f4f1ea"}},
+    {"id": "parks-fill", "type": "fill", "source": "parks", "filter": ["==", ["geometry-type"], "Polygon"], "paint": {"fill-color": "#a8d5a2"}},
+    {"id": "big-parks", "type": "line", "source": "parks", "gtx:where": "acres > 100", "paint": {"line-color": "#2d6a2d", "line-width": 2}},
+    {"id": "parks-centers", "type": "circle", "source": "parks", "gtx:placement": "center", "paint": {"circle-radius": 3, "circle-color": "#2d6a2d"}},
+    {"id": "parks-label", "type": "symbol", "source": "parks", "filter": ["==", "$type", "Polygon"],
+     "layout": {"text-field": "{name}", "text-font": ["Noto Sans Bold"]}, "paint": {"text-color": "#1b3d1b"}},
+    {"id": "parks-icons", "type": "symbol", "source": "parks", "layout": {"icon-image": "{kind}"},
+     "paint": {"icon-color": "#2d6a2d", "icon-halo-color": "#ffffff", "icon-halo-width": 2}}
+  ]
+}"##
+
+priv fn parks_site(o: Options) -> Site fails { Error, gtx.io.geojson.Error } {
+    publish(PARKS_STYLE, [geojson_source("parks", PARKS)?], [], o)?
+}
+
+test "the page's script and style sheet, as built in, are the files in web/" {
+    provide { std.sys.Host } {
+        assert GTX_MAP_JS == std.sys.Fs.read_text("pkg/publish/web/gtx-map.js")?
+        assert GTX_MAP_CSS == std.sys.Fs.read_text("pkg/publish/web/gtx-map.css")?
+        assert DEJAVU_LICENSE == std.sys.Fs.read_text("pkg/render/LICENSE-DejaVu.txt")?
+        assert MAKI_LICENSE == std.sys.Fs.read_text("pkg/render/LICENSE-Maki.txt")?
+        assert MAPLIBRE_LICENSE == std.sys.Fs.read_text("pkg/publish/LICENSE-MapLibre.txt")?
+    }
+    // MapLibre, as built in, unpacks.
+    let js = std.text.from_utf8_lossy(unpacked_lib(MAPLIBRE_JS)?)
+    assert std.text.contains(js, "setWorkerUrl") && std.text.contains(js, "addProtocol")
+    assert unpacked_lib(MAPLIBRE_WORKER)?.len() > 100000
+    assert std.text.contains(std.text.from_utf8_lossy(unpacked_lib(MAPLIBRE_CSS)?), ".maplibregl-map")
+}
+
+test "filters are read as MapLibre reads them, as expressions or filters of old" {
+    let kinds: Vec<(str, u64)> = [
+        ("true", 0), ("[\"has\", \"name\"]", 0), ("[\"all\", [\"has\", \"a\"], [\"has\", \"b\"]]", 0),
+        ("[\"==\", \"name\", \"x\"]", 1), ("[\"==\", \"$$type\", \"Polygon\"]", 1), ("[\"in\", \"kind\", \"a\", \"b\"]", 1),
+        ("[\"!has\", \"name\"]", 1), ("[\"has\", \"$$id\"]", 1), ("[\"any\", [\"has\", \"a\"], [\"<\", \"n\", 3]]", 1), ("[]", 1),
+        ("[\"==\", [\"get\", \"name\"], \"x\"]", 2), ("[\"in\", [\"get\", \"kind\"], [\"literal\", [\"a\"]]]", 2),
+        ("[\"in\", \"a\", [\"get\", \"kinds\"]]", 2), ("[\"==\", \"name\", \"x\", \"y\"]", 2), ("[\"all\", [\"has\", \"a\"], [\">\", [\"get\", \"n\"], 3]]", 2),
+        ("[\"match\", [\"get\", \"k\"], \"a\", true, false]", 2),
+    ]
+    for (text, kind) in kinds { assert filter_kind(json_of(text)?) == kind }
+    // A condition is added to a filter in the form it has.
+    assert same_json(with_condition(.None, "gtx:where:0"), "[\"==\", [\"get\", \"gtx:where:0\"], true]")?
+    assert same_json(with_condition(.Some(json_of("[\"==\", \"kind\", \"park\"]")?), "gtx:where:1"), "[\"all\", [\"==\", \"kind\", \"park\"], [\"==\", \"gtx:where:1\", true]]")?
+    assert same_json(with_condition(.Some(json_of("[\">\", [\"get\", \"n\"], 3]")?), "gtx:where:1"), "[\"all\", [\">\", [\"get\", \"n\"], 3], [\"==\", [\"get\", \"gtx:where:1\"], true]]")?
+    // A layer made from a source's reads each feature's type from `gtx:type`.
+    assert same_json(retyped_filter(json_of("[\"all\", [\"==\", [\"geometry-type\"], \"Polygon\"], [\"literal\", [\"geometry-type\"]]]")?), "[\"all\", [\"==\", [\"get\", \"gtx:type\"], \"Polygon\"], [\"literal\", [\"geometry-type\"]]]")?
+    assert same_json(retyped_filter(json_of("[\"any\", [\"==\", \"$$type\", \"Point\"], [\"in\", \"$$type\", \"Polygon\", \"LineString\"]]")?), "[\"any\", [\"==\", \"gtx:type\", \"Point\"], [\"in\", \"gtx:type\", \"Polygon\", \"LineString\"]]")?
+}
+
+test "the fields a layer reads are found in its expressions, functions and strings" {
+    let j = json_of(r##"{"id": "x", "type": "symbol", "source": "s",
+        "filter": ["all", ["==", "kind", "park"], [">", ["get", "acres"], 10], ["has", "$id"]],
+        "layout": {"text-field": "{name} ({ref})", "text-size": {"property": "rank", "stops": [[1, 10], [5, 14]]}},
+        "paint": {"text-color": ["match", ["get", "class"], "a", "#000", ["literal", ["get", "no"]]]}}"##)?
+    let found = layer_fields(j, .None)
+    for f in ["kind", "acres", "name", "ref", "rank", "class"] { assert found.contains(f) }
+    assert !found.contains("$$id") && !found.contains("no") && !found.contains("#000")
+}
+
+test "icons are named for the page to draw, in the colors of the static map" {
+    let r = Rewritten { layers: [], pick: [], titles: [], regular: false, bold: false }
+    let notes: Vec<str> = []
+    let shops = json_of(r##"{"id": "shops", "type": "symbol", "source": "s", "layout": {"icon-image": "shop"},
+        "paint": {"icon-color": "#c00000", "text-halo-color": "#ffffff", "text-halo-width": 1.5}}"##)?
+    let out = symbol_layer(shops, mut r, mut notes)
+    assert same_json(at(at(out, "layout"), "icon-image"), "\"gtx:shop|#c00000||0|#ffffff\"")?
+    assert same_json(at(out, "paint"), "{\"text-halo-color\": \"#ffffff\", \"text-halo-width\": 1.5}")?
+    // No labels, so no font.
+    assert !has(at(out, "layout"), "text-font") && !r.regular && !r.bold
+    assert notes.len() == 0
+
+    // A name from the features, and a color that changes with the zoom, which is left at its
+    // default.
+    let kinds = json_of(r##"{"id": "kinds", "type": "symbol", "source": "s", "layout": {"icon-image": "{kind}", "text-field": "{name}"},
+        "paint": {"icon-color": ["interpolate", ["linear"], ["zoom"], 5, "#000000", 10, "#c00000"], "icon-halo-color": "#ffffff", "icon-halo-width": 2}}"##)?
+    let out2 = symbol_layer(kinds, mut r, mut notes)
+    let name = "[\"to-string\", [\"get\", \"kind\"]]"
+    assert same_json(at(at(out2, "layout"), "icon-image"), "[\"case\", [\"==\", [\"concat\", $name], \"\"], \"\", [\"concat\", \"gtx:\", $name, \"|#000000|#ffffff|2|\"]]")?
+    assert same_json(at(at(out2, "layout"), "text-font"), "[\"DejaVu Sans\"]")?
+    assert r.regular && !r.bold
+    assert notes.len() == 1 && std.text.contains(notes[0], "layer `kinds`: `icon-color` changes with the zoom")
+}
+
+test "a map is published as a folder of the page, the style, the tiles and MapLibre" {
+    let site = parks_site(Options { title: "Parks", max_zoom: .Some(12) })?
+    assert site_paths(site) == [
+        "index.html", "style.json", "lib/maplibre-gl.mjs", "lib/maplibre-gl-worker.mjs", "lib/maplibre-gl.css",
+        "lib/gtx-map.js", "lib/gtx-map.css", "lib/LICENSE-MapLibre.txt", "lib/LICENSE-Maki.txt", "fonts/LICENSE-DejaVu.txt",
+        "fonts/DejaVuSans-Bold.ttf", "data.pmtiles",
+    ]
+    assert site.min_zoom == 0 && site.max_zoom == 12 && site.tiles > 0
+    assert site_file(site, "fonts/DejaVuSans-Bold.ttf") == .Some(gtx.render.font_file(.Bold))
+    assert site_text(site, "lib/gtx-map.js") == GTX_MAP_JS
+
+    // The page loads MapLibre and the map's script from `lib/`.
+    let page = site_text(site, "index.html")
+    assert std.text.contains(page, "<title>Parks</title>")
+    assert std.text.contains(page, "<link rel=\"stylesheet\" href=\"lib/maplibre-gl.css\">")
+    assert std.text.contains(page, "<script type=\"module\" src=\"lib/gtx-map.js\"></script>")
+    assert std.text.contains(page, "location.protocol === \"file:\"")
+    let config = page_config(page)?
+    assert member_str(config, "title") == "Parks" && at(config, "single").as_bool() == .Some(false)
+    assert !has(config, "style") && at(config, "maxzoom").as_f64() == .Some(12.0)
+    assert same_json(at(config, "pick"), "[\"parks-fill\", \"big-parks\", \"parks-centers\"]")?
+    assert member_str(at(config, "titles"), "parks-fill") == gtx.render.layer_title("parks-fill")
+    // The sources' credit is the tiles' own.
+    assert member_str(config, "attribution") == ""
+    let icons = at(config, "icons")
+    assert members_of(icons).len() == 2 && std.text.starts_with(member_str(icons, "park"), "M")
+    let b = items_of(at(config, "bounds"))
+    assert std.f64.abs((b[0].as_f64() ?? 0.0) + 79.44) < 1e-9 && std.f64.abs((b[3].as_f64() ?? 0.0) - 43.66) < 1e-9
+    let legend = items_of(at(config, "legend"))
+    assert legend.len() > 0 && items_of(at(legend[0], "keys")).len() > 0
+
+    // The style reads the tiles, with what the static map works out for itself made plain.
+    let style = json_of(site_text(site, "style.json"))?
+    assert layer_ids(style) == ["background", "parks-fill", "big-parks", "parks-centers", "parks-label", "parks-icons"]
+    assert same_json(at(style, "sources"), "{\"gtx-tiles\": {\"type\": \"vector\", \"url\": \"pmtiles://data.pmtiles\", \"attribution\": \"City of Toronto\"}}")?
+    assert same_json(at(style, "center"), "[-79.43, 43.65]")? && !has(style, "sprite")
+    assert same_json(style_layer(style, "parks-fill"), r##"{"id": "parks-fill", "type": "fill", "source": "gtx-tiles", "source-layer": "parks",
+        "filter": ["==", ["geometry-type"], "Polygon"], "paint": {"fill-color": "#a8d5a2"}}"##)?
+    assert same_json(style_layer(style, "big-parks"), r##"{"id": "big-parks", "type": "line", "source": "gtx-tiles", "source-layer": "parks",
+        "filter": ["==", ["get", "gtx:where:0"], true], "paint": {"line-color": "#2d6a2d", "line-width": 2}}"##)?
+    assert member_str(style_layer(style, "parks-centers"), "source-layer") == "parks:centers"
+    assert !has(style_layer(style, "parks-centers"), "gtx:placement")
+    let label = style_layer(style, "parks-label")
+    assert member_str(label, "source-layer") == "parks:labels"
+    assert same_json(at(label, "filter"), "[\"==\", \"gtx:type\", \"Polygon\"]")?
+    assert same_json(at(at(label, "layout"), "text-font"), "[\"DejaVu Sans Bold\"]")?
+    assert member_str(style_layer(style, "parks-icons"), "source-layer") == "parks:labels"
+    let faces = at(style, "font-faces")
+    assert members_of(faces).len() == 1
+    let face = items_of(at(faces, "DejaVu Sans Bold"))[0]
+    assert member_str(face, "url") == "fonts/DejaVuSans-Bold.ttf" && items_of(at(face, "unicode-range"))[0].as_str() == .Some("U+0020-007E")
+    assert noted(site.notes, "`sprite` is left out") && !noted(site.notes, "has no property")
+}
+
+test "the tiles of a site are a PMTiles archive with a layer for each source and for each made from one" {
+    let site = parks_site(Options { max_zoom: .Some(12) })?
+    let bytes = site_file(site, "data.pmtiles") ?? []
+    let h = gtx.tiles.read_header(bytes)?
+    assert h.tile_type == gtx.tiles.TYPE_MVT && h.min_zoom == 0 && h.max_zoom == 12
+    assert h.bounds.minx < -79.43 && h.bounds.maxx > -79.38 && h.center_zoom > 0 && h.center_zoom <= 12
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = gtx.tiles.Archive.open()?
+        let meta = json_of(a.metadata)?
+        // Named for the style, which has no title given.
+        assert member_str(meta, "name") == "Parks" && member_str(meta, "attribution") == "City of Toronto"
+        let names: Vec<str> = []
+        for l in items_of(at(meta, "vector_layers")) { names.push(member_str(l, "id")) }
+        assert names == ["parks", "parks:labels", "parks:centers"]
+        let t = gtx.tiles.TileId.at(-79.41, 43.65, 12)
+        let raw = a.tile(t)? ?? []
+        assert gtx.tiles.layer_names(raw)?.len() == 3
+        let text = gtx.table.Field { name: "name", kind: .Str }
+        let kind = gtx.table.Field { name: TYPE_FIELD, kind: .Str }
+        let labels = gtx.tiles.decode(raw, t, [gtx.tiles.Wanted { name: "parks:labels", fields: [text.clone(), kind.clone()] }], 0.0)?[0]
+        // A label point for each park, the areas' inside them, with the type of each.
+        assert labels.len() == 3
+        for i in 0..labels.len() {
+            let name = if labels.columns[0][i] is .Str(s) { s.clone() } else { "" }
+            let typ = if labels.columns[1][i] is .Str(s) { s.clone() } else { "" }
+            assert typ == (if name == "Kiosk" { "Point" } else { "Polygon" })
+            if name == "High Park" {
+                let c = labels.geoms[i].anchor() ?? gtx.geom.xy(0.0, 0.0)
+                assert c.x > -79.44 && c.x < -79.42 && c.y > 43.64 && c.y < 43.66
+            }
+        }
+        let centers = gtx.tiles.decode(raw, t, [gtx.tiles.Wanted { name: "parks:centers", fields: [text] }], 0.0)?[0]
+        assert centers.len() == 3
+    }
+    // Small features are labeled from the zoom at which they are big enough to be.
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = gtx.tiles.Archive.open()?
+        let t = gtx.tiles.TileId.at(-79.41, 43.65, 4)
+        let raw = a.tile(t)? ?? []
+        let labels = gtx.tiles.decode(raw, t, [gtx.tiles.Wanted { name: "parks:labels", fields: [gtx.table.Field { name: "name", kind: .Str }] }], 0.0)?[0]
+        assert labels.len() == 1 && labels.columns[0][0] == .Str("Kiosk")
+    }
+}
+
+test "a map is published as one page that holds all it needs" {
+    let site = parks_site(Options { title: "Parks & <Gardens>", max_zoom: .Some(12), single: true })?
+    assert site_paths(site) == ["index.html"]
+    let page = site_text(site, "index.html")
+    assert std.text.contains(page, "<title>Parks &amp; &lt;Gardens&gt;</title>")
+    for id in ["gtx-lib", "gtx-worker", "gtx-tiles", "gtx-file-0"] { assert std.text.contains(page, "<script type=\"application/octet-stream\" id=\"$id\">") }
+    assert !std.text.contains(page, "id=\"gtx-file-1\"") && !std.text.contains(page, "lib/gtx-map.js")
+    assert std.text.contains(page, ".maplibregl-map") && std.text.contains(page, "This page holds MapLibre GL JS $MAPLIBRE_VERSION")
+    // Nothing in the settings ends their script.
+    let raw_config = between(page, "id=\"gtx-config\">", "</script>")
+    assert !std.text.contains(raw_config, "<") && std.text.contains(raw_config, "\\u003cGardens>")
+    let config = page_config(page)?
+    assert member_str(config, "title") == "Parks & <Gardens>" && at(config, "single").as_bool() == .Some(true)
+    assert same_json(at(config, "files"), "{\"fonts/DejaVuSans-Bold.ttf\": \"gtx-file-0\"}")?
+    assert layer_ids(at(config, "style")).len() == 6
+    // The tiles are those of the folder, in base64.
+    let folder = parks_site(Options { title: "Parks & <Gardens>", max_zoom: .Some(12) })?
+    let tiles_text = std.text.trim(between(page, "id=\"gtx-tiles\">", "</script>"))
+    let b: [u8] = tiles_text
+    assert std.enc.base64_decode_vec(b, .Standard)? == (site_file(folder, "data.pmtiles") ?? [])
+}
+
+test "a style's camera and light are kept, and what a web map has otherwise is noted" {
+    let style = r##"{"version": 8, "name": "World", "gtx:crs": "EPSG:8857", "zoom": 1.5, "bearing": 10, "light": {"intensity": 0.2},
+      "glyphs": "https://example.com/{fontstack}/{range}.pbf", "projection": {"type": "mercator"},
+      "sources": {"sphere": {"type": "gtx:sphere"}, "grid": {"type": "gtx:graticule", "step": 30},
+        "relief": {"type": "raster", "tiles": ["https://example.com/{z}/{x}/{y}.png"], "tileSize": 256}},
+      "layers": [
+        {"id": "ocean", "type": "fill", "source": "sphere", "paint": {"fill-color": "#cfe3f3"}},
+        {"id": "edge", "type": "line", "source": "sphere", "paint": {"line-color": "#333333"}},
+        {"id": "relief", "type": "raster", "source": "relief"},
+        {"id": "grid", "type": "line", "source": "grid", "paint": {"line-color": "#888888"}}
+      ]}"##
+    let site = publish(style, [], [], Options { globe: true, max_zoom: .Some(2) })?
+    let s = json_of(site_text(site, "style.json"))?
+    assert layer_ids(s) == ["ocean", "relief", "grid"]
+    assert same_json(at(s, "projection"), "{\"type\": \"globe\"}")? && !has(s, "gtx:crs") && !has(s, "glyphs")
+    assert at(s, "zoom").as_f64() == .Some(1.5) && at(s, "bearing").as_f64() == .Some(10.0) && has(s, "light")
+    // No labels, so no fonts; no GeoJSON, so no tiles in the style.
+    assert !has(s, "font-faces") && !site_paths(site).contains("fonts/LICENSE-DejaVu.txt")
+    let sources = at(s, "sources")
+    let names: Vec<str> = []
+    for (n, _) in members_of(sources) { names.push(n.clone()) }
+    assert names == ["sphere", "grid", "relief"]
+    assert member_str(at(at(sources, "sphere"), "data"), "type") == "Feature"
+    let grid = at(at(at(sources, "grid"), "data"), "geometry")
+    assert member_str(grid, "type") == "MultiLineString"
+    // Meridians every 30 degrees from 180° W, and parallels from 60° S to 60° N.
+    assert items_of(at(grid, "coordinates")).len() == 12 + 5
+    assert at(at(sources, "relief"), "tileSize").as_f64() == .Some(256.0)
+    assert noted(site.notes, "`gtx:crs`, `EPSG:8857`, is left out") && noted(site.notes, "layer `edge` is left out")
+    assert noted(site.notes, "reads its `raster` data from where the style says")
+    // A map without a globe keeps the style's projection.
+    let flat = publish(style, [], [], Options { max_zoom: .Some(2) })?
+    assert same_json(at(json_of(site_text(flat, "style.json"))?, "projection"), "{\"type\": \"mercator\"}")?
+}
+
+test "a layer that reads a property its source does not have is noted" {
+    let style = r##"{"version": 8, "sources": {"parks": {"type": "geojson", "data": "parks.geojson"}},
+      "layers": [{"id": "p", "type": "fill", "source": "parks", "paint": {"fill-color": ["match", ["get", "knd"], "park", "#00aa00", "#cccccc"]}}]}"##
+    let site = publish(style, [geojson_source("parks", PARKS)?], [], Options { max_zoom: .Some(10) })?
+    assert noted(site.notes, "layer `p`: source `parks` has no property `knd`, so it reads as null; did you mean `kind`?")
+}
+
+test "a style's GeoJSON may be in it, and credits are joined" {
+    let style = r##"{"version": 8, "sources": {"here": {"type": "geojson", "attribution": "Survey",
+        "data": {"type": "Feature", "properties": {"n": 1}, "geometry": {"type": "Point", "coordinates": [2.35, 48.85]}}}},
+      "layers": [{"id": "dot", "type": "circle", "source": "here"}]}"##
+    let site = publish(style, [], [], Options { attribution: "Me", max_zoom: .Some(8) })?
+    let s = json_of(site_text(site, "style.json"))?
+    assert member_str(at(at(s, "sources"), "gtx-tiles"), "attribution") == "Me | Survey"
+    assert member_str(page_config(site_text(site, "index.html"))?, "attribution") == ""
+    // The page is titled for the map, not the default style.
+    assert std.text.contains(site_text(site, "index.html"), "<title>Map</title>")
+    let bad = try { publish(style, [], [], Options { min_zoom: 9, max_zoom: .Some(8) })? }
+    if bad is .Err(e) { assert e.code == "publish-zoom" } else { assert false }
+    let deep = try { publish(style, [], [], Options { max_zoom: .Some(19) })? }
+    if deep is .Err(e) { assert e.code == "publish-zoom" } else { assert false }
+}
+
+test "the default style of a map is published" {
+    let parks = geojson_source("parks", PARKS)?
+    let text = gtx.render.default_style_json([parks.clone()], .None)
+    let site = publish(text, [parks], [], Options { max_zoom: .Some(12) })?
+    let s = json_of(site_text(site, "style.json"))?
+    assert layer_ids(s).len() > 2 && site.notes.len() == 0
+    for l in items_of(at(s, "layers")) {
+        if member_str(l, "type") != "background" { assert member_str(l, "source") == "gtx-tiles" }
+    }
+}
+
+test "sources cut into tiles alone, for a style of one's own" {
+    let t = archive([geojson_source("parks", PARKS)?], Options { title: "Parks only", max_zoom: .Some(10) })?
+    assert t.max_zoom == 10 && t.tiles == 11 && t.tile_bytes > 0
+    let bytes = archive_bytes(t.parts)
+    assert bytes.len() == t.size && t.parts.len() > 1
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = gtx.tiles.Archive.open()?
+        let meta = json_of(a.metadata)?
+        assert member_str(meta, "name") == "Parks only" && items_of(at(meta, "vector_layers")).len() == 1
+    }
+}
+
+/// A picture `w` pixels across, each of its rows a gray as `grays` has it.
+priv fn gray_rows(w: u32, grays: [u8]) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for g in grays {
+        for _ in 0..w.to_u64() {
+            pixels.push(g)
+            pixels.push(g)
+            pixels.push(g)
+            pixels.push(255)
+        }
+    }
+    image.png_encode(image.Image { w, h: grays.len().to_u32(), pixels })?
+}
+
+/// The gray of row `r` of picture `img`, 2 pixels across.
+priv fn gray_at(img: image.Image, r: u64) -> u8 { img.pixels[8 * r] }
+
+test "pictures are made over for Web Mercator, their rows evenly spaced in its y" {
+    let png = gray_rows(2, [0u8, 80, 160, 240])?
+    let (made, b, jpeg) = mercator_picture("relief", png, gtx.geom.Bbox.of(-10.0, -60.0, 10.0, 60.0))?
+    assert !jpeg && b == gtx.geom.Bbox.of(-10.0, -60.0, 10.0, 60.0)
+    let img = image.decode(made, image.Caps.default())?
+    assert img.w == 2 && img.h == 4
+    // Mercator stretches the rows nearer the poles, so the inner rows move toward the middle.
+    assert gray_at(img, 0) == 0 && gray_at(img, 3) == 240
+    assert gray_at(img, 1) > 60 && gray_at(img, 1) < 80 && gray_at(img, 2) > 160 && gray_at(img, 2) < 180
+    // Held to the latitudes Web Mercator reaches.
+    let (_, tall, _) = mercator_picture("world", png, gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0))?
+    assert std.f64.abs(tall.maxy - MERCATOR_LAT) < 1e-9 && std.f64.abs(tall.miny + MERCATOR_LAT) < 1e-9
+    let polar = try { mercator_picture("ice", png, gtx.geom.Bbox.of(-180.0, 86.0, 180.0, 90.0))? }
+    if polar is .Err(e) { assert e.code == "publish-picture" } else { assert false }
+    let junk: Vec<u8> = [1, 2, 3]
+    let bad = try { mercator_picture("junk", junk, gtx.geom.Bbox.of(0.0, 0.0, 1.0, 1.0))? }
+    if bad is .Err(e) { assert e.code == "publish-picture" && std.text.contains(e.message, "source `junk`") } else { assert false }
+}
+
+test "a style's pictures are put in the site, made over, at the box they then show" {
+    let style = r##"{"version": 8, "sources": {
+        "shade": {"type": "image", "url": "shade.png", "coordinates": [[-10, 60], [10, 60], [10, -60], [-10, -60]]},
+        "tilted": {"type": "image", "url": "tilted.png", "coordinates": [[-10, 60], [12, 58], [10, -60], [-10, -60]]},
+        "missing": {"type": "image", "url": "missing.png", "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]]}},
+      "layers": [{"id": "shade", "type": "raster", "source": "shade"}, {"id": "tilted", "type": "raster", "source": "tilted"},
+        {"id": "missing", "type": "raster", "source": "missing"}]}"##
+    let png = gray_rows(2, [0u8, 80, 160, 240])?
+    let site = publish(style, [], [("shade", png.clone()), ("tilted", png.clone())], Options { max_zoom: .Some(4) })?
+    assert site_paths(site).contains("pictures/shade.png") && site_paths(site).contains("pictures/tilted.png")
+    // A tilted picture is kept as it was given; the web map draws it at its corners.
+    assert site_file(site, "pictures/tilted.png") == .Some(png)
+    let s = json_of(site_text(site, "style.json"))?
+    let shade = at(at(s, "sources"), "shade")
+    assert member_str(shade, "url") == "pictures/shade.png"
+    assert same_json(at(shade, "coordinates"), "[[-10, 60], [10, 60], [10, -60], [-10, -60]]")?
+    assert member_str(at(at(s, "sources"), "tilted"), "url") == "pictures/tilted.png"
+    assert layer_ids(s) == ["shade", "tilted"] && noted(site.notes, "its picture, `missing.png`, was not given")
+    let b = items_of(at(page_config(site_text(site, "index.html"))?, "bounds"))
+    assert b[0].as_f64() == .Some(-10.0) && b[3].as_f64() == .Some(60.0)
+}
+
+test "a source's name is made a file name" {
+    assert file_name("shade") == "shade" && file_name("hill shade/2") == "hill-shade-2" && file_name(".x") == "picture.x" && file_name("") == "picture"
+}
+
+test "a map's hidden layers are left out, with the sources only they drew" {
+    let style = r##"{"version": 8, "name": "Parks", "sources": {
+        "parks": {"type": "geojson", "data": "parks.geojson"},
+        "grid": {"type": "gtx:graticule", "step": 30},
+        "world": {"type": "gtx:sphere"}},
+      "layers": [
+        {"id": "parks-fill", "type": "fill", "source": "parks"},
+        {"id": "parks-label", "type": "symbol", "source": "parks", "layout": {"text-field": "{name}"}},
+        {"id": "grid", "type": "line", "source": "grid"},
+        {"id": "outline", "type": "line", "source": "world"}]}"##
+    let doc = json_of(without_layers(style, ["parks-label", "grid"])?)?
+    assert layer_ids(doc) == ["parks-fill", "outline"] && member_str(doc, "name") == "Parks"
+    let names: Vec<str> = []
+    for (n, _) in members_of(at(doc, "sources")) { names.push(n.clone()) }
+    assert names == ["parks", "world"]
+    // With none left out, the style is as it was.
+    assert same_json(json_of(without_layers(style, [])?)?, style)?
+    let bad = try { without_layers("{", [])? }
+    if bad is .Err(e) { assert e.code == "style-syntax" } else { assert false }
+}
+
+test "a web map opens on the view it is given, held to Web Mercator's latitudes" {
+    let view = gtx.geom.Bbox.of(-80.0, 43.0, -79.0, 89.0)
+    let site = parks_site(Options { max_zoom: .Some(8), view: .Some(view) })?
+    let b = items_of(at(page_config(site_text(site, "index.html"))?, "bounds"))
+    assert b[0].as_f64() == .Some(-80.0) && b[1].as_f64() == .Some(43.0) && b[2].as_f64() == .Some(-79.0)
+    assert std.f64.abs((b[3].as_f64() ?? 0.0) - MERCATOR_LAT) < 1e-9
+    // An empty view is none: the map opens on its data.
+    let plain = parks_site(Options { max_zoom: .Some(8), view: .Some(gtx.geom.Bbox.empty()) })?
+    let p = items_of(at(page_config(site_text(plain, "index.html"))?, "bounds"))
+    assert std.f64.abs((p[0].as_f64() ?? 0.0) + 79.44) < 1e-9
+}
