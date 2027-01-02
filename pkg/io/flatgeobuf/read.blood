@@ -175,9 +175,18 @@ pub fn open_from(crs: Option<gtx.crs.Crs>) -> Opened needs { gtx.vfs.Source } fa
     Opened { h, crs: used, count, indexed: index_size > 0, warnings, index_start, index_size, size: total }
 }
 
+/// How many bytes of a file's features are read at a time when all of them are read: more only
+/// for a feature that is bigger.
+priv const READ_WINDOW: u64 = 16777216
+
 /// Reads the features of the file `o` was opened from into a layer called `name`: those whose
 /// bounding boxes meet `bbox`, given in `o.crs`, or all of them.
 pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Read needs { gtx.vfs.Source } fails { Error } {
+    read_in_windows(o, name, bbox, READ_WINDOW)?
+}
+
+/// `read_opened`, all the features read `window` bytes at a time.
+priv fn read_in_windows(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>, window: u64) -> Read needs { gtx.vfs.Source } fails { Error } {
     let l = gtx.table.Layer.new(name, o.crs.clone())
     for c in o.h.columns {
         let kind: gtx.table.FieldType = match c.kind {
@@ -196,13 +205,15 @@ pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Re
     if bbox is .Some(q) && o.index_size > 0 {
         read_found(o, q, mut l, mut tally)?
     } else {
-        let src = span(start, o.size - start)?
-        let pos: u64 = 0
-        let n: u64 = 0
-        while pos < src.len() && (o.count == 0 || n < o.count) {
-            pos = read_feature(src, pos, start, o.h, bbox, mut l, mut tally)?
-            n += 1
-        }
+        let end = o.size - start
+        // The geometries and ids made as long as the header says at the start, not grown (and
+        // copied) as they fill: to no more features than the bytes could hold, as each takes at
+        // least its length and its table's offsets, 12 bytes. (The columns made so took more
+        // memory, not less: 287 MB to publish Natural Earth's roads, against 234 MB.)
+        let expect = std.num.min(o.count, end / 12)
+        l.geoms.reserve(expect)
+        l.ids.reserve(expect)
+        let n = read_through(o, start, window, bbox, mut l, mut tally)?
         if n < o.count { fail invalid("the header says there are ${o.count} features, and the file ends after $n") }
         total = n
     }
@@ -225,6 +236,37 @@ pub fn read_opened(o: Opened, move name: str, bbox: Option<gtx.geom.Bbox>) -> Re
         warnings.push("${tally.own_columns} features list their own columns, which GroundTruth does not read; their properties are null")
     }
     Read { layer: l, warnings, total }
+}
+
+/// Reads the features of `o`'s file from byte `start` on, all of them, into `l`, and gives how
+/// many there were. They are read a window of the file at a time, `window` bytes, not all at
+/// once, so that a big file is not held as well as its layer: the window starts again at a
+/// feature it does not hold all of, and holds at least that feature.
+priv fn read_through(o: Opened, start: u64, window: u64, bbox: Option<gtx.geom.Bbox>, mut l: gtx.table.Layer, mut tally: Tally) -> u64 needs { gtx.vfs.Source } fails { Error } {
+    let end = o.size - start
+    let win: Vec<u8> = []
+    let win_at: u64 = 0
+    let pos: u64 = 0
+    let n: u64 = 0
+    while pos < end && (o.count == 0 || n < o.count) {
+        let held = win_at + win.len()
+        let more = held < end
+        if more && held - pos < 4 {
+            win = span(start + pos, std.num.min(std.num.max(window, 4), end - pos))?
+            win_at = pos
+        }
+        let at = pos - win_at
+        if more && win.len() - at >= 4 {
+            let need = 4 + fb_u32(win, at)?
+            if win.len() - at < need && win_at + win.len() < end {
+                win = span(start + pos, std.num.min(std.num.max(window, need), end - pos))?
+                win_at = pos
+            }
+        }
+        pos = win_at + read_feature(win, pos - win_at, start + win_at, o.h, bbox, mut l, mut tally)?
+        n += 1
+    }
+    n
 }
 
 /// Reads the features whose boxes in the index meet `q`: the index a level at a time, then each
