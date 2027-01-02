@@ -1,0 +1,171 @@
+namespace gtx.ops
+
+/// The most cells `h3-grid` makes.
+priv const MAX_CELLS: u64 = 1000000
+
+/// The resolution asked for, from 0 to 15.
+priv fn h3_resolution(o: Op, a: Args) -> u64 fails { Error } {
+    let r = whole_arg(o, a, "resolution")? ?? (fail bad("`${o.command}` needs `resolution`, from 0 to 15"))
+    if r < 0 || r > 15 { fail bad("`${o.command}` `resolution` is from 0 to 15, not $r") }
+    r.to_u64()
+}
+
+/// The transformers from `crs` to longitude and latitude on WGS84, and back; `.None` when `crs` is
+/// that already, or when it is geographic and positions in it are taken as they are.
+priv fn lonlat_of(o: Op, crs: gtx.crs.Crs) -> Option<(gtx.crs.Transformer, gtx.crs.Transformer)> fails { Error } {
+    let wgs84 = gtx.crs.Crs.wgs84()
+    if crs == wgs84 { return .None }
+    let pair = try {
+        (gtx.crs.Transformer.new(crs, wgs84)?, gtx.crs.Transformer.new(wgs84, crs)?)
+    } catch {
+        gtx.crs.Error { message, .. } => fail Error { code: "layer-crs", message: "`${o.command}` finds cells in longitude and latitude, and cannot put ${crs.label()} there: $message" }
+    }
+    let (there, back) = pair
+    if there.is_identity() { return .None }
+    .Some((there, back))
+}
+
+/// `g` in longitude and latitude.
+priv fn to_lonlat(g: gtx.geom.Geometry, t: Option<(gtx.crs.Transformer, gtx.crs.Transformer)>) -> gtx.geom.Geometry {
+    match t {
+        .Some((there, _)) => there.apply_geometry(g),
+        .None => g.clone(),
+    }
+}
+
+/// The polygon of cell `h`, in the layer's CRS: its corners are put there, and its edges drawn
+/// straight between them.
+priv fn cell_shape(h: u64, t: Option<(gtx.crs.Transformer, gtx.crs.Transformer)>) -> gtx.geom.Geometry {
+    let p = gtx.h3.polygon(h)
+    match t {
+        .Some((_, back)) => back.apply_geometry(p),
+        .None => p,
+    }
+}
+
+// ---- h3-grid
+
+priv fn h3_grid(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let res = h3_resolution(o, a)?
+    let contain = gtx.h3.Contain.parse(text_arg(a, "contain")) ?? .Overlap
+    let field = text_arg(a, "field")
+    let t = lonlat_of(o, l.crs)?
+    let seen: std.Map<u64, bool> = std.Map.new()
+    let cells: Vec<u64> = []
+    for g in l.geoms {
+        if g.is_empty() { continue }
+        let found = try { gtx.h3.cover(to_lonlat(g, t), res, contain, MAX_CELLS)? } catch {
+            gtx.h3.Error { code, message } => fail Error { code, message: "`${o.command}` $message" }
+        }
+        for h in found {
+            if seen.contains(h) { continue }
+            seen.insert(h, true)
+            cells.push(h)
+            if cells.len() > MAX_CELLS { fail Error { code: "h3-cells", message: "`${o.command}` would make more than $MAX_CELLS cells at resolution $res; choose a coarser resolution" } }
+        }
+    }
+    cells.sort()
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let names: Vec<gtx.table.Value> = Vec.with_capacity(cells.len())
+    let pentagons: u64 = 0
+    for h in cells {
+        out.geoms.push(cell_shape(h, t))
+        names.push(.Str(gtx.h3.to_text(h)))
+        if gtx.h3.is_pentagon(h) { pentagons += 1 }
+    }
+    let taken: Vec<str> = []
+    push_column(mut out, field, .Str, move names, mut taken)
+    out.ids = Vec.filled(out.len(), gtx.table.Value.Null)
+    let how = match contain {
+        .Overlap => "that meet",
+        .Center => "whose centers are in",
+        .Full => "wholly inside",
+    }
+    let text = "covered ${plural(l.len(), "feature", "features")} with ${plural(cells.len(), "cell", "cells")} of resolution $res $how them"
+    if pentagons > 0 { text.push(", ${if pentagons == 1 { "1 of them a pentagon" } else { "$pentagons of them pentagons" }}") }
+    text.push("\n")
+    let warnings: Vec<str> = []
+    let extra: str = ",\"resolution\":$res,\"contain\":"
+    gtx.table.push_json_str(mut extra, text_arg(a, "contain"))
+    extra.push(",\"pentagons\":$pentagons")
+    layer_outcome(o, l, out, extra, text, warnings)
+}
+
+// ---- h3-bin
+
+/// The position of a point, or of a multipoint of one.
+priv fn single_position(g: gtx.geom.Geometry) -> Option<gtx.geom.Coord> {
+    match g {
+        .Point(p) => .Some(p),
+        .MultiPoint(ps) => if ps.len() == 1 { .Some(ps[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn h3_bin(o: Op, l: gtx.table.Layer, a: Args) -> Outcome fails { Error } {
+    let res = h3_resolution(o, a)?
+    let field = text_arg(a, "field")
+    let stats = stats_of(o, l, a, [])?
+    let t = lonlat_of(o, l.crs)?
+    // The rows in each cell, the cells in the order they are first met.
+    let index: std.Map<u64, u64> = std.Map.new()
+    let cells: Vec<u64> = []
+    let groups: Vec<Vec<u64>> = []
+    let lost: u64 = 0
+    let centered: u64 = 0
+    for row in 0..l.len() {
+        let g = l.geoms[row]
+        let one = single_position(g)
+        let at: Option<gtx.geom.Coord> = if one is .Some(_) { one } else { g.centroid() }
+        let h = match at {
+            .Some(p) => {
+                if one is .None { centered += 1 }
+                match to_lonlat(.Point(gtx.geom.xy(p.x, p.y)), t) {
+                    .Point(q) => gtx.h3.cell(q.x, q.y, res),
+                    _ => 0,
+                }
+            },
+            .None => 0,
+        }
+        if h == 0 {
+            lost += 1
+            continue
+        }
+        if index.lookup(h) is .Some(k) {
+            groups[k].push(row)
+        } else {
+            index.insert(h, cells.len())
+            cells.push(h)
+            groups.push([row])
+        }
+    }
+    // In the order of the cells' indexes.
+    let order: Vec<u64> = []
+    for k in 0..cells.len() { order.push(k) }
+    order.sort_by_key { k => cells[k] }
+    let out = gtx.table.Layer.new(l.name.clone(), l.crs.clone())
+    let names: Vec<gtx.table.Value> = Vec.with_capacity(cells.len())
+    let counts: Vec<gtx.table.Value> = Vec.with_capacity(cells.len())
+    for k in order {
+        out.geoms.push(cell_shape(cells[k], t))
+        names.push(.Str(gtx.h3.to_text(cells[k])))
+        counts.push(.Int(groups[k].len().to_i64()))
+    }
+    let taken: Vec<str> = []
+    push_column(mut out, field, .Str, move names, mut taken)
+    push_column(mut out, "count", .Int, move counts, mut taken)
+    for s in stats {
+        let values: Vec<gtx.table.Value> = Vec.with_capacity(cells.len())
+        for k in order { values.push(summary(l, s, groups[k])) }
+        push_column(mut out, s.name, s.kind, move values, mut taken)
+    }
+    out.ids = Vec.filled(out.len(), gtx.table.Value.Null)
+    let warnings: Vec<str> = []
+    if lost > 0 { warnings.push("${plural(lost, "feature has", "features have")} no position to find a cell for, so ${if lost == 1 { "it is" } else { "they are" }} left out") }
+    let binned = l.len() - lost
+    let text = "binned ${plural(binned, "feature", "features")} into ${plural(cells.len(), "cell", "cells")} of resolution $res"
+    if centered > 0 { text.push(", placing ${if centered == 1 { "the one that is not a point at its centroid" } else { "the $centered that are not points at their centroids" }}") }
+    text.push("\n")
+    let extra = ",\"resolution\":$res,\"cells\":${cells.len()},\"by_centroid\":$centered"
+    layer_outcome(o, l, out, extra, text, warnings)
+}
