@@ -1,0 +1,470 @@
+/// Writing vector tiles, as the Mapbox Vector Tile specification (2.1) has them: each layer a
+/// message of its features, each feature's geometry as commands in the tile's grid and its
+/// properties as numbers into the layer's tables of keys and values, which hold each key and
+/// value once.
+///
+/// A layer's keys and values are encoded once for all its tiles (`Props`); each tile then keeps
+/// only those its features use, numbered in the order they are first used (`Tables`).
+namespace gtx.tiles
+
+priv fn pb_key(mut w: std.bytes.Writer, num: u64, wire: u64) { push_varint(mut w, (num << 3) | wire) }
+
+priv fn pb_uint(mut w: std.bytes.Writer, num: u64, v: u64) {
+    pb_key(mut w, num, WIRE_VARINT)
+    push_varint(mut w, v)
+}
+
+priv fn pb_bytes(mut w: std.bytes.Writer, num: u64, b: [u8]) {
+    pb_key(mut w, num, WIRE_BYTES)
+    push_varint(mut w, b.len())
+    w.push_bytes(b)
+}
+
+/// `n` as protocol buffers write a signed number: 0, -1, 1, -2, 2 and so on to 0, 1, 2, 3, 4.
+priv fn zigzag(n: i64) -> u64 { if n >= 0 { n.to_u64() << 1 } else { ((0 - (n + 1)).to_u64() << 1) | 1 } }
+
+/// Writes the value message of property value `v` onto `w`: text (and JSON, as its text) as a
+/// string, a whole number as a signed one, any other number as a double and a boolean as one.
+priv fn push_value_message(mut w: std.bytes.Writer, v: gtx.table.Value) {
+    match v {
+        .Str(s) => pb_bytes(mut w, 1, std.bytes.of_str(s)),
+        .Json(s) => pb_bytes(mut w, 1, std.bytes.of_str(s)),
+        .Float(x) => {
+            pb_key(mut w, 3, WIRE_64)
+            w.push_u64_le(std.f64.to_bits(x))
+        },
+        .Int(n) => pb_uint(mut w, 6, zigzag(n)),
+        .Bool(b) => pb_uint(mut w, 7, if b { 1 } else { 0 }),
+        .Null => {},
+    }
+}
+
+/// A layer's properties, ready for its tiles: its keys (the fields' names) and each different
+/// value, encoded, and each feature's tags, which run from `starts[row]` up to `starts[row + 1]`
+/// in `tag_keys` and `tag_values`, kept in 32 bits, as the tags of a tile are. Nulls, and
+/// numbers that are not finite, are left out.
+priv struct Props {
+    keys: Vec<Vec<u8>>
+    /// The values' messages, one after another, each ending at its place in `value_ends`: kept
+    /// together, as a layer can have millions.
+    values: Vec<u8>
+    value_ends: Vec<u64>
+    starts: Vec<u64>
+    tag_keys: Vec<u32>
+    tag_values: Vec<u32>
+}
+
+/// The message of value `v` of `p`.
+priv fn Props.value(p: Props, v: u64) -> [u8] {
+    let from = if v == 0 { 0 } else { p.value_ends[v - 1] }
+    p.values[from..p.value_ends[v]]
+}
+
+/// The values of a layer being read, encoded one after another.
+priv struct ValueList {
+    w: std.bytes.Writer
+    ends: Vec<u64>
+}
+
+/// Adds value `v` to `vl`, and gives its number.
+priv fn ValueList.add(mut vl: ValueList, v: gtx.table.Value) -> u64 {
+    push_value_message(mut vl.w, v)
+    vl.ends.push(vl.w.len())
+    vl.ends.len() - 1
+}
+
+/// The number of the value in `vl` that `at` (a place in the map the value was looked up in)
+/// stands for, the value added when the map had not held it.
+priv fn value_number(at: u64, mut numbers: Vec<u64>, mut vl: ValueList, v: gtx.table.Value) -> u64 {
+    if at == numbers.len() { numbers.push(vl.add(v)) }
+    numbers[at]
+}
+
+priv fn layer_props(l: gtx.table.Layer) -> Props {
+    // A tag to each value that is not null, at most: the tags' lists made once at that length.
+    let most: u64 = 0
+    for c in l.columns {
+        for v in c {
+            if !(v is .Null) { most += 1 }
+        }
+    }
+    let p = Props { keys: [], values: [], value_ends: [], starts: Vec.with_capacity(l.len() + 1), tag_keys: Vec.with_capacity(most), tag_values: Vec.with_capacity(most) }
+    let vl = ValueList { w: std.bytes.Writer.new(), ends: [] }
+    for f in l.fields { p.keys.push(std.bytes.of_str(f.name)) }
+    p.starts.push(0)
+    // Each kind of value looked up in a map of its own, the same text (as a string or as JSON)
+    // once.
+    let strs: Map<str, u64> = Map.new()
+    let ints: Map<i64, u64> = Map.new()
+    let floats: Map<u64, u64> = Map.new()
+    let str_numbers: Vec<u64> = []
+    let int_numbers: Vec<u64> = []
+    let float_numbers: Vec<u64> = []
+    let bool_numbers: Vec<u64> = []
+    let false_true: Vec<u64> = [0, 0]
+    for row in 0..l.len() {
+        for j in 0..l.fields.len() {
+            let v = l.columns[j][row]
+            let n: Option<u64> = match v {
+                .Str(s) => .Some(value_number(strs.ensure_str(s, 0), mut str_numbers, mut vl, v)),
+                .Json(s) => .Some(value_number(strs.ensure_str(s, 0), mut str_numbers, mut vl, v)),
+                .Int(i) => .Some(value_number(ints.ensure(i, 0), mut int_numbers, mut vl, v)),
+                .Float(x) => if std.f64.is_finite(x) { .Some(value_number(floats.ensure(std.f64.to_bits(x), 0), mut float_numbers, mut vl, v)) } else { .None },
+                .Bool(b) => {
+                    let k: u64 = if b { 1 } else { 0 }
+                    if false_true[k] == 0 {
+                        bool_numbers.push(vl.add(v))
+                        false_true[k] = bool_numbers.len()
+                    }
+                    .Some(bool_numbers[false_true[k] - 1])
+                },
+                .Null => .None,
+            }
+            if n is .Some(vn) {
+                p.tag_keys.push(j.to_u32())
+                p.tag_values.push(vn.to_u32())
+            }
+        }
+        p.starts.push(p.tag_keys.len())
+    }
+    p.values = vl.w.into_vec()
+    p.value_ends = std.mem.take(mut vl.ends)
+    p
+}
+
+/// A tile's tables of keys and values for one layer, as numbers into the layer's `Props`: a key
+/// or value gets its place in the tile's table the first time one of the tile's features uses
+/// it. `gen` marks which tile a number's place is for, so nothing is cleared between tiles.
+priv struct Tables {
+    key_at: Vec<u64>
+    key_gen: Vec<u64>
+    value_at: Vec<u64>
+    value_gen: Vec<u64>
+    keys: Vec<u64>
+    values: Vec<u64>
+    gen: u64
+}
+
+priv fn Tables.new(p: Props) -> Tables {
+    Tables {
+        key_at: Vec.filled(p.keys.len(), 0u64),
+        key_gen: Vec.filled(p.keys.len(), 0u64),
+        value_at: Vec.filled(p.value_ends.len(), 0u64),
+        value_gen: Vec.filled(p.value_ends.len(), 0u64),
+        keys: [],
+        values: [],
+        gen: 0,
+    }
+}
+
+/// Starts the tables of a new tile.
+priv fn Tables.start(mut t: Tables) {
+    t.gen += 1
+    t.keys.clear()
+    t.values.clear()
+}
+
+priv fn Tables.key(mut t: Tables, k: u64) -> u64 {
+    if t.key_gen[k] != t.gen {
+        t.key_gen[k] = t.gen
+        t.key_at[k] = t.keys.len()
+        t.keys.push(k)
+    }
+    t.key_at[k]
+}
+
+priv fn Tables.value(mut t: Tables, v: u64) -> u64 {
+    if t.value_gen[v] != t.gen {
+        t.value_gen[v] = t.gen
+        t.value_at[v] = t.values.len()
+        t.values.push(v)
+    }
+    t.value_at[v]
+}
+
+/// Geometry commands: move to, line to and close the path, each with how many times it is done.
+priv const MOVE_TO: u64 = 1
+priv const LINE_TO: u64 = 2
+priv const CLOSE_PATH: u64 = 7
+
+priv fn command(id: u64, count: u64) -> u64 { id | (count << 3) }
+
+/// A feature's geometry, in the tile's grid, being written as commands: each position as how far
+/// it is from the one before, the first from the grid's corner.
+priv struct Path {
+    w: std.bytes.Writer
+    x: i64
+    y: i64
+}
+
+priv fn Path.new() -> Path { Path { w: std.bytes.Writer.new(), x: 0, y: 0 } }
+
+priv fn Path.clear(mut p: Path) {
+    p.w.resize(0, 0)
+    p.x = 0
+    p.y = 0
+}
+
+priv fn Path.to(mut p: Path, x: i64, y: i64) {
+    push_varint(mut p.w, zigzag(x - p.x))
+    push_varint(mut p.w, zigzag(y - p.y))
+    p.x = x
+    p.y = y
+}
+
+/// Writes points `xs` and `ys`, all of them one move.
+priv fn Path.points(mut p: Path, xs: [i64], ys: [i64]) {
+    push_varint(mut p.w, command(MOVE_TO, xs.len()))
+    for i in 0..xs.len() { p.to(xs[i], ys[i]) }
+}
+
+/// Writes a line or ring: positions `from` up to `to` of `xs` and `ys`, a ring closed without
+/// its first position again.
+priv fn Path.part(mut p: Path, xs: [i64], ys: [i64], from: u64, to: u64, ring: bool) {
+    push_varint(mut p.w, command(MOVE_TO, 1))
+    p.to(xs[from], ys[from])
+    push_varint(mut p.w, command(LINE_TO, to - from - 1))
+    for i in from + 1..to { p.to(xs[i], ys[i]) }
+    if ring { push_varint(mut p.w, command(CLOSE_PATH, 1)) }
+}
+
+/// Writes a feature message onto `features`, as field 2 of a layer: its id (when it has one, as
+/// `id` 1 more than it), its tags (numbers into the tile's tables, a key then a value), its
+/// geometry type and its geometry.
+priv fn write_feature(mut features: std.bytes.Writer, mut scratch: std.bytes.Writer, id: u64, tags: [u64], kind: u64, geometry: [u8]) {
+    scratch.resize(0, 0)
+    if id > 0 { pb_uint(mut scratch, 1, id - 1) }
+    if tags.len() > 0 {
+        let packed = std.bytes.Writer.with_capacity(tags.len() * 2)
+        for t in tags { push_varint(mut packed, t) }
+        pb_bytes(mut scratch, 2, packed.view_of())
+    }
+    pb_uint(mut scratch, 3, kind)
+    pb_bytes(mut scratch, 4, geometry)
+    pb_bytes(mut features, 2, scratch.view_of())
+}
+
+/// Writes a layer message onto `tile`, as field 3 of a tile: version 2, its name, the features
+/// written, the keys and values the tile's tables hold, and the grid's extent.
+priv fn write_layer(mut tile: std.bytes.Writer, name: str, features: [u8], t: Tables, p: Props, extent: u64) {
+    let w = std.bytes.Writer.with_capacity(features.len() + 64)
+    pb_uint(mut w, 15, 2)
+    pb_bytes(mut w, 1, std.bytes.of_str(name))
+    w.push_bytes(features)
+    for k in t.keys { pb_bytes(mut w, 3, p.keys[k]) }
+    for v in t.values { pb_bytes(mut w, 4, p.value(v)) }
+    pb_uint(mut w, 5, extent)
+    pb_bytes(mut tile, 3, w.view_of())
+}
+
+/// What cutting keeps as it goes: the tiles written, and the tables and cells each tile starts
+/// again; and, used for each tile in turn, the tile being written (`out`) and what packing it
+/// takes.
+priv struct Work {
+    tiles: Vec<(TileId, Vec<u8>)>
+    tables: Vec<Tables>
+    cells: Vec<u64>
+    cell_gen: u64
+    bytes: u64
+    largest: u64
+    largest_at: TileId
+    xs: Vec<i64>
+    ys: Vec<i64>
+    ends: Vec<u64>
+    tags: Vec<u64>
+    edges: Vec<Edge>
+    path: Path
+    features: std.bytes.Writer
+    scratch: std.bytes.Writer
+    out: std.bytes.Writer
+    zip: std.compress.deflate.CompressScratch
+    zipped: Vec<u8>
+}
+
+priv fn work_for(t: Tiler, o: Cutting) -> Work {
+    let tables: Vec<Tables> = []
+    for s in t.layers { tables.push(Tables.new(s.props)) }
+    let per = o.extent / THIN_CELL + 1
+    Work {
+        tiles: [], tables, cells: Vec.filled(per * per, 0u64), cell_gen: 0, bytes: 0, largest: 0, largest_at: tile(0, 0, 0),
+        xs: [], ys: [], ends: [], tags: [], edges: [], path: Path.new(), features: std.bytes.Writer.new(), scratch: std.bytes.Writer.new(),
+        out: std.bytes.Writer.new(), zip: std.compress.deflate.CompressScratch.new(), zipped: [],
+    }
+}
+
+/// The tile in `w.out`, gzip packed, as archives keep tiles, in bytes of its own at their length.
+priv fn pack_tile(mut w: Work) -> Vec<u8> {
+    w.zipped.clear()
+    std.compress.gzip.compress_with_scratch_into(w.out.view_of(), mut w.zip, mut w.zipped)
+    w.zipped[0..w.zipped.len()].to_vec()
+}
+
+/// Whether the ring from `from` up to `to` of `xs` and `ys` runs the way `outer` says (clockwise
+/// as drawn for an outer ring) and has an area.
+priv fn ring_ok(xs: [i64], ys: [i64], from: u64, to: u64, outer: bool) -> bool {
+    let a = 0.0
+    let j = to - 1
+    for i in from..to {
+        a += xs[j].to_f64() * ys[i].to_f64() - xs[i].to_f64() * ys[j].to_f64()
+        j = i
+    }
+    if outer { a > 0.0 } else { a < 0.0 }
+}
+
+/// `v` rounded to the grid, halves up, so that a place on the line between two tiles rounds to
+/// the same line in both: 4095.5 to 4096 in the one and -0.5 to 0 in the other.
+priv fn grid(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+
+/// How the shapes of a tile are placed in its grid and simplified, worked out once for the tile:
+/// at zoom `z`, the world `scale` units across and the tile `ox` and `oy` from its corner; whole
+/// when `last`, else simplified to `tol` (`sq` squared) and rid of rings smaller than
+/// `min_area`; and the points thinned to cells, `cells_across` to the tile's side.
+@derive(Copy)
+priv struct Placing {
+    z: u64
+    extent: u64
+    scale: f64
+    ox: f64
+    oy: f64
+    last: bool
+    tol: f64
+    sq: f64
+    min_area: f64
+    cells_across: u64
+}
+
+/// Writes tile `id` of the shapes in `lists` (places in each layer's shapes, then in its
+/// `pieces`), unpacked, into `w.out`: their features simplified for the zoom and rounded to the
+/// grid, or, when `last`, whole. Empty when nothing is left.
+priv fn emit_tile(t: Tiler, id: TileId, lists: [Vec<u32>], pieces: [Vec<Shape>], o: Cutting, last: bool, mut w: Work) {
+    let extent = o.extent.to_f64()
+    let scale = side(id.z).to_f64() * extent
+    let tol = if last { 0.0 } else { TOLERANCE / scale }
+    let at = Placing {
+        z: id.z, extent: o.extent, scale, ox: id.x.to_f64() * extent, oy: id.y.to_f64() * extent, last, tol, sq: tol * tol,
+        min_area: if last { 0.0 } else { MIN_RING_AREA / (scale * scale) }, cells_across: o.extent / THIN_CELL + 1,
+    }
+    w.out.resize(0, 0)
+    for li in 0..lists.len() {
+        let src = t.layers[li]
+        let n = src.shapes.len()
+        w.tables[li].start()
+        w.features.resize(0, 0)
+        w.cell_gen += 1
+        let count: u64 = 0
+        for k in lists[li] {
+            let i = k.to_u64()
+            let wrote = if i < n { emit_shape(src.shapes[i], src, li, at, mut w) } else { emit_shape(pieces[li][i - n], src, li, at, mut w) }
+            if wrote { count += 1 }
+        }
+        if count > 0 { write_layer(mut w.out, src.name, w.features.view_of(), w.tables[li], src.props, o.extent) }
+    }
+}
+
+/// Writes shape `s`, of layer `li` (`src`), as a feature of the tile `at` places it in, onto
+/// `w.features`, and gives whether it did: not when nothing of it is left in the tile.
+priv fn emit_shape(s: Shape, src: Src, li: u64, at: Placing, mut w: Work) -> bool {
+    if src.min_zooms.len() > s.row && src.min_zooms[s.row] > at.z { return false }
+    let last = at.last
+    w.xs.clear()
+    w.ys.clear()
+    w.ends.clear()
+    if s.kind == GEOM_POINT {
+        for i in 0..s.xs.len() {
+            let gx = grid(s.xs[i] * at.scale - at.ox)
+            let gy = grid(s.ys[i] * at.scale - at.oy)
+            // Only those in the tile itself, not its margin: the tile beside has the rest.
+            if gx < 0 || gy < 0 || gx >= at.extent.to_i64() || gy >= at.extent.to_i64() { continue }
+            if !last && src.thin {
+                let cell = (gy.to_u64() / THIN_CELL) * at.cells_across + gx.to_u64() / THIN_CELL
+                if w.cells[cell] == w.cell_gen { continue }
+                w.cells[cell] = w.cell_gen
+            }
+            w.xs.push(gx)
+            w.ys.push(gy)
+        }
+        if w.xs.len() > 0 { w.ends.push(w.xs.len()) }
+    } else {
+        let ring = s.kind == GEOM_POLYGON
+        let outer_kept = false
+        let from: u64 = 0
+        for p in 0..s.ends.len() {
+            let to = s.ends[p]
+            let size = s.sizes[p]
+            let p_from = from
+            from = to
+            let outer = ring && size > 0.0
+            if outer { outer_kept = false }
+            if ring && !outer && !outer_kept { continue }
+            if !last && (if ring { std.f64.abs(size) < at.min_area } else { size < at.tol }) { continue }
+            let start = w.xs.len()
+            for i in p_from..to {
+                if !last && !(s.imp[i] > at.sq) { continue }
+                let gx = grid(s.xs[i] * at.scale - at.ox)
+                let gy = grid(s.ys[i] * at.scale - at.oy)
+                let n = w.xs.len()
+                if n > start && w.xs[n - 1] == gx && w.ys[n - 1] == gy { continue }
+                w.xs.push(gx)
+                w.ys.push(gy)
+            }
+            if ring {
+                let n = w.xs.len()
+                if n - start >= 2 && w.xs[n - 1] == w.xs[start] && w.ys[n - 1] == w.ys[start] {
+                    w.xs.truncate(n - 1)
+                    w.ys.truncate(n - 1)
+                }
+            }
+            let n = w.xs.len()
+            let ok = if ring { n - start >= 3 && ring_ok(w.xs, w.ys, start, n, outer) } else { n - start >= 2 }
+            if !ok {
+                w.xs.truncate(start)
+                w.ys.truncate(start)
+                continue
+            }
+            if outer { outer_kept = true }
+            w.ends.push(n)
+        }
+        if ring && w.ends.len() > 0 { keep_valid(mut w) }
+    }
+    if w.ends.len() == 0 { return false }
+    w.path.clear()
+    if s.kind == GEOM_POINT {
+        w.path.points(w.xs, w.ys)
+    } else {
+        let from: u64 = 0
+        for e in w.ends {
+            w.path.part(w.xs, w.ys, from, e, s.kind == GEOM_POLYGON)
+            from = e
+        }
+    }
+    w.tags.clear()
+    let p = src.props
+    for k in p.starts[s.row]..p.starts[s.row + 1] {
+        w.tags.push(w.tables[li].key(p.tag_keys[k].to_u64()))
+        w.tags.push(w.tables[li].value(p.tag_values[k].to_u64()))
+    }
+    write_feature(mut w.features, mut w.scratch, src.ids[s.row], w.tags, s.kind, w.path.w.view_of())
+    true
+}
+
+/// Layers `layers` as vector tile `t`, unpacked, in a grid `extent` units across: each layer
+/// named as it is, each feature with its id (when a whole number, 0 or more) and properties, and
+/// its geometry rounded to the grid, not cut to the tile or simplified. For a tile or two, as
+/// tests and tools want them; `Tiler` cuts whole layers into tiles.
+pub fn encode(layers: [gtx.table.Layer], t: TileId, extent: u64) -> Vec<u8> fails { Error } {
+    let tls: Vec<TileLayer> = []
+    for l in layers { tls.push(TileLayer { layer: l.clone() }) }
+    let tiler = Tiler.new(tls)?
+    let o = Cutting { min_zoom: t.z, max_zoom: t.z, extent }
+    let w = work_for(tiler, o)
+    let lists: Vec<Vec<u32>> = []
+    let pieces: Vec<Vec<Shape>> = []
+    for src in tiler.layers {
+        let all: Vec<u32> = []
+        for k in 0..src.shapes.len() { all.push(k.to_u32()) }
+        lists.push(all)
+        pieces.push([])
+    }
+    emit_tile(tiler, t, lists, pieces, o, true, mut w)
+    std.mem.take(mut w.out).into_vec()
+}
