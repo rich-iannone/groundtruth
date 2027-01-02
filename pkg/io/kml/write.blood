@@ -1,0 +1,381 @@
+/// Writing KML 2.2, and KMZ: a Document with a Placemark for each feature. The fields `read`
+/// makes of a placemark's own elements are written as them again: `name`, `description`, a
+/// `TimeStamp` from `timestamp`, a `TimeSpan` from `begin` and `end`, and the Folders it sits in
+/// from `folder`, whose parts `/` divides. The other fields are declared in a `Schema` and written
+/// as each placemark's `SimpleData`, nulls left out. KML is always longitude and latitude on
+/// WGS 84, so a layer in another CRS is reprojected; a warning says so. Positions have an
+/// altitude when the layer has Z; KML has no M, so any is left out.
+namespace gtx.io.kml
+
+/// How to write KML.
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    /// Coordinate digits. Six decimal places of a degree are about 10 cm.
+    pub digits: gtx.geom.Digits
+}
+
+pub fn WriteOptions.defaults() -> WriteOptions { WriteOptions { digits: .Shortest } }
+
+/// KML or KMZ written, and what was lost writing it.
+@derive(Eq, Show)
+pub struct Written {
+    pub bytes: Vec<u8>
+    pub warnings: Vec<str>
+}
+
+/// A folder and what is in it: its placemarks, by row, and the folders in it, by their place in
+/// the tree. The Document is the first.
+priv struct Node {
+    name: str
+    kids: Vec<u64>
+    rows: Vec<u64>
+}
+
+/// What the placemarks are written from: the fields each of their own elements comes from, by
+/// `NAME` and the rest, the fields of the Schema, with their KML types, and its id.
+priv struct Plan {
+    roles: Vec<Option<u64>>
+    schema: Vec<u64>
+    types: Vec<str>
+    schema_id: str
+    z: bool
+    digits: gtx.geom.Digits
+    /// Whether the geometries to write are the reprojected ones, not the layer's.
+    reprojected: bool
+}
+
+/// The field of `l` that a placemark's own element `k` (`NAME` and the rest) is written from:
+/// the first whose name is the one `read` gives it, in any case.
+priv fn role_of(l: gtx.table.Layer, k: u64) -> Option<u64> {
+    let want = fixed_name(k)
+    for f in 0..l.fields.len() {
+        if std.text.ascii_lower_str(l.fields[f].name) == want { return .Some(f) }
+    }
+    .None
+}
+
+/// The KML type field `f` of `l` is declared with. An int field whose values are beyond a KML
+/// `int`, which has 32 bits, is a `double` while a double holds them exactly, and else a `string`.
+priv fn kml_type(l: gtx.table.Layer, f: u64) -> str {
+    match l.fields[f].kind {
+        .Bool => "bool",
+        .Float => "double",
+        .Int => {
+            let small = true
+            let exact = true
+            for v in l.columns[f] {
+                if v is .Int(i) {
+                    if i < -2147483648i64 || i > 2147483647i64 { small = false }
+                    if i < -9007199254740992i64 || i > 9007199254740992i64 { exact = false }
+                }
+            }
+            if small { "int" } else if exact { "double" } else { "string" }
+        },
+        _ => "string",
+    }
+}
+
+/// The text `v` is written as in a placemark, or `.None` for a null, and for a float that is not
+/// finite, which KML's `double` cannot spell.
+priv fn value_text(v: gtx.table.Value) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Float(x) => if x.is_finite() { .Some(v.to_text()) } else { .None },
+        _ => .Some(v.to_text()),
+    }
+}
+
+/// The folders of the features of `l`, from field `col`, each feature in the innermost of its
+/// folder path's. Folders come in the order their first feature does.
+priv fn folder_tree(l: gtx.table.Layer, col: Option<u64>) -> Vec<Node> {
+    let nodes: Vec<Node> = [Node { name: "", kids: [], rows: [] }]
+    let index = Map.new<str, u64>()
+    for i in 0..l.len() {
+        let at: u64 = 0
+        if col is .Some(f) {
+            let path = l.columns[f][i].to_text()
+            for part in std.text.split(path, "/") {
+                let name = std.text.trim(part)
+                if name == "" { continue }
+                let key = "$at/$name"
+                let next = match index.lookup(key) {
+                    .Some(k) => k,
+                    .None => {
+                        let k = nodes.len()
+                        nodes.push(Node { name: name.clone(), kids: [], rows: [] })
+                        nodes[at].kids.push(k)
+                        index.insert(key, k)
+                        k
+                    },
+                }
+                at = next
+            }
+        }
+        nodes[at].rows.push(i)
+    }
+    nodes
+}
+
+/// `l`'s geometries in longitude and latitude on WGS 84, with a warning that they were
+/// reprojected, or `.None` when they are already (see `gtx.table.Layer.lonlat_geoms`).
+priv fn lonlat(l: gtx.table.Layer, mut warnings: Vec<str>) -> Option<Vec<gtx.geom.Geometry>> fails { Error } {
+    if l.crs.is_wgs84_lonlat() { return .None }
+    warnings.push("KML is always longitude and latitude on WGS 84, so the layer was reprojected from ${l.crs.label()}")
+    try { l.lonlat_geoms(mut warnings)? } catch {
+        gtx.crs.Error { code, message } => fail Error { code, message: "the layer cannot be reprojected to longitude and latitude, as KML is: $message" },
+    }
+}
+
+/// The layer as KML text, and what was lost writing it.
+pub fn write(l: gtx.table.Layer, options: WriteOptions) -> Written fails { Error } {
+    let warnings: Vec<str> = []
+    let text = kml_text(l, options, mut warnings)?
+    Written { bytes: std.bytes.of_str(text), warnings }
+}
+
+/// The layer as KMZ: a zip holding its KML as `doc.kml`, stamped with `at`, a time in RFC 3339
+/// (see `gtx.project.dos_time`).
+pub fn write_kmz(l: gtx.table.Layer, options: WriteOptions, at: str) -> Written fails { Error } {
+    let warnings: Vec<str> = []
+    let text = kml_text(l, options, mut warnings)?
+    let members: Vec<gtx.project.Member> = [gtx.project.Member { path: "doc.kml", bytes: std.bytes.of_str(text) }]
+    let bytes = try { gtx.project.zip(members, at)? } catch {
+        gtx.project.Error { code, message } => fail Error { code, message },
+    }
+    Written { bytes, warnings }
+}
+
+priv fn kml_text(l: gtx.table.Layer, options: WriteOptions, mut warnings: Vec<str>) -> str fails { Error } {
+    let projected = lonlat(l, mut warnings)?
+    let reprojected = projected != .None
+    let geoms: Vec<gtx.geom.Geometry> = projected ?? []
+    let roles: Vec<Option<u64>> = []
+    for k in 0..FIXED { roles.push(role_of(l, k)) }
+    let schema: Vec<u64> = []
+    let types: Vec<str> = []
+    for f in 0..l.fields.len() {
+        if roles.contains(.Some(f)) { continue }
+        schema.push(f)
+        types.push(kml_type(l, f))
+    }
+    let plan = Plan { roles, schema, types, schema_id: gtx.io.markup.name_of(l.name, "layer"), z: l.dims.has_z(), digits: options.digits, reprojected }
+
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n<Document>\n"
+    if l.name != "" {
+        out.push("<name>")
+        gtx.io.markup.push_text(mut out, l.name)
+        out.push("</name>\n")
+    }
+    if plan.schema.len() > 0 {
+        out.push("<Schema name=\"")
+        gtx.io.markup.push_attr(mut out, if l.name != "" { l.name } else { plan.schema_id })
+        out.push("\" id=\"")
+        out.push(plan.schema_id)
+        out.push("\">\n")
+        for s in 0..plan.schema.len() {
+            out.push("<SimpleField name=\"")
+            gtx.io.markup.push_attr(mut out, l.fields[plan.schema[s]].name)
+            out.push("\" type=\"${plan.types[s]}\"/>\n")
+        }
+        out.push("</Schema>\n")
+    }
+    let nodes = folder_tree(l, plan.roles[FOLDER])
+    push_folder(mut out, l, geoms, plan, nodes, 0)
+    out.push("</Document>\n</kml>\n")
+
+    let unnamed: u64 = 0
+    for id in l.ids {
+        let kept = match id {
+            .Null => true,
+            .Str(s) => gtx.io.markup.is_name(s),
+            _ => false,
+        }
+        if !kept { unnamed += 1 }
+    }
+    if unnamed > 0 { warnings.push("${plural(unnamed, "feature id was", "feature ids were")} left out, since a KML id is a name, which starts with a letter") }
+    if plan.roles[TIMESTAMP] is .Some(t) {
+        let both: u64 = 0
+        for i in 0..l.len() {
+            if l.columns[t][i].is_null() { continue }
+            if has_value(l, plan.roles[BEGIN], i) || has_value(l, plan.roles[END], i) { both += 1 }
+        }
+        if both > 0 { warnings.push("${plural(both, "feature has", "features have")} a timestamp and a time span, and a placemark has one or the other, so the timestamp was left out") }
+    }
+    if l.dims.has_m() { warnings.push("KML has no place for M values, so the layer's were left out") }
+    out
+}
+
+priv fn has_value(l: gtx.table.Layer, col: Option<u64>, i: u64) -> bool {
+    match col {
+        .Some(f) => !l.columns[f][i].is_null(),
+        .None => false,
+    }
+}
+
+/// Appends folder `k` of `nodes`, its placemarks and then its folders. The Document, the first,
+/// is written by its caller.
+priv fn push_folder(mut out: str, l: gtx.table.Layer, geoms: [gtx.geom.Geometry], plan: Plan, nodes: [Node], k: u64) {
+    let node = nodes[k]
+    if k > 0 {
+        out.push("<Folder>\n<name>")
+        gtx.io.markup.push_text(mut out, node.name)
+        out.push("</name>\n")
+    }
+    for i in node.rows { push_placemark(mut out, l, geoms, plan, i) }
+    for kid in node.kids { push_folder(mut out, l, geoms, plan, nodes, kid) }
+    if k > 0 { out.push("</Folder>\n") }
+}
+
+/// Appends `<tag>` with the text of field `col` of row `i`, when it has a value.
+priv fn push_role(mut out: str, l: gtx.table.Layer, col: Option<u64>, i: u64, tag: str) {
+    let f = col ?? return
+    let text = value_text(l.columns[f][i]) ?? return
+    out.push("<$tag>")
+    gtx.io.markup.push_text(mut out, text)
+    out.push("</$tag>")
+}
+
+priv fn push_placemark(mut out: str, l: gtx.table.Layer, geoms: [gtx.geom.Geometry], plan: Plan, i: u64) {
+    out.push("<Placemark")
+    if l.ids[i] is .Str(s) {
+        if gtx.io.markup.is_name(s) {
+            out.push(" id=\"")
+            gtx.io.markup.push_attr(mut out, s)
+            out.push("\"")
+        }
+    }
+    out.push(">\n")
+    let before = out.len()
+    push_role(mut out, l, plan.roles[NAME], i, "name")
+    push_role(mut out, l, plan.roles[DESCRIPTION], i, "description")
+    if has_value(l, plan.roles[BEGIN], i) || has_value(l, plan.roles[END], i) {
+        out.push("<TimeSpan>")
+        push_role(mut out, l, plan.roles[BEGIN], i, "begin")
+        push_role(mut out, l, plan.roles[END], i, "end")
+        out.push("</TimeSpan>")
+    } else if has_value(l, plan.roles[TIMESTAMP], i) {
+        out.push("<TimeStamp>")
+        push_role(mut out, l, plan.roles[TIMESTAMP], i, "when")
+        out.push("</TimeStamp>")
+    }
+    if out.len() > before { out.push("\n") }
+    let data: str = ""
+    for s in 0..plan.schema.len() {
+        let f = plan.schema[s]
+        let text = value_text(l.columns[f][i]) ?? continue
+        data.push("<SimpleData name=\"")
+        gtx.io.markup.push_attr(mut data, l.fields[f].name)
+        data.push("\">")
+        gtx.io.markup.push_text(mut data, text)
+        data.push("</SimpleData>")
+    }
+    if data != "" {
+        out.push("<ExtendedData><SchemaData schemaUrl=\"#${plan.schema_id}\">")
+        out.push(data)
+        out.push("</SchemaData></ExtendedData>\n")
+    }
+    let at = out.len()
+    if plan.reprojected {
+        push_geometry(mut out, geoms[i], plan.z, plan.digits)
+    } else {
+        push_geometry(mut out, l.geoms[i], plan.z, plan.digits)
+    }
+    if out.len() > at { out.push("\n") }
+    out.push("</Placemark>\n")
+}
+
+priv fn push_tuple(mut out: str, c: gtx.geom.Coord, z: bool, digits: gtx.geom.Digits) {
+    gtx.geom.push_num(mut out, c.x, digits)
+    out.push(",")
+    gtx.geom.push_num(mut out, c.y, digits)
+    if z {
+        out.push(",")
+        gtx.geom.push_num(mut out, c.z, digits)
+    }
+}
+
+priv fn push_coords(mut out: str, cs: [gtx.geom.Coord], z: bool, digits: gtx.geom.Digits) {
+    out.push("<coordinates>")
+    for k in 0..cs.len() {
+        if k > 0 { out.push(" ") }
+        push_tuple(mut out, cs[k], z, digits)
+    }
+    out.push("</coordinates>")
+}
+
+/// Appends a ring's coordinates wound counterclockwise when `ccw`, and else clockwise.
+priv fn push_ring(mut out: str, ring: [gtx.geom.Coord], ccw: bool, z: bool, digits: gtx.geom.Digits) {
+    out.push("<LinearRing>")
+    if gtx.geom.ring_is_ccw(ring) == ccw {
+        push_coords(mut out, ring, z, digits)
+    } else {
+        let back = ring.to_vec()
+        back.reverse()
+        push_coords(mut out, back, z, digits)
+    }
+    out.push("</LinearRing>")
+}
+
+/// Appends a polygon, its outer boundary counterclockwise, as KML asks, and its holes clockwise.
+priv fn push_polygon(mut out: str, rings: [Vec<gtx.geom.Coord>], z: bool, digits: gtx.geom.Digits) {
+    if rings.len() == 0 || rings[0].len() == 0 { return }
+    out.push("<Polygon><outerBoundaryIs>")
+    push_ring(mut out, rings[0], true, z, digits)
+    out.push("</outerBoundaryIs>")
+    for r in 1..rings.len() {
+        if rings[r].len() == 0 { continue }
+        out.push("<innerBoundaryIs>")
+        push_ring(mut out, rings[r], false, z, digits)
+        out.push("</innerBoundaryIs>")
+    }
+    out.push("</Polygon>")
+}
+
+/// Appends `g` as a KML geometry, or nothing when it has no positions. A multi-part geometry
+/// and a collection are a MultiGeometry.
+priv fn push_geometry(mut out: str, g: gtx.geom.Geometry, z: bool, digits: gtx.geom.Digits) {
+    if g.is_empty() { return }
+    match g {
+        .Empty => {},
+        .Point(c) => {
+            out.push("<Point><coordinates>")
+            push_tuple(mut out, c, z, digits)
+            out.push("</coordinates></Point>")
+        },
+        .MultiPoint(cs) => {
+            out.push("<MultiGeometry>")
+            for c in cs {
+                out.push("<Point><coordinates>")
+                push_tuple(mut out, c, z, digits)
+                out.push("</coordinates></Point>")
+            }
+            out.push("</MultiGeometry>")
+        },
+        .LineString(cs) => {
+            out.push("<LineString>")
+            push_coords(mut out, cs, z, digits)
+            out.push("</LineString>")
+        },
+        .MultiLineString(ls) => {
+            out.push("<MultiGeometry>")
+            for cs in ls {
+                if cs.len() == 0 { continue }
+                out.push("<LineString>")
+                push_coords(mut out, cs, z, digits)
+                out.push("</LineString>")
+            }
+            out.push("</MultiGeometry>")
+        },
+        .Polygon(rings) => push_polygon(mut out, rings, z, digits),
+        .MultiPolygon(ps) => {
+            out.push("<MultiGeometry>")
+            for rings in ps { push_polygon(mut out, rings, z, digits) }
+            out.push("</MultiGeometry>")
+        },
+        .Collection(parts) => {
+            out.push("<MultiGeometry>")
+            for p in parts { push_geometry(mut out, p, z, digits) }
+            out.push("</MultiGeometry>")
+        },
+    }
+}
