@@ -27,15 +27,18 @@ not.
 | [GeoParquet](https://geoparquet.org) | `.parquet`, `.geoparquet` | yes, versions 0.1 to 2.0 | yes, as 2.0 |
 | Arrow IPC file, or Feather | `.arrow`, `.feather`, `.ipc` | yes | yes, with [GeoArrow](https://geoarrow.org) geometry |
 | Arrow IPC stream | `.arrows` | yes | yes, with GeoArrow geometry |
+| KML (OGC 07-147r2) | `.kml` | yes, its placemarks | yes, in longitude and latitude |
+| KMZ | `.kmz` | yes | yes, as a zip of `doc.kml` |
+| [GPX](https://www.topografix.com/gpx.asp) | `.gpx` | yes, versions 1.0 and 1.1 | yes, as 1.1, without polygons |
 
 Asking for a format GroundTruth does not have yet is an error that says so:
 
 ```{.bash filename="Terminal"}
-gtx info world.kml
+gtx info world.gml
 ```
 
 ```text
-error[format-unsupported]: GroundTruth cannot read .kml files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far
+error[format-unsupported]: GroundTruth cannot read .gml files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet), Arrow IPC (.arrow, .feather, .arrows), KML (.kml, .kmz) and GPX (.gpx) so far
 ```
 
 ## Z and M
@@ -511,6 +514,115 @@ The error for views names the column:
 error[arrow-unsupported]: names.arrow: column `name` holds string views, an Arrow type GroundTruth does not read; Polars writes them unless given `compat_level=pl.CompatLevel.oldest()`
 ```
 
+## KML and KMZ
+
+KML is the XML that globes and map apps share placemarks in, and a KMZ is a KML file zipped with
+the pictures it uses. Each placemark is a feature. Its `name` and `description` are fields, and
+so are its time, as `timestamp`, or as `begin` and `end` for a span, and its `ExtendedData`,
+typed as the file's `Schema` declares or else as CSV's cells are. A placemark in a folder has the
+folders' names, outermost first and joined by `/`, as its `folder` field. Points, lines, polygons,
+`MultiGeometry` and `gx:Track` are read, and altitudes are Z.
+
+```{.bash filename="Terminal"}
+gtx convert rivers.geojson rivers.kml
+gtx info rivers.kml
+```
+
+```text
+wrote rivers.kml (13 features)
+rivers
+  features  13
+  geometry  LineString 13
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -135.313414, -33.993584, 129.956027, 72.906506
+  fields    name         string
+            description  string  all null
+            scalerank    int
+            featurecla   string
+```
+
+Writing turns those fields back into KML's own elements: `name`, `description`, the time, and
+folders from `folder`. The other fields go in each placemark's `ExtendedData`, under a `Schema`
+that declares their types. Polygons are wound as KML asks, with shells counterclockwise. KML is
+always longitude and latitude on WGS 84, so a layer in another CRS is reprojected, with a
+warning. KML has no place for M values, so they are left out.
+
+Some of what a KML file can hold is not read, and a warning counts it:
+
+- **Styles, overlays, 3D models and tours:** GroundTruth reads the placemarks.
+- **Network links:** a network link names another KML file to read too, often on the web.
+  GroundTruth reads only what is in the file, so it never follows one, with one exception. In a
+  KMZ, a link to a KML file in the same zip is read, with its placemarks in a folder named for
+  the link. That is how GDAL writes a KMZ, with each layer in `layers/`.
+
+The XML is read as UTF-8, ISO-8859-1 or windows-1252, as its declaration says. A DTD or an
+external entity is never loaded.
+
+## GPX
+
+GPX is the format of GPS devices and the apps that record routes. A GPX file, of version 1.1 or
+1.0, becomes one layer: each waypoint a point, each route a line and each track a
+multilinestring, one line for each of its segments. The `kind` field says which of `waypoint`,
+`route` and `track` a feature is. GPX's own fields, from `name` to `dgpsid`, are fields when a
+feature has them. So is each of a feature's extensions that holds text, such as an app's
+rating of a place. Elevations are Z, and times are M, in seconds since 1970-01-01 UTC. A route
+or track point's other elements, such as a heart rate, are left out, and a warning names them.
+
+```{.bash filename="Terminal"}
+gtx convert places.geojson places.gpx
+gtx info places.gpx
+```
+
+```text
+wrote places.gpx (243 features)
+places
+  features  243
+  geometry  Point 243
+  crs       OGC:CRS84 (WGS 84 (CRS84)), in degrees
+  extent    -175.220564, -41.292068, 179.216647, 64.143459
+  fields    kind        string
+            name        string
+            adm0name    string
+            adm0_a3     string
+            featurecla  string
+            scalerank   int
+            labelrank   int
+            adm0cap     int
+            worldcity   int
+            megacity    int
+            pop_max     int
+            pop_min     int
+            latitude    float
+            longitude   float
+```
+
+Points are written as waypoints, and lines as tracks, or as routes when their `kind` is
+`route`. A multilinestring is a track, with a segment for each of its lines. The fields GPX has
+are written as GPX's own elements, where the element has them and the value is of their type,
+and the rest go in its extensions, in GroundTruth's namespace, so that they read back as they
+were. GPX is always longitude and latitude on WGS 84, so a layer in another CRS is reprojected,
+with a warning. GPX's schema has longitudes from -180° up to 180°, so a position on 180° is
+written at -180°, the same meridian.
+
+GPX has no polygons, so a layer with one is an error. `gtx boundary` turns polygons into their
+outlines, which GPX holds as tracks:
+
+```{.bash filename="Terminal"}
+gtx convert countries.geojson countries.gpx
+gtx boundary countries.geojson | gtx convert - borders.gpx
+```
+
+```text
+error[gpx-geometry]: countries.gpx: GPX holds points, routes and tracks, not polygons, and feature 1 is one; `gtx boundary` makes polygons lines
+drew the outlines of 177 features
+wrote borders.gpx (177 features)
+```
+
+KML, KMZ and GPX are checked against GDAL 3.13, both ways, by `tools/oracle/kml_gpx.py`. GDAL's
+drivers read what `gtx` writes, with the same features, fields, values and geometry, and `gtx`
+reads the same from what GDAL writes, including the KMZ it writes with network links. GPX
+written from a layer in EPSG:3035 is within 1e-9° of where PROJ puts each position.
+
 ## Reading Part of a File
 
 A FlatGeobuf or GeoParquet file says where its features are, so a command that needs only the
@@ -624,11 +736,10 @@ A style can be at an https URL too, and its data is then fetched from beside it;
 
 ## Standard Input and Output
 
-An INPUT of `-` reads GeoJSON, FlatGeobuf, a GeoPackage, GeoParquet or Arrow IPC from standard
-input. The first
-bytes say which it is. Without an OUTPUT, or with `-` as the OUTPUT, the layer goes to standard
-output as GeoJSON. The summary and any warnings go to standard error,
-so they never mix with the layer. That makes commands easy to pipe together:
+An INPUT of `-` reads GeoJSON, FlatGeobuf, a GeoPackage, GeoParquet, Arrow IPC, KML, KMZ or GPX
+from standard input. The first bytes say which it is. Without an OUTPUT, or with `-` as the
+OUTPUT, the layer goes to standard output as GeoJSON. The summary and any warnings go to
+standard error, so they never mix with the layer. That makes commands easy to pipe together:
 
 ```{.bash filename="Terminal"}
 gtx length rivers.geojson --unit km | gtx info -
@@ -702,12 +813,13 @@ These options are the same for every command that writes a layer:
     `.shp`, and the other files are written beside it, in the same case as its extension.
 
 `--format FORMAT`
-:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp`, `fgb`, `gpkg`, `parquet`, `arrow` or `arrows`, when
-    OUTPUT's name does not say. `arrow` is an Arrow IPC file, and `arrows` a stream.
+:   `geojson`, `geojsonl`, `csv`, `tsv`, `shp`, `fgb`, `gpkg`, `parquet`, `arrow`, `arrows`,
+    `kml`, `kmz` or `gpx`, when OUTPUT's name does not say. `arrow` is an Arrow IPC file, and
+    `arrows` a stream.
 
 `--digits N`
-:   Decimal places for coordinates in GeoJSON and CSV. Without it, each coordinate is written in
-    the shortest form that reads back exactly. Field values are written as they are. Shapefiles,
+:   Decimal places for coordinates in GeoJSON, CSV, KML and GPX. Without it, each coordinate is
+    written in the shortest form that reads back exactly. Field values are written as they are. Shapefiles,
     FlatGeobuf, GeoPackages, GeoParquet and Arrow IPC keep every coordinate as it is, and
     `--digits` gets a warning there.
 
