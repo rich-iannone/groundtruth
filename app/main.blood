@@ -23,6 +23,7 @@ options, to start the window so:
   --at LON,LAT,ZOOM       show this longitude and latitude, zoomed in to this web map zoom
   --offline               draw the streets only from what is kept on this computer
   --download              open the sheet to download an area
+  --publish               open the sheet to publish the map as a web map
   --elevation             open the Earth's elevation as a raster, over the files
   --table                 show the table
   --health                check the top file's health, and show it in the Layer view's info
@@ -59,8 +60,9 @@ priv struct Options {
     at: Option<(gtx.geom.Coord, f64)>
     /// Whether the streets are read only from what is kept on this computer.
     offline: bool
-    /// Whether the sheet to download an area is open.
+    /// Whether the sheet to download an area is open, and the sheet to publish the map.
     download: bool
+    publish: bool
     /// Whether the Earth's elevation is opened as a raster, over the files.
     elevation: bool
     /// What the window starts showing: see `USAGE`.
@@ -123,7 +125,7 @@ priv fn pair(flag: str, text: str, sep: str) -> (f64, f64) fails { Usage } {
 }
 
 priv fn parse(args: [str]) -> Options fails { Usage } {
-    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, elevation: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, tool: .None, params: [], run: false, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
+    let o = Options { files: [], screenshot: .None, pin: .None, at: .None, offline: false, download: false, publish: false, elevation: false, crs: .None, globe: .None, basemap: .None, color_by: .None, size_by: .None, condition: .None, table: false, health: false, panel: .None, palette: .None, tool: .None, params: [], run: false, measure: [], measure_area: false, measurement: 0, bookmark: 0, shortcuts: false, light: .None, toolbar: .None, large: .None, bench: false, live: false, points: 0, version: false, help: false, width: 1280.0, height: 800.0 }
     let valued: Vec<str> = ["--screenshot", "--pin", "--at", "--size", "--points", "--crs", "--color-by", "--size-by", "--where", "--panel", "--palette", "--tool", "--param", "--measure", "--measurement", "--bookmark", "--theme", "--basemap", "--toolbar", "--large-areas"]
     let i: u64 = 0
     while i < args.len() {
@@ -234,6 +236,8 @@ priv fn parse(args: [str]) -> Options fails { Usage } {
             o.offline = true
         } else if a == "--download" {
             o.download = true
+        } else if a == "--publish" {
+            o.publish = true
         } else if a == "--elevation" {
             o.elevation = true
         } else if a == "--live" {
@@ -720,6 +724,48 @@ priv fn save_page(mut s: App) needs { std.sys.Fs, std.sys.Stdio, ui.desktop.Host
     }
 }
 
+/// Asks where to publish the map as a web map, as one page or a folder, as the sheet to publish
+/// it asks, and publishes it there. The sheet says how that went.
+priv fn save_site(mut s: App) needs { std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+    let single = s.publishing.single
+    let typed = std.text.trim(s.publishing.title)
+    let stem = gtx.project.file_stem(if typed != "" { typed } else { s.publish_title() })
+    let options = if single {
+        ui.desktop.SaveFileOptions { title: .Some("Publish the map as one page"), prompt: .Some("Publish"), default_name: .Some("$stem.html"), allowed_extensions: ["html"] }
+    } else {
+        ui.desktop.SaveFileOptions { title: .Some("Publish the map as a folder"), prompt: .Some("Publish"), default_name: .Some(stem.clone()), allowed_extensions: [] }
+    }
+    let picked = try { ui.desktop.save_file(options)? } catch {
+        e => {
+            s.publishing.error = "cannot ask where to publish: ${dialog_failure(e)}"
+            .None
+        },
+    }
+    let path = picked ?? return
+    let site = try { s.web_map()? } catch {
+        gtx.publish.Error { message, .. } => {
+            s.publishing.error = "cannot publish the map: $message"
+            return
+        },
+    }
+    let total = try { gtx.cli.save_site(path, site, single)? } catch {
+        gtx.cli.OpenError { message, .. } => {
+            s.publishing.error = "cannot publish the map: $message"
+            return
+        },
+    }
+    let shown = home_short(path, s.home)
+    let tiles = "${grouped(site.tiles)} ${if site.tiles == 1 { "tile" } else { "tiles" }}, zooms ${site.min_zoom}–${site.max_zoom}"
+    s.publishing.said = if single {
+        "Published `$shown`: one page of ${size_of_bytes(total)}, with $tiles."
+    } else {
+        "Published `$shown`: ${site.files.len() + 1} files, ${size_of_bytes(total)}, with $tiles."
+    }
+    s.publishing.done = path.clone()
+    s.publishing.notes = site.notes.clone()
+    s.note = "published the map to `$shown`"
+}
+
 /// The formats a layer can be exported in, by their extensions.
 priv fn export_extensions() -> Vec<str> { ["geojson", "geojsonl", "gpkg", "fgb", "parquet", "csv", "tsv", "shp", "arrow"] }
 
@@ -922,7 +968,13 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
     if s.saving != .Nothing {
         let what = s.saving
         s.saving = .Nothing
-        if what == .Page { save_page(mut s) } else { save(mut s, what, pics) }
+        if what == .Page {
+            save_page(mut s)
+        } else if what == .Site {
+            save_site(mut s)
+        } else {
+            save(mut s, what, pics)
+        }
         changed = true
     }
     // The tool asked to run, as the op log records it; and what was asked of projects: saving,
@@ -964,8 +1016,8 @@ priv fn turn(mut s: App, mut sh: ui.Window, w: ui.Scene<Msg>, mut pics: Pictures
         reveal(mut s)
         changed = true
     }
-    if s.downloads.reveal != "" {
-        let p = std.mem.take(mut s.downloads.reveal)
+    for p in [std.mem.take(mut s.downloads.reveal), std.mem.take(mut s.publishing.reveal)] {
+        if p == "" { continue }
         if !offscreen {
             try { ui.desktop.reveal_file(p)? } catch {
                 e => s.note = "cannot show `${home_short(p, s.home)}` in the Finder: ${dialog_failure(e)}",
@@ -1022,7 +1074,7 @@ priv fn reveal(mut s: App) needs { std.sys.Fs, ui.desktop.Host } {
 /// Whether (`x`, `y`) in the window is over the map pane, and where it is in the pane, when
 /// nothing is open over the map.
 priv fn in_pane(s: App, w: ui.Scene<Msg>, x: f64, y: f64) -> Option<gtx.geom.Coord> {
-    if s.help || s.palette || s.crs_picker || s.downloads.sheet || s.url_sheet || s.unsaved is .Some(_) { return .None }
+    if s.help || s.palette || s.crs_picker || s.downloads.sheet || s.publishing.sheet || s.url_sheet || s.unsaved is .Some(_) { return .None }
     let r = w.rect_of(pane_id()) ?? return .None
     let px = x - r.x.to_f64()
     let py = y - r.y.to_f64()
@@ -1183,6 +1235,7 @@ priv fn start(mut s: App, o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, 
         let _ = on(mut s, Msg.Query { text: text.clone() }, ui.Cmds.new())
     }
     if o.shortcuts { let _ = on(mut s, Msg.Help { on: true }, ui.Cmds.new()) }
+    if o.publish { let _ = on(mut s, Msg.PublishSheet { on: true }, ui.Cmds.new()) }
     ""
 }
 
