@@ -280,7 +280,7 @@ priv fn syntax_message(e: csv.Error) -> str {
 @derive(Copy, Eq, Show)
 pub enum GeomOut {
     /// Coordinate columns when every geometry is a point (or empty) and they have no M, WKT
-    /// otherwise.
+    /// otherwise, and no geometry when no row has any.
     Auto
     /// Coordinate columns: `longitude` and `latitude` for geographic CRSs, `x` and `y` for others,
     /// and `z` for points with a Z. Lines, polygons and points with an M are written as WKT, and so
@@ -353,12 +353,15 @@ priv fn mismatches(l: gtx.table.Layer, cols: [u64]) -> u64 {
 }
 
 /// How the geometry is written: `options.geometry`, with `Auto` and `Points` made `Points` or
-/// `Wkt` for this layer.
+/// `Wkt` for this layer, and `Auto` made `Drop` for rows that all have none, as a table does.
 priv fn geom_mode(l: gtx.table.Layer, options: WriteOptions) -> GeomOut {
     let all_points = !l.dims.has_m()
+    let none = l.len() > 0
     for g in l.geoms {
         if !(g is .Point(_) || g is .Empty) { all_points = false }
+        if !(g is .Empty) { none = false }
     }
+    if none && options.geometry == .Auto { return .Drop }
     match options.geometry {
         .Auto | .Points => if all_points && mismatches(l, own_columns(l)) == 0 { GeomOut.Points } else { GeomOut.Wkt },
         m => m,
