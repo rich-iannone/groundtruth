@@ -1,0 +1,470 @@
+/// A style rewritten for MapLibre GL JS: GeoJSON sources read from the site's tiles, conditions
+/// (`gtx:where`) as filters, labels and circles placed as the static map places them, icons
+/// named for the page to draw, and the built-in font.
+namespace gtx.publish
+
+/// What a source of the style becomes on the web.
+@derive(Eq, Show)
+priv enum Use {
+    /// A GeoJSON source, cut into the site's tiles: its place among the feeds.
+    Tiled(u64)
+    /// `gtx:sphere`, as a GeoJSON polygon of the world.
+    Sphere
+    /// `gtx:graticule`, as GeoJSON lines `step` degrees apart.
+    Graticule(f64)
+    /// A picture in the site: its file, and the box it shows, made over for Web Mercator; none
+    /// for one kept at the corners it was given.
+    Picture(str, gtx.geom.Bbox)
+    /// Kept as it is: a source the map reads from elsewhere.
+    Kept
+    /// Left out, with its layers.
+    Dropped
+}
+
+/// A GeoJSON source of the style, cut into tiles: its name, which its layer in the tiles has
+/// too; its features, with a column (`gtx:where:K`) for each condition its layers have; those
+/// conditions; and the layers made from it, of the points it is labeled at and of its middles,
+/// when its layers need them, with the fields the labels read.
+priv struct Feed {
+    name: str
+    layer: gtx.table.Layer
+    wheres: Vec<str>
+    spread: bool
+    labels: bool
+    label_fields: Vec<str>
+    centers: bool
+    attribution: str
+}
+
+/// The name of the layer in the tiles of the points `source` is labeled at.
+priv fn labels_name(source: str) -> str { "$source:labels" }
+
+/// The name of the layer in the tiles of `source`'s middles.
+priv fn centers_name(source: str) -> str { "$source:centers" }
+
+/// The column of source features that meet condition `k`.
+priv fn where_field(k: u64) -> str { "gtx:where:$k" }
+
+/// A layer's `type`.
+priv fn layer_type(j: std.json.Value) -> str { member_str(j, "type") }
+
+/// Whether symbol layer `j` puts its labels at points rather than along lines.
+priv fn at_points(j: std.json.Value) -> bool {
+    let layout = member(j, "layout") ?? (return true)
+    let p = member(layout, "symbol-placement") ?? (return true)
+    let s = p.as_str() ?? (return true)
+    s != "line" && s != "line-center"
+}
+
+/// Whether circle layer `j` draws one circle at the middle of each feature.
+priv fn centered(j: std.json.Value) -> bool { layer_type(j) == "circle" && member_str(j, "gtx:placement") == "center" }
+
+/// Whether layer `j` reads the points its source is labeled at.
+priv fn reads_labels(j: std.json.Value, f: Feed) -> bool { f.spread && layer_type(j) == "symbol" && at_points(j) }
+
+/// Whether layer `j` reads its source's middles.
+priv fn reads_centers(j: std.json.Value, f: Feed) -> bool { f.spread && centered(j) }
+
+// Filters.
+
+/// How MapLibre reads a filter: 0 when it reads the same as an expression or as a filter of
+/// old, 1 when it is a filter of old (`["==", "name", "x"]`), 2 when it is an expression.
+priv fn filter_kind(f: std.json.Value) -> u64 {
+    if f is .Bool { .. } { return 0 }
+    let xs = items_of(f)
+    if !(f is .List { .. }) || xs.len() == 0 { return 1 }
+    let op = xs[0].as_str() ?? (return 2)
+    let n = xs.len()
+    if op == "has" {
+        if n < 2 { return 1 }
+        let key = xs[1].as_str() ?? ""
+        if key == "$$id" || key == "$$type" { return 1 }
+        return if n == 2 { 0 } else { 2 }
+    }
+    if op == "in" {
+        return if n >= 3 && (!(xs[1] is .Str { .. }) || xs[2] is .List { .. }) { 2 } else { 1 }
+    }
+    if op == "!in" || op == "!has" || op == "none" { return 1 }
+    let comparisons: Vec<str> = ["==", "!=", ">", ">=", "<", "<="]
+    if comparisons.contains(op) {
+        return if n != 3 || xs[1] is .List { .. } || xs[2] is .List { .. } { 2 } else { 1 }
+    }
+    if op == "any" || op == "all" {
+        let legacy = false
+        for i in 1..n {
+            let k = filter_kind(xs[i])
+            if k == 2 { return 2 }
+            if k == 1 { legacy = true }
+        }
+        return if legacy { 1 } else { 0 }
+    }
+    2
+}
+
+/// Expression `e` with each `["geometry-type"]` read from `gtx:type`, as the features of a layer
+/// made from a source's have it.
+priv fn retyped(e: std.json.Value) -> std.json.Value {
+    if !(e is .List { .. }) { return e.clone() }
+    let xs = items_of(e)
+    if xs.len() > 0 {
+        let op = xs[0].as_str() ?? ""
+        if op == "literal" { return e.clone() }
+        if op == "geometry-type" && xs.len() == 1 { return list_json([str_json("get"), str_json(TYPE_FIELD)]) }
+    }
+    let out: Vec<std.json.Value> = []
+    for x in xs { out.push(retyped(x)) }
+    list_json(out)
+}
+
+/// Filter of old `f` with `$type` read from `gtx:type`.
+priv fn retyped_legacy(f: std.json.Value) -> std.json.Value {
+    let xs = items_of(f)
+    if xs.len() < 2 { return f.clone() }
+    let op = xs[0].as_str() ?? (return f.clone())
+    let out: Vec<std.json.Value> = [xs[0].clone()]
+    for i in 1..xs.len() {
+        if op == "any" || op == "all" || op == "none" {
+            out.push(retyped_legacy(xs[i]))
+        } else if i == 1 && xs[1].as_str() == .Some("$$type") {
+            out.push(str_json(TYPE_FIELD))
+        } else {
+            out.push(xs[i].clone())
+        }
+    }
+    list_json(out)
+}
+
+/// Filter `f` for a layer made from a source's, which has each feature's type in `gtx:type`.
+priv fn retyped_filter(f: std.json.Value) -> std.json.Value { if filter_kind(f) == 1 { retyped_legacy(f) } else { retyped(f) } }
+
+/// Filter `f`, if any, and the condition whose column is `key`, together: in the form `f` has.
+priv fn with_condition(f: Option<std.json.Value>, key: str) -> std.json.Value {
+    let met = list_json([str_json("=="), list_json([str_json("get"), str_json(key)]), bool_json(true)])
+    let given = (f ?? (return met)).clone()
+    if filter_kind(given) == 1 { return list_json([str_json("all"), given.clone(), list_json([str_json("=="), str_json(key), bool_json(true)])]) }
+    list_json([str_json("all"), given.clone(), met])
+}
+
+// The properties a layer reads.
+
+/// The fields named by `{field}` in `s`, as MapLibre fills them in.
+priv fn token_fields(s: str, mut out: Vec<str>) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            let j = i + 1
+            while j < b.len() && b[j] != '{' && b[j] != '}' { j += 1 }
+            if j < b.len() && b[j] == '}' && j > i + 1 {
+                let f = s[i + 1..j].clone()
+                if !out.contains(f) { out.push(f) }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// The feature properties JSON `j`, part of a layer, reads: by `get` and `has`, by filters of old
+/// and functions of old, and by `{field}` in a string.
+priv fn raw_fields(j: std.json.Value, mut out: Vec<str>) {
+    if j is .Str { value } {
+        token_fields(value, mut out)
+        return
+    }
+    if j is .Object { .. } {
+        if member(j, "property") is .Some(p) {
+            if p.as_str() is .Some(f) {
+                if !out.contains(f) { out.push(f) }
+            }
+        }
+        for (_, v) in members_of(j) { raw_fields(v, mut out) }
+        return
+    }
+    let xs = items_of(j)
+    if xs.len() == 0 { return }
+    let op = xs[0].as_str() ?? ""
+    if op == "literal" { return }
+    let reads: Vec<str> = ["get", "has", "!has", "==", "!=", ">", ">=", "<", "<=", "in", "!in"]
+    if reads.contains(op) && xs.len() >= 2 {
+        if xs[1].as_str() is .Some(f) {
+            if !f.starts_with("$$") && !out.contains(f) { out.push(f) }
+        }
+    }
+    for i in 1..xs.len() {
+        if !(xs[i] is .Str { .. }) { raw_fields(xs[i], mut out) }
+    }
+}
+
+// Icons.
+
+/// Whether `e` changes with the zoom, or is a function of old, which an icon's name cannot
+/// follow.
+priv fn zoomed(e: std.json.Value) -> bool {
+    if e is .Object { .. } { return true }
+    let xs = items_of(e)
+    if xs.len() == 0 { return false }
+    let op = xs[0].as_str() ?? ""
+    if op == "literal" { return false }
+    if op == "zoom" && xs.len() == 1 { return true }
+    for x in xs {
+        if zoomed(x) { return true }
+    }
+    false
+}
+
+/// String `s` as the parts of an icon's name: its text, and `to-string` of each `{field}`.
+priv fn token_parts(s: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let b = std.bytes.of_str(s)
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            let j = i + 1
+            while j < b.len() && b[j] != '{' && b[j] != '}' { j += 1 }
+            if j < b.len() && b[j] == '}' && j > i + 1 {
+                if i > from { out.push(str_json(s[from..i].clone())) }
+                out.push(list_json([str_json("to-string"), list_json([str_json("get"), str_json(s[i + 1..j].clone())])]))
+                i = j + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if from < b.len() { out.push(str_json(s[from..b.len()].clone())) }
+    out
+}
+
+/// Property value `v` as parts of an icon's name: a string or number as its text, an
+/// expression as `to-string` of it; `.None` for one that changes with the zoom.
+priv fn icon_part(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if v is .Str { value } { return .Some([str_json(value)]) }
+    if v is .Number { .. } || v is .Bool { .. } { return .Some([str_json(v.encode())]) }
+    if v is .List { .. } && !zoomed(v) { return .Some([list_json([str_json("to-string"), v.clone()])]) }
+    .None
+}
+
+/// Parts `parts` joined, the strings side by side made one: a string when all are, or `concat`.
+priv fn joined(parts: [std.json.Value]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for p in parts {
+        let n = out.len()
+        if n > 0 && out[n - 1] is .Str { .. } && p is .Str { .. } {
+            let s = (out[n - 1].as_str() ?? "").clone()
+            s.push(p.as_str() ?? "")
+            out[n - 1] = str_json(s)
+        } else {
+            out.push(p.clone())
+        }
+    }
+    if out.len() == 0 { return str_json("") }
+    if out.len() == 1 && out[0] is .Str { .. } { return out[0].clone() }
+    let items: Vec<std.json.Value> = [str_json("concat")]
+    for p in out { items.push(p.clone()) }
+    list_json(items)
+}
+
+/// The icon properties MapLibre draws only for icons of its own (SDF icons); the page draws
+/// them into the icon instead, as the static map does.
+priv fn drawn_into_icon() -> Vec<str> { ["icon-color", "icon-halo-color", "icon-halo-width", "icon-halo-blur"] }
+
+/// A symbol layer's `icon-image`, `value`, as the name of the icon the page draws for it:
+/// `gtx:NAME|COLOR|DISK|DISK_WIDTH|EDGE`, from `icon-color`, `icon-halo-color`,
+/// `icon-halo-width` and the text's halo, in `paint`.
+priv fn icon_name(id: str, value: std.json.Value, paint: std.json.Value, mut notes: Vec<str>) -> std.json.Value {
+    let name_parts = icon_part(if value is .Str { value } { str_json(value) } else { value.clone() }) ?? {
+        notes.push("layer `$id`: `icon-image` changes with the zoom, so its icons are drawn in black, with no disk")
+        return value.clone()
+    }
+    let parts: Vec<std.json.Value> = [str_json("gtx:")]
+    let literal = true
+    let names: Vec<std.json.Value> = []
+    for p in if value is .Str { value } { token_parts(value) } else { name_parts } {
+        if !(p is .Str { .. }) { literal = false }
+        names.push(p.clone())
+        parts.push(p.clone())
+    }
+    let defaults: Vec<(str, str)> = [("icon-color", "#000000"), ("icon-halo-color", ""), ("icon-halo-width", "0")]
+    for (prop, default) in defaults {
+        parts.push(str_json("|"))
+        let given = member(paint, prop) ?? {
+            parts.push(str_json(default))
+            continue
+        }
+        if icon_part(given) is .Some(ps) {
+            for p in ps { parts.push(p.clone()) }
+        } else {
+            notes.push("layer `$id`: `$prop` changes with the zoom, and the web map draws each icon once, so it is left at its default")
+            parts.push(str_json(default))
+        }
+    }
+    // The disk's edge: the text's halo, when it has one.
+    parts.push(str_json("|"))
+    if member(paint, "text-halo-color") is .Some(color) {
+        if icon_part(color) is .Some(cs) {
+            let width = member(paint, "text-halo-width") ?? number_json(0.0)
+            if width is .Number { .. } {
+                if (width.as_f64() ?? 0.0) > 0.0 {
+                    for c in cs { parts.push(c.clone()) }
+                }
+            } else if width is .List { .. } && !zoomed(width) {
+                let wide = list_json([str_json(">"), list_json([str_json("to-number"), width, number_json(0.0)]), number_json(0.0)])
+                parts.push(list_json([str_json("case"), wide, joined(cs), str_json("")]))
+            } else {
+                for c in cs { parts.push(c.clone()) }
+            }
+        }
+    }
+    let id_value = joined(parts)
+    if literal { return id_value }
+    // No icon for a feature whose name is empty.
+    list_json([str_json("case"), list_json([str_json("=="), joined(names), str_json("")]), str_json(""), id_value])
+}
+
+/// The built-in font's two faces, as `text-font` names them.
+priv const REGULAR_FACE: str = "DejaVu Sans"
+priv const BOLD_FACE: str = "DejaVu Sans Bold"
+
+/// The face a symbol layer's `text-font`, `font`, asks for: bold when a font it names is.
+priv fn face_for(font: Option<std.json.Value>) -> str {
+    if font is .Some(f) {
+        if std.text.contains(f.encode(), "Bold") { return BOLD_FACE }
+    }
+    REGULAR_FACE
+}
+
+// Layers.
+
+/// What rewriting a style's layers found.
+priv struct Rewritten {
+    layers: Vec<std.json.Value>
+    /// The layers whose features show their fields when clicked, and their titles.
+    pick: Vec<str>
+    titles: Vec<(str, str)>
+    /// The faces the labels are set in.
+    regular: bool
+    bold: bool
+}
+
+/// Layer `j`, drawn from feed `f` in the tiled source `tiles`: reading its layer in the tiles,
+/// or the one made from it that it needs, with its condition, if any, as a filter.
+priv fn tiled_layer(j: std.json.Value, f: Feed, tiles: str) -> std.json.Value {
+    let derived = reads_labels(j, f) || reads_centers(j, f)
+    let layer_name = if reads_labels(j, f) { labels_name(f.name) } else if reads_centers(j, f) { centers_name(f.name) } else { f.name.clone() }
+    let filter: Option<std.json.Value> = if member(j, "filter") is .Some(v) { .Some(if derived { retyped_filter(v) } else { v.clone() }) } else { .None }
+    let condition = member_str(j, "gtx:where")
+    if condition != "" {
+        let k = for i in 0..f.wheres.len() {
+            if f.wheres[i] == condition { break i }
+        } else {
+            0
+        }
+        filter = .Some(with_condition(filter, where_field(k)))
+    }
+    // The filter after `source-layer`, where a style has it.
+    let out: Vec<(str, std.json.Value)> = []
+    for (k, v) in members_of(j) {
+        if k == "filter" || k == "source-layer" || k.starts_with("gtx:") { continue }
+        if k != "source" {
+            out.push((k.clone(), v.clone()))
+            continue
+        }
+        out.push(("source", str_json(tiles)))
+        out.push(("source-layer", str_json(layer_name)))
+        if filter is .Some(fj) { out.push(("filter", fj.clone())) }
+    }
+    object_json(out)
+}
+
+/// Symbol layer `j` with its labels, if any, in the built-in font, and its icons named for the
+/// page to draw. Says in `r` which face it is set in.
+priv fn symbol_layer(j: std.json.Value, mut r: Rewritten, mut notes: Vec<str>) -> std.json.Value {
+    let id = member_str(j, "id")
+    let layout = member(j, "layout") ?? object_json([])
+    let paint = member(j, "paint") ?? object_json([])
+    let new_layout = layout.clone()
+    if member(layout, "text-field") is .Some(_) {
+        let face = face_for(member(layout, "text-font"))
+        if face == BOLD_FACE { r.bold = true } else { r.regular = true }
+        new_layout = with_member(layout, "text-font", strs_json([face]))
+    }
+    if member(layout, "icon-image") is .Some(icon) {
+        new_layout = with_member(new_layout, "icon-image", icon_name(id, icon, paint, mut notes))
+    }
+    let new_paint = paint.clone()
+    for p in drawn_into_icon() { new_paint = without_member(new_paint, p) }
+    let out = with_member(j, "layout", new_layout)
+    if member(j, "paint") is .Some(_) { out = with_member(out, "paint", new_paint) }
+    out
+}
+
+/// The layers of style `doc` for the web, with what uses each source (`uses`, by name), the
+/// feeds cut into tiles, the name of the tiled source, and the parsed style.
+priv fn rewrite_layers(doc: std.json.Value, st: gtx.render.Style, uses: [(str, Use)], feeds: [Feed], tiles: str, mut notes: Vec<str>) -> Rewritten {
+    let r = Rewritten { layers: [], pick: [], titles: [], regular: false, bold: false }
+    let layers = member(doc, "layers") ?? list_json([])
+    for j in items_of(layers) {
+        let id = member_str(j, "id")
+        let t = layer_type(j)
+        let source = member_str(j, "source")
+        let parsed: Option<gtx.render.StyleLayer> = for sl in st.layers {
+            if sl.id == id { break .Some(sl.clone()) }
+        } else {
+            .None
+        }
+        let visible = if parsed is .Some(sl) { sl.visible } else { true }
+        let pickable = if member(j, "gtx:pick") is .Some(p) { p.as_bool() ?? true } else { true }
+        let use_of: Use = if t == "background" || source == "" {
+            .Kept
+        } else {
+            for (name, u) in uses {
+                if name == source { break u.clone() }
+            } else {
+                .Dropped
+            }
+        }
+        let out: std.json.Value = match use_of {
+            .Tiled(k) => {
+                let f = feeds[k]
+                if visible {
+                    let names: Vec<str> = []
+                    for fl in f.layer.fields { names.push(fl.name.clone()) }
+                    for name in layer_fields(j, parsed) {
+                        if name.starts_with("gtx:") || f.layer.field_index(name) != .None { continue }
+                        let hint = if gtx.table.closest(name, names) is .Some(c) { "; did you mean `$c`?" } else { "" }
+                        notes.push("layer `$id`: source `$source` has no property `$name`, so it reads as null$hint")
+                    }
+                }
+                let kinds: Vec<str> = ["fill", "line", "circle"]
+                if pickable && (kinds.contains(t) || (t == "symbol" && !reads_labels(j, f))) {
+                    r.pick.push(id.clone())
+                    r.titles.push((id.clone(), gtx.render.layer_title(id)))
+                }
+                tiled_layer(j, f, tiles)
+            },
+            .Sphere => {
+                if t == "line" {
+                    // The default style draws the edge on any map of the world, and says nothing of it.
+                    if visible && st.name != DEFAULT_NAME { notes.push("layer `$id` is left out: the web map has no edge of the world to draw") }
+                    continue
+                }
+                j.clone()
+            },
+            .Dropped => {
+                if visible { notes.push("layer `$id` is left out: source `$source` is not in the web map") }
+                continue
+            },
+            _ => j.clone(),
+        }
+        let kept: Vec<(str, std.json.Value)> = []
+        for (k, v) in members_of(out) {
+            if !k.starts_with("gtx:") { kept.push((k.clone(), v.clone())) }
+        }
+        let cleaned = object_json(kept)
+        r.layers.push(if t == "symbol" { symbol_layer(cleaned, mut r, mut notes) } else { cleaned })
+    }
+    r
+}
