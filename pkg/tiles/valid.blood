@@ -1,0 +1,276 @@
+/// Polygons kept valid in a tile's grid, as vector tiles must have them (Mapbox Vector Tile 2.1,
+/// 4.3.4.4): no ring crossing or touching itself, each hole inside its shell and out of the
+/// polygon's other holes, and no polygon over another.
+///
+/// Cutting keeps a polygon valid, but simplifying, and rounding to the grid, can make a ring
+/// cross or touch itself or another: two rings a fraction of a unit apart can round onto one
+/// line. So each feature's polygons are checked in the grid's whole numbers, exactly, and those
+/// that are not valid are made valid (`gtx.geom.Geometry.make_valid`) and rounded to the grid
+/// again.
+namespace gtx.tiles
+
+/// How many times a feature's polygons are made valid and rounded again, at most: rounding the
+/// places where rings were cut can, now and then, make them cross again.
+priv const FIX_ROUNDS: u64 = 4
+
+/// Positions further than this from the grid's corner are not checked: only `encode`, which
+/// does not cut, has them, and the products the checks take could overflow.
+priv const CHECKED: i64 = 16777216
+
+/// An edge of a ring in the grid: its ends, the least and most of its x, and the ring it is in,
+/// its place in the ring and the ring's number of edges.
+@derive(Copy)
+priv struct Edge {
+    ax: i64
+    ay: i64
+    bx: i64
+    by: i64
+    minx: i64
+    maxx: i64
+    ring: u64
+    at: u64
+    of: u64
+}
+
+/// Which side of the line from (ax, ay) to (bx, by) the position (cx, cy) is on: more than 0 on
+/// the one, less on the other, and 0 on the line.
+priv fn orient(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) }
+
+/// Whether (cx, cy), on the line through (ax, ay) and (bx, by), is between them.
+priv fn between(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> bool {
+    std.num.min(ax, bx) <= cx && cx <= std.num.max(ax, bx) && std.num.min(ay, by) <= cy && cy <= std.num.max(ay, by)
+}
+
+/// Whether edges `e` and `f` meet anywhere, their ends too.
+priv fn meet(e: Edge, f: Edge) -> bool {
+    let d1 = orient(f.ax, f.ay, f.bx, f.by, e.ax, e.ay)
+    let d2 = orient(f.ax, f.ay, f.bx, f.by, e.bx, e.by)
+    let d3 = orient(e.ax, e.ay, e.bx, e.by, f.ax, f.ay)
+    let d4 = orient(e.ax, e.ay, e.bx, e.by, f.bx, f.by)
+    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) { return true }
+    (d1 == 0 && between(f.ax, f.ay, f.bx, f.by, e.ax, e.ay)) || (d2 == 0 && between(f.ax, f.ay, f.bx, f.by, e.bx, e.by))
+        || (d3 == 0 && between(e.ax, e.ay, e.bx, e.by, f.ax, f.ay)) || (d4 == 0 && between(e.ax, e.ay, e.bx, e.by, f.bx, f.by))
+}
+
+/// Whether edges `e` and `f` of one ring are one after the other.
+priv fn next_to(e: Edge, f: Edge) -> bool {
+    let lo = std.num.min(e.at, f.at)
+    let hi = std.num.max(e.at, f.at)
+    hi - lo == 1 || (lo == 0 && hi + 1 == e.of)
+}
+
+/// Whether edges `e` and `f`, one after the other, fold back along one line.
+priv fn folds(e: Edge, f: Edge) -> bool {
+    // The vertex they share, and the ends they do not.
+    let (sx, sy, px, py, qx, qy) = if e.bx == f.ax && e.by == f.ay { (e.bx, e.by, e.ax, e.ay, f.bx, f.by) } else { (e.ax, e.ay, e.bx, e.by, f.ax, f.ay) }
+    orient(sx, sy, px, py, qx, qy) == 0 && (px - sx) * (qx - sx) + (py - sy) * (qy - sy) > 0
+}
+
+/// Twice the area of the ring from `from` up to `to` (not closed) of `xs` and `ys`, more than 0
+/// when it runs as a shell does in a tile.
+priv fn area2(xs: [i64], ys: [i64], from: u64, to: u64) -> i64 {
+    let a: i64 = 0
+    let j = to - 1
+    for i in from..to {
+        a += xs[j] * ys[i] - xs[i] * ys[j]
+        j = i
+    }
+    a
+}
+
+/// Whether (px, py), which is on none of its edges, is inside the ring from `from` up to `to`.
+priv fn in_ring(xs: [i64], ys: [i64], from: u64, to: u64, px: i64, py: i64) -> bool {
+    let inside = false
+    let j = to - 1
+    for i in from..to {
+        let ay = ys[j]
+        let by = ys[i]
+        if (ay > py) != (by > py) {
+            let d = orient(xs[j], ay, xs[i], by, px, py)
+            if (by > ay && d > 0) || (by < ay && d < 0) { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Whether the box (minx, miny, maxx, maxy) `a` is within box `b`.
+priv fn box_in(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> bool { a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2 && a.3 <= b.3 }
+
+/// Whether the rings of `xs` and `ys` that end at `ends` (a feature's polygons in the grid, each
+/// shell followed by its holes, shells running one way and holes the other) are valid: no ring
+/// meeting itself or another anywhere, each hole inside its shell and out of its other holes, and
+/// no shell inside another polygon. Rings that only touch at a point can be valid too, which
+/// `gtx.geom`'s checks tell.
+priv fn grid_valid(xs: [i64], ys: [i64], ends: [u64], mut edges: Vec<Edge>) -> bool {
+    edges.clear()
+    let from: u64 = 0
+    for r in 0..ends.len() {
+        let to = ends[r]
+        for i in from..to {
+            let j = if i + 1 == to { from } else { i + 1 }
+            if xs[i] > CHECKED || xs[i] < 0 - CHECKED || ys[i] > CHECKED || ys[i] < 0 - CHECKED { return true }
+            edges.push(Edge { ax: xs[i], ay: ys[i], bx: xs[j], by: ys[j], minx: std.num.min(xs[i], xs[j]), maxx: std.num.max(xs[i], xs[j]), ring: r, at: i - from, of: to - from })
+        }
+        from = to
+    }
+    // The pairs of edges whose boxes meet, by a sweep across.
+    edges.sort_by { e, f => e.minx.cmp(f.minx) }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let lo = std.num.min(e.ay, e.by)
+        let hi = std.num.max(e.ay, e.by)
+        let j = i + 1
+        while j < edges.len() && edges[j].minx <= e.maxx {
+            let f = edges[j]
+            j += 1
+            if std.num.max(f.ay, f.by) < lo || std.num.min(f.ay, f.by) > hi { continue }
+            if e.ring == f.ring && next_to(e, f) {
+                if folds(e, f) { return false }
+            } else if meet(e, f) {
+                return false
+            }
+        }
+    }
+    nested(xs, ys, ends)
+}
+
+/// Whether, when no ring meets another, each hole is inside its shell and out of its shell's
+/// other holes, and no shell is inside another polygon (but in one of its holes): a ring that
+/// meets no other is wholly inside or outside it, so one vertex of it tells.
+priv fn nested(xs: [i64], ys: [i64], ends: [u64]) -> bool {
+    if ends.len() < 2 { return true }
+    let starts: Vec<u64> = Vec.with_capacity(ends.len())
+    let boxes: Vec<(i64, i64, i64, i64)> = Vec.with_capacity(ends.len())
+    // Each ring's shell, and the ring after the last of each shell's holes.
+    let shell_of: Vec<u64> = Vec.with_capacity(ends.len())
+    let shells: Vec<u64> = []
+    let from: u64 = 0
+    for r in 0..ends.len() {
+        let to = ends[r]
+        starts.push(from)
+        let b = (xs[from], ys[from], xs[from], ys[from])
+        for i in from..to { b = (std.num.min(b.0, xs[i]), std.num.min(b.1, ys[i]), std.num.max(b.2, xs[i]), std.num.max(b.3, ys[i])) }
+        boxes.push(b)
+        if area2(xs, ys, from, to) > 0 || shells.len() == 0 { shells.push(r) }
+        shell_of.push(shells[shells.len() - 1])
+        from = to
+    }
+    let holes_end: Vec<u64> = Vec.filled(ends.len(), 0u64)
+    for r in 0..ends.len() { holes_end[shell_of[r]] = r + 1 }
+    for r in 0..ends.len() {
+        let s = shell_of[r]
+        let px = xs[starts[r]]
+        let py = ys[starts[r]]
+        if s != r {
+            if !box_in(boxes[r], boxes[s]) || !in_ring(xs, ys, starts[s], ends[s], px, py) { return false }
+            for h in s + 1..holes_end[s] {
+                if h != r && box_in(boxes[r], boxes[h]) && in_ring(xs, ys, starts[h], ends[h], px, py) { return false }
+            }
+            continue
+        }
+        for t in shells {
+            if t == r || !box_in(boxes[r], boxes[t]) || !in_ring(xs, ys, starts[t], ends[t], px, py) { continue }
+            let in_hole = false
+            for h in t + 1..holes_end[t] {
+                if box_in(boxes[r], boxes[h]) && in_ring(xs, ys, starts[h], ends[h], px, py) { in_hole = true }
+            }
+            if !in_hole { return false }
+        }
+    }
+    true
+}
+
+/// The rings of `xs` and `ys` that end at `ends` as polygons, each shell with the holes after it.
+priv fn grid_polygons(xs: [i64], ys: [i64], ends: [u64]) -> gtx.geom.Geometry {
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    let from: u64 = 0
+    for to in ends {
+        let ring: Vec<gtx.geom.Coord> = Vec.with_capacity(to - from + 1)
+        for i in from..to { ring.push(gtx.geom.xy(xs[i].to_f64(), ys[i].to_f64())) }
+        ring.push(ring[0])
+        if area2(xs, ys, from, to) > 0 || polys.len() == 0 {
+            polys.push([ring])
+        } else {
+            let last = polys.len() - 1
+            polys[last].push(ring)
+        }
+        from = to
+    }
+    if polys.len() == 1 { .Polygon(std.mem.take(mut polys[0])) } else { .MultiPolygon(polys) }
+}
+
+/// Reverses the positions from `from` up to `to`.
+priv fn reverse_grid(mut v: Vec<i64>, from: u64, to: u64) {
+    let i = from
+    let j = to
+    while i + 1 < j {
+        j -= 1
+        let t = v[i]
+        v[i] = v[j]
+        v[j] = t
+        i += 1
+    }
+}
+
+/// Pushes the rings of polygon `rings` onto `w.xs`, `w.ys` and `w.ends`, rounded to the grid:
+/// without positions repeated one after the other, the shell running as shells do in a tile and
+/// the holes the other way, and those left with no area left out (the holes too, with the shell).
+priv fn push_grid_polygon(rings: [Vec<gtx.geom.Coord>], mut w: Work) {
+    for k in 0..rings.len() {
+        let start = w.xs.len()
+        for c in rings[k] {
+            let gx = grid(c.x)
+            let gy = grid(c.y)
+            let n = w.xs.len()
+            if n > start && w.xs[n - 1] == gx && w.ys[n - 1] == gy { continue }
+            w.xs.push(gx)
+            w.ys.push(gy)
+        }
+        let pushed = w.xs.len()
+        if pushed - start >= 2 && w.xs[pushed - 1] == w.xs[start] && w.ys[pushed - 1] == w.ys[start] {
+            w.xs.truncate(pushed - 1)
+            w.ys.truncate(pushed - 1)
+        }
+        let end = w.xs.len()
+        let a = if end - start >= 3 { area2(w.xs, w.ys, start, end) } else { 0 }
+        if a == 0 {
+            w.xs.truncate(start)
+            w.ys.truncate(start)
+            if k == 0 { return }
+            continue
+        }
+        if (k == 0) != (a > 0) {
+            reverse_grid(mut w.xs, start, end)
+            reverse_grid(mut w.ys, start, end)
+        }
+        w.ends.push(end)
+    }
+}
+
+/// Pushes the polygons of `g` as `push_grid_polygon` does.
+priv fn push_grid(g: gtx.geom.Geometry, mut w: Work) {
+    match g {
+        .Polygon(rings) => push_grid_polygon(rings, mut w),
+        .MultiPolygon(ps) => for p in ps { push_grid_polygon(p, mut w) },
+        .Collection(gs) => for h in gs { push_grid(h, mut w) },
+        _ => {},
+    }
+}
+
+/// Makes the rings of `w.xs`, `w.ys` and `w.ends` (a feature's polygons in the tile's grid)
+/// valid, when they are not.
+priv fn keep_valid(mut w: Work) {
+    let rounds: u64 = 0
+    while !grid_valid(w.xs, w.ys, w.ends, mut w.edges) {
+        let g = grid_polygons(w.xs, w.ys, w.ends)
+        if rounds == FIX_ROUNDS || g.is_valid(gtx.geom.ValidOptions { geographic: false }) { return }
+        rounds += 1
+        let fixed = g.make_valid()
+        w.xs.clear()
+        w.ys.clear()
+        w.ends.clear()
+        push_grid(fixed, mut w)
+        if w.ends.len() == 0 { return }
+    }
+}
