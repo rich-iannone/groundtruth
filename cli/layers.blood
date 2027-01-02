@@ -16,10 +16,13 @@ priv enum Format {
     /// Arrow IPC: a Feather v2 file, or an IPC stream when true.
     Arrow(bool)
     GeoPackage
+    /// KML, or KMZ, a zip with the KML in it, when true.
+    Kml(bool)
+    Gpx
 }
 
 /// The formats `--input-format` and `--format` take, by their main names.
-priv fn format_words() -> Vec<str> { ["geojson", "geojsonl", "csv", "tsv", "shp", "fgb", "gpkg", "parquet", "arrow", "arrows"] }
+priv fn format_words() -> Vec<str> { ["geojson", "geojsonl", "csv", "tsv", "shp", "fgb", "gpkg", "parquet", "arrow", "arrows", "kml", "kmz", "gpx"] }
 
 priv fn format_names() -> str {
     let w = format_words()
@@ -41,7 +44,7 @@ priv fn input_spec(mut s: cli.Spec, cmd: cli.CmdId) {
 priv fn output_spec(mut s: cli.Spec, cmd: cli.CmdId) {
     output_arg(mut s, cmd, "Where to write the result.")
     value_arg(mut s, cmd, "format", "FORMAT", "The format of OUTPUT, when its name does not say.", .Words(format_words()))
-    value_arg(mut s, cmd, "digits", "N", "Decimal places for coordinates in GeoJSON and CSV.", .Nothing)
+    value_arg(mut s, cmd, "digits", "N", "Decimal places for coordinates in GeoJSON, CSV, KML and GPX.", .Nothing)
     flag_arg(mut s, cmd, "rewind", "Wind GeoJSON polygons as RFC 7946 asks.")
 }
 
@@ -58,6 +61,9 @@ priv fn format_named(name: str) -> Option<Format> {
     if n == "parquet" || n == "geoparquet" { return .Some(.GeoParquet) }
     if n == "arrow" || n == "feather" || n == "ipc" { return .Some(.Arrow(false)) }
     if n == "arrows" { return .Some(.Arrow(true)) }
+    if n == "kml" { return .Some(.Kml(false)) }
+    if n == "kmz" { return .Some(.Kml(true)) }
+    if n == "gpx" { return .Some(.Gpx) }
     .None
 }
 
@@ -91,10 +97,10 @@ priv fn format_of(path: str, p: Parsed, writing: bool) -> Format fails { Failure
         let message = "`$path` is a raster, a GeoTIFF, where a layer is needed; $made, and `gtx ops` lists the operations on rasters"
         fail Failure { code: "format-raster", message, usage: true }
     }
-    let known: Vec<str> = ["kml", "kmz", "gml", "gpx"]
+    let known: Vec<str> = ["gml"]
     let what = if writing { "write" } else { "read" }
     if known.contains(lower) {
-        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet) and Arrow IPC (.arrow, .feather, .arrows) so far")
+        fail failure("format-unsupported", "GroundTruth cannot $what .$lower files yet; it reads and writes GeoJSON (.geojson, .geojsonl), CSV (.csv, .tsv), shapefiles (.shp), FlatGeobuf (.fgb), GeoPackages (.gpkg), GeoParquet (.parquet), Arrow IPC (.arrow, .feather, .arrows), KML (.kml, .kmz) and GPX (.gpx) so far")
     }
     fail usage("cannot tell the format of `$path` from its name; give `--$name` ${format_names()}")
 }
@@ -427,8 +433,8 @@ priv fn read_layer(path: str, name: str, p: Parsed, want: Want, hash: bool) -> L
             (b, gtx.vfs.Traffic { requests: 0, bytes: n }, false)
         },
     }
-    // FlatGeobuf, GeoPackages, GeoParquet and Arrow on standard input are known by their first
-    // bytes.
+    // FlatGeobuf, GeoPackages, GeoParquet, Arrow, KML, KMZ and GPX on standard input are known by
+    // their first bytes.
     if path == "-" && option(p, "input-format") == .None {
         if gtx.io.flatgeobuf.is_flatgeobuf(bytes) {
             format = .FlatGeobuf
@@ -438,6 +444,10 @@ priv fn read_layer(path: str, name: str, p: Parsed, want: Want, hash: bool) -> L
             format = .GeoParquet
         } else if gtx.io.arrow.is_arrow(bytes) {
             format = .Arrow(gtx.io.arrow.is_arrow_stream(bytes))
+        } else if gtx.io.kml.is_kml(bytes) {
+            format = .Kml(false)
+        } else if gtx.io.gpx.is_gpx(bytes) {
+            format = .Gpx
         }
     }
     // What was read whole is hashed whole: standard input too, though only part of it is read.
@@ -518,6 +528,19 @@ priv fn read_whole(path: str, name: str, p: Parsed, format: Format, bytes: [u8],
             }
             (r.layer, r.warnings)
         },
+        // KML or KMZ, which is known by its bytes.
+        .Kml(_) => {
+            let r = try { gtx.io.kml.read(bytes, name.clone(), given_crs)? } catch {
+                gtx.io.kml.Error { code, message } => fail read_failure(path, code, message),
+            }
+            (r.layer, r.warnings)
+        },
+        .Gpx => {
+            let r = try { gtx.io.gpx.read(bytes, name.clone(), given_crs)? } catch {
+                gtx.io.gpx.Error { code, message } => fail read_failure(path, code, message),
+            }
+            (r.layer, r.warnings)
+        },
         // Read in part, from `gtx.vfs.Source`, instead.
         .FlatGeobuf | .GeoParquet => {
             let none: Vec<str> = []
@@ -547,7 +570,8 @@ priv fn binary_name(format: Format) -> str {
         .GeoParquet => "GeoParquet",
         .Arrow(_) => "Arrow IPC",
         .GeoPackage => "a GeoPackage",
-        .GeoJson | .GeoJsonSeq | .Csv(_) => "",
+        .Kml(kmz) => if kmz { "KMZ" } else { "" },
+        .GeoJson | .GeoJsonSeq | .Csv(_) | .Gpx => "",
     }
 }
 
@@ -565,9 +589,9 @@ priv fn output_format(path: str, p: Parsed) -> Format needs { std.sys.Stdio } fa
     format
 }
 
-/// `warnings`, and the options for GeoJSON and CSV that do nothing for `kind`.
+/// `warnings`, and the options for GeoJSON, CSV, KML and GPX that do nothing for `kind`.
 priv fn binary_notes(p: Parsed, kind: str, move warnings: Vec<str>) -> Vec<str> {
-    if option(p, "digits") != .None { warnings.push("`--digits` is for GeoJSON and CSV; $kind keeps every coordinate as it is") }
+    if option(p, "digits") != .None { warnings.push("`--digits` is for GeoJSON, CSV, KML and GPX; $kind keeps every coordinate as it is") }
     if has_flag(p, "rewind") { warnings.push("`--rewind` is for GeoJSON; it does nothing for $kind") }
     warnings
 }
@@ -629,6 +653,21 @@ priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed, wh
             let notes = binary_notes(p, "a GeoPackage", w.warnings.clone())
             return ([(path.clone(), move w.bytes)], notes)
         },
+        .Kml(kmz) => {
+            let o = gtx.io.kml.WriteOptions { digits }
+            let w = try { if kmz { gtx.io.kml.write_kmz(l, o, when)? } else { gtx.io.kml.write(l, o)? } } catch {
+                gtx.io.kml.Error { code, message } => fail failure(code, "$what: $message"),
+            }
+            let notes = written_notes(path, if kmz { "KMZ" } else { "KML" }, w.warnings, rewind)
+            return ([(path.clone(), move w.bytes)], notes)
+        },
+        .Gpx => {
+            let w = try { gtx.io.gpx.write(l, gtx.io.gpx.WriteOptions { digits })? } catch {
+                gtx.io.gpx.Error { code, message } => fail failure(code, "$what: $message"),
+            }
+            let notes = written_notes(path, "GPX", w.warnings, rewind)
+            return ([(path.clone(), move w.bytes)], notes)
+        },
     }
     let bytes: [u8] = text
     let notes: Vec<str> = []
@@ -640,6 +679,18 @@ priv fn layer_files(l: gtx.table.Layer, path: str, format: Format, p: Parsed, wh
         notes.push("$named leaves out the layer's M values, which GeoJSON has no place for")
     }
     ([(path.clone(), bytes.to_vec())], notes)
+}
+
+/// What was lost writing a layer to `path` in `kind`, KML, KMZ or GPX, each said of the file, and
+/// whether `--rewind` was given, which does nothing for them.
+priv fn written_notes(path: str, kind: str, warnings: [str], rewind: bool) -> Vec<str> {
+    let named = if path == "" || path == "-" { "the output" } else { "`$path`" }
+    let notes: Vec<str> = []
+    for w in warnings { notes.push("$named: $w") }
+    if rewind {
+        notes.push(if kind == "GPX" { "`--rewind` is for GeoJSON; it does nothing for GPX" } else { "`--rewind` is for GeoJSON; $kind's polygons are always wound as KML asks" })
+    }
+    notes
 }
 
 /// What a reader of `l` written to `path` might not know about its CRS.
@@ -656,6 +707,9 @@ priv fn crs_notes(l: gtx.table.Layer, path: str, format: Format) -> Vec<str> {
         // The .prj, the FlatGeobuf header, the GeoPackage's table of CRSs and the GeoParquet and
         // GeoArrow metadata say what it is.
         .Shapefile | .FlatGeobuf | .GeoPackage | .GeoParquet | .Arrow(_) => {},
+        // KML and GPX are always longitude and latitude, so the layer was reprojected to them, and
+        // their warnings say so.
+        .Kml(_) | .Gpx => {},
     }
     notes
 }
@@ -740,6 +794,8 @@ priv fn format_extension(format: Format) -> str {
         .GeoParquet => "parquet",
         .Arrow(stream) => if stream { "arrows" } else { "arrow" },
         .GeoPackage => "gpkg",
+        .Kml(kmz) => if kmz { "kmz" } else { "kml" },
+        .Gpx => "gpx",
     }
 }
 
