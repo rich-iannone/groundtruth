@@ -3,7 +3,9 @@
 # missing). Each map is drawn by the commands the guide shows for it, run in a scratch
 # directory set up as the guide asks its readers to set theirs up: the Natural Earth layers
 # of tests/fixtures/ne and the Earth's elevation, with the guide's styles beside them. One
-# map is of a file on the web, so the script needs a network.
+# map is of a file on the web, so the script needs a network. The web maps are drawn by
+# MapLibre GL JS in headless Chrome, by tools/publish/shoot.py, which needs Google Chrome and
+# uv; without them, their pictures are left as they are.
 #
 # Usage: docs/make-images.sh [--open]
 set -euo pipefail
@@ -69,6 +71,19 @@ map people.svg "gtx render --style people.json -o people.svg"
 map africa-page.png \
   "gtx layout --style world.json -o africa-page.png --dpi 120 --title \"Africa\" --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --inset --credit \"Data: Natural Earth\""
 map hemispheres.png "gtx layout hemispheres.json -o hemispheres.png --dpi 120"
+
+# Web maps: each page of one file, as a browser draws it, the first with a country's fields shown
+shoot="uv run --quiet --with websockets python \"$root/tools/publish/shoot.py\""
+if [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]] && command -v uv > /dev/null; then
+  map web-world.png \
+    "gtx publish --style world.json -o world.html --title \"The World\" --credit \"Data: Natural Earth\"" \
+    "$shoot world.html -o web-world.png --at 2.2/14/14 --click 18,15"
+  map web-globe.png \
+    "gtx publish --style world.json -o globe.html --title \"The World\" --credit \"Data: Natural Earth\" --globe" \
+    "$shoot globe.html -o web-globe.png"
+else
+  echo "  web-world.png and web-globe.png are left as they are: they need Google Chrome and uv" >&2
+fi
 
 # Clipping and simplifying
 map coarse.svg \
