@@ -1,0 +1,338 @@
+/// Reading an XML document as a reader of KML or GPX wants it: elements as they open and close,
+/// and the text in them. The document is read in UTF-8, or in ISO-8859-1 or windows-1252 when its
+/// declaration says so, and it must be well formed: one root element, and every element closed
+/// by its own end tag. Comments, processing instructions and a DOCTYPE are passed over, and no
+/// DTD or external entity is ever loaded.
+namespace gtx.io.markup
+
+/// Why a document could not be read. `code` is `syntax` for XML that is not well formed and
+/// `encoding` for text in an encoding that is not read; `message` says where, by line and column.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// One step through a document: an element opening, a run of its text or a CDATA section, or the
+/// element closing. An empty element, `<a/>`, opens and closes, with the same token both times.
+/// `End` comes once, after the root element closes.
+@derive(Eq, Show, Copy)
+pub enum Event {
+    Open { token: xml.Token }
+    Text { token: xml.Token }
+    Close { token: xml.Token }
+    End
+}
+
+/// An element that is open: its qualified name's span, and where its tag starts.
+@derive(Copy)
+priv struct Opened {
+    name_start: u64
+    name_end: u64
+    at: u64
+}
+
+/// A document being read, a step at a time.
+pub struct Doc {
+    scanner: xml.Scanner
+    stack: Vec<Opened>
+    /// An empty element that has opened and is still to close.
+    pending: Option<xml.Token>
+    rooted: bool
+}
+
+priv const READS: str = "GroundTruth reads XML in UTF-8, ISO-8859-1 and windows-1252"
+
+/// `src` ready to read. A UTF-8 byte order mark is passed over; UTF-16, and any encoding but
+/// UTF-8, ASCII, ISO-8859-1 and windows-1252, fails with `encoding`.
+pub fn Doc.open(src: [u8]) -> Doc fails { Error } {
+    if src.len() >= 2 {
+        let a = src[0]
+        let b = src[1]
+        if (a == 0xFEu8 && b == 0xFFu8) || (a == 0xFFu8 && b == 0xFEu8) || (a == 0u8 && b == '<') || (a == '<' && b == 0u8) {
+            fail Error { code: "encoding", message: "the file is in UTF-16; $READS" }
+        }
+    }
+    let skip: u64 = if src.len() >= 3 && src[0] == 0xEFu8 && src[1] == 0xBBu8 && src[2] == 0xBFu8 { 3 } else { 0 }
+    let body = src[skip..]
+    let most: u64 = 16_777_216
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: if body.len() + 1 > most { body.len() + 1 } else { most } })
+    let enc = declared_encoding(body)
+    if enc == "" || enc == "utf-8" || enc == "utf8" || enc == "us-ascii" || enc == "ascii" {
+        s.push(body)
+    } else if enc == "iso-8859-1" || enc == "iso8859-1" || enc == "latin1" || enc == "latin-1" || enc == "windows-1252" || enc == "cp1252" {
+        // A web browser reads ISO-8859-1 as windows-1252, which gives 0x80 to 0x9F letters, not
+        // control characters; so does this.
+        let text = std.text.from_windows_1252(body)
+        s.push(text)
+    } else {
+        fail Error { code: "encoding", message: "the file is in `$enc`; $READS" }
+    }
+    s.finish()
+    Doc { scanner: s, stack: [], pending: .None, rooted: false }
+}
+
+/// The document's text, in UTF-8, which tokens' spans index.
+pub fn Doc.buffer(d: Doc) -> [u8] { d.scanner.buffer() }
+
+/// How many elements are open.
+pub fn Doc.depth(d: Doc) -> u64 { d.stack.len() }
+
+/// The encoding `src`'s XML declaration names, in lowercase, or `""` when it names none.
+priv fn declared_encoding(src: [u8]) -> str {
+    if !std.bytes.starts_with(src, "<?xml") { return "" }
+    let limit = if src.len() > 512 { 512 } else { src.len() }
+    let close = std.bytes.find(src, 0, limit, "?>")
+    if close == limit { return "" }
+    let at = std.bytes.find(src, 0, close, "encoding")
+    if at == close { return "" }
+    let i = at + 8
+    while i < close && std.bytes.is_space(src[i]) { i += 1 }
+    if i >= close || src[i] != '=' { return "" }
+    i += 1
+    while i < close && std.bytes.is_space(src[i]) { i += 1 }
+    if i >= close || (src[i] != '"' && src[i] != 0x27u8) { return "" }
+    let quote = src[i]
+    let end = std.bytes.find_byte(src, i + 1, close, quote)
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(src[i + 1..end]))
+}
+
+/// `at`, a byte offset in `buf`, as "line 3, column 14", counting characters, not bytes.
+pub fn place(buf: [u8], at: u64) -> str {
+    let end = if at > buf.len() { buf.len() } else { at }
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..end {
+        let b = buf[i]
+        if b == '\n' {
+            line += 1
+            column = 1
+        } else if (b & 0xC0u8) != 0x80u8 {
+            column += 1
+        }
+    }
+    "line $line, column $column"
+}
+
+priv fn fault_text(f: xml.Fault) -> str {
+    match f {
+        .MissingName => "a name is missing",
+        .BadName => "a name has a character XML does not allow in names",
+        .MissingEquals => "an attribute has no `=`",
+        .MissingQuote => "an attribute's value is not in quotes",
+        .BadAttribute => "an attribute is written wrong, or is given twice",
+        .BadMarkup => "the markup is written wrong",
+        .InvalidComment => "a comment is written wrong",
+        .InvalidPi => "a processing instruction is written wrong",
+        .UnexpectedCdataEnd => "`]]>` is outside a CDATA section",
+        .InvalidUtf8 => "the text is not UTF-8, and the declaration names no other encoding",
+        .InvalidChar => "a character XML does not allow",
+    }
+}
+
+priv fn syntax(buf: [u8], at: u64, what: str) -> Error {
+    Error { code: "syntax", message: "the XML is not well formed at ${place(buf, at)}: $what" }
+}
+
+priv fn scan_error(e: xml.Error, buf: [u8]) -> Error {
+    match e {
+        .Malformed { at, fault } => syntax(buf, at, fault_text(fault)),
+        .Truncated { at } => syntax(buf, at, "the file ends inside this markup"),
+        .TooLarge { at, cap } => syntax(buf, at, "the markup is over $cap bytes"),
+        .TooManyAttributes { at, cap } => syntax(buf, at, "a tag has over $cap attributes"),
+        .WrongState { at } => syntax(buf, at, "it cannot be read past here"),
+    }
+}
+
+priv fn is_blank(b: [u8]) -> bool {
+    for c in b {
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+/// The next step through the document. It fails with `syntax` when the XML is not well formed:
+/// an end tag that does not close the element open, text or a second element outside the root,
+/// or the file ending with elements open.
+pub fn Doc.next(mut d: Doc) -> Event fails { Error } {
+    if d.pending is .Some(t) {
+        d.pending = .None
+        return .Close { token: t }
+    }
+    loop {
+        let step = try { d.scanner.next()? } catch { e => fail scan_error(e, d.scanner.buffer()) }
+        match step {
+            .Token { token } => {
+                let buf = d.scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if d.stack.len() == 0 && d.rooted {
+                            let name = std.text.from_utf8_lossy(token.qualified(buf))
+                            fail syntax(buf, token.start, "a second root element, <$name>, follows the first")
+                        }
+                        d.rooted = true
+                        if token.kind == .EmptyTag {
+                            d.pending = .Some(token)
+                        } else {
+                            d.stack.push(Opened { name_start: token.name_start, name_end: token.name_end, at: token.start })
+                        }
+                        return .Open { token }
+                    },
+                    .EndTag => {
+                        let name = token.qualified(buf)
+                        if d.stack.len() == 0 { fail syntax(buf, token.start, "</${std.text.from_utf8_lossy(name)}> closes no element") }
+                        let open = d.stack[d.stack.len() - 1]
+                        let opened = buf[open.name_start..open.name_end]
+                        if !std.bytes.eq(opened, name) {
+                            fail syntax(buf, token.start, "</${std.text.from_utf8_lossy(name)}> does not close <${std.text.from_utf8_lossy(opened)}>, opened at ${place(buf, open.at)}")
+                        }
+                        let _ = (try d.stack.pop()).ok()
+                        return .Close { token }
+                    },
+                    .Text | .Cdata => {
+                        if d.stack.len() > 0 { return .Text { token } }
+                        if token.kind == .Cdata || !is_blank(token.content(buf)) { fail syntax(buf, token.start, "there is text outside the root element") }
+                    },
+                    .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => {
+                let buf = d.scanner.buffer()
+                if d.stack.len() > 0 {
+                    let open = d.stack[d.stack.len() - 1]
+                    fail syntax(buf, buf.len(), "the file ends before <${std.text.from_utf8_lossy(buf[open.name_start..open.name_end])}>, opened at ${place(buf, open.at)}, closes")
+                }
+                if !d.rooted { fail Error { code: "syntax", message: "the file has no XML elements" } }
+                return .End
+            },
+        }
+    }
+}
+
+/// Appends the text of `token`, a run of text or a CDATA section, to `out`: text with its
+/// entities decoded, CDATA as it is.
+pub fn Doc.push_text(d: Doc, token: xml.Token, mut out: std.bytes.Bytes) {
+    let raw = token.content(d.scanner.buffer())
+    if token.kind == .Cdata { out.push_bytes(raw) } else { xml.decode_into(raw, mut out) }
+}
+
+/// The value of `token`'s attribute whose local name is `name`, with its entities decoded.
+pub fn Doc.attr(d: Doc, token: xml.Token, name: str) -> Option<str> {
+    let buf = d.scanner.buffer()
+    match token.attr(buf, name) {
+        .Some(a) => .Some(a.value(buf)),
+        .None => .None,
+    }
+}
+
+/// The prefix `token` declares the namespace `uri` by, with `xmlns:prefix="uri"`, when it declares
+/// one.
+pub fn Doc.prefix_for(d: Doc, token: xml.Token, uri: str) -> Option<str> {
+    let buf = d.scanner.buffer()
+    let attrs = token.attrs(buf)
+    loop {
+        let a = attrs.next(buf) ?? (return .None)
+        if std.bytes.eq(a.prefix(buf), "xmlns") && a.value(buf) == uri { return .Some(std.text.from_utf8_lossy(a.local(buf))) }
+    }
+}
+
+/// `token`'s local name, after any prefix.
+pub fn Doc.local(d: Doc, token: xml.Token) -> [u8] { token.local(d.scanner.buffer()) }
+
+/// `token`'s prefix, before the colon, or empty when it has none.
+pub fn Doc.prefix(d: Doc, token: xml.Token) -> [u8] { token.prefix(d.scanner.buffer()) }
+
+/// The local name of the root element, when `src` has one that `Doc` can read; for telling a
+/// file's format from its bytes.
+pub fn root_name(src: [u8]) -> Option<str> {
+    // Text that does not start as XML does, after a byte order mark and spaces, is not read.
+    let at: u64 = if std.bytes.starts_with(src, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while at < src.len() && (src[at] == ' ' || src[at] == '\t' || src[at] == '\n' || src[at] == '\r') { at += 1 }
+    if at >= src.len() || src[at] != '<' { return .None }
+    let d = (try { Doc.open(src)? }).ok() ?? (return .None)
+    loop {
+        match (try { d.next()? }).ok() ?? (return .None) {
+            .Open { token } => return .Some(std.text.from_utf8_lossy(d.local(token))),
+            .End => return .None,
+            _ => {},
+        }
+    }
+}
+
+/// Appends `s` to `out` as XML text: `&`, `<` and `>` escaped, and a carriage return as `&#13;`,
+/// so that it reads back as it was. Control characters XML does not allow, and U+FFFE and U+FFFF,
+/// are left out.
+pub fn push_text(mut out: str, s: str) { push_escaped(mut out, s, false) }
+
+/// Appends `s` to `out` as the value of an attribute in double quotes: as `push_text` does, with
+/// quotes, tabs and line ends escaped too.
+pub fn push_attr(mut out: str, s: str) { push_escaped(mut out, s, true) }
+
+priv fn push_escaped(mut out: str, s: str, attr: bool) {
+    let b: [u8] = s
+    let n = b.len()
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let width: u64 = if c == 0xEFu8 && i + 2 < n && b[i + 1] == 0xBFu8 && (b[i + 2] == 0xBEu8 || b[i + 2] == 0xBFu8) { 3 } else { 1 }
+        let plain = width == 1 && c != '&' && c != '<' && c != '>' && c != '\r' && (c >= 0x20u8 || c == '\t' || c == '\n') && !(attr && (c == '"' || c == '\t' || c == '\n'))
+        if plain {
+            i += 1
+            continue
+        }
+        if i > run { out.push(s[run..i]) }
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else if c == '\r' {
+            out.push("&#13;")
+        } else if c == '\n' {
+            out.push("&#10;")
+        } else if c == '\t' {
+            out.push("&#9;")
+        }
+        i += width
+        run = i
+    }
+    if n > run { out.push(s[run..n]) }
+}
+
+priv fn name_byte(c: u8, first: bool) -> bool {
+    if c >= 0x80u8 || c == '_' || std.text.is_ascii_alpha(c) { return true }
+    !first && (std.text.is_ascii_digit(c) || c == '-' || c == '.')
+}
+
+/// Whether `s` is an XML name without a colon (an NCName), as an `id` must be. Letters beyond
+/// ASCII are all taken for letters.
+pub fn is_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if !name_byte(b[i], i == 0) { return false }
+    }
+    true
+}
+
+/// `s` made an XML name without a colon: each character a name cannot have becomes `_`, and `_`
+/// goes before a first character a name cannot start with. `fallback` is for an empty `s`.
+pub fn name_of(s: str, fallback: str) -> str {
+    let b: [u8] = s
+    if b.len() == 0 { return fallback.clone() }
+    let out: str = ""
+    if !name_byte(b[0], true) && name_byte(b[0], false) { out.push("_") }
+    let run: u64 = 0
+    for i in 0..b.len() {
+        if name_byte(b[i], false) { continue }
+        if i > run { out.push(s[run..i]) }
+        out.push("_")
+        run = i + 1
+    }
+    if b.len() > run { out.push(s[run..b.len()]) }
+    out
+}
