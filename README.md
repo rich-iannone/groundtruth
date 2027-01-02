@@ -33,7 +33,7 @@
 
 <p align="center">
   <a href="#tested-and-validated"><img
-    src="https://img.shields.io/badge/tests-937_passing-2ea44f" alt="937 tests, all passing"></a>
+    src="https://img.shields.io/badge/tests-974_passing-2ea44f" alt="974 tests, all passing"></a>
   <a href="#tested-and-validated"><img
     src="https://img.shields.io/badge/GDAL_oracle-1%2C025_checks-5a9b3e" alt="1,025 checks against GDAL"></a>
   <a href="#tested-and-validated"><img
@@ -108,7 +108,7 @@
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-one-file.dark.webp">
-    <img src="assets/readme/why-one-file.light.webp" width="49%" alt="Two cards. gtx: one executable, 8.8 MB, with 49 operations, 11 formats read and written, 39 named CRSs and PROJ strings, a geometry engine and the font that labels maps built in, and linking to libSystem alone: macOS's system library, and nothing else, no GDAL, PROJ or GEOS. GroundTruth: one application, 23 MB, with every operation in a form, the Earth offline, a globe and any projection, a table, a legend and a layout, and projects, undo and history built in, and linking to AppKit, Metal and 14 more, all 16 of them part of macOS.">
+    <img src="assets/readme/why-one-file.light.webp" width="49%" alt="Two cards. gtx: one executable, 9.7 MB, with 49 operations, 11 formats read and written, 39 named CRSs and PROJ strings, a geometry engine and the font that labels maps built in, and linking to libSystem alone: macOS's system library, and nothing else, no GDAL, PROJ or GEOS. GroundTruth: one application, 24 MB, with every operation in a form, the Earth offline, a globe and any projection, a table, a legend and a layout, and projects, undo and history built in, and linking to AppKit, Metal and 14 more, all 16 of them part of macOS.">
   </picture>
 </p>
 
@@ -173,10 +173,13 @@
   </picture>
 </p>
 
-- **Maps in any projection, and pages to print.** `gtx render` draws SVG and PNG, styled with a
-  subset of the MapLibre style specification, in any of 39 named CRSs, any UTM zone or any PROJ
-  string of 14 methods. `gtx layout` lays maps out on a page, with a title, a legend, a scale bar,
-  a north arrow and an inset, as a PDF with its fonts embedded, an SVG or a PNG.
+- **Maps in any projection, pages to print, and web maps.** `gtx render` draws SVG and PNG,
+  styled with a subset of the MapLibre style specification, in any of 39 named CRSs, any UTM zone
+  or any PROJ string of 14 methods. `gtx layout` lays maps out on a page, with a title, a legend, a
+  scale bar, a north arrow and an inset, as a PDF with its fonts embedded, an SVG or a PNG.
+  `gtx publish` cuts the same layers into vector tiles, in one PMTiles archive, with a page that
+  draws them in the browser as the style says, flat or on a globe, to put on any web server or to
+  open as one file.
 - **It runs in a browser too.** The [Playground](https://rich-iannone.github.io/groundtruth/playground/)
   is `gtx` compiled to WebAssembly, with nothing to install.
 
@@ -448,6 +451,9 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   Tabloid, with a title, a credit, a legend, a scale bar, a north arrow and an inset map, shows a
   preview of it, and exports it as a PDF with its fonts in it, an SVG or a PNG, as `gtx layout`
   draws its standard page.
+- **Publish a web map.** **File ▸ Publish as Web Map…** makes the map a web map, as `gtx publish`
+  does: its layers shown, as the window draws them, with its title and legend, over the Earth or
+  not, flat or on a globe, as a folder for GitHub Pages or object storage, or as one page.
 
 <p align="center">
   <picture>
@@ -542,7 +548,7 @@ usage: GroundTruth [OPTIONS] [FILE...]
 options, to start the window so:
   --crs CODE, --globe, --flat, --basemap imagery|map|none, --color-by FIELD,
   --where COND (select the top file's features), --pin LON,LAT,
-  --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download,
+  --at LON,LAT,ZOOM (go there, at a web map's zoom), --offline, --download, --publish,
   --elevation, --table, --health (check the top file),
   --panel inspector|measure|style|info|tools|history|layout|hidden,
   --size-by FIELD, --palette TEXT, --tool COMMAND (choose a tool), --param NAME=VALUE,
@@ -1009,6 +1015,19 @@ and boxes on a page, each in its frame. The
 [print layouts guide](https://rich-iannone.github.io/groundtruth/user-guide/print-layouts.html)
 describes them.
 
+`gtx publish` makes a web map of the same layers and style: the layers cut into vector tiles
+(MVT 2.1) in one PMTiles archive, and the style rewritten for MapLibre GL JS, which is built in,
+with the map's title, its legend, and a feature's fields on a click. No program runs behind it, so
+a folder of it goes on GitHub Pages or object storage as it is, and a name that ends in `.html`
+gets it all in one page, to open from the disk:
+
+```bash
+gtx publish --style world.json -o world --title "The World" --credit "Data: Natural Earth"
+```
+
+The [web maps guide](https://rich-iannone.github.io/groundtruth/user-guide/web-maps.html) says how
+the tiles are cut, at which zooms, and what of a style a web map draws.
+
 ## The op log
 
 With `GTX_LOG` set to a file, each operation appends one JSON line to it: the command as given,
@@ -1068,15 +1087,27 @@ from ETOPO 2022 at a minute of arc, and the whole of ETOPO at a minute, 21,600 �
   two over were polygonizing classes and sampling at points, at 134 MB and 152 MB to GDAL's 44 MB
   and 60 MB.
 
+`gtx publish` was timed against GDAL's PMTiles driver, cutting Natural Earth's 1:10m countries,
+states, roads and places, and a million points, into vector tiles at zooms 0 to 7, by
+`tools/bench/tiles_bench.py`:
+
+- **`gtx` was faster on all five jobs**, and the geometric mean of its time over GDAL's was 0.06.
+  The million points took 5.2 s, where GDAL took 315 s.
+- At the last zoom, the two had the same tiles and features for the polygons and the lines. For
+  the points, `gtx` had each point once, where GDAL has it again in each tile whose margin it is
+  in.
+- Its peak memory was 0.84 of GDAL's as a geometric mean, and within twice GDAL's on four of the
+  jobs; the million points took 1.6 GB to GDAL's 471 MB, as `gtx` does not stream yet.
+
 [How Fast](https://rich-iannone.github.io/groundtruth/user-guide/analysis.html#how-fast) has every
 analysis job. The bench for converting is `tools/bench/bench.py`; the app has its own,
 `tools/bench/app_bench.py`.
 
 ## Tested and validated
 
-- **937 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
-  raster, render, layout, ops and validation packages, the command line and the app, all
-  passing.
+- **974 tests** in Blood, across the geometry, CRS, expression, table, index, format, tiles,
+  raster, render, layout, publish, ops and validation packages, the command line and the app,
+  all passing.
 - **876 checks against GDAL, pyarrow, geopandas and DuckDB** (`tools/oracle/formats.py`), both
   ways: the shapefiles, FlatGeobuf files, GeoPackages, GeoParquet and Arrow that `gtx` writes are
   read back by them, the files they write are read by `gtx`, and GDAL queries the FlatGeobuf
@@ -1111,6 +1142,12 @@ analysis job. The bench for converting is `tools/bench/bench.py`; the app has it
   at one place in; 5 warps where GDAL takes 180° around to -180°, takes a cell past 180° as the
   whole row, or rounds an exact half the other way; and 1 read where GDAL gives 1-bit cells a
   palette the file does not have.
+- **Vector tiles against their specifications and GDAL** (`tools/oracle/tiles.py`): the PMTiles
+  archives `gtx publish` writes of Natural Earth's countries, lakes, rivers and places, and of a
+  web map's folder, read by a reader written from the PMTiles 3 and MVT 2.1 specifications, and
+  by GDAL. All 6 cases agree: every header, directory and tile is as the specifications say, each
+  polygon is valid and wound as they ask, each feature has its source's fields, and at each zoom
+  each shape is within what simplifying and rounding to the tile's grid allow.
 - **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
 
 ## What's inside
@@ -1118,7 +1155,7 @@ analysis job. The bench for converting is `tools/bench/bench.py`; the app has it
 <details>
 <summary>The packages</summary>
 
-GroundTruth is a Blood workspace of 28 packages, about 77,000 lines of code and 19,000 of tests.
+GroundTruth is a Blood workspace of 29 packages, about 82,000 lines of code and 20,000 of tests.
 Blood code can use any of the libraries directly; the
 [Reference](https://rich-iannone.github.io/groundtruth/reference/) documents their APIs.
 
@@ -1131,7 +1168,7 @@ Blood code can use any of the libraries directly; the
 | `gtx.index` | The packed Hilbert R-tree that FlatGeobuf, and overlay with another layer, use |
 | `gtx.vfs` | Where a layer's bytes come from: a file, memory or an https URL, read in spans |
 | `gtx.net` | The network: public data over HTTPS, by byte ranges for `gtx.vfs` and whole for tiles and catalogs, with no credentials |
-| `gtx.tiles` | Web map tiles: Mapbox Vector Tiles read into layers, PMTiles archives read and written, and the OpenMapTiles schema |
+| `gtx.tiles` | Web map tiles: vector tiles (MVT 2.1) read into layers and cut from them, PMTiles archives read and written, and the OpenMapTiles schema |
 | `gtx.parquet` | Apache Parquet, read in every encoding and codec that writers use, and written |
 | `gtx.io.geojson` | GeoJSON and GeoJSON sequences |
 | `gtx.io.csv` | CSV and TSV layers |
@@ -1145,6 +1182,7 @@ Blood code can use any of the libraries directly; the
 | `gtx.validate` | The checks of `gtx validate`, after Pointblank's, and the CRS doctor |
 | `gtx.render` | Maps from MapLibre styles, as SVG and PNG, with the Maki icons, their legends, pages as PDF with their fonts in them, and the app's live map |
 | `gtx.layout` | Print layouts: the page, its maps, title, text, legends, scale bars, north arrows and insets, kept as a layout file |
+| `gtx.publish` | Web maps: a style rewritten for MapLibre GL JS, the layers it cuts into tiles, and the page that draws them, as a folder or one file, with MapLibre GL JS 6.23.1 in it |
 | `gtx.project` | Projects: `project.json`, the layers' paths, and the zip a project is shared as |
 | `cli` | The `gtx` command line |
 | `bin/gtx` | Its entry point, which gives it the network |
@@ -1157,10 +1195,10 @@ Blood code can use any of the libraries directly; the
 
 ## Documentation
 
-The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 17
+The [documentation site](https://rich-iannone.github.io/groundtruth/) has a User Guide of 20
 chapters, from installation and a quickstart through each kind of operation, analysis, coordinate
-reference systems, rasters and terrain, drawing maps and writing styles, scripting, the op log and
-the app. There is a page for
+reference systems, rasters and terrain, drawing maps and writing styles, print layouts and web
+maps, scripting, the op log, the app and projects. There is a page for
 every operation, with its parameters and examples, an API reference for every library, and the
 [Playground](https://rich-iannone.github.io/groundtruth/playground/), which runs `gtx` in the
 browser.
