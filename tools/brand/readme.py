@@ -44,8 +44,8 @@ The pictures in the README's "Why GroundTruth", one to each point it makes, as W
 - `why-op-log`: three operations run with an op log, each file with its size and hash, and
   `gtx replay --check` run on the log.
 - `why-ops-json`: part of `gtx ops buffer --json`, and the error a bad distance gets.
-- `why-formats`: the countries written in each of the ten vector formats and read back, by
-  size.
+- `why-formats`: the countries written in each of the twelve vector formats that hold polygons
+  and read back, by size.
 - `why-terrain`: the western United States from the Earth's elevation, warped, hillshaded and
   contoured.
 - `why-remote`: New York's counties read from a file of every US county on the web, with what
@@ -1178,7 +1178,7 @@ def why_one_file(work: Path, t: Tile, f: Faces) -> str:
     body = [
         file_card(
             t, f, 24, icon, "gtx", f"one executable, {mebibytes(GTX.stat().st_size)}",
-            [f"{len(ops)} operations", f"{len(FORMATS) + 1} formats, read and written", "39 named CRSs, and PROJ strings", "a geometry engine", "the font that labels maps"],
+            [f"{len(ops)} operations", f"{len(FORMATS) + len(ALSO)} formats, read and written", "39 named CRSs, and PROJ strings", "a geometry engine", "the font that labels maps"],
             tool,
             ["macOS's system library, and nothing", "else: no GDAL, PROJ or GEOS"],
         ),
@@ -1344,7 +1344,7 @@ def why_ops_json(work: Path, t: Tile, f: Faces) -> str:
     return tile(t, terminal(t, f, (16, 16, 768, 468), lines, 11.5, 20.5), title)
 
 
-# Eleven formats: the countries written in each, and read back.
+# Fourteen formats: the countries written in each, and read back.
 
 
 # The formats why-formats writes the countries in: each one's name, its file's extension, and the
@@ -1360,7 +1360,13 @@ FORMATS = [
     ("GeoParquet", "parquet", []),
     ("Arrow IPC file", "arrow", []),
     ("Arrow IPC stream", "arrows", []),
+    ("KML", "kml", []),
+    ("KMZ", "kmz", []),
 ]
+
+# And the formats the countries are not written in: GPX, which holds no polygons, and GeoTIFF,
+# which holds rasters.
+ALSO = ["GPX", "GeoTIFF"]
 
 
 def why_formats(work: Path, t: Tile, f: Faces) -> str:
@@ -1373,7 +1379,10 @@ def why_formats(work: Path, t: Tile, f: Faces) -> str:
         if not file.exists():
             gtx(work, "convert", "countries.geojson", f"formats/countries.{ext}")
         back = json.loads(subprocess.run([str(GTX), "info", str(file), "--json"], capture_output=True, text=True, check=True).stdout)
-        assert back["features"] == source["features"] and len(back["fields"]) == len(source["fields"]), (name, back)
+        # KML names a placemark by its `name`, so `NAME` comes back as that, with an empty
+        # `description` beside it.
+        kept = {field["name"].lower() for field in back["fields"]}
+        assert back["features"] == source["features"] and all(field["name"].lower() in kept for field in source["fields"]), (name, back)
         size = sum((folder / f"countries.{e}").stat().st_size for e in [ext, *beside])
         rows.append((name, f".{ext}" + (f" and {len(beside)} more" if beside else ""), size, ext == "parquet"))
     rows.sort(key=lambda r: -r[2])
@@ -1385,17 +1394,18 @@ def why_formats(work: Path, t: Tile, f: Faces) -> str:
     bar_x = 28 + label_w + 18
     bar_w = TILE_W - 28 - bar_x - 76
     top = max(size for _, _, size, _ in rows)
+    step = min(34, 336 // len(rows))
     for i, (name, ext, size, picked) in enumerate(rows):
-        y = 104 + i * 34
+        y = 104 + i * step
         text, advance = f.sans.paths([(name, t.ink)], 28, y + 17, 13)
         body.append(text)
         body.append(words(f.mono, ext, t.faint, 28 + advance + 10, y + 17, 10.5))
         color = AMBER if picked else t.teal
         body.append(f'<rect x="{num(bar_x)}" y="{y + 4}" width="{num(bar_w * size / top)}" height="16" rx="4" fill="{color}" fill-opacity="{1 if picked else 0.8}"/>')
         body.append(words(f.mono, kilobytes(size), t.ink if picked else t.dim, bar_x + bar_w * size / top + 8, y + 17, 11))
-    body.append(words(f.sans, "And GeoTIFF for rasters, written as cloud-optimized GeoTIFFs", t.dim, 28, 470, 12.5))
+    body.append(words(f.sans, "And GPX for points, routes and tracks, and GeoTIFF for rasters, as COGs", t.dim, 28, 470, 12.5))
     listed = ", ".join(f"{name} {kilobytes(size)}" for name, _, size, _ in rows)
-    title = f"The world's {source['features']} countries written by gtx in ten vector formats and read back whole, by size: {listed}"
+    title = f"The world's {source['features']} countries written by gtx in {len(rows)} vector formats and read back whole, by size: {listed}"
     return tile(t, "".join(body), title)
 
 
