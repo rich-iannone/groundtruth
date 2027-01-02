@@ -1,0 +1,87 @@
+/// The page of a web map: the map over the whole of it, with MapLibre, the style and the site's
+/// files in a folder beside it, or all in it.
+namespace gtx.publish
+
+/// `text` with `&`, `<`, `>` and `"` as HTML writes them.
+priv fn html_escaped(text: str) -> str {
+    let out = std.text.replace(text, "&", "&amp;")
+    out = std.text.replace(out, "<", "&lt;")
+    out = std.text.replace(out, ">", "&gt;")
+    std.text.replace(out, "\"", "&quot;")
+}
+
+/// JSON `text` to put in a `<script>`, with each less-than sign escaped, so that nothing in it
+/// ends it.
+priv fn script_json(text: str) -> str { std.text.replace(text, "<", "\\u003c") }
+
+/// The page's head, to its styles: titled `title`.
+priv fn page_head(title: str) -> str {
+    let out: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+    out.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push("<meta name=\"generator\" content=\"GroundTruth\">\n")
+    out.push("<title>${html_escaped(title)}</title>\n")
+    out
+}
+
+/// The map, the cards over it and the note the page shows when it cannot draw it, then the
+/// map's settings, `config`, as JSON.
+priv fn page_body(config: str) -> str {
+    let out: str = "<div id=\"map\"></div>\n<div id=\"gtx-shell\"></div>\n<div id=\"gtx-note\" hidden></div>\n"
+    out.push("<script type=\"application/json\" id=\"gtx-config\">${script_json(config)}</script>\n")
+    out
+}
+
+/// What a folder's page says when it is opened from the disk, where a browser does not let it
+/// read the files beside it.
+priv const FROM_DISK: str = r#"<script>
+if (location.protocol === "file:") {
+  const note = document.getElementById("gtx-note");
+  note.innerHTML = "This map reads its tiles from a web server, and a browser does not let a page opened from the disk read the files beside it. To look at it here, run <code>python3 -m http.server</code> in its folder and open <code>http://localhost:8000</code>, or publish it as one page, with <code>-o map.html</code>.";
+  note.hidden = false;
+}
+</script>
+"#
+
+/// The page of a site in a folder, titled `title`, with the map's settings `config`: it loads
+/// MapLibre and its own script and style sheet from `lib/`, and the style from `style.json`.
+priv fn folder_page(title: str, config: str) -> str {
+    let out = page_head(title)
+    out.push("<link rel=\"stylesheet\" href=\"lib/maplibre-gl.css\">\n<link rel=\"stylesheet\" href=\"lib/gtx-map.css\">\n</head>\n<body>\n")
+    out.push(page_body(config))
+    out.push(FROM_DISK)
+    out.push("<script type=\"module\" src=\"lib/gtx-map.js\"></script>\n</body>\n</html>\n")
+    out
+}
+
+/// The licenses of what a page holds, as a comment in it.
+priv fn licenses_comment() -> str {
+    let out: str = "<!--\nThis page holds MapLibre GL JS $MAPLIBRE_VERSION, the DejaVu fonts and Maki's icons, under these licenses.\n\n"
+    for text in [MAPLIBRE_LICENSE, DEJAVU_LICENSE, MAKI_LICENSE] {
+        out.push(std.text.replace(text, "-->", "-- >"))
+        out.push("\n\n")
+    }
+    out.push("-->\n")
+    out
+}
+
+/// The page of a site in one file, titled `title`, with the map's settings `config` and the
+/// style sheet `css`: it holds MapLibre, the map's own script and, in base64, each of `parts`
+/// (by element id).
+priv fn single_page(title: str, config: str, css: str, parts: [(str, str)]) -> str {
+    let out = page_head(title)
+    out.push("<style>\n")
+    out.push(css)
+    out.push("\n</style>\n</head>\n<body>\n")
+    out.push(page_body(config))
+    for (id, text) in parts {
+        out.push("<script type=\"application/octet-stream\" id=\"$id\">")
+        out.push(text)
+        out.push("</script>\n")
+    }
+    out.push("<script type=\"module\">\n")
+    out.push(GTX_MAP_JS)
+    out.push("</script>\n")
+    out.push(licenses_comment())
+    out.push("</body>\n</html>\n")
+    out
+}
