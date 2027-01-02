@@ -52,10 +52,10 @@
 
 <p align="center">
   <a href="#formats"><img
-    src="https://img.shields.io/badge/formats-11%2C_read_and_written-0e7490"
-    alt="Eleven formats, read and written"></a>
+    src="https://img.shields.io/badge/formats-14%2C_read_and_written-0e7490"
+    alt="Fourteen formats, read and written"></a>
   <a href="#operations"><img
-    src="https://img.shields.io/badge/operations-49-0e7490" alt="Forty-nine operations"></a>
+    src="https://img.shields.io/badge/operations-52-0e7490" alt="Fifty-two operations"></a>
   <a href="#coordinate-reference-systems"><img
     src="https://img.shields.io/badge/CRSs-39_%2B_UTM_%2B_PROJ_strings-0e7490"
     alt="39 named CRSs, the UTM zones and PROJ strings"></a>
@@ -108,7 +108,7 @@
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-one-file.dark.webp">
-    <img src="assets/readme/why-one-file.light.webp" width="49%" alt="Two cards. gtx: one executable, 9.7 MB, with 49 operations, 11 formats read and written, 39 named CRSs and PROJ strings, a geometry engine and the font that labels maps built in, and linking to libSystem alone: macOS's system library, and nothing else, no GDAL, PROJ or GEOS. GroundTruth: one application, 24 MB, with every operation in a form, the Earth offline, a globe and any projection, a table, a legend and a layout, and projects, undo and history built in, and linking to AppKit, Metal and 14 more, all 16 of them part of macOS.">
+    <img src="assets/readme/why-one-file.light.webp" width="49%" alt="Two cards. gtx: one executable, 9.8 MB, with 49 operations, 14 formats read and written, 39 named CRSs and PROJ strings, a geometry engine and the font that labels maps built in, and linking to libSystem alone: macOS's system library, and nothing else, no GDAL, PROJ or GEOS. GroundTruth: one application, 24 MB, with every operation in a form, the Earth offline, a globe and any projection, a table, a legend and a layout, and projects, undo and history built in, and linking to AppKit, Metal and 14 more, all 16 of them part of macOS.">
   </picture>
 </p>
 
@@ -137,9 +137,10 @@
   a JSON Schema for its parameters, with hints (read-only, destructive, idempotent,
   deterministic). `gtx ops --json` lists them all, `--json` gives any report as data, and every
   error has a code that does not change.
-- **Eleven formats, read and written.** GeoJSON and GeoJSON sequences, CSV and TSV, shapefiles,
-  FlatGeobuf, GeoPackage, GeoParquet, and Arrow IPC files and streams, with Z and M values kept
-  wherever the format has room for them; and GeoTIFF for rasters, written as COGs.
+- **Fourteen formats, read and written.** GeoJSON and GeoJSON sequences, CSV and TSV,
+  shapefiles, FlatGeobuf, GeoPackage, GeoParquet, Arrow IPC files and streams, KML and KMZ, and
+  GPX, with Z and M values kept wherever the format has room for them; and GeoTIFF for rasters,
+  written as COGs.
 
 <p align="center">
   <picture>
@@ -148,7 +149,7 @@
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/why-formats.dark.webp">
-    <img src="assets/readme/why-formats.light.webp" width="49%" alt="A bar chart of the world's 177 countries in each format, written by gtx and read back with all 177 and their 17 fields, by size: GeoJSON and GeoJSON sequence, 310 kB; GeoPackage, 274 kB; CSV and TSV, 251 kB; FlatGeobuf, 238 kB; Shapefile, a .shp and 4 more files, 227 kB; Arrow IPC file, 219 kB; Arrow IPC stream, 215 kB; and GeoParquet, in amber, 125 kB. Under it: and GeoTIFF for rasters, written as cloud-optimized GeoTIFFs.">
+    <img src="assets/readme/why-formats.light.webp" width="49%" alt="A bar chart of the world's 177 countries in each format, written by gtx and read back with all 177 and their 17 fields, by size: KML, 403 kB; GeoJSON and GeoJSON sequence, 310 kB; GeoPackage, 274 kB; CSV and TSV, 251 kB; FlatGeobuf, 238 kB; Shapefile, a .shp and 4 more files, 227 kB; Arrow IPC file, 219 kB; Arrow IPC stream, 215 kB; GeoParquet, in amber, 125 kB; and KMZ, 96.7 kB. Under it: and GPX for points, routes and tracks, and GeoTIFF for rasters, as COGs.">
   </picture>
 </p>
 
@@ -403,12 +404,13 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
   </picture>
 </p>
 
-- **Every operation is a tool.** The Tools view runs `gtx`'s forty-nine operations on a layer or
-  a raster, in nine groups: overlaying it with another layer, joining by location, buffering it at
+- **Every operation is a tool.** The Tools view runs `gtx`'s fifty-two operations on a layer or
+  a raster, in ten groups: overlaying it with another layer, joining by location, buffering it at
   one distance or several, finding the nearest features, drawing hulls, Voronoi polygons and
-  Delaunay triangles, splitting it by polygons, summarizing what is within them, dissolving,
-  calculating a field and repairing geometry among them, and for rasters, warping, clipping,
-  calculating, zonal statistics, hillshades, slopes and contours. Each has a form for its
+  Delaunay triangles, splitting it by polygons, summarizing what is within them or tabulating it
+  by class, covering it with H3 cells or counting it in them, dissolving, calculating a field and
+  repairing geometry among them, and for rasters, warping, clipping, calculating, zonal
+  statistics, hillshades, slopes and contours. Each has a form for its
   parameters, with the other layer picked from the files open or the Earth's own, and the raster
   from those open or the Earth's elevation, and shows the `gtx` command that does the same from a
   shell, for a script or an agent to take up.
@@ -445,7 +447,7 @@ build/GroundTruth tests/fixtures/ne/{countries,lakes,rivers,places}.geojson
 
 - **Change the projection.** On the flat map, pick any of the CRSs GroundTruth knows, or type a
   PROJ string, and the map redraws in it, the Earth too, with the world's edge and graticule.
-- **Export.** Save a layer, or just the selected features, in any of nine formats, a raster as a
+- **Export.** Save a layer, or just the selected features, in any of twelve formats, a raster as a
   COG, or the map as a PNG; or copy the map as a picture with ⌥⌘C.
 - **Lay out a page to print.** The Layout view frames the map on a page, A5 to A0 or Letter to
   Tabloid, with a title, a credit, a legend, a scale bar, a north arrow and an inset map, shows a
@@ -908,7 +910,10 @@ Every report has a `--json` form, as in `gtx simplify countries.geojson simple.f
 | [`hull`](https://rich-iannone.github.io/groundtruth/operations/hull.html) | `vector.hull@1` | Replaces each feature, each group of them or all of them with their convex or concave hull |
 | [`split`](https://rich-iannone.github.io/groundtruth/operations/split.html) | `vector.split@1` | Splits a layer by the polygons of another, into a layer for each value of a field of theirs |
 | [`summarize-within`](https://rich-iannone.github.io/groundtruth/operations/summarize-within.html) | `vector.summarize_within@1` | Adds to each polygon the number of features of another layer that meet it, their length or area inside it, and summaries of their fields |
+| [`tabulate-intersection`](https://rich-iannone.github.io/groundtruth/operations/tabulate-intersection.html) | `vector.tabulate_intersection@1` | Tabulates how much of another layer is inside each polygon, by class: the area, length or number of its features there, and the percent that is |
 | [`boundary`](https://rich-iannone.github.io/groundtruth/operations/boundary.html) | `vector.boundary@1` | Replaces polygons with their outlines, or makes each edge between them, or theirs alone, a line with the polygons on either side |
+| [`h3-grid`](https://rich-iannone.github.io/groundtruth/operations/h3-grid.html) | `vector.h3_grid@1` | Covers a layer with the hexagons of the H3 grid at a resolution, each with its index |
+| [`h3-bin`](https://rich-iannone.github.io/groundtruth/operations/h3-bin.html) | `vector.h3_bin@1` | Counts the features in each cell of the H3 grid at a resolution, with summaries of their fields |
 | [`raster-info`](https://rich-iannone.github.io/groundtruth/operations/raster-info.html) | `raster.info@1` | Describes a raster: its size, cell type and bands, CRS, extent and cell size, nodata value, each band's statistics, and how its file is laid out |
 | [`raster-convert`](https://rich-iannone.github.io/groundtruth/operations/raster-convert.html) | `raster.convert@1` | Copies a raster, with its cells as another type, some of its bands, or another nodata value; written as a GeoTIFF, it is a COG |
 | [`raster-clip`](https://rich-iannone.github.io/groundtruth/operations/raster-clip.html) | `raster.clip@1` | Cuts a raster to a bounding box, or to the polygons of a layer, whose outside cells are left with no value |
@@ -947,10 +952,12 @@ https URLs.
 | GeoParquet | `.parquet` | Read in every version from 0.1 to 2.0, in WKB and GeoArrow's encodings, and in every Parquet encoding and codec that writers use; a box is read through row-group statistics |
 | Arrow IPC file | `.arrow`, `.feather` | Feather v2, with GeoArrow geometry |
 | Arrow IPC stream | `.arrows` | With GeoArrow geometry |
+| KML and KMZ | `.kml`, `.kmz` | Placemarks with their folders, times and `ExtendedData`; a KMZ's network links to KML in the same zip are followed, and no others |
+| GPX | `.gpx` | Versions 1.0 and 1.1, read; waypoints, routes and tracks, with elevations as Z and times as M, and other fields as extensions; written as 1.1, without polygons |
 | GeoTIFF | `.tif`, `.tiff` | Rasters: classic TIFF or BigTIFF, in strips or tiles, compressed with LZW, DEFLATE, PackBits, ZSTD, JPEG or WebP, or not; read in windows, from overviews, and over https by the tiles needed; written as a COG, with DEFLATE, LZW, ZSTD or no compression |
 
 Z (height) and M (measure) values are kept by every vector format with a place for them, which is
-all of them but GeoJSON's M. `--format` names the format when a file's name does not say.
+all of them but GeoJSON's and KML's M; GPX's M is its times. `--format` names the format when a file's name does not say.
 
 ## Coordinate reference systems
 
@@ -1063,11 +1070,11 @@ two outputs were read back by `ogrinfo`, and had to have the same features:
 - `gtx` does not stream yet, so its peak memory can be up to ten times `ogr2ogr`'s. Streaming is
   next on the list.
 
-The analysis commands were timed too, against GDAL and GeoPandas, on 20 jobs with the same
-layers and Natural Earth's lakes, by `tools/bench/analysis_bench.py`:
+The analysis commands were timed too, against GDAL and GeoPandas, with h3-py for the H3 cells,
+on 24 jobs with the same layers and Natural Earth's lakes, by `tools/bench/analysis_bench.py`:
 
-- **All 20 jobs took less than one and a half times the faster tool's time**, and the geometric
-  mean of `gtx`'s time over the faster's was 0.37.
+- **All 24 jobs took less than one and a half times the faster tool's time**, and the geometric
+  mean of `gtx`'s time over the faster's was 0.39.
 - Intersecting the 56,600 roads with the countries, finding their identity, splitting them by
   continent and summarizing them within the countries took 1.6 to 3.4 s each, where GDAL and
   GeoPandas took 53 to 397 s: `gtx` nodes each road only against the parts of the countries near
@@ -1133,6 +1140,13 @@ analysis job. The bench for converting is `tools/bench/bench.py`; the app has it
   of two stars 10⁻¹⁵ apart. The other 35 are triangulations, and the Voronoi polygons and concave
   hulls made from them, where the in-circle test worked exactly shows GEOS's has edges that are
   not Delaunay, or where four points on one circle let either diagonal be right.
+- **H3 against h3-py 4.5.1** (`tools/oracle/h3_grid.py`), which is H3 4.5.0, its own C
+  library: the cells of 5,000 positions at each of the 16 resolutions, with the number in each,
+  and the 56,173 cells' corners to 10⁻⁹ degrees; every cell of the Earth at resolutions 0, 1 and
+  2, once each; and the cells that cover the lakes and the countries, in each of the three ways
+  of covering, 18 cases. All agree. Two kinds of cover H3 cannot judge, Antarctica's ring along
+  the south pole and a cell the antimeridian cuts with a part in each of Russia's polygons either
+  side, are judged with shapely instead.
 - **Rasters against GDAL 3.13.4** (`tools/oracle/raster.py`): 149 cases of the 14 raster
   commands, on the repository's raster fixtures and the whole of the Earth's elevation, each run
   by `gtx` and by GDAL and read back by GDAL. 101 agree in every cell, or in every feature, value
@@ -1148,6 +1162,12 @@ analysis job. The bench for converting is `tools/bench/bench.py`; the app has it
   by GDAL. All 6 cases agree: every header, directory and tile is as the specifications say, each
   polygon is valid and wound as they ask, each feature has its source's fields, and at each zoom
   each shape is within what simplifying and rounding to the tile's grid allow.
+- **KML, KMZ and GPX against GDAL 3.13.4** (`tools/oracle/kml_gpx.py`): 216 checks, both ways.
+  GDAL's LIBKML, KML and GPX drivers read the Natural Earth layers `gtx` writes, with the same
+  features, fields, values and geometry, and GPX that keeps to GPX 1.1's schema; `gtx` reads the
+  same from the KML, KMZ and GPX that GDAL writes, with times, elevations and altitudes; and KML
+  and GPX written from EPSG:3035 are within 1e-9° of PROJ. GDAL takes some of GPX's text
+  extensions for numbers, as it does in the GPX it writes, so those values are checked in the XML.
 - **Determinism** (`tools/determinism/check.mjs`): 82 commands, byte for byte.
 
 ## What's inside
@@ -1162,6 +1182,7 @@ Blood code can use any of the libraries directly; the
 | Package | What it holds |
 |---|---|
 | `gtx.geom` | Geometry types, measures, validity and repair, spatial relations, overlay, buffers and WKT |
+| `gtx.h3` | The H3 grid: the cell of a position, a cell's center and corners, and the cells that cover a shape, as H3's own library finds them |
 | `gtx.crs` | CRS parsing, from codes, PROJ strings, WKT and PROJJSON, the registry and the projections |
 | `gtx.table` | Layers: features, fields and their types |
 | `gtx.expr` | The expression language of `--where` |
@@ -1177,6 +1198,9 @@ Blood code can use any of the libraries directly; the
 | `gtx.io.geopackage` | GeoPackages: the SQLite database read and written without SQLite |
 | `gtx.io.geoparquet` | GeoParquet, of every version from 0.1 to 2.0 |
 | `gtx.io.arrow` | Arrow IPC files and streams, with GeoArrow geometry |
+| `gtx.io.kml` | KML and KMZ: placemarks, their folders, times and `ExtendedData` |
+| `gtx.io.gpx` | GPX 1.0 and 1.1: waypoints, routes and tracks |
+| `gtx.io.markup` | The XML that KML and GPX are read from, with no DTD or external entity ever loaded |
 | `gtx.raster` | Rasters: GeoTIFF and COG reading and writing, warping, map algebra, zonal statistics, terrain and contours, and the colors they are drawn in |
 | `gtx.ops` | The registry of operations and their JSON Schemas |
 | `gtx.validate` | The checks of `gtx validate`, after Pointblank's, and the CRS doctor |
@@ -1209,8 +1233,8 @@ GroundTruth is at version 0.1.0 and in early development. Its commands, options,
 APIs may change before 1.0. Operations are versioned (`table.filter@1`), so a change to what one
 does will come as a new version, and op logs name the version they ran.
 
-Not there yet: raster formats other than GeoTIFF, datum shifts, other vector formats such as KML and GPX, streaming of
-large files, routing and address search in the app, and the app on Linux and Windows.
+Not there yet: raster formats other than GeoTIFF, datum shifts, other vector formats such as GML and File
+Geodatabases, streaming of large files, routing and address search in the app, and the app on Linux and Windows.
 
 ## License
 
