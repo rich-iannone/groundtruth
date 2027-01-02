@@ -24,7 +24,10 @@ Usage: python tools/bench/analysis_bench.py [--runs N] [-k TEXT] [--gdal DIR] [-
 Needs build/gtx, GDAL 3.12 or later (for `gdal vector layer-algebra`, `convex-hull` and
 `concave-hull`), and GeoPandas, which uv can supply:
 
-  uv run --with geopandas --with pyarrow --with shapely==2.2.0 python tools/bench/analysis_bench.py --gdal /tmp/gdal/bin
+  uv run --with geopandas --with pyarrow --with shapely==2.2.0 --with h3 python tools/bench/analysis_bench.py --gdal /tmp/gdal/bin
+
+h3-py, for the H3 jobs, is H3's own C library. With -k, the other jobs' results from the last run
+are kept in the results and the page.
 """
 
 import argparse
@@ -92,6 +95,13 @@ def jobs():
         ("boundary", "length", ["states.fgb"], [], lambda i, o: [[ogr2ogr_cmd(), "-nlt", "MULTILINESTRING", o, i[0]]], None),
         ("boundary neighbors", "length", ["states.fgb"], ["--neighbors"], None,
          "gtx makes every edge once, the coasts too, each with the polygons either side; the GeoPandas recipe makes only the edges two neighbors share."),
+        ("tabulate-intersection", "area field", ["countries.fgb", "lakes.fgb"], ["--with", "{1}"], None,
+         "gtx measures the pieces on the sphere, with great-circle edges; the GeoPandas recipe measures them in a cylindrical equal-area projection of the same sphere."),
+        ("h3-grid", "count", ["lakes.fgb"], ["--resolution", "5"], None,
+         "h3-py leaves out the 2 cells that hold a whole island of Lake Victoria and of the Great Salt Lake, with their centers on it: "
+         "their edges cross none of the lake's, and their centers are not in it, though most of each cell is."),
+        ("h3-grid center", "count", ["countries.fgb"], ["--resolution", "4", "--contain", "center"], None, None),
+        ("h3-bin", "count", ["places.fgb"], ["--resolution", "4", "--stats", "POP_MAX:sum"], None, None),
     ]
 
 
@@ -150,13 +160,20 @@ def peak(cmd):
 
 
 def measure(path, kind):
-    """The features in PATH, a layer or a folder of them, and their total area or length."""
+    """The features in PATH, a layer or a folder of them, and their total area or length, or the
+    total of a field, for KIND "NAME field"."""
     import pyogrio
     import shapely
 
     paths = sorted(pathlib.Path(path).glob("*.fgb")) if pathlib.Path(path).is_dir() else [pathlib.Path(path)]
     count, total = 0, 0.0
     for p in paths:
+        if kind.endswith(" field"):
+            name = kind.removesuffix(" field")
+            _, table = pyogrio.read_arrow(str(p), columns=[name], read_geometry=False)
+            count += table.num_rows
+            total += float(sum(v for v in table.column(name).to_pylist() if v is not None))
+            continue
         meta, table = pyogrio.read_arrow(str(p), columns=[])
         geoms = shapely.from_wkb(table.column(meta.get("geometry_name") or "wkb_geometry").to_numpy(zero_copy_only=False))
         count += len(geoms)
@@ -307,7 +324,7 @@ The dashed line is the fastest other tool's time, and the red one twice it.</p>
 <tbody>{''.join(rows)}</tbody></table>
 <p class="meta">GeoPandas's time is from reading its inputs to writing its output, after its imports; its whole process, with
 Python starting and the imports, is the next column. A tool whose first run takes more than a minute is timed by that run alone. The ratio is gtx's time over the fastest other tool's.
-Areas and lengths are totals in the units of each output's CRS, compared to gtx's.
+Areas and lengths are totals in the units of each output's CRS, compared to gtx's; a field's is the total of its values.
 The layers are Natural Earth's at 1:10m, in the public domain: {', '.join(html.escape(d) for _, d in bench.LAYERS.values())};
 and {html.escape(LAKES[1])}; the jobs on `_8857` layers have them in Equal Earth, written by ogr2ogr.
 Memory is the process's peak resident size.</p>
@@ -402,6 +419,11 @@ def main():
         )
 
     shutil.rmtree(work, ignore_errors=True)
+    if args.only and (dest / "results.json").exists():
+        # The jobs not run this time, as they were, in the jobs' order.
+        ran = {r["job"]: r for r in results}
+        earlier = {r["job"]: r for r in json.loads((dest / "results.json").read_text())["results"]}
+        results = [ran.get(name) or earlier[name] for name, *_ in jobs() if name in ran or name in earlier]
     (dest / "results.json").write_text(json.dumps({"meta": meta, "results": results}, indent=2) + "\n")
     report(dest, meta, results)
     print(f"bench: wrote {dest / 'index.html'}", file=sys.stderr)
