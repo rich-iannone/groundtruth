@@ -1,0 +1,1630 @@
+/// Datum shifts, as PROJ 9.8 chooses and applies them. For two datums, the transformations PROJ
+/// searches (the pools in `datum_data.blood`) are filtered and sorted for the area of interest,
+/// as coordinateoperationfactory.cpp does; then for each point the one whose area holds it is
+/// taken, as crs_to_crs.cpp and proj_trans do. A CRS read from a PROJ string with `+towgs84` or
+/// `+nadgrids` (a legacy CRS) goes through WGS 84 the way PROJ's does. The tests compare every
+/// list and thousands of shifted points with PROJ's (`datum_oracle_tests.blood`).
+namespace gtx.crs
+
+priv const NONE16: u16 = 0xFFFF
+priv const NO_CAND: u64 = 0xFFFFFFFFFFFFFFFF
+
+// What the generated tables say about an operation (OP_FLAGS).
+priv const FLAG_BALLPARK: u16 = 1
+priv const FLAG_OFFSHORE: u16 = 2
+priv const FLAG_UNKNOWN_AREA: u16 = 4
+priv const FLAG_PRIORITY: u16 = 8
+priv const FLAG_HAS_ID: u16 = 16
+priv const FLAG_LEGACY_ONLY: u16 = 32
+priv const FLAG_STEP_OFFSHORE: u16 = 64
+priv const FLAG_STEP_UNKNOWN_AREA: u16 = 128
+priv const FLAG_LEGACY_FORM: u16 = 256
+priv const FLAG_STEP_PRIORITY: u16 = 512
+
+// The kinds of step in STEPS, in its low three bits.
+priv const STEP_CART: u32 = 0
+priv const STEP_TRANSLATION: u32 = 1
+priv const STEP_HELMERT_PV: u32 = 2
+priv const STEP_HELMERT_CF: u32 = 3
+priv const STEP_GRID: u32 = 4
+
+// Ellipsoids by index into ELL_NAMES, and one given by its axes.
+priv const ELL_GRS80: u8 = 0
+priv const ELL_WGS84: u8 = 7
+priv const ELL_UNNAMED: u8 = 255
+
+// How a seven-parameter Helmert's rotations turn: none (a translation), position vector, or
+// coordinate frame.
+priv const CONV_NONE: u8 = 0
+priv const CONV_PV: u8 = 1
+priv const CONV_CF: u8 = 2
+
+// The kinds of pipeline step, as they are run.
+priv const X_DEGRAD: u8 = 0
+priv const X_RADDEG: u8 = 1
+priv const X_SWAP: u8 = 2
+priv const X_PUSH: u8 = 3
+priv const X_POP: u8 = 4
+priv const X_CART: u8 = 5
+priv const X_LONGLAT: u8 = 6
+priv const X_HELMERT: u8 = 7
+priv const X_GRID: u8 = 8
+
+/// The operations PROJ puts first whatever their accuracy (coordinateoperationfactory.cpp),
+/// matched anywhere in a name.
+priv const PRIORITY_OPS: [str; 6] = [
+    "NAD83 to NAD83(HARN) (47)",
+    "NAD83 to NAD83(HARN) (48)",
+    "NAD83 to NAD83(HARN) (49)",
+    "NAD83 to NAD83(HARN) (50)",
+    "GDA94 to WGS 84 (1)",
+    "GDA2020 to WGS 84 (2)",
+]
+
+/// How the names of PROJ's made-up operations begin, the ones that shift by nothing.
+priv const NULL_PREFIXES: [str; 4] = [
+    "Ballpark geocentric translation",
+    "Ballpark geographic offset",
+    "Null geographic offset",
+    "Null geocentric translation",
+]
+
+/// How many steps along each edge of an area PROJ takes to find the box it covers.
+priv const N_STEPS: u64 = 20
+
+// ---------------------------------------------------------------------------------------------
+// Areas
+
+/// A box in longitude/latitude degrees, which crosses the antimeridian when west is greater
+/// than east.
+@derive(Copy, Eq, Show)
+priv struct Area {
+    w: f64
+    s: f64
+    e: f64
+    n: f64
+}
+
+priv fn world() -> Area { Area { w: -180.0, s: -90.0, e: 180.0, n: 90.0 } }
+
+priv fn area_at(i: u16) -> Option<Area> {
+    if i == NONE16 { return .None }
+    let k = i.to_u64() * 4
+    .Some(Area { w: AREAS[k], s: AREAS[k + 1], e: AREAS[k + 2], n: AREAS[k + 3] })
+}
+
+priv fn crs_area(c: Crs) -> Area { Area { w: c.area.minx, s: c.area.miny, e: c.area.maxx, n: c.area.maxy } }
+
+priv fn next_down(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if x == 0.0 { return -std.f64.from_bits(1) }
+    let b = std.f64.to_bits(x)
+    if x > 0.0 { std.f64.from_bits(b - 1) } else { std.f64.from_bits(b + 1) }
+}
+
+priv fn next_up(x: f64) -> f64 { -next_down(-x) }
+
+// Python's max and min, which keep the first of two when the second is not greater (or less),
+// so a NaN is passed over.
+priv fn pmax(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+priv fn pmin(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+/// PROJ's GeographicBoundingBox::create: a box of no width or height is widened by a step.
+priv fn make_box(w: f64, s: f64, e: f64, n: f64) -> Area {
+    let b = Area { w, s, e, n }
+    if w == e {
+        if w > -180.0 { b.w = next_down(w) }
+        if e < 180.0 { b.e = next_up(e) }
+    }
+    if s == n {
+        if s > -90.0 { b.s = next_down(s) }
+        if n < 90.0 { b.n = next_up(n) }
+    }
+    b
+}
+
+/// PROJ's GeographicBoundingBox::contains.
+priv fn box_contains(a: Area, o: Area) -> bool {
+    if !(a.s <= o.s && a.n >= o.n) { return false }
+    if a.w == -180.0 && a.e == 180.0 { return o.w != o.e }
+    if o.w == -180.0 && o.e == 180.0 { return false }
+    if a.w < a.e { return o.w < o.e && a.w <= o.w && a.e >= o.e }
+    if o.w < o.e { return o.w >= a.w || o.e <= a.e }
+    a.w <= o.w && a.e >= o.e
+}
+
+/// PROJ's GeographicBoundingBox::intersects.
+priv fn box_intersects(a: Area, o: Area) -> bool {
+    if a.n < o.s || a.s > o.n { return false }
+    if a.w == -180.0 && a.e == 180.0 && o.w > o.e { return true }
+    if o.w == -180.0 && o.e == 180.0 && a.w > a.e { return true }
+    if a.w <= a.e {
+        if o.w <= o.e { return pmax(a.w, o.w) < pmin(a.e, o.e) }
+        if o.w > 180.0 || o.e < -180.0 { return false }
+        return box_intersects(a, Area { w: o.w, s: o.s, e: 180.0, n: o.n }) || box_intersects(a, Area { w: -180.0, s: o.s, e: o.e, n: o.n })
+    }
+    if o.w <= o.e { return box_intersects(o, a) }
+    true
+}
+
+/// PROJ's GeographicBoundingBox::intersection, before the result is made a box.
+priv fn box_raw(a: Area, o: Area) -> Option<Area> {
+    if a.n < o.s || a.s > o.n { return .None }
+    if a.w == -180.0 && a.e == 180.0 && o.w > o.e { return .Some(Area { w: o.w, s: pmax(a.s, o.s), e: o.e, n: pmin(a.n, o.n) }) }
+    if o.w == -180.0 && o.e == 180.0 && a.w > a.e { return .Some(Area { w: a.w, s: pmax(a.s, o.s), e: a.e, n: pmin(a.n, o.n) }) }
+    if a.w <= a.e {
+        if o.w <= o.e {
+            let rw = pmax(a.w, o.w)
+            let re = pmin(a.e, o.e)
+            if rw < re { return .Some(Area { w: rw, s: pmax(a.s, o.s), e: re, n: pmin(a.n, o.n) }) }
+            return .None
+        }
+        if o.w > 180.0 || o.e < -180.0 { return .None }
+        let i1 = box_raw(a, Area { w: o.w, s: o.s, e: 180.0, n: o.n })
+        let i2 = box_raw(a, Area { w: -180.0, s: o.s, e: o.e, n: o.n })
+        let .Some(b1) = i1 else { return i2 }
+        let .Some(b2) = i2 else { return i1 }
+        return if b1.e - b1.w > b2.e - b2.w { i1 } else { i2 }
+    }
+    if o.w <= o.e { return box_raw(o, a) }
+    .Some(Area { w: pmax(a.w, o.w), s: pmax(a.s, o.s), e: pmin(a.e, o.e), n: pmin(a.n, o.n) })
+}
+
+/// PROJ's Extent::intersection, for two boxes.
+priv fn extent_intersection(a: Area, b: Area) -> Option<Area> {
+    if box_contains(a, b) { return .Some(b) }
+    if box_contains(b, a) { return .Some(a) }
+    let .Some(r) = box_raw(a, b) else { return .None }
+    .Some(make_box(r.w, r.s, r.e, r.n))
+}
+
+/// PROJ's getPseudoArea: proportional to the area of a box on the sphere.
+priv fn pseudo_area(b: Option<Area>) -> f64 {
+    let .Some(x) = b else { return 0.0 }
+    let e = x.e
+    if x.w > e { e += 360.0 }
+    (e - x.w) * (std.f64.sin(x.n * (std.f64.PI / 180.0)) - std.f64.sin(x.s * (std.f64.PI / 180.0)))
+}
+
+/// The smaller of two areas of use, which PROJ searches within.
+priv fn smallest_aoi(a: Option<Area>, b: Option<Area>) -> Option<Area> {
+    if a is .Some(x) && b is .Some(y) { return if pseudo_area(a) < pseudo_area(b) { .Some(x) } else { .Some(y) } }
+    if a.is_some() { a } else { b }
+}
+
+/// Whether two areas are the same: both unknown, or each holding the other.
+priv fn areas_same(a: Option<Area>, b: Option<Area>) -> bool {
+    if a is .Some(x) && b is .Some(y) { return box_contains(x, y) && box_contains(y, x) }
+    a.is_none() && b.is_none()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names
+
+/// Whether an operation is one of PROJ's made-up ones that shift by nothing.
+priv fn is_null(name: str) -> bool {
+    if std.text.contains(name, " + ") { return false }
+    for p in NULL_PREFIXES {
+        if name.starts_with(p) { return true }
+    }
+    false
+}
+
+/// For a ballpark offset, whether it is between two datums with names alike (2) or not (1);
+/// 0 for any other operation.
+priv fn similar_ballpark(name: str) -> u8 {
+    let tag = "Ballpark geographic offset from "
+    let pos = std.text.find(name, tag) ?? (return 0)
+    let pos2 = std.text.find_from(name, " to ", pos) ?? (return 0)
+    let pos3 = std.text.find_from(name, " + ", pos2) ?? name.len()
+    let start = pos + tag.len()
+    let from = if pos2 > start { "${name[start..pos2]}" } else { "" }
+    let to = if pos3 > pos2 + 4 { "${name[pos2 + 4..pos3]}" } else { "" }
+    if from.starts_with(to) || to.starts_with(from) { 2 } else { 1 }
+}
+
+priv fn is_priority(name: str) -> bool {
+    for p in PRIORITY_OPS {
+        if std.text.contains(name, p) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pipelines
+
+/// An ellipsoid in a pipeline: one of ELL_NAMES by index (with `a` and `rf` zero, so two of the
+/// same name are equal), or one given by its axes.
+@derive(Copy, Eq, Show)
+priv struct Ell {
+    idx: u8
+    a: f64
+    rf: f64
+}
+
+priv fn named_ell(i: u64) -> Ell { Ell { idx: i.to_u8(), a: 0.0, rf: 0.0 } }
+
+/// A `helmert` step: three translations (`keys` 3) or all seven parameters (`keys` 8), in
+/// meters, radians and parts per million.
+@derive(Copy, Eq, Show)
+priv struct Helm {
+    inv: bool
+    keys: u8
+    v: [f64; 7]
+    conv: u8
+}
+
+priv fn zero_helm() -> Helm { Helm { inv: false, keys: 0, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], conv: CONV_NONE } }
+
+/// A step of a PROJ pipeline, as PROJ's pipeline optimizer sees it. The booleans say inverse.
+@derive(Eq, Show)
+priv enum Tok {
+    DegRad
+    RadDeg
+    Swap
+    Push
+    Pop
+    Cart(bool, Ell)
+    Longlat(bool, Ell)
+    Helmert(Helm)
+    Grid(bool, Vec<str>)
+}
+
+priv fn tok_kind(t: Tok) -> u8 {
+    match t {
+        .DegRad => X_DEGRAD,
+        .RadDeg => X_RADDEG,
+        .Swap => X_SWAP,
+        .Push => X_PUSH,
+        .Pop => X_POP,
+        .Cart(_, _) => X_CART,
+        .Longlat(_, _) => X_LONGLAT,
+        .Helmert(_) => X_HELMERT,
+        .Grid(_, _) => X_GRID,
+    }
+}
+
+priv fn tok_inv(t: Tok) -> bool {
+    match t {
+        .Cart(i, _) => i,
+        .Longlat(i, _) => i,
+        .Helmert(h) => h.inv,
+        .Grid(i, _) => i,
+        _ => false,
+    }
+}
+
+priv fn tok_ell(t: Tok) -> Ell {
+    match t {
+        .Cart(_, e) => e,
+        .Longlat(_, e) => e,
+        _ => Ell { idx: ELL_UNNAMED, a: 0.0, rf: 0.0 },
+    }
+}
+
+priv fn tok_helm(t: Tok) -> Option<Helm> {
+    match t {
+        .Helmert(h) => .Some(h),
+        _ => .None,
+    }
+}
+
+/// Whether two steps are written the same, the signs of zeros included.
+priv fn tok_same(a: Tok, b: Tok) -> bool {
+    if tok_helm(a) is .Some(x) && tok_helm(b) is .Some(y) {
+        if x.inv != y.inv || x.keys != y.keys || x.conv != y.conv { return false }
+        for k in 0..7 {
+            if std.f64.to_bits(x.v[k]) != std.f64.to_bits(y.v[k]) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn toks_same(a: Vec<Tok>, b: Vec<Tok>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !tok_same(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn helmert_at(v: u64) -> [f64; 7] {
+    let k = v * 7
+    [HELMERT[k], HELMERT[k + 1], HELMERT[k + 2], HELMERT[k + 3], HELMERT[k + 4], HELMERT[k + 5], HELMERT[k + 6]]
+}
+
+/// An operation's pipeline, in longitude/latitude degrees: the one PROJ writes for it (or the
+/// one it writes inside a longer operation, when `legacy` and that differs), with its axes
+/// swapped first or last as the ends ask.
+priv fn op_tokens(op: u64, legacy: bool, swap_in: bool, swap_out: bool) -> Vec<Tok> {
+    let from = OP_STEP_START[op].to_u64()
+    let to = OP_LEGACY_AT[op].to_u64()
+    if legacy && (OP_FLAGS[op] & FLAG_LEGACY_FORM) != 0 {
+        from = to
+        to = OP_STEP_START[op + 1].to_u64()
+    }
+    let out: Vec<Tok> = []
+    if from == to {
+        if swap_in != swap_out { out.push(.Swap) }
+        return out
+    }
+    if swap_in { out.push(.Swap) }
+    out.push(.DegRad)
+    for k in from..to {
+        let s = STEPS[k]
+        let kind = s & 7
+        let inv = (s & 8) != 0
+        let v = (s >> 4).to_u64()
+        if kind == STEP_CART {
+            if inv {
+                out.push(.Cart(true, named_ell(v)))
+                out.push(.Pop)
+            } else {
+                out.push(.Push)
+                out.push(.Cart(false, named_ell(v)))
+            }
+        } else if kind == STEP_GRID {
+            out.push(.Grid(inv, [GRID_NAMES[v].clone()]))
+        } else if kind == STEP_TRANSLATION {
+            out.push(.Helmert(Helm { inv, keys: 3, v: helmert_at(v), conv: CONV_NONE }))
+        } else {
+            let conv = if kind == STEP_HELMERT_PV { CONV_PV } else { CONV_CF }
+            out.push(.Helmert(Helm { inv, keys: 8, v: helmert_at(v), conv }))
+        }
+    }
+    out.push(.RadDeg)
+    if swap_out { out.push(.Swap) }
+    out
+}
+
+/// How many steps PROJ's string for an operation has.
+priv fn op_psteps(op: u64) -> u64 {
+    let n = op_tokens(op, false, true, true).len()
+    if n == 0 { 1 } else { n }
+}
+
+/// A number as PROJ writes it into a pipeline it has merged (`%.15g`, or `%.14g` where that
+/// shows a run of nines), read back.
+priv fn proj_round(x: f64) -> f64 {
+    let t = std.text.fmt_f64_sci(x, 14)
+    let body = t.strip_prefix("-") ?? t.clone()
+    let parts = std.text.split_once(body, "e") ?? (return x)
+    let digits = std.text.replace(parts.before, ".", "")
+    let ex = parts.after
+    let neg = ex.starts_with("-")
+    let mag = std.text.parse_u64("${ex[1..]}") ?? 0
+    // Where `%g` puts the decimal point among the digits, which a run of nines cannot cross.
+    let split: u64 = if !neg && mag < 15 { mag + 1 } else if neg && mag <= 4 { 0 } else { 1 }
+    let nines = "9999999999"
+    if std.text.contains("${digits[0..split]}", nines) || std.text.contains("${digits[split..]}", nines) {
+        return std.num.parse_f64(std.text.fmt_f64_sci(x, 13)) ?? x
+    }
+    std.num.parse_f64(t) ?? x
+}
+
+priv fn is_zero_helm(h: Helm) -> bool {
+    if h.v[0] != 0.0 || h.v[1] != 0.0 || h.v[2] != 0.0 { return false }
+    h.keys == 3 || (h.v[3] == 0.0 && h.v[4] == 0.0 && h.v[5] == 0.0 && h.v[6] == 0.0)
+}
+
+priv fn is_unit(k: u8) -> bool { k == X_DEGRAD || k == X_RADDEG }
+
+/// Removes steps `i - 1` and `i`, and gives where to look next, as PROJ's optimizer does.
+priv fn drop_pair(mut s: Vec<Tok>, i: u64) -> u64 {
+    let _ = s.try_remove(i)
+    let _ = s.try_remove(i - 1)
+    let j = i - 1
+    if j != 0 { j -= 1 }
+    if j == 0 && s.len() > 0 { j = 1 }
+    j
+}
+
+/// Whether a step undoes the other: the same kind and values, one of them inverse.
+priv fn same_payload(a: Tok, b: Tok) -> bool {
+    match a {
+        .Cart(_, e) => tok_ell(b) == e,
+        .Longlat(_, e) => tok_ell(b) == e,
+        .Helmert(h) => {
+            if tok_helm(b) is .Some(g) { h.keys == g.keys && h.v == g.v && h.conv == g.conv } else { false }
+        },
+        .Grid(_, names) => {
+            match b {
+                .Grid(_, other) => names == other,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// PROJ's pipeline optimizer (io.cpp, PROJStringFormatter::toString): steps that undo each
+/// other are dropped and translations merged.
+priv fn optimize(tokens: Vec<Tok>) -> Vec<Tok> {
+    let kept: Vec<Tok> = []
+    for t in tokens {
+        if tok_helm(t) is .Some(h) && is_zero_helm(h) { continue }
+        kept.push(t.clone())
+    }
+    let n = kept.len()
+    let s: Vec<Tok> = []
+    for k in 0..n {
+        if tok_kind(kept[k]) == X_LONGLAT && tok_ell(kept[k]).idx != ELL_UNNAMED && k > 0 && k + 1 < n { continue }
+        s.push(kept[k].clone())
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        let pk = tok_kind(s[i - 1])
+        let ck = tok_kind(s[i])
+        let has_next = i + 1 < s.len()
+        let nk = if has_next { tok_kind(s[i + 1]) } else { 255 }
+        let pinv = tok_inv(s[i - 1])
+        let cinv = tok_inv(s[i])
+        let ph = tok_helm(s[i - 1])
+        let ch = tok_helm(s[i])
+        let both = ph.is_some() && ch.is_some()
+        let hp = ph ?? zero_helm()
+        let hc = ch ?? zero_helm()
+        if (pk == X_PUSH && ck == X_POP) || (pk == X_POP && ck == X_PUSH) {
+            i = drop_pair(mut s, i)
+        } else if is_unit(pk) && is_unit(ck) && pk != ck {
+            i = drop_pair(mut s, i)
+        } else if has_next && is_unit(pk) && ck == X_SWAP && is_unit(nk) {
+            s.swap(i - 1, i)
+            i += 1
+        } else if pk == X_SWAP && ck == X_SWAP {
+            i = drop_pair(mut s, i)
+        } else if has_next && pk == X_SWAP && is_unit(ck) && nk == X_SWAP {
+            let _ = s.try_remove(i + 1)
+            let _ = s.try_remove(i - 1)
+            i = if i - 1 != 0 { i - 2 } else { 0 }
+            if i == 0 { i = 1 }
+        } else if pk == X_CART && ck == X_CART && pinv != cinv && wgs84_grs80(tok_ell(s[i - 1]), tok_ell(s[i])) {
+            i = drop_pair(mut s, i)
+        } else if both && !hp.inv && !hc.inv && hp.keys == 3 && hc.keys == 3 {
+            let x = proj_round(hp.v[0] + hc.v[0])
+            let y = proj_round(hp.v[1] + hc.v[1])
+            let z = proj_round(hp.v[2] + hc.v[2])
+            if x == 0.0 && y == 0.0 && z == 0.0 {
+                i = drop_pair(mut s, i)
+            } else {
+                s[i - 1] = .Helmert(Helm { inv: false, keys: 3, v: [x, y, z, 0.0, 0.0, 0.0, 0.0], conv: CONV_NONE })
+                let _ = s.try_remove(i)
+            }
+        } else if both && !hp.inv && !hc.inv && hp.keys == hc.keys && hp.conv == hc.conv && negated(hp, hc, if hc.keys == 3 { 3 } else { 7 }) {
+            i = drop_pair(mut s, i)
+        } else if both && hp.inv != hc.inv && hp.keys == 8 && hc.keys == 8 && hp.conv != hc.conv && transposed(hp, hc) {
+            i = drop_pair(mut s, i)
+        } else if pk == ck && (ck == X_CART || ck == X_HELMERT || ck == X_GRID || ck == X_LONGLAT) && pinv != cinv && same_payload(s[i - 1], s[i]) {
+            i = drop_pair(mut s, i)
+        } else {
+            i += 1
+        }
+    }
+    s
+}
+
+priv fn wgs84_grs80(a: Ell, b: Ell) -> bool {
+    (a.idx == ELL_WGS84 && b.idx == ELL_GRS80) || (a.idx == ELL_GRS80 && b.idx == ELL_WGS84)
+}
+
+priv fn negated(a: Helm, b: Helm, n: u64) -> bool {
+    for k in 0..n {
+        if a.v[k] != -b.v[k] { return false }
+    }
+    true
+}
+
+/// Whether one seven-parameter Helmert is the other written with the other convention.
+priv fn transposed(a: Helm, b: Helm) -> bool {
+    a.v[3] == -b.v[3] && a.v[4] == -b.v[4] && a.v[5] == -b.v[5] && a.v[0] == b.v[0] && a.v[1] == b.v[1] && a.v[2] == b.v[2] && a.v[6] == b.v[6]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running a pipeline
+
+/// An ellipsoid's constants, as PROJ computes them.
+@derive(Copy)
+priv struct EllP {
+    a: f64
+    es: f64
+    f: f64
+    e2s: f64
+    ra: f64
+}
+
+priv fn ell_params(e: Ell) -> EllP {
+    if e.idx != ELL_UNNAMED {
+        let i = e.idx.to_u64()
+        return EllP { a: ELL_A[i], es: ELL_ES[i], f: ELL_F[i], e2s: ELL_E2S[i], ra: ELL_RA[i] }
+    }
+    let f = if e.rf == 0.0 { 0.0 } else { 1.0 / e.rf }
+    let es = 2.0 * f - f * f
+    let e2 = std.f64.tan(std.f64.asin(std.f64.sqrt(es)))
+    EllP { a: e.a, es, f, e2s: e2 * e2, ra: 1.0 / e.a }
+}
+
+/// The name PROJ finds for an ellipsoid given by its axes, as it does when it writes a CRS.
+priv fn identify_ell(a: f64, rf: f64) -> Ell {
+    let b = if rf == 0.0 { a } else { a * (1.0 - 1.0 / rf) }
+    for i in 0..ELL_NAMES.len() {
+        if (a - ELL_A[i]).abs() < 1e-10 * ELL_A[i] {
+            let id = ELL_IDENT[i]
+            if ELL_BY_B[i] == 1 {
+                if (b - id).abs() < 1e-10 * id { return named_ell(i) }
+            } else if (rf - id).abs() < 1e-10 * id {
+                return named_ell(i)
+            }
+        }
+    }
+    Ell { idx: ELL_UNNAMED, a, rf }
+}
+
+priv fn ell_of(e: Ellipsoid) -> Ell {
+    for i in 0..ELL_NAMES.len() {
+        if ELL_NAMES[i] == e.name { return named_ell(i) }
+    }
+    identify_ell(e.a, e.rf)
+}
+
+/// PROJ's check of a geodetic input: None where the latitude is past a pole or the longitude
+/// is far out.
+priv fn radians_in(lam: f64, phi: f64) -> Option<(f64, f64)> {
+    if phi.abs() - std.f64.HALF_PI > 1e-12 || lam > 10.0 || lam < -10.0 { return .None }
+    let p = phi
+    if p > std.f64.HALF_PI { p = std.f64.HALF_PI }
+    if p < -std.f64.HALF_PI { p = -std.f64.HALF_PI }
+    .Some((shift_adjlon(lam), p))
+}
+
+/// PROJ's `cart` forward: geodetic radians and height to geocentric meters.
+priv fn cart_forward(e: EllP, lam: f64, phi: f64, h: f64) -> (f64, f64, f64) {
+    let sp = std.f64.sin(phi)
+    let cp = std.f64.cos(phi)
+    let n = if e.es == 0.0 { e.a } else { e.a / std.f64.sqrt(1.0 - e.es * sp * sp) }
+    ((n + h) * cp * std.f64.cos(lam), (n + h) * cp * std.f64.sin(lam), (n * (1.0 - e.es) + h) * sp)
+}
+
+/// PROJ's `cart` inverse, by Bowring's formula as cart.cpp writes it.
+priv fn cart_inverse(e: EllP, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let xa = x * e.ra
+    let ya = y * e.ra
+    let za = z * e.ra
+    let pa = std.f64.sqrt(xa * xa + ya * ya)
+    let ba = 1.0 - e.f
+    let pb = pa * ba
+    let norm = std.f64.sqrt(za * za + pb * pb)
+    let c = 1.0
+    let s = 0.0
+    if norm != 0.0 {
+        let inv = 1.0 / norm
+        c = pb * inv
+        s = za * inv
+    }
+    let y_phi = za + e.e2s * ba * s * s * s
+    let x_phi = pa - e.es * c * c * c
+    let norm_phi = std.f64.sqrt(y_phi * y_phi + x_phi * x_phi)
+    let cosphi = 1.0
+    let sinphi = 0.0
+    if norm_phi != 0.0 {
+        cosphi = x_phi / norm_phi
+        sinphi = y_phi / norm_phi
+    }
+    let phi = 0.0
+    if x_phi <= 0.0 {
+        phi = if z >= 0.0 { std.f64.HALF_PI } else { -std.f64.HALF_PI }
+        cosphi = 0.0
+        sinphi = if z >= 0.0 { 1.0 } else { -1.0 }
+    } else {
+        phi = std.f64.atan(y_phi / x_phi)
+    }
+    let lam = std.f64.atan2(ya, xa)
+    let h = 0.0
+    if cosphi < 1e-6 {
+        let c2 = cosphi * cosphi
+        let s2 = sinphi * sinphi
+        let b2 = ba * ba
+        let r = e.a * std.f64.sqrt((c2 + b2 * (b2 * s2)) / (c2 + b2 * s2))
+        h = z.abs() - r
+    } else {
+        let n = if e.es == 0.0 { e.a } else { e.a / std.f64.sqrt(1.0 - e.es * sinphi * sinphi) }
+        h = e.a * pa / cosphi - n
+    }
+    (shift_adjlon(lam), phi, h)
+}
+
+/// PROJ's `helmert`, in geocentric meters.
+priv fn helmert_apply(h: Helm, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let v = h.v
+    if h.keys == 3 {
+        if h.inv { return (x - v[0], y - v[1], z - v[2]) }
+        return (x + v[0], y + v[1], z + v[2])
+    }
+    let f = v[3]
+    let t = v[4]
+    let p = v[5]
+    // The coordinate frame rotation matrix; the position vector one is its transpose.
+    let r00 = 1.0
+    let r01 = p
+    let r02 = -t
+    let r10 = -p
+    let r11 = 1.0
+    let r12 = f
+    let r20 = t
+    let r21 = -f
+    let r22 = 1.0
+    if h.conv == CONV_PV {
+        r01 = -p
+        r02 = t
+        r10 = p
+        r12 = -f
+        r20 = -t
+        r21 = f
+    }
+    let scale = 1.0 + v[6] * 1e-6
+    if !h.inv {
+        return (scale * (r00 * x + r01 * y + r02 * z) + v[0], scale * (r10 * x + r11 * y + r12 * z) + v[1], scale * (r20 * x + r21 * y + r22 * z) + v[2])
+    }
+    let xx = (x - v[0]) / scale
+    let yy = (y - v[1]) / scale
+    let zz = (z - v[2]) / scale
+    (r00 * xx + r10 * yy + r20 * zz, r01 * xx + r11 * yy + r21 * zz, r02 * xx + r12 * yy + r22 * zz)
+}
+
+/// One step of a compiled pipeline.
+@derive(Copy)
+priv struct Exec {
+    kind: u8
+    inv: bool
+    ell: EllP
+    h: Helm
+    /// For a grid step, its list of files in `Run.lists`.
+    list: u64
+}
+
+priv fn exec(kind: u8, inv: bool) -> Exec {
+    Exec { kind, inv, ell: EllP { a: 0.0, es: 0.0, f: 0.0, e2s: 0.0, ra: 0.0 }, h: zero_helm(), list: 0 }
+}
+
+/// A candidate's pipeline, ready to run on the loaded grids.
+priv struct Run {
+    /// The pool operation it is, or the one it is built on, or NONE16.
+    op: u16
+    steps: Vec<Exec>
+    /// For each grid step, the loaded files it tries, by index, or NULL_SET for `null`.
+    lists: Vec<Vec<u32>>
+}
+
+/// Runs a pipeline on a point in degrees. None where a step fails, as PROJ's do.
+priv fn run_steps(r: Run, files: Vec<ShiftGrids>, x: f64, y: f64) -> Option<(f64, f64)> {
+    let c0 = x
+    let c1 = y
+    let c2 = 0.0
+    let stack: Vec<f64> = []
+    for e in r.steps {
+        let k = e.kind
+        if k == X_DEGRAD {
+            c0 *= DEG_TO_RAD
+            c1 *= DEG_TO_RAD
+        } else if k == X_RADDEG {
+            c0 *= 1.0 / DEG_TO_RAD
+            c1 *= 1.0 / DEG_TO_RAD
+        } else if k == X_SWAP {
+            let t = c0
+            c0 = c1
+            c1 = t
+        } else if k == X_PUSH {
+            stack.push(c2)
+        } else if k == X_POP {
+            if (try stack.pop()).ok() is .Some(v) { c2 = v }
+        } else if k == X_CART {
+            if e.inv {
+                let g = cart_inverse(e.ell, c0, c1, c2)
+                c0 = g.0
+                c1 = g.1
+                c2 = g.2
+            } else {
+                let .Some(p) = radians_in(c0, c1) else { return .None }
+                let g = cart_forward(e.ell, p.0, p.1, c2)
+                c0 = g.0
+                c1 = g.1
+                c2 = g.2
+            }
+        } else if k == X_LONGLAT {
+            if e.inv {
+                c0 = shift_adjlon(c0)
+            } else {
+                let .Some(p) = radians_in(c0, c1) else { return .None }
+                c0 = p.0
+                c1 = p.1
+            }
+        } else if k == X_HELMERT {
+            let g = helmert_apply(e.h, c0, c1, c2)
+            c0 = g.0
+            c1 = g.1
+            c2 = g.2
+        } else if k == X_GRID {
+            let g = hgrid_step(files, r.lists[e.list], c0, c1, e.inv)
+            if g.0 == std.f64.INFINITY || g.1 == std.f64.INFINITY { return .None }
+            c0 = g.0
+            c1 = g.1
+        }
+    }
+    .Some((c0, c1))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Candidates
+
+/// A transformation PROJ could use for a pair of CRSs, with what it sorts them by.
+priv struct Cand {
+    /// The pool operation, or the one a legacy CRS's transformation is built on, or NONE16.
+    op: u16
+    name: str
+    /// In meters; negative when unknown.
+    acc: f64
+    area: Option<Area>
+    offshore: bool
+    unknown: bool
+    priority: bool
+    ball: bool
+    has_id: bool
+    grids: Vec<str>
+    steps: u64
+    tsteps: u64
+    psteps: u64
+    tokens: Vec<Tok>
+}
+
+priv fn op_grids(op: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in OP_GRID_START[op].to_u64()..OP_GRID_START[op + 1].to_u64() { out.push(GRID_NAMES[OP_GRIDS[j].to_u64()].clone()) }
+    out
+}
+
+priv fn pool_cand(op: u64) -> Cand {
+    let f = OP_FLAGS[op]
+    Cand {
+        op: op.to_u16()
+        name: OP_NAMES[op].clone()
+        acc: OP_ACC[op]
+        area: area_at(OP_AREA[op])
+        offshore: (f & FLAG_OFFSHORE) != 0
+        unknown: (f & FLAG_UNKNOWN_AREA) != 0
+        priority: (f & FLAG_PRIORITY) != 0
+        ball: (f & FLAG_BALLPARK) != 0
+        has_id: (f & FLAG_HAS_ID) != 0
+        grids: op_grids(op)
+        steps: OP_STEPS[op].to_u64()
+        tsteps: OP_TSTEPS[op].to_u64()
+        psteps: op_psteps(op)
+        tokens: op_tokens(op, false, false, false)
+    }
+}
+
+priv fn pool_cands(ops: Vec<u64>) -> Vec<Cand> {
+    let out: Vec<Cand> = []
+    for op in ops { out.push(pool_cand(op)) }
+    out
+}
+
+/// An operation as PROJ sees it between two CRSs other than its own ends: its accuracy, area
+/// and notes are those of its steps.
+priv fn flat_view(move c: Cand) -> Cand {
+    let op = c.op.to_u64()
+    let f = OP_FLAGS[op]
+    c.acc = OP_ACC[op]
+    for i in 0..OP_FLAT_AT.len() {
+        if OP_FLAT_AT[i].to_u64() == op { c.acc = OP_FLAT_ACC[i] }
+    }
+    c.area = area_at(OP_STEP_AREA[op])
+    c.offshore = (f & FLAG_STEP_OFFSHORE) != 0
+    c.unknown = (f & FLAG_STEP_UNKNOWN_AREA) != 0
+    c.priority = (f & FLAG_STEP_PRIORITY) != 0
+    c
+}
+
+/// What a candidate is sorted by.
+@derive(Copy)
+priv struct Chars {
+    area: f64
+    acc: f64
+    approx: bool
+    null: bool
+    grids: bool
+    steps: u64
+    psteps: u64
+    similar: u8
+}
+
+priv fn chars_of(c: Cand, aoi: Option<Area>) -> Chars {
+    let area = 0.0
+    if c.area is .Some(ext) {
+        area = if aoi is .Some(q) { pseudo_area(extent_intersection(ext, q)) } else { pseudo_area(c.area) }
+    }
+    Chars { area, acc: c.acc, approx: c.ball, null: is_null(c.name), grids: !c.grids.is_empty(), steps: c.steps, psteps: c.psteps, similar: similar_ballpark(c.name) }
+}
+
+/// PROJ's SortFunction: whether `a` goes before `b`.
+priv fn before(a: Chars, b: Chars, an: str, bn: str) -> bool {
+    if !a.approx && b.approx { return true }
+    if a.approx && !b.approx { return false }
+    if !a.null && b.null { return true }
+    if a.null && !b.null { return false }
+    let ea = a.acc
+    let eb = b.acc
+    if ea >= 0.0 && eb < 0.0 { return true }
+    if eb >= 0.0 && ea < 0.0 { return false }
+    if ea < 0.0 && eb < 0.0 {
+        if a.grids && !b.grids { return true }
+        if !a.grids && b.grids { return false }
+    }
+    if a.area > 0.0 {
+        if a.area > b.area { return true }
+        if a.area < b.area { return false }
+    } else if b.area > 0.0 {
+        return false
+    }
+    if ea >= 0.0 && ea < eb { return true }
+    if eb >= 0.0 && eb < ea { return false }
+    if ea >= 0.0 && ea == eb {
+        if !a.grids && b.grids { return true }
+        if a.grids && !b.grids { return false }
+    }
+    if a.steps < b.steps { return true }
+    if b.steps < a.steps { return false }
+    if a.psteps != 0 && b.psteps != 0 {
+        if a.psteps < b.psteps { return true }
+        if b.psteps < a.psteps { return false }
+    }
+    if a.similar != 0 && b.similar != 0 {
+        if a.similar == 2 && b.similar == 1 { return true }
+        if a.similar == 1 && b.similar == 2 { return false }
+    }
+    if an.len() < bn.len() { return true }
+    if bn.len() < an.len() { return false }
+    std.text.cmp(an, bn) is .Greater
+}
+
+priv fn synthetic_null(c: Cand) -> bool { c.ball || is_null(c.name) }
+
+/// PROJ's filterAndSort (coordinateoperationfactory.cpp): the candidates for the area of
+/// interest, best first, with near duplicates dropped.
+priv fn choose(move pool: Vec<Cand>, aoi: Option<Area>) -> Vec<Cand> {
+    let res: Vec<u64> = []
+    let has_contains_no_grid = false
+    let only_ballpark = true
+    let nonball_without_ext = false
+    let nonball_with_ext = false
+    for i in 0..pool.len() {
+        if aoi is .Some(q) {
+            if pool[i].area is .Some(ext) {
+                if !pool[i].ball { nonball_with_ext = true }
+                if !has_contains_no_grid && box_contains(ext, q) && !pool[i].ball && pool[i].grids.is_empty() { has_contains_no_grid = true }
+                if !box_intersects(ext, q) { continue }
+            } else {
+                if !pool[i].ball { nonball_without_ext = true }
+                continue
+            }
+        }
+        if !pool[i].ball { only_ballpark = false }
+        res.push(i)
+    }
+    if (res.is_empty() && !nonball_with_ext) || (only_ballpark && nonball_without_ext) {
+        for i in 0..pool.len() { res.push(i) }
+    }
+    let cs: Vec<Chars> = []
+    for i in 0..pool.len() { cs.push(chars_of(pool[i], aoi)) }
+    res.sort_by { x, y =>
+        if before(cs[x], cs[y], pool[x].name, pool[y].name) { std.Ordering.Less } else if before(cs[y], cs[x], pool[y].name, pool[x].name) { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    if has_contains_no_grid && res.len() > 1 && synthetic_null(pool[res[res.len() - 1]]) { res.truncate(res.len() - 1) }
+    // Drops an operation with more steps than the one before it that is no more accurate over
+    // the same area.
+    let kept: Vec<u64> = []
+    let last_area: Option<Area> = .None
+    let last_acc = 0.0
+    let last_steps: u64 = 0
+    for i in res {
+        let cur_acc = pool[i].acc
+        let cur_steps = if pool[i].has_id { 1 } else { pool[i].tsteps }
+        if kept.len() > 0 {
+            if pool[kept[kept.len() - 1]].name == pool[i].name { continue }
+            let la = last_acc
+            if ((cur_acc >= la && la >= 0.0) || (cur_acc < 0.0 && la >= 0.0)) && areas_same(pool[i].area, last_area) && cur_steps > last_steps { continue }
+        }
+        kept.push(i)
+        last_area = pool[i].area
+        last_acc = cur_acc
+        last_steps = cur_steps
+    }
+    // Drops one written the same as one before it, over the same area.
+    let out: Vec<u64> = []
+    for i in kept {
+        let dup = false
+        for j in out {
+            if pool[j].area == pool[i].area && toks_same(pool[j].tokens, pool[i].tokens) {
+                dup = true
+                break
+            }
+        }
+        if !dup { out.push(i) }
+    }
+    if has_contains_no_grid && out.len() > 1 && synthetic_null(pool[out[out.len() - 1]]) { out.truncate(out.len() - 1) }
+    let chosen: Vec<Cand> = []
+    for i in out { chosen.push(pool[i].clone()) }
+    chosen
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pools and grids
+
+/// The operations PROJ searches between two datums, by index into DATUM_NAMES: without grids
+/// (`k` 0) or with every grid known (`k` 1). `legacy_only` asks for the ones PROJ finds only
+/// for a legacy CRS, through WGS 84.
+priv fn pool_ops(a: u64, b: u64, k: u64, legacy_only: bool) -> Vec<u64> {
+    let p = (a * DATUM_NAMES.len() + b) * 2 + k
+    let out: Vec<u64> = []
+    for j in POOL_START[p].to_u64()..POOL_START[p + 1].to_u64() {
+        let op = POOL_OPS[j].to_u64()
+        if ((OP_FLAGS[op] & FLAG_LEGACY_ONLY) != 0) == legacy_only { out.push(op) }
+    }
+    out
+}
+
+/// A grid's name today, for one of the names PROJ-data used before (`conus`).
+priv fn canonical_grid(name: str) -> str {
+    for i in 0..GRID_OLD_NAMES.len() {
+        if GRID_OLD_NAMES[i] == name { return GRID_NAMES[GRID_OLD_TO[i].to_u64()].clone() }
+    }
+    name.clone()
+}
+
+priv fn grid_available(g: str, installed: Vec<str>) -> bool {
+    let cg = canonical_grid(g)
+    for n in installed {
+        if n == g || n == cg || canonical_grid(n) == cg { return true }
+    }
+    false
+}
+
+priv struct Pool {
+    ops: Vec<u64>
+    k: u64
+}
+
+/// The pool PROJ searches with the grids installed: the one with grids, less the operations
+/// needing a grid that is not, if any of them needs a grid; otherwise the one without.
+priv fn pool_for(a: u64, b: u64, installed: Vec<str>) -> Pool {
+    let ops: Vec<u64> = []
+    let any_grid = false
+    for op in pool_ops(a, b, 1, false) {
+        let gs = op_grids(op)
+        let ok = true
+        for g in gs {
+            if !grid_available(g, installed) { ok = false }
+        }
+        if ok {
+            ops.push(op)
+            if !gs.is_empty() { any_grid = true }
+        }
+    }
+    if any_grid { Pool { ops, k: 1 } } else { Pool { ops: pool_ops(a, b, 0, false), k: 0 } }
+}
+
+priv fn datum_index(name: str) -> Option<u64> {
+    for i in 0..DATUM_NAMES.len() {
+        if DATUM_NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sorted_union(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = a.clone()
+    out.append_cloned(b)
+    out.sort_by { x, y => std.text.cmp(x, y) }
+    out.dedup()
+    out
+}
+
+/// A grid file a datum shift can use, as cdn.proj.org publishes it.
+@derive(Eq, Show)
+pub struct GridInfo {
+    /// The file name, as PROJ-data names it: `us_noaa_conus.tif`.
+    pub name: str
+    pub bytes: u64
+    /// The SHA-256 of the file, in lowercase hex, which a download is checked against.
+    pub sha256: str
+    /// Where it applies, as EPSG names the area.
+    pub area: str
+}
+
+priv fn grid_info(i: u64) -> GridInfo {
+    GridInfo { name: GRID_NAMES[i].clone(), bytes: GRID_BYTES[i], sha256: GRID_SHA256[i].clone(), area: GRID_AREAS[i].clone() }
+}
+
+/// Every grid a transformation GroundTruth knows can use, by name.
+pub fn GridInfo.all() -> Vec<GridInfo> {
+    let out: Vec<GridInfo> = []
+    for i in 0..GRID_NAMES.len() { out.push(grid_info(i)) }
+    out
+}
+
+/// The grid of that name, or of the name PROJ-data used for it before (`conus`). A leading `@`,
+/// which marks a grid as optional in a PROJ string, is passed over.
+pub fn GridInfo.named(name: str) -> Option<GridInfo> {
+    let bare = name.strip_prefix("@") ?? name.clone()
+    let cg = canonical_grid(bare)
+    for i in 0..GRID_NAMES.len() {
+        if GRID_NAMES[i] == cg { return .Some(grid_info(i)) }
+    }
+    .None
+}
+
+/// The size of the file: `1.6 MB`, or `420 KB` under a megabyte.
+pub fn GridInfo.size(g: GridInfo) -> str {
+    if g.bytes >= 1000000 { return "${std.text.fmt_f64_fixed(g.bytes.to_f64() / 1000000.0, 1)} MB" }
+    "${(g.bytes + 999) / 1000} KB"
+}
+
+/// Where cdn.proj.org serves the file.
+pub fn GridInfo.url(g: GridInfo) -> str { "https://cdn.proj.org/${g.name}" }
+
+/// The version of PROJ whose choices of transformation GroundTruth follows.
+pub fn datum_proj_version() -> str { DATUM_PROJ_VERSION.clone() }
+
+priv fn grid_missing(source: Crs, target: Crs, g: str) -> Error {
+    let head = "converting from ${source.label()} to ${target.label()} needs the grid"
+    if GridInfo.named(g) is .Some(info) {
+        return Error { code: "grid-missing", message: "${head} ${info.name}, which is not installed; `gtx grids fetch ${info.name}` downloads it (${info.size()})" }
+    }
+    Error { code: "grid-missing", message: "${head} ${g}, which is not installed; put the file in the grids folder, which `gtx grids path` shows" }
+}
+
+/// Fails for the first grid a candidate needs that is not installed. One marked optional
+/// (`@name`) and `null` are never needed.
+priv fn check_grids(cands: Vec<Cand>, installed: Vec<str>, source: Crs, target: Crs) fails { Error } {
+    for c in cands {
+        for g in c.grids {
+            if g.starts_with("@") || g == "null" { continue }
+            if !grid_available(g, installed) { fail grid_missing(source, target, g) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Legacy CRSs
+
+/// A CRS read from a PROJ string with `+towgs84` or `+nadgrids`, which PROJ takes through WGS 84
+/// by its own parameters.
+@derive(Eq, Show)
+priv struct Legacy {
+    /// The ellipsoid as the string gives it, so `+ellps=intl` is not `+a=6378388 +rf=297`.
+    given: Ellipsoid
+    ell: Ell
+    towgs84: Vec<f64>
+    nadgrids: Vec<str>
+}
+
+priv fn legacy_of(c: Crs) -> Option<Legacy> {
+    if c.datum.starts_with("+towgs84=") {
+        let vals: Vec<f64> = []
+        for part in std.text.split("${c.datum[9..]}", ",") { vals.push(std.num.parse_f64(part) ?? 0.0) }
+        return .Some(Legacy { given: c.ellipsoid.clone(), ell: ell_of(c.ellipsoid), towgs84: vals, nadgrids: [] })
+    }
+    if c.datum.starts_with("+nadgrids=") {
+        return .Some(Legacy { given: c.ellipsoid.clone(), ell: ell_of(c.ellipsoid), towgs84: [], nadgrids: std.text.split("${c.datum[10..]}", ",") })
+    }
+    .None
+}
+
+/// The pipeline from a legacy CRS to WGS 84 (or `hub`), or back when `inverse`, in degrees,
+/// with the far end's axes swapped when `swap`.
+priv fn legacy_leg(l: Legacy, inverse: bool, swap: bool, hub: u8) -> Vec<Tok> {
+    let body: Vec<Tok> = []
+    if !l.nadgrids.is_empty() {
+        body.push(.DegRad)
+        body.push(.Grid(inverse, l.nadgrids.clone()))
+        body.push(.RadDeg)
+    } else {
+        let e = l.ell
+        let t = l.towgs84
+        let h = zero_helm()
+        if t.len() == 3 {
+            let v: [f64; 7] = if inverse { [-t[0], -t[1], -t[2], 0.0, 0.0, 0.0, 0.0] } else { [t[0], t[1], t[2], 0.0, 0.0, 0.0, 0.0] }
+            h = Helm { inv: false, keys: 3, v, conv: CONV_NONE }
+        } else {
+            let k = DEG_TO_RAD / 3600.0
+            h = Helm { inv: inverse, keys: 8, v: [t[0], t[1], t[2], t[3] * k, t[4] * k, t[5] * k, t[6]], conv: CONV_PV }
+        }
+        let hub_e = named_ell(hub.to_u64())
+        body.push(.DegRad)
+        if !inverse { body.push(.Longlat(true, e)) }
+        body.push(.Push)
+        body.push(if inverse { .Cart(false, hub_e) } else { .Cart(false, e) })
+        body.push(.Helmert(h))
+        body.push(if inverse { .Cart(true, e) } else { .Cart(true, hub_e) })
+        body.push(.Pop)
+        if inverse { body.push(.Longlat(false, e)) }
+        body.push(.RadDeg)
+    }
+    if !swap { return body }
+    if inverse { body.insert(0, .Swap) ?? {} } else { body.push(.Swap) }
+    body
+}
+
+priv fn leg_name(l: Legacy) -> str { if l.nadgrids.is_empty() { "Transformation from unknown to WGS84" } else { "unknown to WGS84" } }
+
+priv fn leg_grids(l: Legacy) -> Vec<str> { sorted_union(l.nadgrids, []) }
+
+/// A transformation PROJ makes up for a legacy CRS, not one of its database's.
+priv fn composite(name: str, tokens: Vec<Tok>, area: Option<Area>, unknown: bool, offshore: bool, ball: bool, grids: Vec<str>, steps: u64, tsteps: u64, base: u16) -> Cand {
+    let t = optimize(tokens)
+    let ps = if t.len() == 0 { 1 } else { t.len() }
+    Cand { op: base, name: name.clone(), acc: -1.0, area, offshore, unknown, priority: is_priority(name), ball, has_id: false, grids: grids.clone(), steps, tsteps, psteps: ps, tokens: t }
+}
+
+priv fn is_clarke_1866(l: Legacy) -> bool {
+    let p = ell_params(l.ell)
+    let b = p.a * (1.0 - p.f)
+    (p.a - 6378206.4).abs() <= 1e-10 * 6378206.4 && (b - 6356583.8).abs() <= 1e-10 * 6356583.8
+}
+
+/// A pool operation from WGS 84 (or to it, for a target) with a legacy CRS's own way to WGS 84
+/// before it (or after).
+priv fn legacy_op(l: Legacy, op: u64, source: bool, far_swap: bool) -> Cand {
+    let inner = if OP_LONG_NAMES[op] != "" { OP_LONG_NAMES[op].clone() } else { OP_NAMES[op].clone() }
+    let f = OP_FLAGS[op]
+    let ball = (f & FLAG_BALLPARK) != 0
+    if ball && !far_swap { inner = if source { "Ballpark geographic offset from WGS 84 to unknown" } else { "Ballpark geographic offset from unknown to WGS 84" } }
+    let tokens: Vec<Tok> = []
+    let name = ""
+    if source {
+        tokens = legacy_leg(l, false, true, ELL_WGS84)
+        tokens.append_move(op_tokens(op, true, true, far_swap))
+        name = "${leg_name(l)} + ${inner}"
+    } else {
+        tokens = op_tokens(op, true, far_swap, true)
+        tokens.append_move(legacy_leg(l, true, true, ELL_WGS84))
+        name = "${inner} + Inverse of ${leg_name(l)}"
+    }
+    let grids = sorted_union(op_grids(op), leg_grids(l))
+    composite(name, tokens, area_at(OP_STEP_AREA[op]), (f & FLAG_STEP_UNKNOWN_AREA) != 0, (f & FLAG_STEP_OFFSHORE) != 0, ball, grids, OP_STEPS[op].to_u64() + 1, OP_TSTEPS[op].to_u64() + 1, op.to_u16())
+}
+
+priv fn legacy_pair(a: Legacy, b: Legacy) -> Cand {
+    let tokens = legacy_leg(a, false, true, ELL_WGS84)
+    tokens.append_move(legacy_leg(b, true, true, ELL_WGS84))
+    composite("${leg_name(a)} + Inverse of ${leg_name(b)}", tokens, .None, true, false, false, sorted_union(leg_grids(a), leg_grids(b)), 1, 1, NONE16)
+}
+
+/// The operations between WGS 84 and datum `d`, for a legacy CRS: those of the pool PROJ
+/// searches with the grids installed, and then the ones it finds only this way.
+priv fn legacy_pool(d: u64, source: bool, installed: Vec<str>) -> Vec<u64> {
+    let a = if source { 0 } else { d }
+    let b = if source { d } else { 0 }
+    let p = pool_for(a, b, installed)
+    let out = p.ops.clone()
+    out.append_move(pool_ops(a, b, p.k, true))
+    out
+}
+
+/// Whether a legacy CRS's candidates with `other` are searched for and sorted, rather than made.
+priv fn legacy_searched(l: Legacy, other: Side) -> bool {
+    if other.legacy.is_some() || other.name == "" { return false }
+    let .Some(d) = other.datum else { return false }
+    if d == 0 { return false }
+    !(datum_index("NAD83") == .Some(d) && is_clarke_1866(l))
+}
+
+/// The transformations PROJ finds between a legacy CRS and another CRS (the target, when
+/// `source`): createOperationsBoundToGeog and the ones it builds on.
+priv fn legacy_candidates(l: Legacy, other: Side, source: bool, far_swap: bool, installed: Vec<str>) -> Vec<Cand> {
+    if other.legacy is .Some(ol) { return if source { [legacy_pair(l, ol)] } else { [legacy_pair(ol, l)] } }
+    if other.name == "" { return [composite("Ballpark geographic offset from unknown to unknown", [], .None, true, false, true, [], 1, 1, NONE16)] }
+    let d = other.datum ?? 0
+    if d == 0 {
+        let name = if source { leg_name(l) } else { "Inverse of ${leg_name(l)}" }
+        return [composite(name, legacy_leg(l, !source, far_swap, ELL_WGS84), .None, true, false, false, leg_grids(l), 1, 1, NONE16)]
+    }
+    if datum_index("NAD83") == .Some(d) && is_clarke_1866(l) {
+        let hub = if far_swap { "NAD83" } else { "unknown" }
+        let name = if source { "Transformation from unknown to ${hub}" } else { "Transformation from ${hub} to unknown" }
+        return [composite(name, legacy_leg(l, !source, far_swap, ELL_GRS80), .None, true, false, false, leg_grids(l), 1, 1, NONE16)]
+    }
+    let out: Vec<Cand> = []
+    for op in legacy_pool(d, source, installed) { out.push(legacy_op(l, op, source, far_swap)) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans
+
+/// One end of a transformation, as the choice of one sees it.
+priv struct Side {
+    /// The datum, by index into DATUM_NAMES.
+    datum: Option<u64>
+    /// `Crs.datum`.
+    name: str
+    legacy: Option<Legacy>
+    /// Whether the CRS is its datum's own geographic CRS, the end of PROJ's operations.
+    own: bool
+    /// Whether it is an EPSG CRS, whose geographic axes PROJ takes latitude first.
+    epsg: bool
+    aoi: Option<Area>
+}
+
+priv fn side_of(c: Crs) -> Side {
+    let legacy = legacy_of(c)
+    let datum: Option<u64> = .None
+    if legacy.is_none() { datum = datum_index(c.datum) }
+    let own = if datum is .Some(d) { c.code == "EPSG:${DATUM_CODES[d]}" } else { false }
+    let aoi: Option<Area> = if c.code == "" { .None } else { .Some(crs_area(c)) }
+    Side { datum, name: c.datum.clone(), legacy, own, epsg: c.code.starts_with("EPSG:"), aoi }
+}
+
+/// The transformations chosen between two CRSs, best first, and how the axes go in and out.
+priv struct Plan {
+    cands: Vec<Cand>
+    swap_in: bool
+    swap_out: bool
+    /// The two datums, for two CRSs on datums GroundTruth knows.
+    pair: Option<(u64, u64)>
+    aoi: Option<Area>
+}
+
+priv fn unsupported(source: Crs, target: Crs) -> Error {
+    Error {
+        code: "datum-unsupported"
+        message: "converting from ${source.label()} to ${target.label()} needs a shift from the ${datum_words(source)} to the ${datum_words(target)}, which GroundTruth does not know"
+    }
+}
+
+/// How a message names a CRS's datum.
+priv fn datum_words(c: Crs) -> str {
+    if c.datum.starts_with("+") { return "datum of ${c.label()}" }
+    "${c.datum} datum"
+}
+
+/// The transformations PROJ would choose between two CRSs with the grids installed, or none
+/// where no datum shift is needed. Fails where the datums are not ones GroundTruth knows, or a
+/// transformation needs a grid that is not installed.
+priv fn plan(source: Crs, target: Crs, installed: Vec<str>) -> Option<Plan> fails { Error } {
+    let a = side_of(source)
+    let b = side_of(target)
+    if a.legacy is .Some(la) {
+        if b.legacy is .Some(lb) && la == lb { return .None }
+        return legacy_plan(source, target, la, b, true, installed)?
+    }
+    if b.legacy is .Some(lb) { return legacy_plan(source, target, lb, a, false, installed)? }
+    if a.name == b.name || a.name == "" || b.name == "" { return .None }
+    let .Some(da) = a.datum else { fail unsupported(source, target) }
+    let .Some(db) = b.datum else { fail unsupported(source, target) }
+    let aoi = smallest_aoi(a.aoi, b.aoi)
+    let cands = choose(pool_cands(pool_for(da, db, installed).ops), aoi)
+    if cands.is_empty() { fail unsupported(source, target) }
+    check_grids(cands, installed, source, target)?
+    if !(a.own && b.own) {
+        let flat: Vec<Cand> = []
+        for c in move cands { flat.push(flat_view(c)) }
+        cands = flat
+    }
+    .Some(Plan { cands, swap_in: false, swap_out: false, pair: .Some((da, db)), aoi })
+}
+
+priv fn legacy_plan(source: Crs, target: Crs, l: Legacy, other: Side, is_source: bool, installed: Vec<str>) -> Option<Plan> fails { Error } {
+    for g in l.nadgrids {
+        if !g.starts_with("@") && g != "null" && !grid_available(g, installed) { fail grid_missing(source, target, g) }
+    }
+    if other.legacy.is_none() && other.name != "" && other.datum.is_none() { fail unsupported(source, target) }
+    let far_swap = other.epsg
+    let cands = legacy_candidates(l, other, is_source, far_swap, installed)
+    if legacy_searched(l, other) { cands = choose(cands, other.aoi) }
+    if cands.is_empty() { fail unsupported(source, target) }
+    check_grids(cands, installed, source, target)?
+    .Some(Plan { cands, swap_in: far_swap && !is_source, swap_out: far_swap && is_source, pair: .None, aoi: other.aoi })
+}
+
+/// Whether a candidate leaves coordinates as they are.
+priv fn is_noop(c: Cand, swap_in: bool, swap_out: bool) -> bool {
+    if c.tokens.is_empty() { return swap_in == swap_out }
+    c.tokens.len() == 1 && tok_kind(c.tokens[0]) == X_SWAP && swap_in != swap_out
+}
+
+/// What the plan's transformations leave to be said: that a shift is a ballpark one, or that a
+/// grid not installed would do better.
+priv fn plan_warnings(p: Plan, source: Crs, target: Crs, installed: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if source.datum == "" || target.datum == "" { return out }
+    if p.cands.len() > 0 && p.cands[0].ball {
+        out.push("no transformation from the ${datum_words(source)} to the ${datum_words(target)} is known, so the shift between them is a ballpark one and can be off by hundreds of meters")
+        return out
+    }
+    let .Some(pair) = p.pair else { return out }
+    let every: Vec<str> = [GRID_NAMES[i].clone() for i in 0..GRID_NAMES.len()]
+    let better = pool_for(pair.0, pair.1, every)
+    if better.k != 1 { return out }
+    let best = choose(pool_cands(better.ops), p.aoi)
+    if best.is_empty() { return out }
+    let missing: Vec<str> = []
+    for g in best[0].grids {
+        if !grid_available(g, installed) { missing.push(g.clone()) }
+    }
+    if missing.is_empty() { return out }
+    let sized: Vec<str> = []
+    for g in missing {
+        let size = if GridInfo.named(g) is .Some(info) { info.size() } else { "" }
+        sized.push("${g} (${size})")
+    }
+    let names = std.text.join(missing, " ")
+    if missing.len() == 1 {
+        out.push("a more accurate shift, ${best[0].name}, needs the grid ${sized[0]}; `gtx grids fetch ${names}` downloads it")
+    } else {
+        out.push("a more accurate shift, ${best[0].name}, needs the grids ${std.text.join(sized, ", ")}; `gtx grids fetch ${names}` downloads them")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shifting points
+
+/// A part of a candidate's area, as the point-by-point choice sees it.
+@derive(Copy)
+priv struct Alt {
+    cand: u64
+    /// The box it covers in the source CRS.
+    minx: f64
+    miny: f64
+    maxx: f64
+    maxy: f64
+    acc: f64
+    pseudo: f64
+    offshore: bool
+    unknown: bool
+    priority: bool
+    grids: bool
+}
+
+/// The transformations of a plan, compiled, with what picks one for each point.
+priv struct Shift {
+    runs: Vec<Run>
+    alts: Vec<Alt>
+    swap_in: bool
+    swap_out: bool
+    /// Whether the source CRS is geographic, so a longitude a turn away is the same place.
+    geographic: bool
+    files: Vec<ShiftGrids>
+}
+
+/// The box an area covers in a CRS, from points along its edges, as PROJ's
+/// proj_trans_bounds does for crs_to_crs.
+priv fn reproject_box(p: Proj, b: Area) -> Area {
+    let big = std.f64.MAX
+    if b == world() { return Area { w: -big, s: -big, e: big, n: big } }
+    let step_lon = (b.e - b.w) / N_STEPS.to_f64()
+    let step_lat = (b.n - b.s) / N_STEPS.to_f64()
+    let out = Area { w: big, s: big, e: -big, n: -big }
+    for j in 0..N_STEPS + 1 {
+        let x = b.w + j.to_f64() * step_lon
+        let y = b.s + j.to_f64() * step_lat
+        out = fold(out, p.forward(x, b.s))
+        out = fold(out, p.forward(x, b.n))
+        out = fold(out, p.forward(b.w, y))
+        out = fold(out, p.forward(b.e, y))
+    }
+    out
+}
+
+priv fn fold(b: Area, c: gtx.geom.Coord) -> Area {
+    if c.x == std.f64.INFINITY || c.y == std.f64.INFINITY { return b }
+    Area { w: pmin(b.w, c.x), s: pmin(b.s, c.y), e: pmax(b.e, c.x), n: pmax(b.n, c.y) }
+}
+
+/// The candidates' areas in the source CRS, as crs_to_crs.cpp's alternatives, split at the
+/// antimeridian.
+priv fn alternatives(cands: Vec<Cand>, from: Proj, to: Proj) -> Vec<Alt> {
+    let out: Vec<Alt> = []
+    for i in 0..cands.len() {
+        let c = cands[i]
+        let a = c.area ?? world()
+        let parts: Vec<Area> = if a.w <= a.e { [a] } else { [Area { w: a.w, s: a.s, e: 180.0, n: a.n }, Area { w: -180.0, s: a.s, e: a.e, n: a.n }] }
+        for part in parts {
+            let rw = part.w / 180.0 * std.f64.PI
+            let rs = part.s / 180.0 * std.f64.PI
+            let re = part.e / 180.0 * std.f64.PI
+            let rn = part.n / 180.0 * std.f64.PI
+            if rw > re { re += std.f64.TAU }
+            let src = reproject_box(from, part)
+            let dst = reproject_box(to, part)
+            if src.w <= src.e && dst.w <= dst.e {
+                out.push(Alt {
+                    cand: i
+                    minx: src.w
+                    miny: src.s
+                    maxx: src.e
+                    maxy: src.n
+                    acc: c.acc
+                    pseudo: (re - rw) * (std.f64.sin(rn) - std.f64.sin(rs))
+                    offshore: c.offshore
+                    unknown: c.unknown
+                    priority: c.priority
+                    grids: !c.grids.is_empty()
+                })
+            }
+        }
+    }
+    if out.is_empty() && cands.len() > 0 {
+        let c = cands[0]
+        let big = std.f64.MAX
+        out.push(Alt { cand: 0, minx: -big, miny: -big, maxx: big, maxy: big, acc: c.acc, pseudo: 0.0, offshore: c.offshore, unknown: c.unknown, priority: c.priority, grids: !c.grids.is_empty() })
+    }
+    out
+}
+
+priv fn normalize_longitude(x: f64) -> f64 {
+    let v = x
+    if v > 180.0 {
+        v -= 360.0
+        if v > 180.0 {
+            let r: f64 = (v + 180.0) % 360.0
+            v = r - 180.0
+        }
+    } else if v < -180.0 {
+        v += 360.0
+        if v < -180.0 {
+            let r: f64 = (v + 180.0) % 360.0
+            v = r + 180.0
+        }
+    }
+    v
+}
+
+/// PROJ's getSuggestedOp: the best alternative whose box holds the point.
+priv fn suggested(alts: Vec<Alt>, excluded: Vec<u64>, x: f64, y: f64, geo: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_acc = std.f64.MAX
+    for i in 0..alts.len() {
+        if excluded.contains(i) { continue }
+        let a = alts[i]
+        let ok = a.minx <= x && x <= a.maxx && a.miny <= y && y <= a.maxy
+        if !ok && geo && a.miny <= y && y <= a.maxy {
+            let nx = normalize_longitude(x)
+            ok = a.minx <= nx && nx <= a.maxx
+        }
+        if !ok { continue }
+        let take = true
+        if best is .Some(bi) {
+            let b = alts[bi]
+            take = ((a.acc >= 0.0 && a.acc < best_acc) || (a.acc == best_acc && a.pseudo < b.pseudo && !(a.unknown && !b.unknown) && !b.priority)) && !a.offshore
+        }
+        if take {
+            best = .Some(i)
+            best_acc = a.acc
+        }
+    }
+    best
+}
+
+/// Runs candidate `i` on a point, given in longitude/latitude, to the target CRS.
+priv fn shift_run(s: Shift, i: u64, to: Proj, ll: gtx.geom.Coord) -> Option<gtx.geom.Coord> {
+    let out = if s.swap_in { run_steps(s.runs[i], s.files, ll.y, ll.x) } else { run_steps(s.runs[i], s.files, ll.x, ll.y) }
+    let .Some(p) = out else { return .None }
+    let q = if s.swap_out { to.forward(p.1, p.0) } else { to.forward(p.0, p.1) }
+    if !q.x.is_finite() || !q.y.is_finite() { return .None }
+    .Some(q)
+}
+
+/// The candidate proj_trans runs for a point at (x, y) in the source CRS, and where it takes
+/// it: the best whose area holds it, up to three tries, and then the first needing no grid.
+priv fn shift_pick(s: Shift, to: Proj, x: f64, y: f64, ll: gtx.geom.Coord) -> (u64, Option<gtx.geom.Coord>) {
+    if s.alts.len() == 1 {
+        let i = s.alts[0].cand
+        return (i, shift_run(s, i, to, ll))
+    }
+    let excluded: Vec<u64> = []
+    for _ in 0..3 {
+        let .Some(b) = suggested(s.alts, excluded, x, y, s.geographic) else { break }
+        let i = s.alts[b].cand
+        let got = shift_run(s, i, to, ll)
+        if got.is_some() { return (i, got) }
+        excluded.push(b)
+    }
+    for a in s.alts {
+        if !a.grids { return (a.cand, shift_run(s, a.cand, to, ll)) }
+    }
+    (NO_CAND, .None)
+}
+
+priv fn not_loaded(g: str) -> Error {
+    Error { code: "grid-missing", message: "the grid ${g} is installed but was not loaded; load the grids `gtx.crs.grids_to_load` names" }
+}
+
+priv fn file_index(files: Vec<ShiftGrids>, name: str) -> Option<u64> {
+    let cg = canonical_grid(name)
+    for k in 0..files.len() {
+        if files[k].name == name || canonical_grid(files[k].name) == cg { return .Some(k) }
+    }
+    .None
+}
+
+/// A candidate's pipeline, with its grids found among the loaded files.
+priv fn compile(c: Cand, files: Vec<ShiftGrids>) -> Run fails { Error } {
+    let steps: Vec<Exec> = []
+    let lists: Vec<Vec<u32>> = []
+    for t in c.tokens {
+        match t {
+            .DegRad => steps.push(exec(X_DEGRAD, false)),
+            .RadDeg => steps.push(exec(X_RADDEG, false)),
+            .Swap => steps.push(exec(X_SWAP, false)),
+            .Push => steps.push(exec(X_PUSH, false)),
+            .Pop => steps.push(exec(X_POP, false)),
+            .Cart(inv, e) => {
+                let x = exec(X_CART, inv)
+                x.ell = ell_params(e)
+                steps.push(x)
+            },
+            .Longlat(inv, e) => {
+                let x = exec(X_LONGLAT, inv)
+                x.ell = ell_params(e)
+                steps.push(x)
+            },
+            .Helmert(h) => {
+                let x = exec(X_HELMERT, h.inv)
+                x.h = h
+                steps.push(x)
+            },
+            .Grid(inv, names) => {
+                let list: Vec<u32> = []
+                for g in names {
+                    let bare = g.strip_prefix("@") ?? g.clone()
+                    if bare == "null" {
+                        list.push(NULL_SET)
+                    } else if file_index(files, bare) is .Some(k) {
+                        list.push(k.to_u32())
+                    } else if !g.starts_with("@") {
+                        fail not_loaded(bare)
+                    }
+                }
+                let x = exec(X_GRID, inv)
+                x.list = lists.len()
+                lists.push(list)
+                steps.push(x)
+            },
+        }
+    }
+    Run { op: c.op, steps, lists }
+}
+
+/// The shift a plan makes, or none where every candidate leaves coordinates as they are (unless
+/// `keep_noop`, for the tests).
+priv fn build_shift(p: Plan, source: Crs, from: Proj, to: Proj, move files: Vec<ShiftGrids>, keep_noop: bool) -> Option<Shift> fails { Error } {
+    if !keep_noop {
+        let all = true
+        for c in p.cands {
+            if !is_noop(c, p.swap_in, p.swap_out) { all = false }
+        }
+        if all { return .None }
+    }
+    let runs: Vec<Run> = []
+    for c in p.cands { runs.push(compile(c, files)?) }
+    let alts = alternatives(p.cands, from, to)
+    .Some(Shift { runs, alts, swap_in: p.swap_in, swap_out: p.swap_out, geographic: source.is_geographic(), files })
+}
+
+/// The grid files, of those installed, that converting from `source` to `target` uses: the ones
+/// to read with `gtx.raster.read_shift_grid` and give to `Transformer.with_grids`.
+pub fn grids_to_load(source: Crs, target: Crs, installed: Vec<str>) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let .Some(p) = plan(source, target, installed)? else { return out }
+    for c in p.cands {
+        for g in c.grids {
+            let bare = g.strip_prefix("@") ?? g.clone()
+            if bare == "null" { continue }
+            let cg = canonical_grid(bare)
+            for n in installed {
+                if (n == bare || canonical_grid(n) == cg) && !out.contains(n) { out.push(n.clone()) }
+            }
+        }
+    }
+    out
+}
