@@ -1,0 +1,162 @@
+namespace gtx.app
+
+// Publishing the map as a web map: the sheet, what it says the web map has, and the web map
+// itself, a folder or one page, where the dialog says.
+
+/// The ids of the layers of the style in web map `site`, and whether it opens on a globe.
+priv fn web_layers(site: gtx.publish.Site) -> (Vec<str>, bool) {
+    let ids: Vec<str> = []
+    for (p, bytes) in site.files {
+        if p != "style.json" { continue }
+        let v = (try { Option.Some(std.json.Value.parse_bytes(bytes)?) }).ok() ?? .None
+        if v is .Some(style) {
+            if style.get_view("layers") is .Some(layers) {
+                for i in 0..layers.len() {
+                    if layers.at_view(i) is .Some(l) { ids.push(json_str(l.to_owned(), "id")) }
+                }
+            }
+            return (ids, style.get_view("projection") is .Some(_))
+        }
+    }
+    (ids, false)
+}
+
+/// The web map's file at `p`, as text; "" without it.
+priv fn site_text(site: gtx.publish.Site, p: str) -> str {
+    for (at, bytes) in site.files {
+        if at == p { return std.text.from_utf8_lossy(bytes) }
+    }
+    ""
+}
+
+test "the sheet to publish the map opens as the map is, and says what it has and leaves out" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([COUNTRIES, LAKES])
+        let _ = sent(mut s, Msg.Palette { on: true })
+        let _ = sent(mut s, Msg.PublishSheet { on: true })
+        assert s.publishing.sheet && !s.palette && s.publishing.earth && !s.publishing.globe && !s.publishing.single
+        assert s.publish_title() == "lakes" && s.published_files() == [1, 0]
+        let (has, gone) = s.publish_contents()
+        assert has == "The layers lakes and countries, topmost first, over the Earth, as the map draws them." && gone == ""
+        // A layer hidden is left out, and the labels when they are off.
+        let _ = sent(mut s, Msg.Show { file: 1, on: false })
+        let _ = sent(mut s, Msg.Labels { on: false })
+        let (one, left) = s.publish_contents()
+        assert one == "The layer countries, over the Earth, as the map draws them." && left == "The layer hidden is left out. The labels are left out, as they are off."
+        // On the globe, the sheet opens with the web map on one.
+        let _ = sent(mut s, Msg.PublishSheet { on: false })
+        let _ = sent(mut s, Msg.GlobeView { on: true })
+        let _ = sent(mut s, Msg.PublishSheet { on: true })
+        assert s.publishing.globe && s.publishing.earth
+        // The last zoom is checked before the window asks where to publish.
+        let _ = sent(mut s, Msg.PublishZoom { text: "19" })
+        let _ = sent(mut s, Msg.Publish)
+        assert s.saving == .Nothing && s.publishing.error == "the last zoom is at most 18, not 19"
+        let _ = sent(mut s, Msg.PublishZoom { text: "six" })
+        assert s.publishing.error == ""
+        let _ = sent(mut s, Msg.Publish)
+        assert s.saving == .Nothing && s.publishing.error == "the last zoom is a whole number from 0 to 18, not “six”"
+        let _ = sent(mut s, Msg.PublishZoom { text: " 3 " })
+        let _ = sent(mut s, Msg.Publish)
+        assert s.saving == .Site && s.publishing.error == "" && zoom_written(s.publishing.max_zoom) == (Option.Some(3), "")
+        // With no layer shown and the Earth left out, there is nothing to publish.
+        s.saving = .Nothing
+        let _ = sent(mut s, Msg.Show { file: 0, on: false })
+        let _ = sent(mut s, Msg.PublishEarth { on: false })
+        let _ = sent(mut s, Msg.Publish)
+        assert s.saving == .Nothing && s.publishing.error == "there is nothing to publish: show a layer, or publish the Earth"
+        assert s.publish_contents().0 == "Nothing: no layer is shown."
+        let _ = sent(mut s, Msg.Escape)
+        assert !s.publishing.sheet
+    }
+}
+
+test "a web map has the layers the map shows, as it draws them, over the Earth or not" {
+    provide { std.sys.Host, gtx.vfs.Net.Off } {
+        let s = over_earth([COUNTRIES, LAKES])
+        let _ = sent(mut s, Msg.PublishSheet { on: true })
+        let _ = sent(mut s, Msg.PublishZoom { text: "2" })
+        let site = s.web_map()?
+        let (ids, globe) = web_layers(site)
+        assert site.max_zoom == 2 && !globe && ids.contains("lakes-fill") && ids.contains("countries-fill") && ids.contains("gtx-earth-countries") && ids.contains("gtx-sphere")
+        // The window's outline of the world is left out, as its halo is on a globe.
+        assert !ids.contains("gtx-sphere-outline") && !ids.contains("gtx-halo-1")
+        // The map keeps its sources.
+        assert s.map is .Some(m) && m.sources.len() > 2
+        let style = site_text(site, "style.json")
+        assert std.text.contains(style, "Natural Earth")
+        let page = site_text(site, "index.html")
+        assert std.text.contains(page, "\"title\":\"lakes\"")
+        // A layer hidden, the labels off, and the Earth left out, are not in it.
+        let _ = sent(mut s, Msg.Show { file: 1, on: false })
+        let _ = sent(mut s, Msg.Labels { on: false })
+        let _ = sent(mut s, Msg.PublishEarth { on: false })
+        let _ = sent(mut s, Msg.PublishTitle { text: "  Countries of the world " })
+        let _ = sent(mut s, Msg.PublishCredit { text: "Data: Natural Earth, by hand" })
+        let bare = s.web_map()?
+        let (left, _) = web_layers(bare)
+        assert left.contains("countries-fill") && !left.contains("lakes-fill") && !left.contains("countries-fill-label")
+        for id in left { assert !id.starts_with("gtx-earth") }
+        assert std.text.contains(site_text(bare, "index.html"), "\"title\":\"Countries of the world\"")
+        assert std.text.contains(site_text(bare, "style.json"), "Data: Natural Earth, by hand")
+        // On a globe, the web map is one.
+        let _ = sent(mut s, Msg.PublishGlobe { on: true })
+        let round = s.web_map()?
+        assert web_layers(round).1
+        // A raster is a picture of its cells, as the map colors them.
+        let r = framed(args_of([COUNTRIES, "tests/fixtures/raster/alps.tif"]))
+        let _ = sent(mut r, Msg.PublishSheet { on: true })
+        let _ = sent(mut r, Msg.PublishZoom { text: "1" })
+        let pictured = r.web_map()?
+        let png: Vec<u8> = for (p, bytes) in pictured.files {
+            if p.starts_with("pictures/") { break bytes.clone() }
+        } else {
+            []
+        }
+        assert png.len() > 100 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+        assert web_layers(pictured).0.contains("alps-raster")
+    }
+}
+
+test "the map is published where the dialog says, as a folder or as one page" {
+    provide { std.sys.Host, gtx.vfs.Net.Off, ui.desktop.Host.Memory } {
+        let s = over_earth([LAKES])
+        provide { std.sys.MemFs } {
+            let _ = sent(mut s, Msg.PublishSheet { on: true })
+            let _ = sent(mut s, Msg.PublishZoom { text: "2" })
+            let _ = sent(mut s, Msg.Publish)
+            assert s.saving == .Site
+            s.saving = .Nothing
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("lakes"))
+            save_site(mut s)
+            assert s.publishing.error == "" && s.publishing.done == "lakes" && s.note == "published the map to `lakes`"
+            assert s.publishing.said.starts_with("Published `lakes`: ") && s.publishing.said.ends_with(" tiles, zooms 0–2.")
+            let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert calls.len() == 1 && calls[0].default_name == .Some("lakes") && calls[0].allowed_extensions.len() == 0
+            assert std.sys.Fs.exists("lakes/index.html")? && std.sys.Fs.exists("lakes/style.json")? && std.sys.Fs.exists("lakes/data.pmtiles")?
+            // Published again, it is written over; the Finder is asked to show it.
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("lakes"))
+            save_site(mut s)
+            assert s.publishing.error == ""
+            let _ = sent(mut s, Msg.ShowPublished)
+            assert s.publishing.reveal == "lakes"
+            // One page, named for the title.
+            let _ = sent(mut s, Msg.PublishSingle { on: true })
+            let _ = sent(mut s, Msg.PublishTitle { text: "Great Lakes" })
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("great-lakes.html"))
+            save_site(mut s)
+            let page = std.text.from_utf8_lossy(std.sys.Fs.read("great-lakes.html")?)
+            assert s.publishing.error == "" && s.publishing.said.starts_with("Published `great-lakes.html`: one page of ") && page.starts_with("<!doctype html>")
+            let more = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert more.len() == 3 && more[2].default_name == .Some("Great-Lakes.html") && more[2].allowed_extensions == ["html"]
+            // Not over a folder, as a page; and, turned down, not at all.
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("lakes"))
+            save_site(mut s)
+            assert s.publishing.error == "cannot publish the map: `lakes` is a folder, not a page"
+            s.publishing.error = ""
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+            save_site(mut s)
+            assert s.publishing.error == "" && ui.desktop.MemoryDesktopCtrl.save_calls().len() == 5
+        }
+    }
+}
