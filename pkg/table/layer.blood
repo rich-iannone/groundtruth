@@ -76,6 +76,31 @@ pub fn Layer.bbox(l: Layer) -> gtx.geom.Bbox {
     b
 }
 
+/// The layer's geometries in longitude and latitude on WGS 84, as a format that has no other CRS
+/// writes them, or `.None` when they already are. `warnings` gets the transformer's warnings, and
+/// a count of the geometries left empty since not all their positions reproject.
+pub fn Layer.lonlat_geoms(l: Layer, mut warnings: Vec<str>) -> Option<Vec<gtx.geom.Geometry>> fails { gtx.crs.Error } {
+    if l.crs.is_wgs84_lonlat() { return .None }
+    let t = gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())?
+    for w in t.warnings { warnings.push(w.clone()) }
+    let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
+    let lost: u64 = 0
+    for g in l.geoms {
+        let p = t.apply_geometry(g)
+        let ok = true
+        p.each_coord { c => if !c.is_finite() { ok = false } }
+        if ok {
+            out.push(p)
+        } else {
+            out.push(.Empty)
+            lost += 1
+        }
+    }
+    if lost == 1 { warnings.push("1 geometry was left out, since not all its positions reproject to longitude and latitude") }
+    if lost > 1 { warnings.push("$lost geometries were left out, since not all their positions reproject to longitude and latitude") }
+    .Some(out)
+}
+
 /// Adds a column with the type of its values, which must be `len()` long.
 pub fn Layer.add_column(mut l: Layer, move name: str, move values: Vec<Value>) fails { Error } {
     if l.field_index(name) != .None {
