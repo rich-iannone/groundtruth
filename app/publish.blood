@@ -1,0 +1,296 @@
+/// Publishing the map as a web map, as `gtx publish` makes one: the files the map shows, as it
+/// draws them, over the Earth or not, flat or on a globe, in a folder for any web server or in
+/// one page; and the sheet that asks how.
+namespace gtx.app
+
+/// The sheet to publish the map: whether it shows; whether the web map is one page or a folder;
+/// its title and credit, as typed; whether the Earth is published under the files, and whether
+/// the web map opens on a globe; and its last zoom, as typed ("" to guess it from the data).
+pub struct Publishing {
+    pub sheet: bool = false
+    pub single: bool = false
+    pub title: str = ""
+    pub credit: str = ""
+    pub earth: bool = true
+    pub globe: bool = false
+    pub max_zoom: str = ""
+    /// Why the map could not be published; where it was last published, what that came to and
+    /// what publishing it noted; and where to show in the Finder.
+    pub error: str = ""
+    pub done: str = ""
+    pub said: str = ""
+    pub notes: Vec<str> = []
+    pub reveal: str = ""
+}
+
+/// Shows the sheet to publish the map, or closes it. It opens with the Earth under the files when
+/// the map draws it, and on a globe when the map is one.
+pub fn App.publish_sheet(mut s: App, on: bool) {
+    s.publishing.sheet = on
+    if !on { return }
+    s.palette = false
+    s.help = false
+    s.crs_picker = false
+    s.publishing.earth = s.base.earth.len() > 0
+    s.publishing.globe = s.globe
+    s.publishing.error = ""
+    s.publishing.done = ""
+    s.publishing.said = ""
+    s.publishing.notes = []
+}
+
+/// The files the web map has, by where they are, topmost first: those the map shows.
+pub fn App.published_files(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in s.order {
+        if i < s.files.len() && s.files[i].shown { out.push(i) }
+    }
+    out
+}
+
+/// Whether the web map has the Earth under its files: when the sheet asks, and there is one.
+priv fn App.publishes_earth(s: App) -> bool { s.publishing.earth && s.earth is .Some(_) }
+
+/// The web map's title when none is typed: the project's name, or the page's title, or the name
+/// of the topmost file shown, or the Earth's.
+pub fn App.publish_title(s: App) -> str {
+    if s.project is .Some(p) {
+        if p.name != "" { return p.name.clone() }
+    }
+    let page = std.text.trim(s.page.setup.title)
+    if page != "" { return page }
+    let shown = s.published_files()
+    if shown.len() > 0 { return s.files[shown[0]].name.clone() }
+    "The Earth"
+}
+
+/// The last zoom typed, `text`: `.None` when none is, to guess it from the data; and why it is not
+/// one, or "".
+pub fn zoom_written(text: str) -> (Option<u64>, str) {
+    let t = std.text.trim(text)
+    if t == "" { return (.None, "") }
+    let n = (try { std.text.parse_u64(t)? }).ok() ?? return (.None, "the last zoom is a whole number from 0 to ${gtx.publish.MAX_ZOOM}, not “$t”")
+    if n > gtx.publish.MAX_ZOOM { return (.None, "the last zoom is at most ${gtx.publish.MAX_ZOOM}, not $n") }
+    (.Some(n), "")
+}
+
+/// Publishes the map, once there is something to publish and the last zoom reads as one: the
+/// window then asks where.
+pub fn App.ask_publish(mut s: App) {
+    let (_, why) = zoom_written(s.publishing.max_zoom)
+    s.publishing.error = if why != "" {
+        why
+    } else if s.published_files().len() == 0 && !s.publishes_earth() {
+        "there is nothing to publish: show a layer, or publish the Earth"
+    } else {
+        ""
+    }
+    if s.publishing.error == "" { s.saving = .Site }
+}
+
+/// Names `names`, as “a”, “a and b” or “a, b and c”.
+priv fn names_text(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// What the web map has, in a sentence; and what of the map it leaves out, in one, or "".
+pub fn App.publish_contents(s: App) -> (str, str) {
+    let shown: Vec<str> = []
+    let hidden: u64 = 0
+    for i in s.order {
+        if i >= s.files.len() { continue }
+        if s.files[i].shown { shown.push(s.files[i].name.clone()) } else { hidden += 1 }
+    }
+    let earth = s.publishes_earth()
+    let layers = if shown.len() == 1 { "The layer ${clipped(shown[0], 40)}" } else if shown.len() <= 4 { "The layers ${names_text(shown)}, topmost first" } else { "The ${shown.len()} layers shown, topmost first" }
+    let has = if shown.len() == 0 && earth {
+        "The Earth alone, as Natural Earth has it."
+    } else if shown.len() == 0 {
+        "Nothing: no layer is shown."
+    } else if earth {
+        "$layers, over the Earth, as the map draws them."
+    } else {
+        "$layers, as the map draws them."
+    }
+    let gone: Vec<str> = []
+    if hidden > 0 { gone.push(if hidden == 1 { "The layer hidden is left out." } else { "The $hidden layers hidden are left out." }) }
+    if !s.labels { gone.push("The labels are left out, as they are off.") }
+    if s.base.streets && s.streets.covering { gone.push("The streets are left out: they are OpenFreeMap's to serve.") }
+    (has, std.text.join(gone, " "))
+}
+
+/// The web map the sheet asks for: the files the map shows, in their order and looks, over the
+/// Earth when it is published, flat or on a globe, opening on the view.
+pub fn App.web_map(mut s: App) -> gtx.publish.Site fails { gtx.publish.Error } {
+    let (max_zoom, why) = zoom_written(s.publishing.max_zoom)
+    if why != "" { fail gtx.publish.Error { code: "publish-zoom", message: why } }
+    let files: Vec<File> = []
+    let order: Vec<u64> = []
+    for i in s.published_files() {
+        order.push(files.len())
+        files.push(s.files[i].clone())
+    }
+    let earth = s.publishes_earth()
+    let globe = s.publishing.globe
+    let basemap = if !earth { Basemap.Off } else if s.basemap != .Off { s.basemap } else { Basemap.Map }
+    let names: Vec<str> = []
+    let relief = false
+    if earth {
+        if s.earth is .Some(e) {
+            for src in e.layers { names.push(earth_layer_of(src.name)) }
+            relief = basemap == .Imagery && e.relief_jpeg.len() > 0
+        }
+    }
+    let base = Base { basemap, world: earth || globe || s.base.world, globe, earth: names, relief, streets: false }
+    // The map's sources are lent to the web map, with the Earth's it does not hold, and given back.
+    let taken = s.map.take()
+    let maps: Vec<gtx.render.LiveMap> = []
+    if move taken is .Some(m) { maps.push(m) }
+    let sources: Vec<gtx.render.Source> = if maps.len() > 0 { std.mem.take(mut maps[0].sources) } else { [] }
+    let held = sources.len()
+    if earth {
+        if s.earth is .Some(e) {
+            for src in e.layers {
+                if source_named(sources, src.name) is .None { sources.push(src.clone()) }
+            }
+        }
+    }
+    let r = try { s.site_of(files, order, sources, base, max_zoom)? }
+    sources.truncate(held)
+    if maps.len() > 0 { maps[0].sources = move sources }
+    s.map = maps.try_pop()
+    r?
+}
+
+/// The web map of `files`, drawn in `order` over `base`, with their layers among `sources`, as
+/// the sheet asks, cut to zoom `max_zoom` or the one guessed.
+priv fn App.site_of(s: App, files: [File], order: [u64], sources: [gtx.render.Source], base: Base, max_zoom: Option<u64>) -> gtx.publish.Site fails { gtx.publish.Error } {
+    let (text, _) = style_text_for(files, order, sources, base)
+    let doc: [u8] = text
+    let st = try { gtx.render.Style.parse(doc)? } catch { gtx.render.Error { message, .. } => fail gtx.publish.Error { code: "style-syntax", message } }
+    // What the map hides is left out, and the globe's halo and the world's outline, which are the
+    // window's: MapLibre draws the sky about its globe, and a web map's world goes on at its sides.
+    let hidden: Vec<str> = []
+    for sl in st.layers {
+        if sl.id.starts_with("gtx-halo") || sl.id == "gtx-sphere-outline" || !layer_on(s, sl, base.globe, base.basemap, false) { hidden.push(sl.id.clone()) }
+    }
+    let style = gtx.publish.without_layers(text, hidden)?
+    let pictures: Vec<(str, Vec<u8>)> = []
+    for f in files {
+        if !f.is_raster() { continue }
+        let k = s.raster_at(f.id) ?? continue
+        let png = try { raster_png(s.rasters[k], f.look.raster)? } catch {
+            gtx.raster.Error { message, .. } => fail gtx.publish.Error { code: "publish-picture", message: "cannot draw `${f.name}`: $message" },
+        }
+        pictures.push((raster_source(f.id), png))
+    }
+    if base.relief {
+        if s.earth is .Some(e) { pictures.push((RELIEF, e.relief_jpeg.clone())) }
+    }
+    let credits: Vec<str> = []
+    let typed = std.text.trim(s.publishing.credit)
+    if typed != "" { credits.push(typed) }
+    if base.basemap != .Off { credits.push("Natural Earth") }
+    if base.relief { credits.push("NASA Blue Marble") }
+    let title = std.text.trim(s.publishing.title)
+    let o = gtx.publish.Options {
+        title: if title != "" { title } else { s.publish_title() }
+        attribution: std.text.join(credits, " | ")
+        max_zoom
+        globe: base.globe
+        single: s.publishing.single
+        view: .Some(s.view_lonlat())
+    }
+    gtx.publish.publish(style, sources, pictures, o)?
+}
+
+/// The picture of raster `sr`, colored by `style`, as PNG: of its cells in longitude and latitude.
+priv fn raster_png(sr: ShownRaster, style: gtx.raster.Style) -> Vec<u8> fails { gtx.raster.Error } {
+    if sr.drawn is .Some(d) { return cells_png(d, style)? }
+    cells_png(sr.raster, style)?
+}
+
+priv fn cells_png(r: gtx.raster.Raster, style: gtx.raster.Style) -> Vec<u8> fails { gtx.raster.Error } {
+    let rgba = gtx.raster.colorize(r, style)?
+    try { image.png_encode(image.Image { w: r.width.to_u32(), h: r.height.to_u32(), pixels: move rgba })? } catch {
+        _ => fail gtx.raster.Error { code: "raster-png", message: "its picture could not be encoded as PNG" },
+    }
+}
+
+/// The sheet to publish the map as a web map: as a folder or one page, its title and credit,
+/// whether the Earth is under it and whether it opens on a globe, its last zoom; what it has and
+/// what it leaves out; and what publishing it last came to.
+priv fn publish_overlay(s: App, k: Looks, mut v: ui.View<Msg>) {
+    let p = s.publishing
+    modal("publish", 560.0, 56.0, k, mut v) { v =>
+        v.text("title", "Publish as a web map", k.strong)
+        v.text_box("intro", "Make the map a web map: its layers cut into vector tiles, which the browser draws as they are drawn here, with the map's title and legend, and a feature's fields when it is clicked. No program runs behind it.", .Fill, .Hug, k.dim)
+        heading("as_h", "AS", k, mut v)
+        v.row("as", ui.Box { gap: 4.0, align: .Center }) { v =>
+            for (single, label) in [(false, "A folder"), (true, "One page")] {
+                v.button_styled(label, label, if p.single == single { k.chip_on } else { k.chip }, Msg.PublishSingle { on: single })
+            }
+        }
+        let about = if p.single {
+            "All of it in one HTML file, which a browser opens from this computer, and which can be sent as it is."
+        } else {
+            "A page, its style, its tiles in one archive and what draws them, to put as they are on any web server: GitHub Pages or object storage among them. A browser draws it only when a web server sends it."
+        }
+        v.text_box("as_about", about, .Fill, .Hug, k.dim)
+        heading("text_h", "TITLE AND CREDIT", k, mut v)
+        v.field("name", s.publish_title(), p.title, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.PublishTitle { text: t })
+        v.field("credit", "Credit, as “Data: City of Toronto”", p.credit, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.PublishCredit { text: t })
+        heading("map_h", "THE MAP", k, mut v)
+        v.col("map", ui.Box { gap: 6.0 }) { v =>
+            if s.earth is .Some(_) {
+                v.row("earth", ui.Box { gap: 8.0, align: .Center }) { v =>
+                    v.row("on", ui.Box { w: .Fixed(150.0) }) { v =>
+                        switch("switch", "The Earth", p.earth, k, mut v) { on => Msg.PublishEarth { on } }
+                    }
+                    let over = if s.basemap == .Imagery { ", over the Blue Marble's relief" } else { "" }
+                    v.text_box("about", "Natural Earth's countries, waters, places and their names under the layers$over, credited so.", .Fill, .Hug, k.dim)
+                }
+            }
+            v.row("globe", ui.Box { gap: 8.0, align: .Center }) { v =>
+                v.row("on", ui.Box { w: .Fixed(150.0) }) { v =>
+                    switch("switch", "On a globe", p.globe, k, mut v) { on => Msg.PublishGlobe { on } }
+                }
+                v.text_box("about", "The web map opens on a globe, turned by dragging it; or else flat, in Web Mercator.", .Fill, .Hug, k.dim)
+            }
+            v.row("zoom", ui.Box { gap: 8.0, align: .Center }) { v =>
+                v.row("field", ui.Box { w: .Fixed(150.0) }) { v =>
+                    v.field("last", "Last zoom", p.max_zoom, ui.FieldSpec { h: .Fixed(30.0), style: k.field }, |move t| Msg.PublishZoom { text: t })
+                }
+                v.text_box("about", "The last zoom the tiles are cut for, to ${gtx.publish.MAX_ZOOM}; left empty, it is guessed from the detail of the data. Past it, its tiles are drawn bigger.", .Fill, .Hug, k.dim)
+            }
+        }
+        heading("what_h", "WHAT IS PUBLISHED", k, mut v)
+        let (has, gone) = s.publish_contents()
+        v.text_box("has", has, .Fill, .Hug, k.body)
+        if gone != "" { v.text_box("gone", gone, .Fill, .Hug, k.dim) }
+        if p.error != "" {
+            v.text_box("error", capital_first(p.error), .Fill, .Hug, k.error)
+        } else if p.done != "" {
+            v.col("done", ui.Box { style: k.card, gap: 6.0 }) { v =>
+                v.row("what", ui.Box { gap: 8.0, align: .Center }) { v =>
+                    v.text_box("said", p.said, .Fill, .Hug, k.body)
+                    v.button_styled("show", "Show in Finder", k.chip, Msg.ShowPublished)
+                }
+                if !p.single {
+                    v.text_box("serve", "To look at it here, open a terminal in its folder, run python3 -m http.server and open http://localhost:8000.", .Fill, .Hug, k.dim)
+                }
+                for i in 0..std.num.min(p.notes.len(), 3) { v.text_box("note$i", capital_first(p.notes[i]), .Fill, .Hug, k.dim) }
+            }
+        }
+        v.row("acts", ui.Box { gap: 6.0 }) { v =>
+            v.space()
+            v.button_styled("close", "Close", k.button, Msg.PublishSheet { on: false })
+            v.button_styled("publish", "Publish…", k.primary, Msg.Publish)
+        }
+    }
+}
