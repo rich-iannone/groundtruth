@@ -449,7 +449,7 @@ def social_card(w: Outlines) -> str:
         body, _ = w.paths([(text, color)], 100, y, cap_px * 0.7)
         parts.append(f'<g opacity="{opacity}">{body}</g>')
         y += cap_px * 1.55
-    chips = ["GroundTruth, the app", "gtx, the command line", "a replayable op log", "10 formats, both ways"]
+    chips = ["GroundTruth, the app", "gtx, the command line", "a replayable op log", "14 formats, both ways"]
     x = 100
     for chip in chips:
         body, cw = w.paths([(chip, SAND)], x + 18, 560, 15)
