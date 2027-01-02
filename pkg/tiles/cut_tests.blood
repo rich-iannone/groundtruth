@@ -1,0 +1,407 @@
+namespace gtx.tiles
+
+priv fn field(name: str, kind: gtx.table.FieldType) -> gtx.table.Field { gtx.table.Field { name: name.clone(), kind } }
+
+/// A layer of `geoms` in longitude/latitude, each feature's id and field `n` its number.
+priv fn numbered(name: str, geoms: Vec<gtx.geom.Geometry>) -> gtx.table.Layer {
+    let l = gtx.table.Layer.new(name.clone(), gtx.crs.Crs.wgs84())
+    l.fields = [field("n", .Int)]
+    let col: Vec<gtx.table.Value> = []
+    for i in 0..geoms.len() {
+        col.push(.Int(i.to_i64()))
+        l.ids.push(.Int(i.to_i64()))
+    }
+    l.columns = [col]
+    l.geoms = geoms.clone()
+    l
+}
+
+/// The features of the layer named `name` in tile `raw`: each one's id (1 more than it, 0 when
+/// none) and its paths in the tile's grid, as `read_paths` reads them.
+priv fn grid_features(raw: [u8], name: str) -> Vec<(u64, u64, Vec<Vec<gtx.geom.Coord>>)> fails { Error } {
+    let out: Vec<(u64, u64, Vec<Vec<gtx.geom.Coord>>)> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let f = pb_field(raw, mut at, raw.len())?
+        if f.num != 3 { continue }
+        let layer_name: str = ""
+        let features: Vec<(u64, u64)> = []
+        let lat = f.from
+        while lat < f.to {
+            let g = pb_field(raw, mut lat, f.to)?
+            if g.num == 1 { layer_name = pb_text(raw, g) }
+            if g.num == 2 { features.push((g.from, g.to)) }
+        }
+        if layer_name != name { continue }
+        for (ff, ft) in features {
+            let id: u64 = 0
+            let kind: u64 = 0
+            let fat = ff
+            let geom: (u64, u64) = (0, 0)
+            while fat < ft {
+                let g = pb_field(raw, mut fat, ft)?
+                if g.num == 1 { id = g.value + 1 }
+                if g.num == 3 { kind = g.value }
+                if g.num == 4 { geom = (g.from, g.to) }
+            }
+            let (gf, gt) = geom
+            out.push((id, kind, read_paths(raw, gf, gt, 1.0, kind)?))
+        }
+    }
+    out
+}
+
+priv fn near_deg(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+/// The place `u` across and `v` down tile `t`, as fractions of its side.
+priv fn tile_at(t: TileId, u: f64, v: f64) -> gtx.geom.Coord { gtx.geom.xy(t.lon(u), t.lat(v)) }
+
+test "vector tiles written are read back" {
+    let t = tile(4, 8, 5)
+    let l = gtx.table.Layer.new("things", gtx.crs.Crs.wgs84())
+    l.fields = [field("name", .Str), field("pop", .Int), field("share", .Float), field("big", .Bool), field("doc", .Json)]
+    l.columns = [
+        [.Str("a"), .Str("b"), .Str("a")],
+        [.Int(-5), .Int(1000000), .Null],
+        [.Float(0.25), .Float(-1.5), .Float(0.25)],
+        [.Bool(true), .Bool(false), .Bool(true)],
+        [.Json("{\"k\":1}"), .Null, .Null],
+    ]
+    l.ids = [.Int(7), .Null, .Int(1099511627776)]
+    let outer: Vec<gtx.geom.Coord> = [tile_at(t, 0.1, 0.1), tile_at(t, 0.1, 0.9), tile_at(t, 0.9, 0.9), tile_at(t, 0.9, 0.1), tile_at(t, 0.1, 0.1)]
+    let hole: Vec<gtx.geom.Coord> = [tile_at(t, 0.4, 0.4), tile_at(t, 0.6, 0.4), tile_at(t, 0.6, 0.6), tile_at(t, 0.4, 0.6), tile_at(t, 0.4, 0.4)]
+    l.geoms = [.Point(tile_at(t, 0.3, 0.7)), .LineString([tile_at(t, 0.05, 0.5), tile_at(t, 0.5, 0.55), tile_at(t, 0.95, 0.5)]), .Polygon([outer, hole])]
+    let raw = encode([l.clone()], t, 4096)?
+    assert layer_names(raw)? == ["things"]
+    let back = decode(raw, t, [Wanted { name: "things", fields: l.fields.clone() }], 0.0)?
+    let r = back[0]
+    assert r.len() == 3
+    assert r.columns[0] == [.Str("a"), .Str("b"), .Str("a")]
+    assert r.columns[1] == [.Int(-5), .Int(1000000), .Null]
+    assert r.columns[2] == [.Float(0.25), .Float(-1.5), .Float(0.25)]
+    assert r.columns[3] == [.Bool(true), .Bool(false), .Bool(true)]
+    assert r.columns[4][0] == .Json("{\"k\":1}") || r.columns[4][0] == .Str("{\"k\":1}")
+    assert r.ids == [.Int(7), .Null, .Int(1099511627776)]
+    // Positions to within a unit of the grid.
+    let tol = t.bbox().width() / 4096.0
+    if r.geoms[0] is .Point(c) { assert near_deg(c.x, t.lon(0.3), tol) && near_deg(c.y, t.lat(0.7), tol) } else { assert false }
+    if r.geoms[1] is .LineString(cs) {
+        assert cs.len() == 3 && near_deg(cs[1].x, t.lon(0.5), tol) && near_deg(cs[1].y, t.lat(0.55), tol)
+    } else {
+        assert false
+    }
+    if r.geoms[2] is .Polygon(rings) {
+        assert rings.len() == 2 && rings[0].len() == 5 && rings[1].len() == 5
+        // Outer rings counterclockwise in longitude and latitude, holes the other way.
+        assert gtx.geom.ring_signed_area(rings[0]) > 0.0 && gtx.geom.ring_signed_area(rings[1]) < 0.0
+    } else {
+        assert false
+    }
+    // Each value is in the tile's table once: "a", 0.25 and true too.
+    let fat: u64 = 0
+    let values: u64 = 0
+    while fat < raw.len() {
+        let f = pb_field(raw, mut fat, raw.len())?
+        let lat = f.from
+        while lat < f.to {
+            let g = pb_field(raw, mut lat, f.to)?
+            if g.num == 4 { values += 1 }
+        }
+    }
+    assert values == 2 + 2 + 2 + 2 + 1
+}
+
+/// The geometry of the first feature of tile `raw`, as it is written.
+priv fn first_geometry(raw: [u8]) -> Vec<u8> fails { Error } {
+    let at: u64 = 0
+    let f = pb_field(raw, mut at, raw.len())?
+    let lat = f.from
+    while lat < f.to {
+        let g = pb_field(raw, mut lat, f.to)?
+        if g.num != 2 { continue }
+        let fat = g.from
+        while fat < g.to {
+            let h = pb_field(raw, mut fat, g.to)?
+            if h.num == 4 { return raw[h.from..h.to].to_vec() }
+        }
+    }
+    []
+}
+
+/// A layer of one feature, `g`, its places given in the grid of tile 0/0/0.
+priv fn in_grid(g: gtx.geom.Geometry) -> Vec<u8> fails { Error } {
+    let t = tile(0, 0, 0)
+    let placed = g.map_coords { c => tile_at(t, c.x / 4096.0, c.y / 4096.0) }
+    first_geometry(encode([numbered("g", [placed])], t, 4096)?)?
+}
+
+test "a tile's geometry is written as the specification's examples have it" {
+    // A point at (25, 17); a line from (2, 2) to (2, 10) to (10, 10); and a polygon from (3, 6)
+    // to (8, 12) to (20, 34), in a grid of 4096.
+    assert in_grid(.Point(gtx.geom.xy(25.0, 17.0)))? == [9u8, 50u8, 34u8]
+    assert in_grid(.LineString([gtx.geom.xy(2.0, 2.0), gtx.geom.xy(2.0, 10.0), gtx.geom.xy(10.0, 10.0)]))? == [9u8, 4u8, 4u8, 18u8, 0u8, 16u8, 16u8, 0u8]
+    let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(3.0, 6.0), gtx.geom.xy(8.0, 12.0), gtx.geom.xy(20.0, 34.0), gtx.geom.xy(3.0, 6.0)]
+    assert in_grid(.Polygon([ring]))? == [9u8, 6u8, 12u8, 18u8, 10u8, 12u8, 24u8, 44u8, 15u8]
+    assert zigzag(0) == 0 && zigzag(-1) == 1 && zigzag(1) == 2 && zigzag(-2) == 3 && zigzag(-9223372036854775807 - 1) == 18446744073709551615
+}
+
+/// Two countries either side of a wiggly border of 401 vertices along 0° E.
+priv fn neighbors() -> gtx.table.Layer {
+    let border: Vec<gtx.geom.Coord> = []
+    for k in 0..401 {
+        let f = k.to_f64()
+        border.push(gtx.geom.xy(0.3 * std.f64.sin(f * 0.7) + 0.05 * std.f64.sin(f * 3.1), -40.0 + f * 0.2))
+    }
+    let west = border.clone()
+    west.push(gtx.geom.xy(-30.0, 40.0))
+    west.push(gtx.geom.xy(-30.0, -40.0))
+    west.push(border[0])
+    let east: Vec<gtx.geom.Coord> = [border[0], gtx.geom.xy(30.0, -40.0), gtx.geom.xy(30.0, 40.0)]
+    let i = border.len()
+    while i > 0 {
+        i -= 1
+        east.push(border[i])
+    }
+    numbered("countries", [.Polygon([west]), .Polygon([east])])
+}
+
+test "features that share a border keep it shared at every zoom" {
+    let tiler = Tiler.new([TileLayer { layer: neighbors() }])?
+    let cut = tiler.cut(Cutting { max_zoom: 6 })?
+    let compared: u64 = 0
+    let fewer_at_zero = false
+    let at_last: u64 = 0
+    for (t, bytes) in cut.tiles {
+        let raw = unpacked(bytes)?
+        let near_border: Vec<Vec<(i64, i64)>> = [[], []]
+        let n = side(t.z).to_f64()
+        let lo = (world_x(-1.0) * n - t.x.to_f64()) * 4096.0
+        let hi = (world_x(1.0) * n - t.x.to_f64()) * 4096.0
+        for (id, _, paths) in grid_features(raw, "countries")? {
+            for p in paths {
+                for c in p {
+                    // Inside the tile's cut (not on its edges, where the cut adds corners) and near
+                    // the border.
+                    if c.x <= -64.0 || c.x >= 4160.0 || c.y <= -64.0 || c.y >= 4160.0 { continue }
+                    if c.x < lo || c.x > hi { continue }
+                    near_border[id - 1].push((std.f64.round(c.x).to_i64(), std.f64.round(c.y).to_i64()))
+                }
+            }
+        }
+        for k in 0..2 {
+            near_border[k].sort()
+            near_border[k].dedup()
+        }
+        assert near_border[0] == near_border[1]
+        if near_border[0].len() > 0 { compared += 1 }
+        // Simplified at zoom 0 (to about a quarter), whole at the last.
+        if t.z == 0 { fewer_at_zero = near_border[0].len() < 200 }
+        if t.z == 6 { at_last += near_border[0].len() }
+    }
+    assert compared >= 7 && fewer_at_zero && at_last >= 401
+}
+
+test "cutting gives the same tiles each time" {
+    let layers = [TileLayer { layer: neighbors() }]
+    let ta = Tiler.new(layers)?
+    let tb = Tiler.new(layers)?
+    let a = ta.cut(Cutting { max_zoom: 5 })?
+    let b = tb.cut(Cutting { max_zoom: 5 })?
+    assert a.tiles == b.tiles && a.tiles.len() > 10 && a.bytes == b.bytes && a.notes.len() == 0
+}
+
+/// `n` points spread over a box about Toronto, the same each time.
+priv fn scatter(n: u64) -> Vec<gtx.geom.Geometry> {
+    let out: Vec<gtx.geom.Geometry> = []
+    let r: u64 = 88172645463325252
+    for _ in 0..n {
+        r = r ^ (r << 13)
+        r = r ^ (r >> 7)
+        r = r ^ (r << 17)
+        let u = (r % 1000000).to_f64() / 1000000.0
+        let v = ((r >> 20) % 1000000).to_f64() / 1000000.0
+        out.push(.Point(gtx.geom.xy(-79.6 + 0.4 * u, 43.5 + 0.3 * v)))
+    }
+    out
+}
+
+test "each point is in one tile at the last zoom, and thinned out before" {
+    let tiler = Tiler.new([TileLayer { layer: numbered("pts", scatter(2000)) }])?
+    let cut = tiler.cut(Cutting { max_zoom: 9 })?
+    let at_last: Vec<u64> = []
+    let at_zero: u64 = 0
+    for (t, bytes) in cut.tiles {
+        for (id, kind, paths) in grid_features(unpacked(bytes)?, "pts")? {
+            assert kind == GEOM_POINT
+            for p in paths {
+                assert p[0].x >= 0.0 && p[0].x < 4096.0 && p[0].y >= 0.0 && p[0].y < 4096.0
+                if t.z == 9 { at_last.push(id - 1) }
+                if t.z == 0 { at_zero += 1 }
+            }
+        }
+    }
+    at_last.sort()
+    assert at_last.len() == 2000
+    for i in 0..2000 { assert at_last[i] == i }
+    assert at_zero > 0 && at_zero < 2000
+}
+
+test "points not to be thinned are in every zoom" {
+    let tiler = Tiler.new([TileLayer { layer: numbered("pts", scatter(300)), thin: false }])?
+    let cut = tiler.cut(Cutting { max_zoom: 3 })?
+    for (_, bytes) in cut.tiles {
+        let n: u64 = 0
+        for (_, _, paths) in grid_features(unpacked(bytes)?, "pts")? { n += paths.len() }
+        assert n == 300
+    }
+}
+
+test "a feature is left out before its zoom" {
+    let tl = TileLayer { layer: numbered("pts", [.Point(gtx.geom.xy(-79.4, 43.7)), .Point(gtx.geom.xy(2.35, 48.85))]), min_zooms: [0, 3] }
+    let tiler = Tiler.new([tl])?
+    let cut = tiler.cut(Cutting { max_zoom: 4 })?
+    for (t, bytes) in cut.tiles {
+        let ids: Vec<u64> = []
+        for (id, _, _) in grid_features(unpacked(bytes)?, "pts")? { ids.push(id - 1) }
+        if t.z < 3 { assert !ids.contains(1) }
+    }
+    assert cut.tiles.len() == 5 + 2
+}
+
+test "small rings are left out before the last zoom" {
+    // An island 50 m across, and a country.
+    let island: Vec<gtx.geom.Coord> = [gtx.geom.xy(10.0, 10.0), gtx.geom.xy(10.0005, 10.0), gtx.geom.xy(10.0005, 10.0005), gtx.geom.xy(10.0, 10.0005), gtx.geom.xy(10.0, 10.0)]
+    let land: Vec<gtx.geom.Coord> = [gtx.geom.xy(-10.0, -10.0), gtx.geom.xy(5.0, -10.0), gtx.geom.xy(5.0, 5.0), gtx.geom.xy(-10.0, -10.0)]
+    let tiler = Tiler.new([TileLayer { layer: numbered("land", [.Polygon([island]), .Polygon([land])]) }])?
+    let cut = tiler.cut(Cutting { max_zoom: 12 })?
+    let island_zooms: Vec<u64> = []
+    for (t, bytes) in cut.tiles {
+        for (id, _, _) in grid_features(unpacked(bytes)?, "land")? {
+            if id == 1 && !island_zooms.contains(t.z) { island_zooms.push(t.z) }
+        }
+    }
+    island_zooms.sort()
+    // 23 units across at zoom 12: so 6 (36 square units) at zoom 10 and 3 (9, less than the 16
+    // kept) at zoom 9.
+    assert island_zooms == [10u64, 11, 12]
+}
+
+/// The rings of `paths` (a feature's, in a tile's grid, each closed) as polygons, each shell with
+/// the holes after it.
+priv fn grid_multi(paths: [Vec<gtx.geom.Coord>]) -> gtx.geom.Geometry {
+    let polys: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+    for p in paths {
+        if gtx.geom.ring_signed_area(p) > 0.0 || polys.len() == 0 {
+            polys.push([p.clone()])
+        } else {
+            let last = polys.len() - 1
+            polys[last].push(p.clone())
+        }
+    }
+    .MultiPolygon(polys)
+}
+
+/// A ring from `x0` to `x1` across a grid and from 100 to 200 down it.
+priv fn grid_square(x0: f64, x1: f64) -> Vec<gtx.geom.Coord> {
+    [gtx.geom.xy(x0, 100.0), gtx.geom.xy(x0, 200.0), gtx.geom.xy(x1, 200.0), gtx.geom.xy(x1, 100.0), gtx.geom.xy(x0, 100.0)]
+}
+
+test "polygons rounded onto each other are made valid" {
+    // Two squares a fifth of a unit apart, which rounding puts edge to edge.
+    let t = tile(0, 0, 0)
+    let g: gtx.geom.Geometry = .MultiPolygon([[grid_square(100.0, 200.2)], [grid_square(200.4, 300.0)]])
+    let placed = g.map_coords { c => tile_at(t, c.x / 4096.0, c.y / 4096.0) }
+    let raw = encode([numbered("g", [placed])], t, 4096)?
+    let fs = grid_features(raw, "g")?
+    assert fs.len() == 1
+    let (_, _, paths) = fs[0]
+    let got = grid_multi(paths)
+    assert got.is_valid(gtx.geom.ValidOptions { geographic: false })
+    assert std.f64.abs(got.area() - 20000.0) < 1e-9
+}
+
+test "polygons cut to tiles stay valid" {
+    // A shape like a C, open to the west, whose back is east of the tiles of the west: cutting
+    // it to one of those runs a ring out along the margin and back, joining the two arms.
+    let c: Vec<gtx.geom.Coord> = [
+        gtx.geom.xy(-150.0, 10.0), gtx.geom.xy(20.0, 10.0), gtx.geom.xy(20.0, 60.0), gtx.geom.xy(-150.0, 60.0),
+        gtx.geom.xy(-150.0, 50.0), gtx.geom.xy(10.0, 50.0), gtx.geom.xy(10.0, 20.0), gtx.geom.xy(-150.0, 20.0), gtx.geom.xy(-150.0, 10.0),
+    ]
+    let tiler = Tiler.new([TileLayer { layer: numbered("c", [.Polygon([c])]) }])?
+    let cut = tiler.cut(Cutting { max_zoom: 3 })?
+    let checked: u64 = 0
+    let arms_apart = false
+    for (t, bytes) in cut.tiles {
+        for (_, kind, paths) in grid_features(unpacked(bytes)?, "c")? {
+            assert kind == GEOM_POLYGON
+            assert grid_multi(paths).is_valid(gtx.geom.ValidOptions { geographic: false })
+            checked += 1
+            if t == tile(1, 0, 0) { arms_apart = paths.len() == 2 }
+        }
+    }
+    assert checked > 10 && arms_apart
+}
+
+test "the last zoom is guessed from the detail" {
+    // A line with a vertex every 0.001°: the middle segment is 16 units of 4096 at zoom 11.
+    let pts: Vec<gtx.geom.Coord> = []
+    for k in 0..2000 { pts.push(gtx.geom.xy(-79.0 + k.to_f64() * 0.001, 43.0)) }
+    let lines = Tiler.new([TileLayer { layer: numbered("l", [.LineString(pts.clone())]) }])?
+    assert lines.guess_max_zoom() == 11
+    // Points 16 units apart or more at about zoom 7 or 8 of 4096.
+    let pts_tiler = Tiler.new([TileLayer { layer: numbered("p", scatter(2000)) }])?
+    let z = pts_tiler.guess_max_zoom()
+    assert z >= 8 && z <= 12
+    // A polygon the size of the world: as many tiles as allowed.
+    let world: Vec<gtx.geom.Coord> = [gtx.geom.xy(-180.0, -85.0), gtx.geom.xy(180.0, -85.0), gtx.geom.xy(180.0, 85.0), gtx.geom.xy(-180.0, 85.0), gtx.geom.xy(-180.0, -85.0)]
+    let wt = Tiler.new([TileLayer { layer: numbered("w", [.Polygon([world.clone()])]) }])?
+    assert wt.guess_max_zoom() == 0
+    let both = Tiler.new([TileLayer { layer: numbered("l", [.LineString(pts.clone())]) }, TileLayer { layer: numbered("w", [.Polygon([world])]) }])?
+    assert both.guess_max_zoom() == 8
+}
+
+test "the tiles' metadata names their layers and fields" {
+    let l = numbered("pts", scatter(3))
+    l.fields.push(field("name", .Str))
+    l.columns.push([.Str("a"), .Str("b"), .Null])
+    let tiler = Tiler.new([TileLayer { layer: l }])?
+    assert tiler.vector_layers(Cutting { min_zoom: 0, max_zoom: 7 }) == "[{\"id\":\"pts\",\"fields\":{\"n\":\"Number\",\"name\":\"String\"},\"minzoom\":0,\"maxzoom\":7}]"
+    assert tiler.names() == ["pts"]
+    assert tiler.bounds.minx >= -79.6 && tiler.bounds.maxx <= -79.2
+}
+
+test "a layer added later is cut after the others" {
+    let tiler = Tiler.new([TileLayer { layer: numbered("first", [.Point(gtx.geom.xy(-79.4, 43.7))]) }])?
+    let before = tiler.bounds
+    tiler.add(TileLayer { layer: numbered("later", [.Point(gtx.geom.xy(2.35, 48.85)), .Point(gtx.geom.xy(151.2, -33.9))]), thin: false })?
+    assert tiler.names() == ["first", "later"]
+    assert before.maxx < -79.0 && tiler.bounds.minx == before.minx && tiler.bounds.maxx > 151.0 && tiler.bounds.miny < -33.0
+    let cut = tiler.cut(Cutting { max_zoom: 2 })?
+    for (t, bytes) in cut.tiles {
+        let raw = unpacked(bytes)?
+        assert t.z != 0 || layer_names(raw)? == ["first", "later"]
+        if t.z == 0 { assert grid_features(raw, "later")?.len() == 2 }
+    }
+}
+
+test "tiles cut are written into an archive and read back" {
+    let tiler = Tiler.new([TileLayer { layer: neighbors() }, TileLayer { layer: numbered("pts", scatter(500)) }])?
+    let o = Cutting { max_zoom: 6 }
+    let about = About { min_zoom: 0, max_zoom: 6, bounds: tiler.bounds, center_zoom: 2, center_lon: 0.0, center_lat: 0.0, metadata: "{\"vector_layers\":${tiler.vector_layers(o)}}" }
+    let cut = tiler.cut(o)?
+    let bytes = write_archive(cut.tiles, about)
+    provide { gtx.vfs.Source.Memory(bytes) } {
+        let a = Archive.open()?
+        assert a.header.max_zoom == 6 && std.text.contains(a.metadata, "\"countries\"")
+        let got = a.tile(tile(0, 0, 0))?
+        assert got == .Some(unpacked(cut.tiles[0].1)?)
+        if got is .Some(raw) {
+            assert layer_names(raw)? == ["countries", "pts"]
+            let ls = decode(raw, tile(0, 0, 0), [Wanted { name: "countries", fields: [field("n", .Int)] }], 0.0)?
+            assert ls[0].len() == 2 && ls[0].columns[0] == [.Int(0), .Int(1)]
+        }
+        let n: u64 = 0
+        for e in a.entries()? { n += e.run }
+        assert n == cut.tiles.len()
+    }
+}
