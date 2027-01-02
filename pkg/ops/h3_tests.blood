@@ -1,0 +1,95 @@
+namespace gtx.ops
+
+/// The text of each row's `field`.
+priv fn texts_of(l: gtx.table.Layer, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..l.len() {
+        if l.value(i, field) is .Str(s) { out.push(s) } else { out.push("") }
+    }
+    out
+}
+
+test "h3-grid covers a layer with the cells that meet it, whose centers are in it, or wholly inside it" {
+    let sq = boxes("square", [("S", 0.0, 0.0, 1.0, 1.0)])
+    let g = run("h3-grid", sq.clone(), [("resolution", "4")])?
+    assert g.text == "covered 1 feature with 19 cells of resolution 4 that meet them\n" && g.warnings.len() == 0
+    assert std.text.contains(g.report, "\"features_in\":1,\"features_out\":19,\"resolution\":4,\"contain\":\"overlap\",\"pentagons\":0}")
+    let l = g.layer
+    assert field_names(l) == ["h3"] && l.ids == nulls(19) && l.crs == gtx.crs.Crs.wgs84()
+    // In the order of their indexes, each drawn with its corners; the counts are h3-py's.
+    let cells = texts_of(l, "h3")
+    assert cells[0] == "8475413ffffffff" && cells[1] == "8475417ffffffff"
+    for i in 0..l.len() {
+        let h = gtx.h3.parse(cells[i]) ?? 0
+        assert gtx.h3.resolution(h) == 4 && l.geoms[i] == gtx.h3.polygon(h)
+        if i > 0 { assert (gtx.h3.parse(cells[i - 1]) ?? 0) < h }
+    }
+    let center = run("h3-grid", sq.clone(), [("resolution", "4"), ("contain", "center")])?
+    assert center.text == "covered 1 feature with 8 cells of resolution 4 whose centers are in them\n"
+    assert texts_of(center.layer, "h3")[0] == "8475413ffffffff" && texts_of(center.layer, "h3")[1] == "84754c5ffffffff"
+    let full = run("h3-grid", sq.clone(), [("resolution", "4"), ("contain", "full"), ("field", "cell")])?
+    assert full.text == "covered 1 feature with 4 cells of resolution 4 wholly inside them\n"
+    assert field_names(full.layer) == ["cell"] && texts_of(full.layer, "cell")[0] == "84754e1ffffffff"
+    assert run("h3-grid", sq.clone(), [("resolution", "3"), ("contain", "full")])?.text == "covered 1 feature with 0 cells of resolution 3 wholly inside them\n"
+    // Each cell once, where features share it; a line's cells are those it passes through,
+    // whatever `contain` is.
+    let twice = boxes("twice", [("S", 0.0, 0.0, 1.0, 1.0), ("T", 0.5, 0.5, 1.5, 1.5)])
+    let both = run("h3-grid", twice, [("resolution", "4")])?
+    assert both.text.starts_with("covered 2 features with ") && both.layer.len() < 2 * 19
+    let line = layer_of("line", gtx.crs.Crs.wgs84(), [.LineString([gtx.geom.xy(0.0, 0.5), gtx.geom.xy(1.0, 0.5)])])
+    let through = run("h3-grid", line.clone(), [("resolution", "4"), ("contain", "full")])?
+    assert through.layer.len() > 0 && through.layer.len() == run("h3-grid", line, [("resolution", "4")])?.layer.len()
+    for c in texts_of(through.layer, "h3") { assert cells.contains(c) }
+    // A pentagon, the cell at resolution 0 whose center is in Norway's sea.
+    let pentagon = gtx.h3.parse("8009fffffffffff") ?? 0
+    let at = gtx.h3.center(pentagon)
+    let p = run("h3-grid", layer_of("at", gtx.crs.Crs.wgs84(), [.Point(at)]), [("resolution", "0")])?
+    assert p.text == "covered 1 feature with 1 cell of resolution 0 that meet them, 1 of them a pentagon\n"
+    assert std.text.contains(p.report, "\"pentagons\":1}") && texts_of(p.layer, "h3") == ["8009fffffffffff"]
+}
+
+test "h3-grid and h3-bin find cells in longitude and latitude, and draw them in the layer's CRS" {
+    let merc = gtx.crs.Crs.parse("EPSG:3857")?
+    let t = gtx.crs.Transformer.new(gtx.crs.Crs.wgs84(), merc.clone())?
+    let sq = layer_of("square", merc.clone(), [t.apply_geometry(.Polygon([square()]))])
+    let g = run("h3-grid", sq, [("resolution", "4")])?
+    assert g.layer.crs == merc && g.layer.len() == 19 && texts_of(g.layer, "h3")[0] == "8475413ffffffff"
+    let b = g.layer.geoms[0].bbox()
+    assert b.maxx > 50000.0 && b.maxx < 150000.0
+    let pts = layer_of("pts", merc, [t.apply_geometry(.Point(gtx.geom.xy(0.0, 0.0))), t.apply_geometry(.Point(gtx.geom.xy(40.0, 0.0)))])
+    let bins = run("h3-bin", pts, [("resolution", "5")])?
+    assert texts_of(bins.layer, "h3") == ["85754e67fffffff", "857a738ffffffff"]
+}
+
+test "h3-bin counts the features in each cell, and summarizes their fields" {
+    let b = run("h3-bin", towns(), [("resolution", "5"), ("stats", "pop:sum, name:first")])?
+    assert b.text == "binned 4 features into 2 cells of resolution 5\n" && b.warnings.len() == 0
+    assert std.text.contains(b.report, "\"features_in\":4,\"features_out\":2,\"resolution\":5,\"cells\":2,\"by_centroid\":0}")
+    let l = b.layer
+    assert field_names(l) == ["h3", "count", "sum_pop", "first_name"] && l.ids == nulls(2)
+    // The cell of the three at the origin, and of the one at 40° east, in the order of their indexes.
+    assert texts_of(l, "h3") == ["85754e67fffffff", "857a738ffffffff"]
+    assert l.value(0, "count") == .Int(3) && l.value(0, "sum_pop") == .Int(5550) && l.value(0, "first_name") == .Str("Ava")
+    assert l.value(1, "count") == .Int(1) && l.value(1, "sum_pop") == .Int(800)
+    assert l.geoms[0] == gtx.h3.polygon(gtx.h3.parse("85754e67fffffff") ?? 0)
+    // Shapes other than points are placed at their centroids, a multipoint of one at its point;
+    // a feature with no geometry is left out.
+    let mixed = layer_of("mixed", gtx.crs.Crs.wgs84(), [.Polygon([square()]), .MultiPoint([gtx.geom.xy(40.0, 0.0)]), .MultiPoint([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 1.0)]), .Empty])
+    let m = run("h3-bin", mixed, [("resolution", "5"), ("field", "cell")])?
+    assert m.text == "binned 3 features into 2 cells of resolution 5, placing the 2 that are not points at their centroids\n"
+    assert m.warnings == ["1 feature has no position to find a cell for, so it is left out"]
+    assert texts_of(m.layer, "cell") == ["85754e87fffffff", "857a738ffffffff"] && m.layer.value(0, "count") == .Int(2)
+    let one = layer_of("one", gtx.crs.Crs.wgs84(), [.Polygon([square()]), .Point(gtx.geom.xy(0.0, 0.0))])
+    assert run("h3-bin", one, [("resolution", "5")])?.text == "binned 2 features into 2 cells of resolution 5, placing the one that is not a point at its centroid\n"
+}
+
+test "h3-grid and h3-bin check their resolution" {
+    let sq = boxes("square", [("S", 0.0, 0.0, 1.0, 1.0)])
+    let high = op_error("h3-grid", sq.clone(), [("resolution", "16")])
+    assert high.code == "param-invalid" && high.message == "`h3-grid` `resolution` is from 0 to 15, not 16"
+    assert op_error("h3-bin", towns(), [("resolution", "-1")]).message == "`h3-bin` `resolution` is from 0 to 15, not -1"
+    assert op_error("h3-bin", towns(), [("resolution", "2.5")]).message == "`h3-bin` `resolution` must be a whole number, not 2.5"
+    assert op_error("h3-grid", sq.clone(), []).code != "none"
+    assert op_error("h3-grid", sq, [("resolution", "4"), ("contain", "most")]).code != "none"
+    assert op_error("h3-bin", towns(), [("resolution", "4"), ("stats", "popp:sum")]).code == "stats-field"
+}
