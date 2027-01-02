@@ -15,7 +15,9 @@ distances, and `gtx near` and `gtx near-table` find the nearest features and how
 `gtx voronoi` and `gtx delaunay` draw the Voronoi polygons and the Delaunay triangles of points,
 and `gtx hull` the convex or concave hulls of features. `gtx split` makes a layer for each value
 of a field of some polygons, `gtx summarize-within` counts and measures what is inside each
-polygon, and `gtx boundary` turns polygons into lines.
+polygon, `gtx tabulate-intersection` makes a table of it by class, and `gtx boundary` turns
+polygons into lines. `gtx h3-grid` and `gtx h3-bin` cover a layer with the hexagons of the H3
+grid, or count its features in them.
 
 They are built on the geometry engine of [Overlay and Buffers](overlay-and-buffers.qmd#how-overlay-works),
 and the other layer they take, with `--with` or `--to`, can be in any format and any CRS, since
@@ -410,6 +412,57 @@ longitude and latitude, as `gtx length` and `gtx area` measure them, or in a pro
 plane. `--stats` adds summaries of the fields of the features that meet each polygon, as
 `spatial-join`'s does.
 
+## Tabulating by Class
+
+`gtx tabulate-intersection` makes a table of how much of the `--with` layer is inside each polygon
+of the input, instead of adding it to the polygons: the `area` of its polygons, the `length` of its
+lines or the `count` of its points, and the `percent` that is. Each row is a zone and a class.
+`--zone` names the fields whose values make the zones, so that the polygons with the same values
+are one; without it, each polygon is a zone, named by its row from 0 as `zone_row`:
+
+```{.bash filename="Terminal"}
+gtx tabulate-intersection countries.geojson lakes-by-country.csv --with lakes.geojson --zone NAME
+```
+
+```text
+tabulated the area, in square km, of `lakes` in each of 177 zones by `NAME`: 17 rows, 17 of the zones with some
+wrote lakes-by-country.csv (17 features)
+```
+
+Of polygons, `percent` is the share of the zone's area. The countries with the most of it under
+water, at Natural Earth's small scale:
+
+| `NAME` | `area` (km²) | `percent` |
+|--------|-------------:|----------:|
+| Uganda | 26,118.0 | 10.58 |
+| Malawi | 11,531.3 | 10.33 |
+| Burundi | 2,100.0 | 7.97 |
+| Tanzania | 54,662.8 | 5.84 |
+| Nicaragua | 5,244.6 | 4.03 |
+
+The areas are those `summarize-within` adds, but the zones with none make no row. The polygons of
+a class are merged first, so where they overlap is counted once, and the rows have no geometry, so
+the table is best written to a .csv or a .parquet. `--class` names fields of the `--with` layer
+whose values make the classes, a row for each in each zone; without it, all of the layer is one.
+Of lines and points, `percent` is the share of what is inside the zone:
+
+```{.bash filename="Terminal"}
+gtx tabulate-intersection countries.geojson rivers-by-continent.csv --with rivers.geojson \
+  --zone CONTINENT --class name
+```
+
+```text
+tabulated the length, in km, of each `name` of `rivers` in each of 8 zones by `CONTINENT`: 14 rows, 5 of the zones with some
+wrote rivers-by-continent.csv (14 features)
+```
+
+Africa's rows are the Nile, 4,686.6 km and 57.3% of the river in Africa, and the Congo, 3,496.8 km
+and 42.7%. The Ob has a row in Asia and one in Europe, as in [Splitting by
+Polygons](#splitting-by-polygons). `--unit` is `km`, `m` or `mi`, squared for areas, and the
+amounts are on the ground in longitude and latitude, as `gtx length` and `gtx area` measure them,
+or in a projected CRS's plane. When the `--with` layer has polygons and lines or points, only the
+polygons are measured, and when it has lines and points, only the lines, with a warning.
+
 ## Boundaries and Borders
 
 `gtx boundary` replaces each polygon with the lines of its rings, keeping its fields:
@@ -458,6 +511,69 @@ Two polygons share an edge where their edges run along each other; polygons that
 not meet make two edges, each with one polygon alone. Where polygons overlap, an edge inside the
 overlap has on that side the first of them that holds it.
 
+## H3 Cells
+
+H3 is a grid of cells over the whole Earth, at 16 resolutions: from 0, where its 122 cells average
+about 4.4 million km², to 15, where they average under 1 m², each seven times smaller than the
+last. The cells are hexagons but for twelve pentagons at each resolution, and each has an index,
+a number written in hexadecimal, that says where it is and how large, so that layers binned in
+H3 cells can be joined by their indexes alone. `gtx h3-grid` covers a layer with the cells at a
+`--resolution`, a polygon for each with its index in `h3`:
+
+```{.bash filename="Terminal"}
+gtx h3-grid lakes.geojson lake-cells.geojson --resolution 4
+gtx h3-grid lakes.geojson lake-centers.geojson --resolution 4 --contain center
+gtx h3-grid lakes.geojson lake-inside.geojson --resolution 4 --contain full
+```
+
+```text
+covered 24 features with 600 cells of resolution 4 that meet them
+wrote lake-cells.geojson (600 features)
+covered 24 features with 316 cells of resolution 4 whose centers are in them
+wrote lake-centers.geojson (316 features)
+covered 24 features with 104 cells of resolution 4 wholly inside them
+wrote lake-inside.geojson (104 features)
+```
+
+`--contain` says which cells cover a polygon: those that meet it, the default, those whose
+centers are inside it, or those wholly inside it. Lines and points are covered by the cells they
+pass through or lie in. Each cell is made once, however many features it covers, and the cells
+come in the order of their indexes, so covering a layer again gives the same cells, in the same
+order. With the style `h3.json`, Lake Victoria and Lake Tanganyika, with the cells that meet them
+in sand, those whose centers are in them in pale blue, and those wholly inside them in blue:
+
+```{.bash filename="Terminal"}
+gtx render --style h3.json -o h3.svg --bbox 28.6,-9.2,35.2,1.2 --width 560
+```
+
+![The H3 cells of resolution 4 that cover Lake Victoria and Lake Tanganyika](images/h3.svg){fig-alt="A map of East Africa's great lakes, Victoria above and Tanganyika below, each outlined in dark blue and covered with hexagons: those wholly inside a lake in blue, those whose centers are in it in pale blue round them, and those that only meet it in sand at the edge. Tanganyika, long and narrow, has only two hexagons wholly inside it."}
+
+`gtx h3-bin` counts the features in each cell instead, a polygon for each cell with some, and
+`--stats` summarizes their fields, as `spatial-join`'s does:
+
+```{.bash filename="Terminal"}
+gtx h3-bin places.csv place-cells.geojson --resolution 1 --stats pop_max:sum,name:first
+```
+
+```text
+binned 243 features into 142 cells of resolution 1
+wrote place-cells.geojson (142 features)
+```
+
+The cell with the most places, 811efffffffffff, about 667,000 km² over the Balkans, has ten
+capitals, from Belgrade and Bucharest to Athens and Istanbul, and the next, 81bcfffffffffff, eight,
+from Pretoria to Maputo. A point's cell is the one it lies in. Any other feature is placed at its
+centroid, as the summary says, and one with no geometry is left out, with a warning.
+
+The cells, their centers and their corners are those of H3's own library, on its sphere, so the
+indexes are those any other tool built on H3 gives the same places. A projected layer is put into
+longitude and latitude to find its cells, and each cell is drawn back in its CRS, with its corners
+put there and straight edges between them, as the map above is drawn from cells in longitude and
+latitude. A cell the antimeridian crosses is drawn as two polygons, one either side, and the
+cell a pole lies in runs along the pole, from longitude −180 to 180, so that every cell is a
+polygon a flat map can draw. A fine resolution over a large layer makes a great many cells, so
+`h3-grid` stops at a million, with an error that asks for a coarser one.
+
 ## How Analysis Is Checked
 
 The geometry the analysis commands make is checked against GEOS 3.14.1, through shapely 2.2.0,
@@ -480,13 +596,35 @@ Voronoi polygons, made from its triangles, overlap there. Where four positions a
 as the corners of a grid's squares are, either diagonal is right, and the two take different
 ones. Concave hulls, cut from the triangles, differ where they do.
 
+The H3 cells are checked against h3-py 4.5.1, which is H3 4.5.0, its own C library, by
+`tools/oracle/h3_grid.py`:
+
+| What is compared | Cases | Agree |
+|------------------|------:|------:|
+| The cells of positions, with the number in each, at each resolution from 0 to 15 | 16 × 5,000 | all |
+| The corners of those cells, to 10⁻⁹ degrees | 56,173 | all |
+| Every cell of the Earth, once, at resolutions 0, 1 and 2 | 6,846 | all |
+| The cells that cover the lakes and the countries, in each `--contain` mode | 18 | 18 |
+
+The positions are spread evenly over the sphere, with the poles, the antimeridian, and positions
+a hair from the corners where three cells of resolution 0 meet, where the last bit of a number
+decides which holds them. The cells' areas, as `gtx area` measures them, are within 10⁻⁶ of those
+of their corners on H3's sphere at resolutions 0, 3, 9 and 15; h3-py's own `cell_area` is less
+precise than that for three of the smallest cells, by the antimeridian and the poles. Two kinds of
+cover H3 cannot judge are judged with shapely, on the polygons `gtx` draws: Antarctica, whose ring
+runs along the south pole from 180 to −180, which H3 reads as crossing the antimeridian; and, wholly
+inside, a cell the antimeridian cuts whose two parts lie in a feature's polygons either side of it,
+as in Russia, since H3 finds the cells of each polygon apart. `tabulate-intersection`'s areas are
+checked against those `summarize-within` finds, zone for zone.
+
 ## How Fast
 
 The analysis commands are timed against GDAL 3.13 and GeoPandas 1.2, with shapely 2.2, by
 `tools/bench/analysis_bench.py`. The layers are Natural Earth's at 1:10m: 56,600 roads, 258
 countries, 4,596 states and provinces, 7,342 places and 1,355 lakes, with the places, roads and
 countries in Equal Earth for the jobs measured in meters. GDAL does the jobs it has a command for,
-and a split by clipping the roads to each continent in turn; GeoPandas does every job. Each output
+and a split by clipping the roads to each continent in turn; GeoPandas does every job, with
+h3-py 4.5, which is H3's own library, for the H3 cells. Each output
 is FlatGeobuf, and is read back, its features counted and its areas or lengths summed. On an
 Apple M3 Pro, the median of three runs, with the ratio of `gtx`'s time to the faster tool's:
 
@@ -512,9 +650,13 @@ Apple M3 Pro, the median of three runs, with the ratio of `gtx`'s time to the fa
 | `summarize-within` | countries, roads | 2.1 s | | 53.1 s | 0.04 |
 | `boundary` | states | 113 ms | 116 ms | 253 ms | 0.97 |
 | `boundary --neighbors` | states | 2.3 s | | 1.6 s | 1.42 |
+| `tabulate-intersection` | countries, lakes | 1.6 s | | 1.9 s | 0.87 |
+| `h3-grid --resolution 5` | lakes | 280 ms | | 650 ms | 0.43 |
+| `h3-grid --resolution 4 --contain center` | countries | 1.7 s | | 4.7 s | 0.37 |
+| `h3-bin --resolution 4 --stats POP_MAX:sum` | places | 75 ms | | 176 ms | 0.42 |
 
 Every job takes less than one and a half times the faster tool's time, and the geometric mean of
-`gtx`'s time over the faster's is 0.37. The overlays, the split and `summarize-within` are where
+`gtx`'s time over the faster's is 0.39. The overlays, the split and `summarize-within` are where
 `gtx` is fastest, since it nodes each road only against the parts of the countries near it (see
 [How Overlay Works](overlay-and-buffers.qmd#how-overlay-works)). Its ring buffers and near tables
 are slower than GeoPandas's, and so is `boundary --neighbors`, which also makes the coasts, which
@@ -531,7 +673,12 @@ road crosses from one country into the next, and in `union` and `symmetric-diffe
 of 10⁻¹⁶ square degrees or less, where a lake's edge and a country's run together. Worked exactly,
 neither is there. GDAL's concave hulls are 2.8% smaller in all, since the GEOS it is built with is
 3.15, whose concave hulls are not those of GEOS 3.14; `gtx`'s and GeoPandas's are the same, feature
-for feature.
+for feature. The areas `tabulate-intersection` finds are 0.00033% larger in all than the GeoPandas
+recipe's, which measures the pieces in a cylindrical equal-area projection of the same sphere
+rather than with great-circle edges. Covering the lakes, h3-py leaves out 2 of the 13,708 cells:
+each holds a whole island, of Lake Victoria and of the Great Salt Lake, with its center on the
+island, so no edge of the cell crosses the lake's and its center is not in the lake, though most
+of the cell is.
 
 On the overlays of the roads, `gtx` uses about 1.1 GB, as GeoPandas does, and four times what GDAL
 does, since it reads each layer whole.
@@ -541,4 +688,5 @@ does, since it reads each layer whole.
 The Tools view of [the app](the-app.qmd#running-the-tools) runs all of these on the layer chosen,
 with the other layer picked from the files open or the Earth's own layers, so the Earth's places
 can be joined to its countries, or its rivers split by continent, with no file at all. A split
-adds a layer for each value.
+adds a layer for each value, and a tabulation a layer of rows with no geometry, which the
+[table](the-app.qmd#the-table) lists. The H3 tools are in the Grids group.
