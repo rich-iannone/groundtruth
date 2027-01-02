@@ -62,6 +62,14 @@ priv fn key_double(keys: [Key], doubles: [f64], id: u64) -> Option<f64> {
     .None
 }
 
+/// All of a key's doubles, or none.
+priv fn key_doubles(keys: [Key], doubles: [f64], id: u64) -> Vec<f64> {
+    for k in keys {
+        if k.id == id && k.place == 34736 && k.value + k.count <= doubles.len() { return [doubles[k.value + i] for i in 0..k.count] }
+    }
+    []
+}
+
 priv fn key_text(keys: [Key], ascii: str, id: u64) -> str {
     for k in keys {
         if k.id == id && k.place == 34737 {
@@ -87,6 +95,7 @@ priv const GEOG_ELLIPSOID: u64 = 2056
 priv const GEOG_SEMI_MAJOR: u64 = 2057
 priv const GEOG_SEMI_MINOR: u64 = 2058
 priv const GEOG_INV_FLATTENING: u64 = 2059
+priv const GEOG_TOWGS84: u64 = 2062
 priv const PROJECTED_TYPE: u64 = 3072
 priv const PCS_CITATION: u64 = 3073
 priv const PROJECTION: u64 = 3074
@@ -212,7 +221,7 @@ priv fn user_geographic(keys: [Key], k: GeoKeys) -> gtx.crs.Crs fails { Error } 
     } else {
         c.ellipsoid = gtx.crs.Ellipsoid.wgs84()
     }
-    c
+    c.with_towgs84(key_doubles(keys, k.doubles, GEOG_TOWGS84))
 }
 
 /// The ellipsoids GeoTIFF names by EPSG code that GroundTruth knows.
@@ -357,6 +366,7 @@ pub fn write_geokeys(crs: gtx.crs.Crs, point: bool) -> GeoKeys {
         w.short(GEOG_DATUM, datum_code(crs.datum))
         w.short(GEOG_ANGULAR_UNITS, 9102)
         w.ellipsoid(crs.ellipsoid)
+        w.doubles(GEOG_TOWGS84, crs.towgs84())
     } else if keyed is .Some(ct) {
         w.text(CITATION, if crs.name == "" { "unnamed" } else { crs.name })
         w.short(PROJECTED_TYPE, USER_DEFINED)
@@ -370,6 +380,7 @@ pub fn write_geokeys(crs: gtx.crs.Crs, point: bool) -> GeoKeys {
             w.short(GEOG_DATUM, datum_code(crs.datum))
             w.short(GEOG_ANGULAR_UNITS, 9102)
             w.ellipsoid(e)
+            w.doubles(GEOG_TOWGS84, crs.towgs84())
         }
         let p = crs.params
         let m = p.to_meter
@@ -458,6 +469,13 @@ priv fn KeyWriter.text(mut w: KeyWriter, id: u64, t: str) {
 priv fn KeyWriter.double(mut w: KeyWriter, id: u64, v: f64) {
     w.entries.push(Key { id, place: 34736, count: 1, value: w.doubles.len() })
     w.doubles.push(v)
+}
+
+/// A key of several doubles, written only when there are some.
+priv fn KeyWriter.doubles(mut w: KeyWriter, id: u64, v: Vec<f64>) {
+    if v.is_empty() { return }
+    w.entries.push(Key { id, place: 34736, count: v.len(), value: w.doubles.len() })
+    for x in v { w.doubles.push(x) }
 }
 
 /// The ellipsoid's EPSG code, or its axes when GroundTruth knows no code for it.
