@@ -1,0 +1,319 @@
+/// The layers a web map is drawn from besides its sources' own: each feature's label point and
+/// middle, where the static map puts them, the globe and its graticule, and pictures turned to
+/// Web Mercator.
+namespace gtx.publish
+
+/// The radius of the sphere Web Mercator is drawn on, in meters.
+priv const EARTH_RADIUS: f64 = 6378137.0
+
+/// How far north and south Web Mercator reaches, in degrees.
+priv const MERCATOR_LAT: f64 = 85.0511287798066
+
+/// The width of the world at zoom 0 in Web Mercator, in meters.
+priv fn world_meters() -> f64 { 2.0 * std.f64.PI * EARTH_RADIUS }
+
+/// Meters to a pixel at zoom `z`, on tiles 512 pixels a side as MapLibre draws them.
+priv fn meters_per_pixel(z: f64) -> f64 { world_meters() / (512.0 * std.f64.pow(2.0, z)) }
+
+/// Web Mercator's y, in meters, of latitude `lat`, held to the latitudes it reaches.
+priv fn mercator_y(lat: f64) -> f64 {
+    let phi = std.f64.clamp(lat, -MERCATOR_LAT, MERCATOR_LAT) * std.f64.PI / 180.0
+    EARTH_RADIUS * std.f64.ln(std.f64.tan(std.f64.PI / 4.0 + phi / 2.0))
+}
+
+/// The latitude of Web Mercator's `y`, in meters.
+priv fn mercator_lat(y: f64) -> f64 { std.f64.atan(std.f64.sinh(y / EARTH_RADIUS)) * 180.0 / std.f64.PI }
+
+/// Longitude/latitude `c` in Web Mercator, in meters.
+priv fn to_mercator(c: gtx.geom.Coord) -> gtx.geom.Coord { gtx.geom.xy(c.x * std.f64.PI / 180.0 * EARTH_RADIUS, mercator_y(c.y)) }
+
+/// Web Mercator `c`, in meters, in longitude and latitude.
+priv fn from_mercator(c: gtx.geom.Coord) -> gtx.geom.Coord { gtx.geom.xy(c.x / EARTH_RADIUS * 180.0 / std.f64.PI, mercator_lat(c.y)) }
+
+/// The first zoom at which `meters` is `pixels` or more across, from 0 up to `last`.
+priv fn zoom_for(meters: f64, pixels: f64, last: u64) -> u64 {
+    if !(meters > 0.0) { return last }
+    let z = std.f64.ceil(std.f64.log2(pixels * world_meters() / (512.0 * meters)))
+    if z <= 0.0 { 0 } else if z >= last.to_f64() { last } else { z.to_u64() }
+}
+
+/// A feature's labels are kept out of the tiles until it is this many pixels across, or this
+/// many long: 4 by 4 for an area, 16 for a line.
+priv const LABEL_SIDE: f64 = 4.0
+priv const LABEL_LENGTH: f64 = 16.0
+
+/// A place a feature is labeled at: the point, in longitude and latitude; the type of the part
+/// it is for, as `geometry-type` gives it; the part's size, to label the biggest first (an
+/// area's, or a line's length squared); and the zoom before which it is left out.
+priv struct LabelPoint {
+    at: gtx.geom.Coord
+    kind: str
+    size: f64
+    zoom: u64
+}
+
+/// The rings of a polygon part, in Web Mercator, biggest first, and the biggest's area.
+priv fn biggest_first(rings: [Vec<gtx.geom.Coord>]) -> (Vec<Vec<gtx.geom.Coord>>, f64) {
+    let out: Vec<Vec<gtx.geom.Coord>> = rings.to_vec()
+    out.sort_by { a, b => gtx.geom.ring_signed_area(b).abs().cmp(gtx.geom.ring_signed_area(a).abs()) }
+    let area = if out.len() > 0 { gtx.geom.ring_signed_area(out[0]).abs() } else { 0.0 }
+    (out, area)
+}
+
+/// The point halfway along path `pts`.
+priv fn halfway(pts: [gtx.geom.Coord], length: f64) -> gtx.geom.Coord {
+    let walked = 0.0
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let d = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if walked + d >= length / 2.0 && d > 0.0 {
+            let f = (length / 2.0 - walked) / d
+            return gtx.geom.xy(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+        }
+        walked += d
+    }
+    pts[0]
+}
+
+/// Where geometry `g`, in Web Mercator, is labeled, as the static map labels it: at each of its
+/// points, halfway along its longest line, and at the pole of inaccessibility of its polygon
+/// with the biggest ring, found to within `precision` meters.
+priv fn label_points(g: gtx.geom.Geometry, precision: f64, last: u64, mut out: Vec<LabelPoint>) {
+    match g {
+        .Point(c) => out.push(LabelPoint { at: from_mercator(c), kind: "Point", size: 0.0, zoom: 0 }),
+        .MultiPoint(pts) => for c in pts { out.push(LabelPoint { at: from_mercator(c), kind: "Point", size: 0.0, zoom: 0 }) },
+        .LineString(pts) => label_line([pts.clone()], last, mut out),
+        .MultiLineString(lines) => label_line(lines, last, mut out),
+        .Polygon(rings) => label_polygon([rings.clone()], precision, last, mut out),
+        .MultiPolygon(parts) => label_polygon(parts, precision, last, mut out),
+        .Collection(parts) => for p in parts { label_points(p, precision, last, mut out) },
+        .Empty => {},
+    }
+}
+
+priv fn label_line(lines: [Vec<gtx.geom.Coord>], last: u64, mut out: Vec<LabelPoint>) {
+    let best: Option<u64> = .None
+    let best_len = 0.0
+    for i in 0..lines.len() {
+        let len = gtx.geom.path_length(lines[i])
+        if lines[i].len() > 0 && (best == .None || len > best_len) {
+            best_len = len
+            best = .Some(i)
+        }
+    }
+    let i = best ?? return
+    out.push(LabelPoint { at: from_mercator(halfway(lines[i], best_len)), kind: "LineString", size: best_len * best_len, zoom: zoom_for(best_len, LABEL_LENGTH, last) })
+}
+
+priv fn label_polygon(parts: [Vec<Vec<gtx.geom.Coord>>], precision: f64, last: u64, mut out: Vec<LabelPoint>) {
+    let best: Vec<Vec<gtx.geom.Coord>> = []
+    let best_area = 0.0
+    for p in parts {
+        let (sorted, area) = biggest_first(p)
+        if area > best_area {
+            best_area = area
+            best = sorted
+        }
+    }
+    if best_area <= 0.0 { return }
+    let at = gtx.geom.polylabel(best, precision)
+    if !(at.x.is_finite() && at.y.is_finite()) { return }
+    out.push(LabelPoint { at: from_mercator(at), kind: "Polygon", size: best_area, zoom: zoom_for(std.f64.sqrt(best_area), LABEL_SIDE, last) })
+}
+
+/// The type of `g` as `geometry-type` gives it: `Point`, `LineString` or `Polygon`, or that of
+/// the first part of a collection.
+priv fn type_name(g: gtx.geom.Geometry) -> str {
+    match g {
+        .Point(_) | .MultiPoint(_) => "Point",
+        .LineString(_) | .MultiLineString(_) => "LineString",
+        .Polygon(_) | .MultiPolygon(_) => "Polygon",
+        .Collection(parts) => if parts.len() > 0 { type_name(parts[0]) } else { "" },
+        .Empty => "",
+    }
+}
+
+/// Whether `g` has anything but single points: what a label or a circle is placed at a point of
+/// its own for.
+priv fn beyond_points(g: gtx.geom.Geometry) -> bool {
+    match g {
+        .Point(_) | .Empty => false,
+        .Collection(parts) => for p in parts {
+            if beyond_points(p) { break true }
+        } else {
+            false
+        },
+        _ => true,
+    }
+}
+
+/// The name the property `gtx:type` has: each derived feature's type, as its feature's.
+priv const TYPE_FIELD: str = "gtx:type"
+
+/// `l`'s geometries in longitude/latitude, or `.None` when its CRS cannot be turned to them.
+priv fn lonlat_geoms(l: gtx.table.Layer) -> Vec<gtx.geom.Geometry> fails { Error } {
+    let to_lonlat = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch {
+        gtx.crs.Error { code, message } => fail Error { code, message: "source `${l.name}` cannot be turned to longitude and latitude: $message" },
+    }
+    if to_lonlat.is_identity() { return l.geoms.clone() }
+    let out: Vec<gtx.geom.Geometry> = Vec.with_capacity(l.len())
+    for g in l.geoms { out.push(to_lonlat.apply_geometry(g)) }
+    out
+}
+
+/// A layer of points named `name`, one for each of `rows` of `l`, at `at`, with its fields
+/// `fields` (those `l` has) and the type of its part (`gtx:type`), in longitude and latitude.
+priv fn points_layer(name: str, l: gtx.table.Layer, fields: [str], rows: [u64], at: [gtx.geom.Coord], kinds: [str]) -> gtx.table.Layer {
+    let out = gtx.table.Layer.new(name.clone(), gtx.crs.Crs.wgs84())
+    let wanted: Vec<str> = fields.to_vec()
+    for f in l.fields {
+        if !wanted.contains(f.name) || f.name == TYPE_FIELD { continue }
+        let i = l.field_index(f.name) ?? continue
+        let col: Vec<gtx.table.Value> = Vec.with_capacity(rows.len())
+        for r in rows { col.push(l.columns[i][r].clone()) }
+        out.fields.push(f.clone())
+        out.columns.push(col)
+    }
+    let types: Vec<gtx.table.Value> = []
+    for k in kinds { types.push(if k == "" { .Null } else { .Str(k.clone()) }) }
+    out.fields.push(gtx.table.Field { name: TYPE_FIELD, kind: .Str })
+    out.columns.push(types)
+    for i in 0..rows.len() {
+        out.geoms.push(.Point(at[i]))
+        out.ids.push(if rows[i] < l.ids.len() { l.ids[rows[i]].clone() } else { .Null })
+    }
+    out
+}
+
+/// The points source `l`'s features are labeled at when a symbol layer labels them at points:
+/// named `name`, with the fields `fields`, biggest first (as the static map labels them, when
+/// a layer does not order them itself), each left out before the zoom at which its feature is
+/// big enough to label, to at most `last`.
+priv fn labels_layer(name: str, l: gtx.table.Layer, fields: [str], last: u64) -> gtx.tiles.TileLayer fails { Error } {
+    let geoms = lonlat_geoms(l)?
+    let precision = meters_per_pixel(last.to_f64())
+    let found: Vec<(u64, LabelPoint)> = []
+    for i in 0..geoms.len() {
+        let ps: Vec<LabelPoint> = []
+        label_points(geoms[i].map_coords { c => to_mercator(c) }, precision, last, mut ps)
+        for p in ps { found.push((i, p.clone())) }
+    }
+    found.sort_by { a, b => b.1.size.cmp(a.1.size) }
+    let rows: Vec<u64> = []
+    let at: Vec<gtx.geom.Coord> = []
+    let kinds: Vec<str> = []
+    let zooms: Vec<u64> = []
+    for (r, p) in found {
+        rows.push(r)
+        at.push(p.at)
+        kinds.push(p.kind.clone())
+        zooms.push(p.zoom)
+    }
+    gtx.tiles.TileLayer { layer: points_layer(name, l, fields, rows, at, kinds), min_zooms: zooms, thin: false }
+}
+
+/// The points source `l`'s circles are drawn at when a circle layer draws one at the middle of
+/// each feature: named `name`, with all its fields.
+priv fn centers_layer(name: str, l: gtx.table.Layer) -> gtx.tiles.TileLayer fails { Error } {
+    let geoms = lonlat_geoms(l)?
+    let rows: Vec<u64> = []
+    let at: Vec<gtx.geom.Coord> = []
+    let kinds: Vec<str> = []
+    for i in 0..geoms.len() {
+        let g = geoms[i].map_coords { c => to_mercator(c) }
+        let c = g.anchor() ?? continue
+        if !(c.x.is_finite() && c.y.is_finite()) { continue }
+        rows.push(i)
+        at.push(from_mercator(c))
+        kinds.push(type_name(geoms[i]))
+    }
+    let names: Vec<str> = []
+    for f in l.fields { names.push(f.name.clone()) }
+    gtx.tiles.TileLayer { layer: points_layer(name, l, names, rows, at, kinds) }
+}
+
+/// A position as GeoJSON has it.
+priv fn position_json(lon: f64, lat: f64) -> std.json.Value { list_json([number_json(lon), number_json(lat)]) }
+
+/// A GeoJSON source holding `geometry`, as one feature with no properties.
+priv fn inline_source(geometry: std.json.Value) -> std.json.Value {
+    let feature = object_json([("type", str_json("Feature")), ("properties", object_json([])), ("geometry", geometry.clone())])
+    object_json([("type", str_json("geojson")), ("data", feature)])
+}
+
+/// The source `gtx:sphere` becomes: the whole world, as one polygon.
+priv fn sphere_source() -> std.json.Value {
+    let ring = list_json([position_json(-180.0, -90.0), position_json(180.0, -90.0), position_json(180.0, 90.0), position_json(-180.0, 90.0), position_json(-180.0, -90.0)])
+    inline_source(object_json([("type", str_json("Polygon")), ("coordinates", list_json([ring]))]))
+}
+
+/// The source `gtx:graticule` becomes: meridians and parallels `step` degrees apart, as one
+/// multi-line, a position every 5 degrees so that they bend on a globe.
+priv fn graticule_source(step: f64) -> std.json.Value {
+    let lines: Vec<std.json.Value> = []
+    let k = std.f64.ceil(-180.0 / step)
+    while k * step < 180.0 {
+        let lon = k * step
+        let pts: Vec<std.json.Value> = []
+        for i in 0..37 { pts.push(position_json(lon, -90.0 + 5.0 * i.to_f64())) }
+        lines.push(list_json(pts))
+        k += 1.0
+    }
+    k = std.f64.floor(-90.0 / step) + 1.0
+    while k * step < 90.0 {
+        let lat = k * step
+        if lat > -90.0 {
+            let pts: Vec<std.json.Value> = []
+            for i in 0..73 { pts.push(position_json(-180.0 + 5.0 * i.to_f64(), lat)) }
+            lines.push(list_json(pts))
+        }
+        k += 1.0
+    }
+    inline_source(object_json([("type", str_json("MultiLineString")), ("coordinates", list_json(lines))]))
+}
+
+/// Whether `bytes` are a JPEG file.
+priv fn is_jpeg(bytes: [u8]) -> bool { bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 }
+
+/// The picture of source `name`, `bytes`, showing box `b` (in degrees, its rows evenly spaced in
+/// latitude, as the static map draws it), made over for Web Mercator, where a web map draws a
+/// picture's rows evenly spaced: the same size, its rows evenly spaced in Mercator's y between
+/// its edges, held to the latitudes Web Mercator reaches. Also gives the box it then shows, and
+/// whether it is a JPEG (as the picture given was).
+priv fn mercator_picture(name: str, bytes: [u8], b: gtx.geom.Bbox) -> (Vec<u8>, gtx.geom.Bbox, bool) fails { Error } {
+    let img = try { image.decode(bytes, image.Caps.default())? } catch {
+        e => fail Error { code: "publish-picture", message: "the picture for source `$name` ${match e {
+            .Malformed => "is not a PNG or JPEG that GroundTruth can read",
+            .Unsupported => "is a kind of picture GroundTruth does not read",
+            .PixelLimit { w, h } => "is too big, at $w by $h pixels",
+        }}" },
+    }
+    let north = std.f64.min(b.maxy, MERCATOR_LAT)
+    let south = std.f64.max(b.miny, -MERCATOR_LAT)
+    if !(north > south) { fail Error { code: "publish-picture", message: "the picture for source `$name` is all beyond the latitudes a web map reaches, 85° N and S" } }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let y_north = mercator_y(north)
+    let y_south = mercator_y(south)
+    let out: Vec<u8> = Vec.with_capacity(4 * w * h)
+    for r in 0..h {
+        let lat = mercator_lat(y_north + (y_south - y_north) * (r.to_f64() + 0.5) / h.to_f64())
+        let at = std.f64.clamp((b.maxy - lat) / (b.maxy - b.miny) * h.to_f64() - 0.5, 0.0, (h - 1).to_f64())
+        let r0 = std.f64.floor(at).to_u64()
+        let r1 = std.num.min(r0 + 1, h - 1)
+        let f = at - r0.to_f64()
+        let a = 4 * w * r0
+        let c = 4 * w * r1
+        for i in 0..4 * w {
+            let v = img.pixels[a + i].to_f64() * (1.0 - f) + img.pixels[c + i].to_f64() * f
+            out.push(std.f64.round(v).to_u8())
+        }
+    }
+    let made = image.Image { w: img.w, h: img.h, pixels: move out }
+    let jpeg = is_jpeg(bytes)
+    let file = try { if jpeg { image.jpeg_encode(made, 90)? } else { image.png_encode(made)? } } catch {
+        _ => fail Error { code: "publish-picture", message: "the picture for source `$name` could not be written" },
+    }
+    (file, gtx.geom.Bbox.of(b.minx, south, b.maxx, north), jpeg)
+}
