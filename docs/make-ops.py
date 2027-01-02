@@ -61,7 +61,10 @@ GUIDE = {
     "hull": ("analysis#hulls", "Hulls"),
     "split": ("analysis#splitting-by-polygons", "Splitting by Polygons"),
     "summarize-within": ("analysis#summarizing-within-polygons", "Summarizing Within Polygons"),
+    "tabulate-intersection": ("analysis#tabulating-by-class", "Tabulating by Class"),
     "boundary": ("analysis#boundaries-and-borders", "Boundaries and Borders"),
+    "h3-grid": ("analysis#h3-cells", "H3 Cells"),
+    "h3-bin": ("analysis#h3-cells", "H3 Cells"),
     "raster-info": ("rasters-and-terrain#describing-a-raster", "Describing a Raster"),
     "raster-convert": ("rasters-and-terrain#writing-a-raster", "Writing a Raster"),
     "raster-clip": ("rasters-and-terrain#clipping-a-raster", "Clipping a Raster"),
@@ -95,6 +98,15 @@ OVERLAY_NOTE = (
     "layer's coordinates, so in longitude and latitude an edge is a straight line in degrees. The pieces "
     "have no Z or M values. [How Overlay Works](../user-guide/overlay-and-buffers.qmd#how-overlay-works) "
     "has more."
+)
+
+# The note on coordinates that the H3 operations share.
+H3_NOTE = (
+    "The cells are H3's, found in longitude and latitude on H3's own sphere, so a layer in a projected "
+    "CRS is put there first, and each cell is drawn back in the layer's CRS, its corners put there with "
+    "straight edges between them. A cell the antimeridian crosses is drawn as two polygons, one either "
+    "side, and a cell a pole lies in runs along the pole. The cells have no Z or M values. [H3 "
+    "Cells](../user-guide/analysis.qmd#h3-cells) has more."
 )
 
 # How each operation treats coordinates, their units and their CRS.
@@ -228,9 +240,16 @@ NOTES = {
     "layer's coordinates. In longitude and latitude, the lengths and areas of the pieces are measured on "
     "the ground, on the sphere that `area` and `length` use; in a projected CRS, in its plane. The "
     "polygons keep their geometry as they were.",
+    "tabulate-intersection": "The `with` layer is put into the layer's CRS first, and cut in the plane "
+    "of the layer's coordinates. In longitude and latitude, the areas and lengths of the pieces, and the "
+    "areas of the zones, are measured on the ground, on the sphere that `area` and `length` use; in a "
+    "projected CRS, in its plane. The rows have no geometry, so a .csv or a .parquet suits them best.",
     "boundary": "The outlines are the features' own coordinates, Z and M values included, in the layer's "
     "CRS. With `neighbors`, edges are found in the plane of the layer's coordinates, and Z and M values "
     "are dropped, with a warning.",
+    "h3-grid": H3_NOTE,
+    "h3-bin": H3_NOTE + " A feature that is not a point, nor a multipoint of one, is placed at its "
+    "centroid, found in the plane of the layer's coordinates.",
     "raster-info": "The extent and the cell size are in the raster's CRS and its units, which the `crs` "
     "line names. A GeoTIFF that does not say where it is has `crs none`, and `--input-crs` gives the "
     "CRS when the file does not or says it wrongly. The statistics are those of the cells with a value.",
