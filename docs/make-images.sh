@@ -113,6 +113,11 @@ map voronoi.svg \
 map borders.svg \
   "gtx boundary countries.geojson borders.geojson --neighbors" \
   "gtx render --style borders.json -o borders.svg --crs \"+proj=laea +lat_0=0 +lon_0=17\" --bbox -20,-36,55,38 --width 600"
+map h3.svg \
+  "gtx h3-grid lakes.geojson lake-cells.geojson --resolution 4" \
+  "gtx h3-grid lakes.geojson lake-centers.geojson --resolution 4 --contain center" \
+  "gtx h3-grid lakes.geojson lake-inside.geojson --resolution 4 --contain full" \
+  "gtx render --style h3.json -o h3.svg --bbox 28.6,-9.2,35.2,1.2 --width 560"
 
 # Rasters and terrain
 map heights.png \
