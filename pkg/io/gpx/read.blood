@@ -1,0 +1,509 @@
+/// Reading GPX 1.1 and 1.0 into one layer: each waypoint a point, each route a line and each
+/// track a multilinestring, a line for each of its segments. The `kind` field says which of
+/// `waypoint`, `route` and `track` a feature is. GPX's own fields for them, from `name` to
+/// `dgpsid`, are fields when a feature has them, and so are the elements in a feature's
+/// `extensions` that hold text, typed as CSV's cells are. A link is its `href`, as GPX 1.0's
+/// `url` is. The extensions GroundTruth writes, in its namespace, that are named for GPX's own
+/// fields, are read as those fields, so what is written reads back as it was.
+///
+/// Elevations are Z. Times are M, in seconds since 1970-01-01 UTC, when any point has one, and a
+/// waypoint's is its `time` field too, as GPX writes it. A route or track point's other elements,
+/// such as a heart rate in its extensions, are left out, and a warning names them.
+namespace gtx.io.gpx
+
+/// Why GPX could not be read, or written. `code` is `gpx-syntax` for XML that is not well
+/// formed, `gpx-encoding` for text in an encoding that is not read, `gpx-invalid` for XML that is
+/// not GPX, or, writing, `gpx-geometry` for a geometry GPX cannot hold. `message` gives the line
+/// and column.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// A layer read from GPX, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// What an open element is to the reader.
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    Other
+    Gpx
+    Wpt
+    Rte
+    Trk
+    Seg
+    /// A route or track point.
+    Point
+    Ele
+    Time
+    /// One of a feature's own fields; `State.field` says which.
+    Field
+    Link
+    Url
+    Extensions
+    /// An element in a feature's extensions.
+    Ext
+    /// An element of a route or track point besides its elevation and time, and all in it.
+    Lost
+}
+
+/// The fields GPX gives a feature, in the order they come in the layer, after `kind`.
+priv const FIELD_COUNT: u64 = 18
+priv const LINK: u64 = 4
+priv const TIME: u64 = 8
+
+priv fn field_name(k: u64) -> str {
+    let names: Vec<str> = ["name", "cmt", "desc", "src", "link", "number", "type", "sym", "time", "fix", "sat", "hdop", "vdop", "pdop", "magvar", "geoidheight", "ageofdgpsdata", "dgpsid"]
+    names[k].clone()
+}
+
+priv fn field_kind(k: u64) -> gtx.table.FieldType {
+    if k == 5 || k == 10 || k == 17 { return .Int }
+    if k >= 11 && k <= 16 { return .Float }
+    .Str
+}
+
+priv fn field_of(local: [u8]) -> Option<u64> {
+    for k in 0..FIELD_COUNT {
+        if std.bytes.eq(local, field_name(k)) { return .Some(k) }
+    }
+    .None
+}
+
+/// What a feature is, as its `kind` field says.
+priv const WAYPOINT: u64 = 1
+priv const ROUTE: u64 = 2
+priv const TRACK: u64 = 3
+
+priv fn kind_name(k: u64) -> str { if k == WAYPOINT { "waypoint" } else if k == ROUTE { "route" } else { "track" } }
+
+/// An extension's value: the element's name, and its text.
+@derive(Eq, Show)
+priv struct Pair {
+    key: str
+    text: str
+}
+
+priv struct State {
+    tags: Vec<Tag>
+    text: std.bytes.Bytes
+    field: u64
+    // The feature being read, `0` when none is.
+    kind: u64
+    values: Vec<str>
+    pairs: Vec<Pair>
+    /// For each open extension element, or lost element, whether an element is in it.
+    nested: Vec<bool>
+    point: gtx.geom.Coord
+    point_ok: bool
+    point_ele: bool
+    point_time: bool
+    /// Whether the route or track point has elements besides its elevation and time.
+    point_lost: bool
+    line: Vec<gtx.geom.Coord>
+    parts: Vec<Vec<gtx.geom.Coord>>
+    // The layer, a column of text for each field, with `""` for no value.
+    kinds: Vec<str>
+    columns: Vec<Vec<str>>
+    ext_index: Map<str, u64>
+    ext_names: Vec<str>
+    ext_columns: Vec<Vec<str>>
+    geoms: Vec<gtx.geom.Geometry>
+    with_ele: u64
+    flat: u64
+    timed: u64
+    untimed: u64
+    bad_times: u64
+    bad_points: u64
+    lost: u64
+    lost_names: Vec<str>
+    /// The prefix the file declares GroundTruth's namespace by, or `""`.
+    own_prefix: str
+}
+
+priv fn State.new() -> State {
+    State {
+        tags: [],
+        text: std.bytes.Bytes.new(),
+        field: 0,
+        kind: 0,
+        values: [],
+        pairs: [],
+        nested: [],
+        point: gtx.geom.xy(0.0, 0.0),
+        point_ok: false,
+        point_ele: false,
+        point_time: false,
+        point_lost: false,
+        line: [],
+        parts: [],
+        kinds: [],
+        columns: Vec.filled(FIELD_COUNT, Vec.new<str>()),
+        ext_index: Map.new<str, u64>(),
+        ext_names: [],
+        ext_columns: [],
+        geoms: [],
+        with_ele: 0,
+        flat: 0,
+        timed: 0,
+        untimed: 0,
+        bad_times: 0,
+        bad_points: 0,
+        lost: 0,
+        lost_names: [],
+        own_prefix: "",
+    }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Whether `src` starts as GPX does, with a `gpx` root element; for telling a file's format from
+/// its bytes.
+pub fn is_gpx(src: [u8]) -> bool { gtx.io.markup.root_name(src) == .Some("gpx") }
+
+/// Reads GPX into a layer called `name`. GPX is always longitude and latitude on WGS 84, as
+/// OGC:CRS84; a `crs` given is taken instead.
+pub fn read(src: [u8], move name: str, crs: Option<gtx.crs.Crs> = .None) -> Read fails { Error } {
+    let doc = try { gtx.io.markup.Doc.open(src)? } catch { gtx.io.markup.Error { code, message } => fail Error { code: "gpx-$code", message } }
+    let st = State.new()
+    loop {
+        let event = try { doc.next()? } catch { gtx.io.markup.Error { code, message } => fail Error { code: "gpx-$code", message } }
+        match event {
+            .Open { token } => {
+                if st.tags.len() == 0 && !std.bytes.eq(doc.local(token), "gpx") {
+                    let root = std.text.from_utf8_lossy(token.qualified(doc.buffer()))
+                    fail Error { code: "gpx-invalid", message: "the file is not GPX: its root element is <$root>, not <gpx>" }
+                }
+                if st.tags.len() == 0 { st.own_prefix = doc.prefix_for(token, NAMESPACE) ?? "" }
+                open(mut st, doc, token)
+            },
+            .Text { token } => {
+                if st.tags.len() > 0 && collects(st.tags[st.tags.len() - 1]) { doc.push_text(token, mut st.text) }
+            },
+            .Close { token } => close(mut st, doc.local(token), doc.prefix(token)),
+            .End => break,
+        }
+    }
+    let at = match crs {
+        .Some(c) => c.clone(),
+        .None => gtx.crs.Crs.wgs84(),
+    }
+    finish(move st, move name, move at)
+}
+
+/// Whether the text of an element of this kind is kept.
+priv fn collects(t: Tag) -> bool { t == .Ele || t == .Time || t == .Field || t == .Url || t == .Ext }
+
+priv fn named(local: [u8], name: str) -> bool { std.bytes.eq(local, name) }
+
+/// What the element `local` is, opening where it does. GPX's elements are known by their local
+/// names, with or without a prefix.
+priv fn tag_of(st: State, local: [u8]) -> Tag {
+    if st.tags.len() == 0 { return .Gpx }
+    let parent = st.tags[st.tags.len() - 1]
+    match parent {
+        .Gpx => if named(local, "wpt") { .Wpt } else if named(local, "rte") { .Rte } else if named(local, "trk") { .Trk } else { .Other },
+        .Wpt | .Rte | .Trk => {
+            if parent == .Rte && named(local, "rtept") { return .Point }
+            if parent == .Trk && named(local, "trkseg") { return .Seg }
+            if parent == .Wpt && named(local, "ele") { return .Ele }
+            if parent == .Wpt && named(local, "time") { return .Time }
+            if named(local, "extensions") { return .Extensions }
+            if named(local, "link") { return .Link }
+            if named(local, "url") { return .Url }
+            if field_of(local) is .Some(_) { .Field } else { .Other }
+        },
+        .Seg => if named(local, "trkpt") { .Point } else { .Other },
+        .Point => if named(local, "ele") { .Ele } else if named(local, "time") { .Time } else { .Lost },
+        .Extensions | .Ext => .Ext,
+        .Lost => .Lost,
+        _ => .Other,
+    }
+}
+
+/// A coordinate attribute's value, when it is a finite number.
+priv fn degrees(doc: gtx.io.markup.Doc, token: xml.Token, name: str) -> Option<f64> {
+    let text = doc.attr(token, name) ?? (return .None)
+    let x = (try { std.num.parse_f64(std.text.trim(text))? }).ok() ?? (return .None)
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// Starts a point, a waypoint or a route or track point, at the element's `lat` and `lon`.
+priv fn start_point(mut st: State, doc: gtx.io.markup.Doc, token: xml.Token) {
+    st.point_ele = false
+    st.point_time = false
+    st.point_lost = false
+    match (degrees(doc, token, "lon"), degrees(doc, token, "lat")) {
+        (.Some(x), .Some(y)) => {
+            st.point = gtx.geom.xy(x, y)
+            st.point_ok = true
+        },
+        _ => st.point_ok = false,
+    }
+}
+
+/// The point read, or `.None` when its `lat` or `lon` does not read; counted either way.
+priv fn end_point(mut st: State) -> Option<gtx.geom.Coord> {
+    if !st.point_ok {
+        st.bad_points += 1
+        return .None
+    }
+    let c = st.point
+    if st.point_lost { st.lost += 1 }
+    if st.point_ele { st.with_ele += 1 } else { st.flat += 1 }
+    if st.point_time {
+        st.timed += 1
+    } else {
+        c.m = 0.0 / 0.0
+        st.untimed += 1
+    }
+    .Some(c)
+}
+
+priv fn start_feature(mut st: State, kind: u64) {
+    st.kind = kind
+    st.values = Vec.filled(FIELD_COUNT, "")
+    st.pairs = []
+    st.line = []
+    st.parts = []
+}
+
+priv fn open(mut st: State, doc: gtx.io.markup.Doc, token: xml.Token) {
+    let local = doc.local(token)
+    let tag = tag_of(st, local)
+    let parent: Tag = if st.tags.len() > 0 { st.tags[st.tags.len() - 1] } else { .Other }
+    st.tags.push(tag)
+    match tag {
+        .Wpt => {
+            start_feature(mut st, WAYPOINT)
+            start_point(mut st, doc, token)
+        },
+        .Rte => start_feature(mut st, ROUTE),
+        .Trk => start_feature(mut st, TRACK),
+        .Seg => st.line = [],
+        .Point => start_point(mut st, doc, token),
+        .Field => {
+            st.field = field_of(local) ?? 0
+            st.text.clear()
+        },
+        .Link => {
+            if doc.attr(token, "href") is .Some(href) {
+                if st.values[LINK] == "" { st.values[LINK] = std.text.trim(href) }
+            }
+        },
+        .Ext | .Lost => {
+            if parent == .Ext || parent == .Lost {
+                let k = st.nested.len() - 1
+                st.nested[k] = true
+            }
+            st.nested.push(false)
+            if tag == .Ext { st.text.clear() } else { st.point_lost = true }
+        },
+        _ => if collects(tag) { st.text.clear() },
+    }
+}
+
+/// The text kept for the element closing, trimmed.
+priv fn text_of(st: State) -> str { std.text.trim(std.text.from_utf8_lossy(st.text.view_of())) }
+
+/// A GPX time in seconds since 1970-01-01 UTC. GPX's are in UTC, so one without a zone, as some
+/// GPX 1.0 files write them, is taken for UTC.
+priv fn seconds(text: str) -> Option<f64> {
+    let t = (try { std.time.parse_rfc3339(text)? }).ok() ?? ((try { std.time.parse_rfc3339("${text}Z")? }).ok() ?? (return .None))
+    .Some(t.ns.to_f64() / 1e9)
+}
+
+priv fn close(mut st: State, local: [u8], prefix: [u8]) {
+    let tag = (try st.tags.pop()).ok() ?? Tag.Other
+    let parent: Tag = if st.tags.len() > 0 { st.tags[st.tags.len() - 1] } else { .Other }
+    match tag {
+        .Wpt => {
+            let g: gtx.geom.Geometry = match end_point(mut st) {
+                .Some(c) => .Point(c),
+                .None => .Empty,
+            }
+            end_feature(mut st, g)
+        },
+        .Rte => {
+            let line = std.mem.take(mut st.line)
+            end_feature(mut st, if line.len() == 0 { .Empty } else { .LineString(line) })
+        },
+        .Trk => {
+            let parts = std.mem.take(mut st.parts)
+            end_feature(mut st, if parts.len() == 0 { .Empty } else { .MultiLineString(parts) })
+        },
+        .Seg => {
+            let line = std.mem.take(mut st.line)
+            if line.len() > 0 { st.parts.push(line) }
+        },
+        .Point => {
+            if end_point(mut st) is .Some(c) { st.line.push(c) }
+        },
+        .Ele => {
+            let text = text_of(st)
+            let z = (try { std.num.parse_f64(text)? }).ok() ?? (0.0 / 0.0)
+            if z.is_finite() {
+                st.point.z = z
+                st.point_ele = true
+            }
+        },
+        .Time => {
+            let text = text_of(st)
+            if parent == .Wpt { st.values[TIME] = text.clone() }
+            if text != "" {
+                match seconds(text) {
+                    .Some(s) => {
+                        st.point.m = s
+                        st.point_time = true
+                    },
+                    .None => st.bad_times += 1,
+                }
+            }
+        },
+        .Field => {
+            let k = st.field
+            st.values[k] = text_of(st)
+        },
+        .Url => {
+            if st.values[LINK] == "" { st.values[LINK] = text_of(st) }
+        },
+        .Ext => {
+            let nested = (try st.nested.pop()).ok() ?? false
+            if !nested {
+                let text = text_of(st)
+                if text == "" { return }
+                // One of GPX's own fields that GroundTruth wrote as an extension, as the element
+                // has no place for it, or its value is not of the field's type.
+                let ours = parent == .Extensions && st.own_prefix != "" && std.bytes.eq(prefix, st.own_prefix)
+                if ours {
+                    if field_of(local) is .Some(k) {
+                        if st.values[k] == "" {
+                            st.values[k] = text
+                            return
+                        }
+                    }
+                }
+                st.pairs.push(Pair { key: std.text.from_utf8_lossy(local), text })
+            }
+        },
+        .Lost => {
+            let nested = (try st.nested.pop()).ok() ?? false
+            let name = std.text.from_utf8_lossy(local)
+            if !nested && !st.lost_names.contains(name) { st.lost_names.push(name) }
+        },
+        _ => {},
+    }
+}
+
+priv fn end_feature(mut st: State, move g: gtx.geom.Geometry) {
+    st.geoms.push(g)
+    st.kinds.push(kind_name(st.kind))
+    for k in 0..FIELD_COUNT { st.columns[k].push(std.mem.take(mut st.values[k])) }
+    let row = st.geoms.len() - 1
+    for c in 0..st.ext_columns.len() { st.ext_columns[c].push("") }
+    for p in move std.mem.take(mut st.pairs) {
+        let col = match st.ext_index.lookup(p.key) {
+            .Some(c) => c,
+            .None => {
+                let c = st.ext_names.len()
+                st.ext_index.insert(p.key.clone(), c)
+                st.ext_names.push(p.key.clone())
+                st.ext_columns.push(Vec.filled(row + 1, ""))
+                c
+            },
+        }
+        st.ext_columns[col][row] = p.text
+    }
+    st.kind = 0
+}
+
+/// A GPX field's column, typed as GPX declares it when every value is of that type, and else as
+/// strings.
+priv fn typed_column(texts: [str], kind: gtx.table.FieldType, mut warnings: Vec<str>, name: str) -> (gtx.table.FieldType, Vec<gtx.table.Value>) {
+    if gtx.table.read_column(texts, kind) is .Some(values) { return (kind, values) }
+    warnings.push("GPX's `$name` is a number, but not all its values are; it was read as a string")
+    let strs: Vec<gtx.table.Value> = Vec.with_capacity(texts.len())
+    for t in texts { strs.push(if t == "" { .Null } else { .Str(t.clone()) }) }
+    (.Str, strs)
+}
+
+priv fn finish(move st: State, move name: str, move crs: gtx.crs.Crs) -> Read {
+    let warnings: Vec<str> = []
+    let layer = gtx.table.Layer.new(name, crs)
+    let rows = st.geoms.len()
+    let kinds: Vec<gtx.table.Value> = Vec.with_capacity(rows)
+    for k in move std.mem.take(mut st.kinds) { kinds.push(.Str(k)) }
+    layer.fields.push(gtx.table.Field { name: "kind", kind: .Str })
+    layer.columns.push(kinds)
+    let taken: Vec<str> = ["kind"]
+    for k in 0..FIELD_COUNT {
+        let used = for t in st.columns[k] {
+            if t != "" { break true }
+        } else {
+            false
+        }
+        if !used { continue }
+        let (kind, values) = typed_column(st.columns[k], field_kind(k), mut warnings, field_name(k))
+        layer.fields.push(gtx.table.Field { name: field_name(k), kind })
+        layer.columns.push(values)
+        taken.push(field_name(k))
+    }
+    let own = taken.clone()
+    for n in st.ext_names { taken.push(n.clone()) }
+    for c in 0..st.ext_names.len() {
+        let key = st.ext_names[c].clone()
+        let field = key.clone()
+        if own.contains(key) {
+            let k: u64 = 2
+            while taken.contains("${key}_$k") { k += 1 }
+            field = "${key}_$k"
+            taken.push(field.clone())
+            warnings.push("the extension `$key` was read as `$field`, since GPX's own `$key` is a field")
+        }
+        let (kind, values) = gtx.table.infer_column(st.ext_columns[c])
+        layer.fields.push(gtx.table.Field { name: field, kind })
+        layer.columns.push(values)
+    }
+    let geoms = std.mem.take(mut st.geoms)
+    let z = st.with_ele > 0
+    let m = st.timed > 0
+    if !m {
+        // No point has a time, so none has an M.
+        let flat: Vec<gtx.geom.Geometry> = Vec.with_capacity(geoms.len())
+        for g in geoms { flat.push(g.map_coords { c => gtx.geom.Coord { x: c.x, y: c.y, z: c.z, m: 0.0 } }) }
+        geoms = flat
+    }
+    layer.geoms = geoms
+    layer.ids = Vec.filled(rows, gtx.table.Value.Null)
+    layer.dims = gtx.geom.Dims.of(z, m)
+    if z && st.flat > 0 {
+        warnings.push("${plural(st.flat, "point has", "points have")} no elevation where others have one, and ${if st.flat == 1 { "was" } else { "were" }} given 0")
+    }
+    if st.bad_times > 0 {
+        warnings.push("${plural(st.bad_times, "time does", "times do")} not read as an RFC 3339 time, and ${if st.bad_times == 1 { "was" } else { "were" }} taken for no time")
+    }
+    if m && st.untimed > 0 {
+        warnings.push("${plural(st.untimed, "point has", "points have")} no time where others have one, so ${if st.untimed == 1 { "its" } else { "their" }} M is NaN")
+    }
+    if st.bad_points > 0 {
+        warnings.push("${plural(st.bad_points, "point has", "points have")} no `lat` and `lon` that read, and ${if st.bad_points == 1 { "was" } else { "were" }} left out")
+    }
+    if st.lost > 0 {
+        let shown = std.num.min(st.lost_names.len(), 3)
+        let listed: str = ""
+        for i in 0..shown {
+            if i > 0 { listed.push(if i + 1 == shown && shown == st.lost_names.len() { " and " } else { ", " }) }
+            listed.push("`${st.lost_names[i]}`")
+        }
+        if st.lost_names.len() > shown { listed.push(" and ${st.lost_names.len() - shown} more") }
+        let whose = if st.lost == 1 { "its" } else { "their" }
+        let were = if st.lost_names.len() == 1 { "was" } else { "were" }
+        warnings.push("${plural(st.lost, "route or track point has", "route and track points have")} more than the elevation and time GroundTruth keeps, and $whose $listed $were left out")
+    }
+    Read { layer, warnings }
+}
