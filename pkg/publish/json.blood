@@ -1,0 +1,138 @@
+/// JSON: building values, taking them apart, and writing them for people to read.
+namespace gtx.publish
+
+priv fn str_json(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn bool_json(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn number_json(x: f64) -> std.json.Value {
+    let text: str = ""
+    if x == 0.0 { text.push("0") } else { text.push_f64_shortest_compact(x) }
+    .Number { value: std.json.Number { text } }
+}
+
+priv fn list_json(items: [std.json.Value]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for v in items { b.push(v.clone()) }
+    .List { items: move b }
+}
+
+priv fn strs_json(items: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items { out.push(str_json(s)) }
+    list_json(out)
+}
+
+priv fn object_json(members: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in members { o.push(k, v.clone()) }
+    o.finish()
+}
+
+/// The items of a JSON array; none for anything else.
+priv fn items_of(j: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if j is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+/// The keys and values of a JSON object, in order; none for anything else.
+priv fn members_of(j: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if j is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k: str = ""
+            k.push(keys.get(i))
+            out.push((k, values.get(i).clone()))
+        }
+    }
+    out
+}
+
+/// The member `key` of a JSON object.
+priv fn member(j: std.json.Value, key: str) -> Option<std.json.Value> {
+    if j.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// The string member `key` of a JSON object; empty when it is not a string.
+priv fn member_str(j: std.json.Value, key: str) -> str {
+    if member(j, key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Object `j` with member `key` set to `v`: in its place when it is there, or last.
+priv fn with_member(j: std.json.Value, key: str, v: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    let found = false
+    for (k, old) in members_of(j) {
+        if k == key {
+            out.push((k.clone(), v.clone()))
+            found = true
+        } else {
+            out.push((k.clone(), old.clone()))
+        }
+    }
+    if !found { out.push((key.clone(), v.clone())) }
+    object_json(out)
+}
+
+/// Object `j` without member `key`.
+priv fn without_member(j: std.json.Value, key: str) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for (k, v) in members_of(j) {
+        if k != key { out.push((k.clone(), v.clone())) }
+    }
+    object_json(out)
+}
+
+/// The widest line `pretty` writes an array or object on, when it fits.
+priv const PRETTY_COLUMNS: u64 = 96
+
+/// `v` as JSON to read: an object or array on one line when it fits in `PRETTY_COLUMNS`, and one
+/// member or item to a line, indented by two, when it does not. The outermost is always spread
+/// out.
+priv fn pretty(v: std.json.Value) -> str {
+    let out: str = ""
+    pretty_into(mut out, v, 0, 0, true)
+    out.push("\n")
+    out
+}
+
+priv fn pretty_into(mut out: str, v: std.json.Value, depth: u64, column: u64, top: bool) {
+    let compact = v.encode()
+    let spread = (v is .List { .. } || v is .Object { .. }) && v.len() > 0 && (top || column + compact.len() > PRETTY_COLUMNS)
+    if !spread {
+        out.push(compact)
+        return
+    }
+    let pad: str = ""
+    for _ in 0..depth + 1 { pad.push("  ") }
+    if v is .Object { .. } {
+        out.push("{\n")
+        let ms = members_of(v)
+        for i in 0..ms.len() {
+            let (k, x) = ms[i]
+            let key = str_json(k).encode()
+            out.push(pad)
+            out.push(key)
+            out.push(": ")
+            pretty_into(mut out, x, depth + 1, pad.len() + key.len() + 2, false)
+            if i + 1 < ms.len() { out.push(",") }
+            out.push("\n")
+        }
+        out.push(pad[0..pad.len() - 2].clone())
+        out.push("}")
+        return
+    }
+    out.push("[\n")
+    let xs = items_of(v)
+    for i in 0..xs.len() {
+        out.push(pad)
+        pretty_into(mut out, xs[i], depth + 1, pad.len(), false)
+        if i + 1 < xs.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push(pad[0..pad.len() - 2].clone())
+    out.push("]")
+}
