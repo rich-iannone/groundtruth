@@ -1,0 +1,703 @@
+/// Publishing: a map, its style and its sources, made a web map to put on any web server, with no
+/// program of its own behind it.
+///
+/// `publish` cuts the style's GeoJSON sources into vector tiles, in one PMTiles archive, and
+/// rewrites the style for MapLibre GL JS, which draws the map in the browser: the tiles in place
+/// of the sources, conditions (`gtx:where`) worked out for each feature and read as filters,
+/// labels and the circles of `"gtx:placement": "center"` placed where a static map places them
+/// (in layers of points made for them), icons drawn from Maki's as a static map draws them, and
+/// labels set in the built-in font. `gtx:sphere` and `gtx:graticule` become GeoJSON, and pictures
+/// are made over for Web Mercator. The page shows the map's title and legend, and a feature's
+/// fields when it is clicked.
+///
+/// A site is a folder (the page, the style, the tiles, MapLibre, the fonts and the pictures),
+/// which a web server sends as it is, or one page that holds all of them, to open from the disk
+/// or send as a file.
+namespace gtx.publish
+
+/// Why a map could not be published. `code` is stable and kebab-case: the codes of
+/// `gtx.render.Error` for the style, of `gtx.tiles.Error` for the tiles and of
+/// `gtx.io.geojson.Error` for a source in the style, or `publish-zoom` (zooms out of range) or
+/// `publish-picture` (a picture that cannot be read or made over).
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// The deepest zoom a site's tiles go to.
+pub const MAX_ZOOM: u64 = 18
+
+/// How to publish a map: its title, shown over it, and the credit for its data, shown under it;
+/// the zooms its tiles are cut for (the last one guessed from the detail of the data when not
+/// given; MapLibre draws the tiles of the last zoom bigger past it); whether it opens as a
+/// globe; whether the site is one page; and the box, in longitude and latitude, it opens on
+/// (that of its data and pictures when not given, or empty).
+@derive(Eq, Show)
+pub struct Options {
+    pub title: str = ""
+    pub attribution: str = ""
+    pub min_zoom: u64 = 0
+    pub max_zoom: Option<u64> = .None
+    pub globe: bool = false
+    pub single: bool = false
+    pub view: Option<gtx.geom.Bbox> = .None
+}
+
+/// A site: its files, by path within it (`index.html` alone for a single page), and for a
+/// folder its tiles' archive, `ARCHIVE_FILE`, in the parts it is written in (`Tiles.parts`); the
+/// tiles it has and their bytes all told, packed, the zooms they are cut for, and notes on what
+/// may need a look: what the web map draws otherwise than a static map, or leaves out.
+pub struct Site {
+    pub files: Vec<(str, Vec<u8>)>
+    pub archive: Vec<Vec<u8>>
+    pub tiles: u64
+    pub tile_bytes: u64
+    pub min_zoom: u64
+    pub max_zoom: u64
+    pub notes: Vec<str>
+}
+
+/// Where in a folder a site's tiles are.
+pub const ARCHIVE_FILE: str = "data.pmtiles"
+
+/// Sources cut into tiles, as a PMTiles archive: its bytes in `parts`, to be written one after
+/// another (the header and directories, then each tile), `size` of them all told; with its tiles,
+/// their bytes, the zooms and notes, as `Site` has them. The parts are not put together, as an
+/// archive of millions of features would be held twice.
+pub struct Tiles {
+    pub parts: Vec<Vec<u8>>
+    pub size: u64
+    pub tiles: u64
+    pub tile_bytes: u64
+    pub min_zoom: u64
+    pub max_zoom: u64
+    pub notes: Vec<str>
+}
+
+/// Adds `text` to `notes`, unless it is there.
+priv fn note(mut notes: Vec<str>, text: str) {
+    if !notes.contains(text) { notes.push(text.clone()) }
+}
+
+/// Whether warning `w`, of reading a style for a static map, is of what a web map draws.
+priv fn web_draws(w: str) -> bool {
+    let drawn: Vec<str> = [
+        "is ignored; set the map's CRS", "are ignored: static maps", "is ignored: static maps",
+        "sources are not supported yet", "layers are not supported yet", "`source-layer` is ignored",
+        "is not supported yet, so it is ignored", "icons are drawn only at points", "only pictures with north up",
+    ]
+    for d in drawn {
+        if std.text.contains(w, d) { return true }
+    }
+    false
+}
+
+/// The first and last zooms to cut tiles for: those `o` gives, the last guessed as `guess` when
+/// it does not.
+priv fn zooms(o: Options, guess: u64) -> (u64, u64) fails { Error } {
+    let last = o.max_zoom ?? std.num.max(guess, o.min_zoom)
+    if last > MAX_ZOOM { fail Error { code: "publish-zoom", message: "the last zoom must be from 0 to $MAX_ZOOM, not $last" } }
+    if o.min_zoom > last { fail Error { code: "publish-zoom", message: "the first zoom, ${o.min_zoom}, is past the last, $last" } }
+    (o.min_zoom, last)
+}
+
+/// Box `b`, in longitude and latitude, held to what Web Mercator reaches; the whole of that when
+/// `b` is empty.
+priv fn mercator_box(b: gtx.geom.Bbox) -> gtx.geom.Bbox {
+    if b.is_empty() { return gtx.geom.Bbox.of(-180.0, -MERCATOR_LAT, 180.0, MERCATOR_LAT) }
+    let s = std.f64.clamp(b.miny, -MERCATOR_LAT, MERCATOR_LAT)
+    let n = std.f64.clamp(b.maxy, -MERCATOR_LAT, MERCATOR_LAT)
+    gtx.geom.Bbox.of(std.f64.max(b.minx, -180.0), s, std.f64.min(b.maxx, 180.0), n)
+}
+
+/// The zoom at which box `b` fills a window 1024 by 768 pixels, from `first` to `last`.
+priv fn fitting_zoom(b: gtx.geom.Bbox, first: u64, last: u64) -> u64 {
+    let wide = (b.maxx - b.minx) / 360.0
+    let high = (mercator_y(b.maxy) - mercator_y(b.miny)) / world_meters()
+    let fit = std.f64.min(if wide > 0.0 { 1024.0 / (512.0 * wide) } else { std.f64.INFINITY }, if high > 0.0 { 768.0 / (512.0 * high) } else { std.f64.INFINITY })
+    if !fit.is_finite() { return last }
+    let z = std.f64.floor(std.f64.log2(fit))
+    if z <= first.to_f64() { first } else if z >= last.to_f64() { last } else { z.to_u64() }
+}
+
+/// What the archive of `t`, cut by `c`, says of itself: its zooms, bounds and middle, and as
+/// metadata its name, credit and layers.
+priv fn about(t: gtx.tiles.Tiler, c: gtx.tiles.Cutting, name: str, attribution: str) -> gtx.tiles.About {
+    let b = mercator_box(t.bounds)
+    let metadata: str = "{\"name\":${str_json(name).encode()},"
+    if attribution != "" { metadata.push("\"attribution\":${str_json(attribution).encode()},") }
+    metadata.push("\"generator\":\"GroundTruth\",\"vector_layers\":${t.vector_layers(c)}}")
+    gtx.tiles.About {
+        min_zoom: c.min_zoom,
+        max_zoom: c.max_zoom,
+        bounds: b,
+        center_zoom: fitting_zoom(b, c.min_zoom, c.max_zoom),
+        center_lon: (b.minx + b.maxx) / 2.0,
+        center_lat: mercator_lat((mercator_y(b.miny) + mercator_y(b.maxy)) / 2.0),
+        metadata,
+    }
+}
+
+/// Layers `t` cut into tiles by `c`, as an archive named `name`, credited with `attribution`.
+priv fn cut_archive(move t: gtx.tiles.Tiler, c: gtx.tiles.Cutting, name: str, attribution: str) -> Tiles fails { Error } {
+    let a = about(t, c, name, attribution)
+    let tiled = try { t.cut(c)? } catch { gtx.tiles.Error { code, message } => fail Error { code, message } }
+    let count = tiled.tiles.len()
+    let parts = gtx.tiles.archive_parts(std.mem.take(mut tiled.tiles), a)
+    let size: u64 = 0
+    for b in parts { size += b.len() }
+    Tiles { parts, size, tiles: count, tile_bytes: tiled.bytes, min_zoom: c.min_zoom, max_zoom: c.max_zoom, notes: tiled.notes.clone() }
+}
+
+/// The archive in `parts`, put together: the parts one after another.
+pub fn archive_bytes(parts: [Vec<u8>]) -> Vec<u8> {
+    let size: u64 = 0
+    for b in parts { size += b.len() }
+    let w = std.bytes.Writer.with_capacity(size)
+    for b in parts { w.push_bytes(b) }
+    w.into_vec()
+}
+
+/// `sources` cut into vector tiles, one layer to each, named as it is, in a PMTiles archive: for
+/// a map of one's own, or to publish in a style of one's own. The sources are used up: each
+/// layer is let go once the tiler has what it needs of it.
+pub fn archive(move sources: Vec<gtx.render.Source>, o: Options) -> Tiles fails { Error } {
+    let none: Vec<gtx.tiles.TileLayer> = []
+    let t = try {
+        let t = gtx.tiles.Tiler.new(none)?
+        sources.reverse()
+        while sources.try_pop() is .Some(s) { t.add_layer(s.name, s.layer, [], true)? }
+        t
+    } catch {
+        gtx.tiles.Error { code, message } => fail Error { code, message },
+    }
+    let (first, last) = zooms(o, t.guess_max_zoom())?
+    cut_archive(t, gtx.tiles.Cutting { min_zoom: first, max_zoom: last }, o.title, o.attribution)?
+}
+
+// Sources.
+
+/// What uses `name` has, among `uses`: left out when the style has no such source.
+priv fn use_of(uses: [(str, Use)], name: str) -> Use {
+    for (n, u) in uses {
+        if n == name { return u.clone() }
+    }
+    .Dropped
+}
+
+/// Source name `name` as a file name: letters, digits, `-`, `_` and `.` kept, and the rest `-`.
+priv fn file_name(name: str) -> str {
+    let out: str = ""
+    for c in std.bytes.of_str(name) {
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        std.text.push_byte(mut out, if kept { c } else { '-' })
+    }
+    if out == "" || out.starts_with(".") { "picture$out" } else { out }
+}
+
+/// Whether `files` has one at `path`.
+priv fn has_file(files: [(str, Vec<u8>)], path: str) -> bool {
+    for (p, _) in files {
+        if p == path { return true }
+    }
+    false
+}
+
+/// Whether a layer of style `doc` that is not hidden draws source `name`.
+priv fn raw_drawn(doc: std.json.Value, name: str) -> bool {
+    for j in items_of(member(doc, "layers") ?? list_json([])) {
+        if member_str(j, "source") != name { continue }
+        let layout = member(j, "layout") ?? object_json([])
+        if member_str(layout, "visibility") != "none" { return true }
+    }
+    false
+}
+
+/// The pictures style `style_text` draws, each by the name of its source and with its `url` as
+/// the style gives it: what to read, relative to the style, and give `publish`.
+pub fn picture_urls(style_text: str) -> Vec<(str, str)> fails { Error } {
+    let text: [u8] = style_text
+    let doc = try { std.json.decode_value_bytes(text, 64)? } catch { _ => fail Error { code: "style-syntax", message: "the style is not valid JSON" } }
+    let out: Vec<(str, str)> = []
+    for (name, j) in members_of(member(doc, "sources") ?? object_json([])) {
+        let url = member_str(j, "url")
+        if member_str(j, "type") == "image" && url != "" && raw_drawn(doc, name) { out.push((name.clone(), url)) }
+    }
+    out
+}
+
+/// Style `style_text` without the layers whose ids `ids` has, nor the sources only they drew: a
+/// map's layers that it hides, left out of its web map, which then has neither them nor their
+/// data. The rest of the style is as it was.
+pub fn without_layers(style_text: str, ids: [str]) -> str fails { Error } {
+    let text: [u8] = style_text
+    let doc = try { std.json.decode_value_bytes(text, 64)? } catch { _ => fail Error { code: "style-syntax", message: "the style is not valid JSON" } }
+    let kept: Vec<std.json.Value> = []
+    let gone: Vec<str> = []
+    let drawn: Vec<str> = []
+    for j in items_of(member(doc, "layers") ?? list_json([])) {
+        let source = member_str(j, "source")
+        let id = member_str(j, "id")
+        let hidden = for i in ids {
+            if i == id { break true }
+        } else {
+            false
+        }
+        if hidden {
+            if !gone.contains(source) { gone.push(source) }
+        } else {
+            kept.push(j.clone())
+            if !drawn.contains(source) { drawn.push(source) }
+        }
+    }
+    let out = with_member(doc, "layers", list_json(kept))
+    if member(doc, "sources") is .Some(raw) {
+        let sources: Vec<(str, std.json.Value)> = []
+        for (name, j) in members_of(raw) {
+            if drawn.contains(name) || !gone.contains(name) { sources.push((name.clone(), j.clone())) }
+        }
+        out = with_member(out, "sources", object_json(sources))
+    }
+    out.encode()
+}
+
+/// What each source of style `doc` becomes on the web, by name, and the GeoJSON ones, to cut into
+/// tiles: their data from `sources`, or from the style when it holds it. Pictures, from
+/// `pictures` by source name, are made over for Web Mercator and added to `files`.
+priv fn read_sources(doc: std.json.Value, st: gtx.render.Style, sources: [gtx.render.Source], pictures: [(str, Vec<u8>)], mut files: Vec<(str, Vec<u8>)>, mut notes: Vec<str>) -> (Vec<(str, Use)>, Vec<Feed>) fails { Error } {
+    let uses: Vec<(str, Use)> = []
+    let feeds: Vec<Feed> = []
+    let raw = member(doc, "sources") ?? object_json([])
+    for (name, j) in members_of(raw) {
+        let t = member_str(j, "type")
+        if t == "geojson" {
+            let given: Option<gtx.table.Layer> = for s in sources {
+                if s.name == name { break .Some(s.layer.clone()) }
+            } else {
+                .None
+            }
+            let layer = given ?? {
+                let data = member(j, "data") ?? object_json([])
+                if !(data is .Object { .. }) {
+                    if raw_drawn(doc, name) { note(mut notes, "source `$name` has no data, so it and its layers are left out") }
+                    uses.push((name.clone(), .Dropped))
+                    continue
+                }
+                let text: [u8] = data.encode()
+                let r = try { gtx.io.geojson.read(text, name.clone())? } catch {
+                    gtx.io.geojson.Error { code, message, .. } => fail Error { code, message: "source `$name`: $message" },
+                }
+                r.layer
+            }
+            layer.name = name.clone()
+            let spread = for g in layer.geoms {
+                if beyond_points(g) { break true }
+            } else {
+                false
+            }
+            uses.push((name.clone(), .Tiled(feeds.len())))
+            feeds.push(Feed { name: name.clone(), layer, wheres: [], spread, labels: false, label_fields: [], centers: false, attribution: member_str(j, "attribution") })
+        } else if t == "gtx:sphere" {
+            uses.push((name.clone(), .Sphere))
+        } else if t == "gtx:graticule" {
+            let step = for spec in st.sources {
+                if spec.name == name { break spec.step }
+            } else {
+                10.0
+            }
+            uses.push((name.clone(), .Graticule(step)))
+        } else if t == "image" {
+            let url = member_str(j, "url")
+            let bytes: Option<Vec<u8>> = for (n, b) in pictures {
+                if n == name { break .Some(b.clone()) }
+            } else {
+                .None
+            }
+            let picture = bytes ?? {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    uses.push((name.clone(), .Kept))
+                } else {
+                    note(mut notes, "source `$name`: its picture, `$url`, was not given, so it and its layers are left out")
+                    uses.push((name.clone(), .Dropped))
+                }
+                continue
+            }
+            let spec: Option<gtx.render.SourceSpec> = for s in st.sources {
+                if s.name == name && s.kind == .Image { break .Some(s.clone()) }
+            } else {
+                .None
+            }
+            // A picture whose corners are not a box is kept as it was given, at its corners.
+            let (file, shown) = if spec is .Some(s) {
+                let (made, b, _) = mercator_picture(name, picture, s.bbox)?
+                (made, b)
+            } else {
+                (picture, gtx.geom.Bbox.empty())
+            }
+            let stem = "pictures/${file_name(name)}"
+            let ext = if is_jpeg(file) { ".jpg" } else { ".png" }
+            let path = "$stem$ext"
+            let k: u64 = 2
+            while has_file(files, path) {
+                path = "$stem-$k$ext"
+                k += 1
+            }
+            files.push((path.clone(), file))
+            uses.push((name.clone(), .Picture(path, shown)))
+        } else {
+            note(mut notes, "source `$name`: the web map reads its `$t` data from where the style says, as it is")
+            uses.push((name.clone(), .Kept))
+        }
+    }
+    (uses, feeds)
+}
+
+/// The fields layer `j` reads in its filter and its paint and layout properties, with those
+/// `parsed`, its layer as read for a static map, reads.
+priv fn layer_fields(j: std.json.Value, parsed: Option<gtx.render.StyleLayer>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["filter", "paint", "layout"] {
+        if member(j, key) is .Some(v) {
+            if key == "filter" { raw_fields(v, mut out) } else {
+                for (_, p) in members_of(v) { raw_fields(p, mut out) }
+            }
+        }
+    }
+    if parsed is .Some(sl) {
+        for f in sl.fields() {
+            if !out.contains(f) { out.push(f.clone()) }
+        }
+    }
+    out
+}
+
+/// The layer of `st` with id `id`, as read for a static map; none for one it left out.
+priv fn parsed_layer(st: gtx.render.Style, id: str) -> Option<gtx.render.StyleLayer> {
+    for sl in st.layers {
+        if sl.id == id { return .Some(sl.clone()) }
+    }
+    .None
+}
+
+/// Readies `feeds` for the layers of style `doc`: a column for each condition (`gtx:where`) a
+/// layer has, of the features that meet it, and whether layers need each source's label points
+/// and middles, and which fields.
+priv fn ready_feeds(doc: std.json.Value, st: gtx.render.Style, uses: [(str, Use)], mut feeds: Vec<Feed>) fails { Error } {
+    let layers = member(doc, "layers") ?? list_json([])
+    for j in items_of(layers) {
+        let k = if use_of(uses, member_str(j, "source")) is .Tiled(k) { k } else { continue }
+        let id = member_str(j, "id")
+        let condition = member_str(j, "gtx:where")
+        if condition != "" && !feeds[k].wheres.contains(condition) {
+            let e = try { gtx.expr.Expr.condition(condition, feeds[k].layer)? } catch {
+                e => fail Error { code: "style-where", message: "layer `$id`: `gtx:where`: ${e.show(condition)}" },
+            }
+            let n = feeds[k].layer.len()
+            let met: Vec<gtx.table.Value> = Vec.with_capacity(n)
+            for r in 0..n { met.push(if e.holds(feeds[k].layer, r) { .Bool(true) } else { .Null }) }
+            let field = where_field(feeds[k].wheres.len())
+            try { feeds[k].layer.add_column(field, met)? } catch { gtx.table.Error { code, message } => fail Error { code, message } }
+            feeds[k].wheres.push(condition.clone())
+        }
+        if reads_labels(j, feeds[k]) {
+            feeds[k].labels = true
+            let wanted = layer_fields(j, parsed_layer(st, id))
+            if condition != "" {
+                for w in 0..feeds[k].wheres.len() {
+                    if feeds[k].wheres[w] == condition { wanted.push(where_field(w)) }
+                }
+            }
+            for f in wanted {
+                if !feeds[k].label_fields.contains(f) { feeds[k].label_fields.push(f.clone()) }
+            }
+        }
+        if reads_centers(j, feeds[k]) { feeds[k].centers = true }
+    }
+}
+
+// The style.
+
+/// The name of the style a map is drawn with when none is given.
+priv const DEFAULT_NAME: str = "GroundTruth default"
+
+/// The built-in font's files in a site.
+priv const REGULAR_FILE: str = "fonts/DejaVuSans.ttf"
+priv const BOLD_FILE: str = "fonts/DejaVuSans-Bold.ttf"
+
+/// Whether `crs`, as a style's `gtx:crs` gives it, is Web Mercator.
+priv fn is_web_mercator(crs: str) -> bool {
+    let c = std.text.upper(std.text.trim(crs))
+    c == "EPSG:3857" || c == "EPSG:900913" || c == "EPSG:3785"
+}
+
+/// The sources of the web map: the tiles, named `tiles` and credited with `attribution`, in
+/// place of the GeoJSON sources, and each other source of `doc` as `uses` says.
+priv fn web_sources(doc: std.json.Value, uses: [(str, Use)], feeds: [Feed], tiles: str, attribution: str) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    if feeds.len() > 0 {
+        let members: Vec<(str, std.json.Value)> = [("type", str_json("vector")), ("url", str_json("pmtiles://$ARCHIVE_FILE"))]
+        if attribution != "" { members.push(("attribution", str_json(attribution))) }
+        out.push((tiles.clone(), object_json(members)))
+    }
+    let raw = member(doc, "sources") ?? object_json([])
+    for (name, j) in members_of(raw) {
+        let made: std.json.Value = match use_of(uses, name) {
+            .Tiled(_) | .Dropped => continue,
+            .Sphere => sphere_source(),
+            .Graticule(step) => graticule_source(step),
+            .Picture(path, b) => {
+                let s = with_member(j, "url", str_json(path))
+                if !b.is_empty() {
+                    let corners = list_json([position_json(b.minx, b.maxy), position_json(b.maxx, b.maxy), position_json(b.maxx, b.miny), position_json(b.minx, b.miny)])
+                    s = with_member(s, "coordinates", corners)
+                }
+                s
+            },
+            .Kept => j.clone(),
+        }
+        let kept: Vec<(str, std.json.Value)> = []
+        for (k, v) in members_of(made) {
+            if !k.starts_with("gtx:") { kept.push((k.clone(), v.clone())) }
+        }
+        out.push((name.clone(), object_json(kept)))
+    }
+    object_json(out)
+}
+
+/// Style `doc` for the web: its sources as `web_sources` makes them, its layers as `r` has them,
+/// the faces of the built-in font they are set in, and what MapLibre draws of the rest (the
+/// camera, the light, the sky).
+priv fn web_style(doc: std.json.Value, sources: std.json.Value, r: Rewritten, o: Options, mut notes: Vec<str>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("version", number_json(8.0))]
+    let kept: Vec<str> = ["name", "metadata", "center", "zoom", "bearing", "pitch", "roll", "light", "sky", "terrain", "transition", "state"]
+    for (k, v) in members_of(doc) {
+        if kept.contains(k) || (k == "projection" && !o.globe) {
+            out.push((k.clone(), v.clone()))
+        } else if k == "gtx:crs" {
+            let crs = v.as_str() ?? ""
+            if !is_web_mercator(crs) { note(mut notes, "the style's `gtx:crs`, `$crs`, is left out: a web map is drawn in Web Mercator, or on a globe") }
+        } else if k == "sprite" {
+            note(mut notes, "the style's `sprite` is left out: icons are drawn from Maki's, by name")
+        }
+    }
+    if o.globe { out.push(("projection", object_json([("type", str_json("globe"))]))) }
+    let faces: Vec<(str, std.json.Value)> = []
+    let ranges = strs_json(gtx.render.font_ranges())
+    for (used, face, file) in [(r.regular, REGULAR_FACE, REGULAR_FILE), (r.bold, BOLD_FACE, BOLD_FILE)] {
+        if used { faces.push((face.clone(), list_json([object_json([("url", str_json(file)), ("unicode-range", ranges.clone())])]))) }
+    }
+    if faces.len() > 0 { out.push(("font-faces", object_json(faces))) }
+    out.push(("sources", sources.clone()))
+    out.push(("layers", list_json(r.layers)))
+    object_json(out)
+}
+
+/// The Maki icons symbol layers over the tiles name, at zooms 0, 8 and 16, by name, each as the
+/// SVG path the page draws it from.
+priv fn icons_json(st: gtx.render.Style, uses: [(str, Use)], feeds: [Feed]) -> std.json.Value {
+    let names: Vec<str> = []
+    for sl in st.layers {
+        if sl.kind != .Symbol || !sl.sets("icon-image") { continue }
+        let k = if use_of(uses, sl.source) is .Tiled(k) { k } else { continue }
+        let l = feeds[k].layer
+        for r in 0..l.len() {
+            for z in [0.0f64, 8.0, 16.0] {
+                let n = sl.text("icon-image", l, r, z, "")
+                if n != "" && !names.contains(n) { names.push(n) }
+            }
+        }
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for n in names {
+        if gtx.render.maki_icon(n) is .Some(i) { out.push((n.clone(), str_json(gtx.render.maki_path(i)))) }
+    }
+    object_json(out)
+}
+
+/// Color `c` as CSS writes it: `#rrggbb`, or `rgba(…)` when it can be seen through.
+priv fn css_color(c: gtx.render.Color) -> str {
+    if c.a >= 1.0 { return c.hex() }
+    "rgba(${c.r}, ${c.g}, ${c.b}, ${number_json(std.f64.round(c.a * 1000.0) / 1000.0).encode()})"
+}
+
+/// The legend of the map's area, line and circle layers over the tiles, as a static map of all
+/// of them, 1024 by 768 pixels, has it: each part's title and keys.
+priv fn legend_json(st: gtx.render.Style, uses: [(str, Use)], feeds: [Feed], mut notes: Vec<str>) -> std.json.Value {
+    let specs: Vec<gtx.render.SourceSpec> = []
+    let sources: Vec<gtx.render.Source> = []
+    for spec in st.sources {
+        if use_of(uses, spec.name) is .Tiled(k) {
+            let s = spec.clone()
+            s.inline = false
+            specs.push(s)
+            sources.push(gtx.render.Source { name: spec.name.clone(), layer: feeds[k].layer.clone() })
+        }
+    }
+    let layers: Vec<gtx.render.StyleLayer> = []
+    for sl in st.layers {
+        let drawn = sl.kind == .Fill || sl.kind == .Line || sl.kind == .Circle
+        if drawn && use_of(uses, sl.source) is .Tiled(_) { layers.push(sl.clone()) }
+    }
+    if layers.len() == 0 { return list_json([]) }
+    let crs = try { gtx.crs.Crs.parse("EPSG:3857")? } catch { gtx.crs.Error { .. } => return list_json([]) }
+    let legend_style = gtx.render.Style { name: st.name.clone(), crs: .None, sources: specs, layers, warnings: [] }
+    let groups = try {
+        let m = gtx.render.LiveMap.open(legend_style, sources, .Some(crs))?
+        let v = m.fit(1024, 768, 40.0, 1.0)?
+        m.legend(v, [])
+    } catch {
+        gtx.render.Error { message, .. } => {
+            note(mut notes, "the map has no legend: $message")
+            return list_json([])
+        },
+    }
+    let out: Vec<std.json.Value> = []
+    for g in groups {
+        let keys: Vec<std.json.Value> = []
+        for key in g.keys {
+            let kind = match key.kind {
+                .Area => "area",
+                .Line => "line",
+                .Circle => "circle",
+            }
+            let dash: Vec<std.json.Value> = []
+            for d in key.dash { dash.push(number_json(d)) }
+            keys.push(object_json([
+                ("label", str_json(key.label)), ("kind", str_json(kind)), ("fill", str_json(css_color(key.fill))),
+                ("stroke", str_json(css_color(key.stroke))), ("width", number_json(key.width)), ("radius", number_json(key.radius)),
+                ("dash", list_json(dash)),
+            ]))
+        }
+        out.push(object_json([("title", str_json(g.title)), ("keys", list_json(keys))]))
+    }
+    list_json(out)
+}
+
+/// MapLibre's script, worker or style sheet, as vendored (gzipped, in base64), unpacked.
+priv fn unpacked_lib(text: str) -> Vec<u8> fails { Error } {
+    let b: [u8] = text
+    let packed = try { std.enc.base64_decode_vec(b, .Standard)? } catch { _ => fail Error { code: "publish-internal", message: "MapLibre, as built in, is not base64" } }
+    try { std.compress.gzip.decompress(packed, std.compress.gzip.DEFAULT_MAX_OUT)? } catch {
+        _ => fail Error { code: "publish-internal", message: "MapLibre, as built in, is not gzipped" },
+    }
+}
+
+/// `text` as bytes.
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    b.to_vec()
+}
+
+/// A web map of style `style_text` (MapLibre's style JSON, as `gtx.render.Style` reads it) over
+/// `sources`, its GeoJSON sources' data by name, and `pictures`, its image sources' files by
+/// name: a site to put on any web server, or one page, as `o` says.
+pub fn publish(style_text: str, sources: [gtx.render.Source], pictures: [(str, Vec<u8>)], o: Options) -> Site fails { Error } {
+    let text: [u8] = style_text
+    let st = try { gtx.render.Style.parse(text)? } catch { gtx.render.Error { code, message } => fail Error { code, message } }
+    // Read as a static map reads it, the style is valid JSON.
+    let doc = try { std.json.decode_value_bytes(text, 64)? } catch { _ => fail Error { code: "style-syntax", message: "the style is not valid JSON" } }
+    let notes: Vec<str> = []
+    for w in st.warnings {
+        if !web_draws(w) { note(mut notes, w) }
+    }
+    let files: Vec<(str, Vec<u8>)> = []
+    let (uses, feeds) = read_sources(doc, st, sources, pictures, mut files, mut notes)?
+    ready_feeds(doc, st, uses, mut feeds)?
+
+    // The tiles: the sources, then the layers made from them, which need the last zoom.
+    let none: Vec<gtx.tiles.TileLayer> = []
+    let t = try {
+        let t = gtx.tiles.Tiler.new(none)?
+        for f in feeds { t.add_layer(f.name, f.layer, [], true)? }
+        t
+    } catch {
+        gtx.tiles.Error { code, message } => fail Error { code, message },
+    }
+    let (first, last) = zooms(o, t.guess_max_zoom())?
+    let derived: Vec<gtx.tiles.TileLayer> = []
+    for f in feeds {
+        if f.labels { derived.push(labels_layer(labels_name(f.name), f.layer, f.label_fields, last)?) }
+        if f.centers { derived.push(centers_layer(centers_name(f.name), f.layer)?) }
+    }
+    for tl in derived {
+        try { t.add(tl)? } catch { gtx.tiles.Error { code, message } => fail Error { code, message } }
+    }
+    let credits: Vec<str> = []
+    if o.attribution != "" { credits.push(o.attribution.clone()) }
+    for f in feeds {
+        if f.attribution != "" && !credits.contains(f.attribution) { credits.push(f.attribution.clone()) }
+    }
+    let attribution = std.text.join(credits, " | ")
+    let name = if o.title != "" { o.title.clone() } else { st.name.clone() }
+    let bounds = t.bounds
+    let cut = cut_archive(t, gtx.tiles.Cutting { min_zoom: first, max_zoom: last }, name, attribution)?
+    for n in cut.notes { note(mut notes, n) }
+
+    // The style.
+    let raw_names: Vec<str> = []
+    for (n, _) in members_of(member(doc, "sources") ?? object_json([])) { raw_names.push(n.clone()) }
+    let tiles_name: str = "gtx-tiles"
+    let k: u64 = 2
+    while raw_names.contains(tiles_name) {
+        tiles_name = "gtx-tiles-$k"
+        k += 1
+    }
+    let r = rewrite_layers(doc, st, uses, feeds, tiles_name, mut notes)
+    let style = web_style(doc, web_sources(doc, uses, feeds, tiles_name, attribution), r, o, mut notes)
+    // The map opens on its data and pictures, or on the world.
+    for (_, u) in uses {
+        if u is .Picture(_, b) { bounds = bounds.union(b) }
+    }
+    if o.view is .Some(v) {
+        if !v.is_empty() { bounds = v }
+    }
+    bounds = mercator_box(bounds)
+    if r.regular { files.push((REGULAR_FILE, gtx.render.font_file(.Regular))) }
+    if r.bold { files.push((BOLD_FILE, gtx.render.font_file(.Bold))) }
+
+    let titles: Vec<(str, std.json.Value)> = []
+    for (id, title) in r.titles { titles.push((id.clone(), str_json(title))) }
+    let config: Vec<(str, std.json.Value)> = [
+        ("title", str_json(o.title)),
+        ("attribution", str_json(if feeds.len() == 0 { o.attribution.clone() } else { "" })),
+        ("bounds", list_json([number_json(bounds.minx), number_json(bounds.miny), number_json(bounds.maxx), number_json(bounds.maxy)])),
+        ("maxzoom", number_json(last.to_f64())),
+        ("single", bool_json(o.single)),
+        ("legend", legend_json(st, uses, feeds, mut notes)),
+        ("pick", strs_json(r.pick)),
+        ("titles", object_json(titles)),
+        ("icons", icons_json(st, uses, feeds)),
+    ]
+    let page_title = if o.title != "" { o.title.clone() } else if st.name != "" && st.name != DEFAULT_NAME { st.name.clone() } else { "Map" }
+    let site = Site { files: [], archive: [], tiles: cut.tiles, tile_bytes: cut.tile_bytes, min_zoom: first, max_zoom: last, notes }
+    if o.single {
+        let parts: Vec<(str, str)> = [("gtx-lib", MAPLIBRE_JS), ("gtx-worker", MAPLIBRE_WORKER), ("gtx-tiles", std.enc.base64_str(archive_bytes(cut.parts), .Standard))]
+        let places: Vec<(str, std.json.Value)> = []
+        for i in 0..files.len() {
+            let id = "gtx-file-$i"
+            places.push((files[i].0.clone(), str_json(id)))
+            parts.push((id, std.enc.base64_str(files[i].1, .Standard)))
+        }
+        config.push(("style", style))
+        config.push(("files", object_json(places)))
+        let css = std.text.from_utf8_lossy(unpacked_lib(MAPLIBRE_CSS)?)
+        css.push("\n")
+        css.push(GTX_MAP_CSS)
+        site.files.push(("index.html", text_bytes(single_page(page_title, object_json(config).encode(), css, parts))))
+        return site
+    }
+    site.files.push(("index.html", text_bytes(folder_page(page_title, object_json(config).encode()))))
+    site.files.push(("style.json", text_bytes(pretty(style))))
+    site.files.push(("lib/maplibre-gl.mjs", unpacked_lib(MAPLIBRE_JS)?))
+    site.files.push(("lib/maplibre-gl-worker.mjs", unpacked_lib(MAPLIBRE_WORKER)?))
+    site.files.push(("lib/maplibre-gl.css", unpacked_lib(MAPLIBRE_CSS)?))
+    site.files.push(("lib/gtx-map.js", text_bytes(GTX_MAP_JS)))
+    site.files.push(("lib/gtx-map.css", text_bytes(GTX_MAP_CSS)))
+    site.files.push(("lib/LICENSE-MapLibre.txt", text_bytes(MAPLIBRE_LICENSE)))
+    site.files.push(("lib/LICENSE-Maki.txt", text_bytes(MAKI_LICENSE)))
+    if r.regular || r.bold { site.files.push(("fonts/LICENSE-DejaVu.txt", text_bytes(DEJAVU_LICENSE))) }
+    for f in files { site.files.push(f.clone()) }
+    site.archive = std.mem.take(mut cut.parts)
+    site
+}
