@@ -313,13 +313,37 @@ priv fn directories(entries: [Entry]) -> (Vec<u8>, Vec<u8>) {
 /// A PMTiles archive of `tiles` (each tile and its bytes as they are to be kept, gzip packed),
 /// with what `about` says. Tiles with the same bytes are kept once.
 pub fn write_archive(tiles: [(TileId, Vec<u8>)], about: About) -> Vec<u8> {
+    let (head, kept) = archive_head(tiles, about)
+    let size = head.len()
+    for i in kept { size += tiles[i].1.len() }
+    let w = std.bytes.Writer.with_capacity(size)
+    w.push_bytes(head)
+    for i in kept { w.push_bytes(tiles[i].1) }
+    w.into_vec()
+}
+
+/// The archive `write_archive` writes, in the parts it is written in, one after another: its
+/// header and directories, then each tile kept. For an archive too big to put together in memory
+/// as well as its tiles; the tiles are used up.
+pub fn archive_parts(move tiles: Vec<(TileId, Vec<u8>)>, about: About) -> Vec<Vec<u8>> {
+    let (head, kept) = archive_head(tiles, about)
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(kept.len() + 1)
+    parts.push(head)
+    for i in kept { parts.push(std.mem.take(mut tiles[i].1)) }
+    parts
+}
+
+/// The header and directories of an archive of `tiles`, and which tiles follow them, in order.
+priv fn archive_head(tiles: [(TileId, Vec<u8>)], about: About) -> (Vec<u8>, Vec<u64>) {
     let order: Vec<(u64, u64)> = []
     for i in 0..tiles.len() {
         let (t, _) = tiles[i]
         order.push((t.key(), i))
     }
     order.sort_by_key { e => e.0 }
-    let data = std.bytes.Writer.new()
+    // The tiles' places in the data, and which tiles are kept there.
+    let data_len: u64 = 0
+    let kept: Vec<u64> = []
     let seen: Map<Vec<u8>, (u64, u64)> = Map.new()
     let entries: Vec<Entry> = []
     let addressed: u64 = 0
@@ -330,8 +354,9 @@ pub fn write_archive(tiles: [(TileId, Vec<u8>)], about: About) -> Vec<u8> {
         let (offset, length) = if seen.lookup(digest) is .Some(at) {
             at
         } else {
-            let at = (data.len(), bytes.len())
-            data.push_bytes(bytes)
+            let at = (data_len, bytes.len())
+            data_len += bytes.len()
+            kept.push(i)
             seen.insert(digest, at)
             at
         }
@@ -349,10 +374,10 @@ pub fn write_archive(tiles: [(TileId, Vec<u8>)], about: About) -> Vec<u8> {
     let meta_at = root_at + root.len()
     let leaves_at = meta_at + meta.len()
     let data_at = leaves_at + leaves.len()
-    let w = std.bytes.Writer.with_capacity(data_at + data.len())
+    let w = std.bytes.Writer.with_capacity(data_at)
     w.push_bytes(std.bytes.of_str("PMTiles"))
     w.push_u8(3)
-    for v in [root_at, root.len(), meta_at, meta.len(), leaves_at, leaves.len(), data_at, data.len(), addressed, entries.len(), seen.len()] { w.push_u64_le(v) }
+    for v in [root_at, root.len(), meta_at, meta.len(), leaves_at, leaves.len(), data_at, data_len, addressed, entries.len(), kept.len()] { w.push_u64_le(v) }
     w.push_u8(1)
     w.push_u8(PACKED_GZIP.to_u8())
     w.push_u8(PACKED_GZIP.to_u8())
@@ -370,8 +395,7 @@ pub fn write_archive(tiles: [(TileId, Vec<u8>)], about: About) -> Vec<u8> {
     w.push_bytes(root)
     w.push_bytes(meta)
     w.push_bytes(leaves)
-    w.push_bytes(data.into_vec())
-    w.into_vec()
+    (w.into_vec(), kept)
 }
 
 /// `bytes` gzip packed, as archives keep tiles: as they are when they already are.
