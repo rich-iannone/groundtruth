@@ -1,0 +1,295 @@
+namespace gtx.io.kml
+
+priv fn read_str(text: str) -> Read fails { Error } {
+    let bytes: [u8] = text
+    read(bytes, "t")?
+}
+
+priv fn error_of(text: str) -> Error {
+    let bytes: [u8] = text
+    try {
+        let _ = read(bytes, "t")?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn c(x: f64, y: f64) -> gtx.geom.Coord { gtx.geom.xy(x, y) }
+
+test "placemarks read with their folders, times and data" {
+    let r = read_str(r##"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:atom="http://www.w3.org/2005/Atom">
+<Document><name>Trip</name><atom:name>not read</atom:name>
+<Schema name="stop" id="stop"><SimpleField name="rank" type="int"/><SimpleField name="open" type="bool"/></Schema>
+<Folder><name>Day 1</name>
+  <Folder><name>Morning</name>
+    <Placemark id="p1"><name>Caf&#233;</name><description><![CDATA[<b>good</b>]]></description>
+      <TimeStamp><when>2026-05-01T09:00:00Z</when></TimeStamp>
+      <ExtendedData><SchemaData schemaUrl="#stop"><SimpleData name="rank">2</SimpleData><SimpleData name="open">1</SimpleData></SchemaData>
+        <Data name="note"><value>window seat</value></Data></ExtendedData>
+      <Point><coordinates> 2.35 , 48.85 </coordinates></Point></Placemark>
+  </Folder>
+  <Placemark><name>Walk</name><TimeSpan><begin>2026-05-01</begin><end>2026-05-02</end></TimeSpan>
+    <LineString><coordinates>2.35,48.85 2.36,48.86
+      2.37,48.87</coordinates></LineString></Placemark>
+</Folder>
+<Placemark><ExtendedData><SchemaData schemaUrl="#stop"><SimpleData name="rank">x</SimpleData></SchemaData></ExtendedData></Placemark>
+</Document></kml>"##)?
+    let l = r.layer
+    assert l.len() == 3
+    assert l.crs.is_wgs84_lonlat()
+    let names: Vec<str> = []
+    for f in l.fields { names.push("${f.name}:${f.kind.name()}") }
+    let want: Vec<str> = ["name:string", "description:string", "folder:string", "timestamp:string", "begin:string", "end:string", "rank:string", "open:bool", "note:string"]
+    assert names == want
+    assert l.value(0, "name") == .Str("Café")
+    assert l.value(0, "description") == .Str("<b>good</b>")
+    assert l.value(0, "folder") == .Str("Day 1/Morning")
+    assert l.value(1, "folder") == .Str("Day 1")
+    assert l.value(2, "folder") == .Null
+    assert l.value(0, "timestamp") == .Str("2026-05-01T09:00:00Z")
+    assert l.value(1, "begin") == .Str("2026-05-01") && l.value(1, "end") == .Str("2026-05-02")
+    assert l.value(0, "rank") == .Str("2") && l.value(2, "rank") == .Str("x")
+    assert l.value(0, "open") == .Bool(true) && l.value(1, "open") == .Null
+    assert l.value(0, "note") == .Str("window seat")
+    assert l.ids[0] == .Str("p1") && l.ids[1] == .Null
+    assert l.geoms[0] == .Point(c(2.35, 48.85))
+    assert l.geoms[1] == .LineString([c(2.35, 48.85), c(2.36, 48.86), c(2.37, 48.87)])
+    assert l.geoms[2] == .Empty
+    assert r.warnings == ["the Schema declares field `rank` int, but not all its values are; it was read as a string"]
+}
+
+test "a Document in the Document is a folder" {
+    let r = read_str(r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document id="root"><name>All</name>
+<Document id="a"><name>rivers</name><Placemark><name>Nile</name></Placemark>
+  <Folder><name>dry</name><Document><name>wadis</name><Placemark><name>Hadramawt</name></Placemark></Document></Folder></Document>
+<Placemark><name>loose</name></Placemark>
+</Document></kml>"#)?
+    let l = r.layer
+    assert l.len() == 3
+    assert l.value(0, "folder") == .Str("rivers") && l.value(1, "folder") == .Str("rivers/dry/wadis") && l.value(2, "folder") == .Null
+    assert l.value(1, "name") == .Str("Hadramawt")
+}
+
+test "polygons, altitudes, multigeometries and tracks read" {
+    let r = read_str(r#"<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2"><Document>
+<Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0,5 4,0,5 4,4,5 0,4,5 0,0,5</coordinates></LinearRing></outerBoundaryIs>
+  <innerBoundaryIs><LinearRing><coordinates>1,1 1,2 2,2 1,1</coordinates></LinearRing></innerBoundaryIs></Polygon></Placemark>
+<Placemark><MultiGeometry><Point><coordinates>1,1</coordinates></Point><Point><coordinates>2,2</coordinates></Point></MultiGeometry></Placemark>
+<Placemark><MultiGeometry><Point><coordinates>1,1</coordinates></Point><LineString><coordinates>0,0 1,1</coordinates></LineString></MultiGeometry></Placemark>
+<Placemark><gx:Track><when>2026-05-01T09:00:00Z</when><when>2026-05-01T09:01:00Z</when><gx:coord>1 2 3</gx:coord><gx:coord>4 5 6</gx:coord></gx:Track></Placemark>
+<Placemark><Point><coordinates>1,two</coordinates></Point></Placemark>
+</Document></kml>"#)?
+    let l = r.layer
+    assert l.dims == .XYZ
+    assert l.geoms[0] == .Polygon([
+        [gtx.geom.xyz(0.0, 0.0, 5.0), gtx.geom.xyz(4.0, 0.0, 5.0), gtx.geom.xyz(4.0, 4.0, 5.0), gtx.geom.xyz(0.0, 4.0, 5.0), gtx.geom.xyz(0.0, 0.0, 5.0)],
+        [c(1.0, 1.0), c(1.0, 2.0), c(2.0, 2.0), c(1.0, 1.0)],
+    ])
+    assert l.geoms[1] == .MultiPoint([c(1.0, 1.0), c(2.0, 2.0)])
+    assert l.geoms[2] == .Collection([.Point(c(1.0, 1.0)), .LineString([c(0.0, 0.0), c(1.0, 1.0)])])
+    assert l.geoms[3] == .LineString([gtx.geom.xyz(1.0, 2.0, 3.0), gtx.geom.xyz(4.0, 5.0, 6.0)])
+    assert l.geoms[4] == .Empty
+    let want: Vec<str> = [
+        "9 positions have no altitude where others have one, and were given 0",
+        "1 placemark has coordinates that do not read, so it has no geometry",
+    ]
+    assert r.warnings == want
+}
+
+test "network links are never followed, and overlays and models are left out" {
+    let r = read_str(r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+<NetworkLink><name>remote</name><Link><href>https://example.com/more.kml</href></Link></NetworkLink>
+<GroundOverlay><name>scan</name><Icon><href>scan.png</href></Icon></GroundOverlay>
+<Placemark><name>house</name><Model><Location><longitude>1</longitude><latitude>2</latitude></Location></Model></Placemark>
+<Placemark><name>kept</name><Point><coordinates>1,2</coordinates></Point></Placemark>
+</Document></kml>"#)?
+    assert r.layer.len() == 2
+    assert r.layer.value(1, "name") == .Str("kept")
+    assert r.layer.geoms[0] == .Empty
+    let want: Vec<str> = [
+        "1 network link was not followed; GroundTruth reads only what is in the file",
+        "1 overlay was left out; GroundTruth reads KML's placemarks",
+        "1 3D model was left out; GroundTruth reads KML's points, lines and polygons",
+    ]
+    assert r.warnings == want
+}
+
+test "what is not KML fails" {
+    let e = error_of("<gpx version=\"1.1\"/>")
+    assert e.code == "kml-invalid" && e.message == "the file is not KML: its root element is <gpx>, not <kml>"
+    let s = error_of("<kml>\n<Document></kml>")
+    assert s.code == "kml-syntax" && std.text.contains(s.message, "line 2, column 11")
+    assert error_of("<?xml version=\"1.0\" encoding=\"EUC-JP\"?><kml/>").code == "kml-encoding"
+    let members: Vec<gtx.project.Member> = [gtx.project.Member { path: "images/a.png", bytes: [1u8, 2u8] }]
+    let zip = gtx.project.zip(members, "")?
+    let k = try {
+        let _ = read(zip, "t")?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert k.code == "kmz-invalid" && k.message == "the KMZ has no KML file in it"
+}
+
+test "KMZ is read from its doc.kml" {
+    let members: Vec<gtx.project.Member> = [
+        gtx.project.Member { path: "other.kml", bytes: std.bytes.of_str("<kml><Placemark><name>other</name></Placemark></kml>") },
+        gtx.project.Member { path: "files/pic.png", bytes: [1u8, 2u8, 3u8] },
+        gtx.project.Member { path: "doc.kml", bytes: std.bytes.of_str("<kml><Placemark><name>main</name><Point><coordinates>1,2</coordinates></Point></Placemark></kml>") },
+    ]
+    let zip = gtx.project.zip(members, "2026-05-01T00:00:00Z")?
+    let r = read(zip, "t")?
+    assert r.layer.len() == 1 && r.layer.value(0, "name") == .Str("main")
+    assert r.warnings == ["the KMZ has 1 other KML file besides `doc.kml`, which was not read"]
+    assert gtx.project.zip_paths(zip)? == ["other.kml", "files/pic.png", "doc.kml"]
+    assert gtx.project.unzip_file(zip, "files/pic.png", 10)? == [1u8, 2u8, 3u8]
+    let large = try {
+        let _ = gtx.project.unzip_file(zip, "doc.kml", 10)?
+        ""
+    } catch {
+        gtx.project.Error { code, .. } => code,
+    }
+    assert large == "zip-large"
+}
+
+test "a KMZ's network links to KML files in it are read, as GDAL writes its layers" {
+    let members: Vec<gtx.project.Member> = [
+        gtx.project.Member { path: "doc.kml", bytes: std.bytes.of_str(r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document id="root_doc">
+<NetworkLink><name>rivers</name><Link><href>layers/rivers.kml</href></Link></NetworkLink>
+<NetworkLink><name>again</name><Link><href>./layers/rivers.kml</href></Link></NetworkLink>
+<NetworkLink><name>remote</name><Link><href>https://example.com/more.kml</href></Link></NetworkLink>
+<NetworkLink><name>above</name><Url><href>../other.kml</href></Url></NetworkLink>
+</Document></kml>"#) },
+        gtx.project.Member { path: "layers/rivers.kml", bytes: std.bytes.of_str(r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document id="rivers"><name>rivers</name>
+<Placemark id="rivers.1"><name>Nile</name><Point><coordinates>31,30</coordinates></Point></Placemark>
+<Folder><name>more</name><NetworkLink><name>dry</name><Link><href>wadis.kml</href></Link></NetworkLink></Folder>
+</Document></kml>"#) },
+        gtx.project.Member { path: "layers/wadis.kml", bytes: std.bytes.of_str("<kml><Placemark><name>Hadramawt</name></Placemark><NetworkLink><Link><href>../doc.kml</href></Link></NetworkLink></kml>") },
+        gtx.project.Member { path: "other.kml", bytes: std.bytes.of_str("<kml><Placemark><name>other</name></Placemark></kml>") },
+    ]
+    let zip = gtx.project.zip(members, "")?
+    let r = read(zip, "t")?
+    let l = r.layer
+    assert l.len() == 2
+    assert l.value(0, "name") == .Str("Nile") && l.value(0, "folder") == .Str("rivers") && l.ids[0] == .Str("rivers.1")
+    assert l.value(1, "name") == .Str("Hadramawt") && l.value(1, "folder") == .Str("rivers/more/dry")
+    assert l.geoms[0] == .Point(c(31.0, 30.0))
+    let want: Vec<str> = [
+        "2 network links were not followed; GroundTruth reads only what is in the file",
+        "the KMZ has 1 other KML file besides `doc.kml` and those it links to, which was not read",
+    ]
+    assert r.warnings == want
+}
+
+priv fn sample() -> gtx.table.Layer {
+    let l = gtx.table.Layer.new("Parks & <Rec>", gtx.crs.Crs.wgs84())
+    l.fields = [
+        gtx.table.Field { name: "Name", kind: .Str },
+        gtx.table.Field { name: "folder", kind: .Str },
+        gtx.table.Field { name: "area", kind: .Float },
+        gtx.table.Field { name: "trees", kind: .Int },
+        gtx.table.Field { name: "big", kind: .Int },
+        gtx.table.Field { name: "open", kind: .Bool },
+    ]
+    l.columns = [
+        [.Str("Oak \"Hill\""), .Str("River & Pond"), .Null],
+        [.Str("North/East"), .Null, .Str("North")],
+        [.Float(1.5), .Float(0.0 / 0.0), .Float(2.0)],
+        [.Int(10), .Null, .Int(3)],
+        [.Int(5000000000), .Int(1), .Null],
+        [.Bool(true), .Bool(false), .Null],
+    ]
+    l.geoms = [
+        .Polygon([[c(0.0, 0.0), c(0.0, 4.0), c(4.0, 4.0), c(4.0, 0.0), c(0.0, 0.0)], [c(1.0, 1.0), c(2.0, 1.0), c(2.0, 2.0), c(1.0, 1.0)]]),
+        .MultiLineString([[c(0.0, 0.0), c(1.0, 1.0)], [c(2.0, 2.0), c(3.0, 3.0)]]),
+        .Point(c(1.25, -3.5)),
+    ]
+    l.ids = [.Str("oak"), .Int(7), .Null]
+    l
+}
+
+test "a layer is written as KML, with a Schema and folders" {
+    let w = write(sample(), WriteOptions.defaults())?
+    let text = std.text.from_utf8_lossy(w.bytes)
+    assert std.text.starts_with(text, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n<Document>\n<name>Parks &amp; &lt;Rec&gt;</name>\n")
+    assert std.text.contains(text, "<Schema name=\"Parks &amp; &lt;Rec&gt;\" id=\"Parks____Rec_\">\n<SimpleField name=\"area\" type=\"double\"/>\n<SimpleField name=\"trees\" type=\"int\"/>\n<SimpleField name=\"big\" type=\"double\"/>\n<SimpleField name=\"open\" type=\"bool\"/>\n</Schema>\n")
+    // Placemarks with no folder come first, then each folder's, outermost first.
+    let river = (try { std.text.find(text, "River")? }).ok() ?? 0
+    let north = (try { std.text.find(text, "<Folder>\n<name>North</name>")? }).ok() ?? 0
+    let east = (try { std.text.find(text, "<Folder>\n<name>East</name>")? }).ok() ?? 0
+    let oak = (try { std.text.find(text, "Oak")? }).ok() ?? 0
+    assert river > 0 && river < north && north < east && east < oak
+    assert std.text.contains(text, "<Placemark id=\"oak\">\n<name>Oak \"Hill\"</name>\n<ExtendedData><SchemaData schemaUrl=\"#Parks____Rec_\"><SimpleData name=\"area\">1.5</SimpleData><SimpleData name=\"trees\">10</SimpleData><SimpleData name=\"big\">5000000000</SimpleData><SimpleData name=\"open\">true</SimpleData></SchemaData></ExtendedData>\n")
+    // The outer ring is wound counterclockwise and the hole clockwise.
+    assert std.text.contains(text, "<Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 4,0 4,4 0,4 0,0</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates>1,1 2,2 2,1 1,1</coordinates></LinearRing></innerBoundaryIs></Polygon>")
+    assert std.text.contains(text, "<MultiGeometry><LineString><coordinates>0,0 1,1</coordinates></LineString><LineString><coordinates>2,2 3,3</coordinates></LineString></MultiGeometry>")
+    // A float that is not finite is left out, as a null is.
+    assert std.text.contains(text, "<name>River &amp; Pond</name>\n<ExtendedData><SchemaData schemaUrl=\"#Parks____Rec_\"><SimpleData name=\"big\">1</SimpleData><SimpleData name=\"open\">false</SimpleData></SchemaData></ExtendedData>\n")
+    assert w.warnings == ["1 feature id was left out, since a KML id is a name, which starts with a letter"]
+}
+
+test "KML written reads back as it was" {
+    let l = sample()
+    let back = read(write(l, WriteOptions.defaults())?.bytes, "back")?.layer
+    assert back.len() == 3
+    // Placemarks come in the order of their folders.
+    assert back.value(0, "name") == .Str("River & Pond") && back.value(1, "name") == .Null
+    assert back.value(1, "folder") == .Str("North") && back.value(2, "folder") == .Str("North/East")
+    assert back.value(2, "name") == .Str("Oak \"Hill\"")
+    assert back.value(2, "area") == .Float(1.5) && back.value(2, "trees") == .Int(10) && back.value(2, "open") == .Bool(true)
+    assert back.value(2, "big") == .Float(5000000000.0)
+    assert back.value(0, "area") == .Null && back.value(1, "trees") == .Int(3)
+    assert back.geoms[0] == l.geoms[1] && back.geoms[1] == l.geoms[2]
+    assert back.ids[2] == .Str("oak") && back.ids[0] == .Null
+}
+
+test "times, altitudes and control characters are written" {
+    let l = gtx.table.Layer.new("", gtx.crs.Crs.wgs84())
+    l.dims = .XYZM
+    l.fields = [
+        gtx.table.Field { name: "timestamp", kind: .Str },
+        gtx.table.Field { name: "begin", kind: .Str },
+        gtx.table.Field { name: "note", kind: .Str },
+    ]
+    l.columns = [[.Str("2026-05-01"), .Str("2026-05-02")], [.Null, .Str("2026-05-03")], [.Str("a\u{1}b\r\nc"), .Null]]
+    l.geoms = [.Point(gtx.geom.xyzm(1.0, 2.0, 3.0, 4.0)), .LineString([gtx.geom.xyzm(0.0, 0.0, 1.0, 0.0), gtx.geom.xyzm(1.0, 1.0, 2.0, 0.0)])]
+    l.ids = [.Null, .Null]
+    let w = write(l, WriteOptions { digits: .Fixed(1) })?
+    let text = std.text.from_utf8_lossy(w.bytes)
+    assert !std.text.contains(text, "<name>")
+    assert std.text.contains(text, "<Schema name=\"layer\" id=\"layer\">")
+    assert std.text.contains(text, "<TimeStamp><when>2026-05-01</when></TimeStamp>\n<ExtendedData><SchemaData schemaUrl=\"#layer\"><SimpleData name=\"note\">ab&#13;\nc</SimpleData></SchemaData></ExtendedData>\n<Point><coordinates>1,2,3</coordinates></Point>")
+    assert std.text.contains(text, "<TimeSpan><begin>2026-05-03</begin></TimeSpan>\n<LineString><coordinates>0,0,1 1,1,2</coordinates></LineString>")
+    let want: Vec<str> = [
+        "1 feature has a timestamp and a time span, and a placemark has one or the other, so the timestamp was left out",
+        "KML has no place for M values, so the layer's were left out",
+    ]
+    assert w.warnings == want
+    let back = read(w.bytes, "back")?.layer
+    assert back.value(0, "note") == .Str("ab\r\nc")
+    assert back.dims == .XYZ
+}
+
+test "a layer in another CRS is reprojected to longitude and latitude" {
+    let mercator = try { gtx.crs.Crs.parse("EPSG:3857")? } catch { gtx.crs.Error { .. } => gtx.crs.Crs.wgs84() }
+    let l = gtx.table.Layer.new("m", mercator)
+    l.geoms = [.Point(c(111319.49079327357, 0.0)), .Point(c(0.0 / 0.0, 0.0))]
+    l.ids = [.Null, .Null]
+    let w = write(l, WriteOptions { digits: .Fixed(6) })?
+    let text = std.text.from_utf8_lossy(w.bytes)
+    assert std.text.contains(text, "<Point><coordinates>1,0</coordinates></Point>")
+    assert w.warnings.len() == 2
+    assert w.warnings[0] == "KML is always longitude and latitude on WGS 84, so the layer was reprojected from EPSG:3857 (WGS 84 / Pseudo-Mercator)"
+    assert w.warnings[1] == "1 geometry was left out, since not all its positions reproject to longitude and latitude"
+    assert std.text.contains(text, "<Placemark>\n</Placemark>")
+}
+
+test "KMZ is written as a zip of doc.kml" {
+    let w = write_kmz(sample(), WriteOptions.defaults(), "2026-05-01T12:00:00Z")?
+    assert gtx.project.zip_paths(w.bytes)? == ["doc.kml"]
+    let back = read(w.bytes, "back")?
+    assert back.layer.len() == 3 && back.warnings.len() == 0
+    assert w.warnings.len() == 1
+}
