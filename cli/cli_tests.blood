@@ -45,8 +45,8 @@ test "help, the version, and unknown commands" {
         let none: Vec<str> = []
         let top = ran(none)?
         assert top.code == 0 && top.out.starts_with("gtx is the GroundTruth command line: it reads and writes vector layers and rasters.") && top.err == ""
-        assert std.text.contains(top.out, "\n  clip                  Keeps the parts of features inside a bounding box, or inside the\n                        polygons of another layer;")
-        assert std.text.contains(top.out, "\n  render                Draws layers as a map, in SVG or PNG.\n")
+        assert std.text.contains(top.out, "\n  clip                   Keeps the parts of features inside a bounding box, or inside the\n                         polygons of another layer;")
+        assert std.text.contains(top.out, "\n  render                 Draws layers as a map, in SVG or PNG.\n")
         assert ran(["help"])?.out == top.out && ran(["--help"])?.out == top.out
         assert ran(["--version"])? == Ran { code: 0, out: "gtx 0.1.0\n", err: "" }
         let unknown = ran(["clp", "x.geojson"])?
@@ -127,11 +127,11 @@ test "the command line is checked before anything is read" {
         assert ran(["info", "a.geojson", "b.geojson"])?.err.starts_with("error[usage]: `gtx info` takes one INPUT, not a.geojson b.geojson\n")
         assert ran(["clip", "a.geojson", "b.geojson", "-o", "c.geojson", "--bbox", "0,0,1,1"])?.err.starts_with("error[usage]: give OUTPUT or `-o`, not both\n")
         assert ran(["clip", "a.geojson", "--bbox", "0,0,1,1", "--json"])?.err.starts_with("error[usage]: `--json` prints the report on standard output")
-        let kml = ran(["info", "a.kml"])?
-        assert kml.code == 1 && kml.err.starts_with("error[format-unsupported]: GroundTruth cannot read .kml files yet;")
+        let gml = ran(["info", "a.gml"])?
+        assert gml.code == 1 && gml.err.starts_with("error[format-unsupported]: GroundTruth cannot read .gml files yet;")
         assert ran(["info", "a.dbf"])?.err.starts_with("error[usage]: `a.dbf` is one of the files of a shapefile; give its .shp\n")
         assert ran(["info", "a.xyz"])?.err.starts_with("error[usage]: cannot tell the format of `a.xyz` from its name; give `--input-format`")
-        assert ran(["info", "a.dat", "--input-format", "kml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp, fgb, gpkg, parquet, arrow or arrows, not `kml`")
+        assert ran(["info", "a.dat", "--input-format", "gml"])?.err.starts_with("error[usage]: `--input-format` is geojson, geojsonl, csv, tsv, shp, fgb, gpkg, parquet, arrow, arrows, kml, kmz or gpx, not `gml`")
         // A shapefile is several files, so it cannot come through a pipe; OUTPUT is checked first.
         assert ran(["info", "-", "--input-format", "shp"])?.err.starts_with("error[usage]: a shapefile is several files, so it cannot be read from standard input")
         let piped = ran(["select", "nope.shp", "--fields", "NAME", "--format", "shp"])?
@@ -396,6 +396,22 @@ test "the analysis toolbox overlays and joins layers, and split writes a folder 
         assert std.text.contains(help, "\nUsage: gtx split INPUT OUTPUT --with FILE --field TEXT [OPTIONS]\n") && std.text.contains(help, "\n  OUTPUT                 The directory to write the layers to, ")
         assert lines_fit(help)
         assert std.text.contains(ran(["ops"])?.out, " vector.split@1, writes a folder of layers\n")
+        // A table of amounts has no geometry, so a CSV of it has no columns for one.
+        let tab = ran(["tabulate-intersection", "countries.geojson", "wet.csv", "--with", "lakes.geojson", "--zone", "NAME"])?
+        assert tab == Ran { code: 0, out: "", err: "tabulated the area, in square km, of `lakes` in each of 177 zones by `NAME`: 17 rows, 17 of the zones with some\nwrote wet.csv (17 features)\n" }
+        let wet_rows = std.text.split(text_of(std.sys.Fs.read("wet.csv")?), "\n")
+        assert wet_rows[0] == "NAME,area,percent" && wet_rows[1].starts_with("Tanzania,54662.844")
+        assert ran(["tabulate-intersection", "countries.geojson", "--with", "lakes.geojson", "--class", "nme"])?.err == "error[tabulate-field]: `lakes` has no field `nme`; did you mean `name`?\n"
+        // H3's cells, drawn as polygons with their indexes.
+        let cells = ran(["h3-bin", "places.csv", "cells.geojson", "--resolution", "2", "--stats", "pop_max:sum", "--json"])?
+        assert cells.code == 0 && cells.out == "{\"op\":\"vector.h3_bin@1\",\"features_in\":243,\"features_out\":211,\"resolution\":2,\"cells\":211,\"by_centroid\":0}\n"
+        let binned = gtx.io.geojson.read(std.sys.Fs.read("cells.geojson")?, "cells")?.layer
+        assert binned.len() == 211 && binned.field_index("h3") is .Some(_) && binned.field_index("sum_pop_max") is .Some(_)
+        let grid = ran(["h3-grid", "lakes.geojson", "--resolution", "16"])?
+        assert grid.code == 2 && grid.err.starts_with("error[param-invalid]: `h3-grid` `resolution` is from 0 to 15, not 16\n")
+        let h3_help = ran(["help", "h3-grid"])?.out
+        assert std.text.contains(h3_help, "\nUsage: gtx h3-grid INPUT [OUTPUT] --resolution N ") && std.text.contains(h3_help, "a cell a pole lies in runs along the pole") && lines_fit(h3_help)
+        assert lines_fit(ran(["help", "tabulate-intersection"])?.out) && lines_fit(ran(["help", "h3-bin"])?.out)
     }
 }
 
@@ -473,7 +489,7 @@ test "shapefiles and FlatGeobuf are read and written" {
         // What the formats cannot keep is warned about, and stale spatial indexes are removed.
         std.sys.Fs.write("out/big.qix", [0u8])?
         let again = ran(["select", "countries.fgb", "out/big.shp", "--fields", "NAME", "--digits", "3"])?
-        assert std.text.contains(again.err, "warning: `--digits` is for GeoJSON and CSV; a shapefile keeps every coordinate as it is\n")
+        assert std.text.contains(again.err, "warning: `--digits` is for GeoJSON, CSV, KML and GPX; a shapefile keeps every coordinate as it is\n")
         assert std.text.contains(again.err, "warning: removed `out/big.qix`, a spatial index of the shapefile that `out/big.shp` replaced\n")
         assert !std.sys.Fs.exists("out/big.qix")?
         let mixed = ran(["centroid", "countries.shp", "c.shp", "--quiet"])?
@@ -537,7 +553,7 @@ test "GeoParquet and Arrow IPC are read and written" {
         let id: [u8] = r#"{"type":"Feature","id":7,"geometry":{"type":"Point","coordinates":[1,2]},"properties":{"a":1}}"#
         std.sys.Fs.write("id.geojson", id.to_vec())?
         let digits = ran(["select", "id.geojson", "id.parquet", "--fields", "a", "--digits", "3"])?
-        assert digits.err == "warning: 1 feature id was dropped; GeoParquet has no place for ids\nwarning: `--digits` is for GeoJSON and CSV; GeoParquet keeps every coordinate as it is\nwrote id.parquet (1 feature)\n"
+        assert digits.err == "warning: 1 feature id was dropped; GeoParquet has no place for ids\nwarning: `--digits` is for GeoJSON, CSV, KML and GPX; GeoParquet keeps every coordinate as it is\nwrote id.parquet (1 feature)\n"
         let rewind = ran(["select", "id.geojson", "id.arrow", "--fields", "a", "--rewind"])?
         assert rewind.err == "warning: 1 feature id was dropped; Arrow has no place for ids\nwarning: `--rewind` is for GeoJSON; it does nothing for Arrow IPC\nwrote id.arrow (1 feature)\n"
         // A projected layer keeps its CRS, which the metadata says.
@@ -551,6 +567,45 @@ test "GeoParquet and Arrow IPC are read and written" {
         assert bad.code == 1 && bad.err == "error[parquet-invalid]: countries.shp: not Parquet: the file does not start with `PAR1`\n"
         let views = ran(["info", "views.arrow"])?
         assert views.code == 1 && views.err.starts_with("error[arrow-unsupported]: views.arrow: column `name` holds string views, an Arrow type GroundTruth does not read;")
+    }
+}
+
+test "KML, KMZ and GPX are read and written" {
+    let countries = provide { std.sys.Host } { gdal_files("countries", ["shp", "shx", "dbf", "prj", "cpg"])? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        put_files(countries)?
+        let clip = ran(["clip", "countries.shp", "out/europe.kml", "--bbox", "-25,34,45,72"])?
+        assert clip.code == 0 && clip.err == "kept 53 of 177 features; cut 14 features at the box's edge\nwrote out/europe.kml (53 features)\n"
+        let kml = ran(["info", "out/europe.kml"])?
+        assert kml.code == 0 && kml.err == ""
+        assert kml.out.starts_with("europe\n  features  53\n  geometry  Polygon ")
+        assert std.text.contains(kml.out, "\n  fields    ")
+        assert ran(["select", "countries.shp", "names.kmz", "--fields", "NAME", "--quiet"])?.code == 0
+        assert ran(["info", "names.kmz"])?.out.starts_with("names\n  features  177\n")
+        // GPX holds no polygons, but their boundaries are tracks.
+        let polygons = ran(["select", "countries.shp", "c.gpx", "--fields", "NAME"])?
+        assert polygons.code == 1 && polygons.err.starts_with("error[gpx-geometry]: c.gpx: GPX holds points, routes and tracks, not polygons, and feature 1 is one; `gtx boundary` makes polygons lines\n")
+        assert ran(["boundary", "countries.shp", "lines.gpx", "--quiet"])?.code == 0
+        let gpx = ran(["info", "lines.gpx"])?
+        assert gpx.code == 0 && gpx.out.starts_with("lines\n  features  177\n  geometry  MultiLineString 177\n")
+        assert ran(["centroid", "countries.shp", "points.gpx", "--quiet"])?.code == 0
+        assert ran(["info", "points.gpx"])?.out.starts_with("points\n  features  177\n  geometry  Point 177\n")
+        // They go through pipes, known by their first bytes.
+        for (input, format) in [("countries.shp", "kml"), ("countries.shp", "kmz"), ("points.gpx", "gpx")] {
+            assert run_bare(["convert", input.clone(), "--format", format.clone()]) == 0
+            let bytes = std.sys.Stdio.Capture.stdout_bytes()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.feed(bytes)
+            assert ran(["info", "-"])?.out.starts_with("stdin\n  features  177\n")
+        }
+        // A projected layer is reprojected, as KML is always longitude and latitude.
+        assert ran(["reproject", "countries.shp", "laea.fgb", "--to", "EPSG:3035", "--quiet"])?.code == 0
+        let laea = ran(["convert", "laea.fgb", "laea.kml", "--digits", "5", "--rewind"])?
+        assert laea.code == 0
+        assert laea.err == "warning: `laea.kml`: KML is always longitude and latitude on WGS 84, so the layer was reprojected from EPSG:3035 (ETRS89-extended / LAEA Europe)\nwarning: `--rewind` is for GeoJSON; KML's polygons are always wound as KML asks\nwrote laea.kml (177 features)\n"
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("laea.kml")?)
+        assert std.text.contains(text, "<name>Fiji</name>") && !std.text.contains(text, "5000000")
     }
 }
 
@@ -611,8 +666,8 @@ test "every operation's examples run on Natural Earth, and on heights" {
 test "ops and crs describe what GroundTruth can do" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         let list = ran(["ops"])?
-        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info                  Describes a layer")
-        assert std.text.contains(list.out, "\n                        vector.clip@1, writes a layer\n")
+        assert list.code == 0 && list.out.starts_with("Operations: gtx COMMAND INPUT [OUTPUT] --PARAMETER VALUE\n\n  info                   Describes a layer")
+        assert std.text.contains(list.out, "\n                         vector.clip@1, writes a layer\n")
         assert lines_fit(list.out)
         let all = std.json.Value.parse(ran(["ops", "--json"])?.out)?
         assert all.len() == gtx.ops.registry().len()
@@ -901,7 +956,7 @@ test "save_layer writes a layer as gtx convert does, and only to local files" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
         std.sys.Fs.write("countries.geojson", countries)?
         let o = open_layer("countries.geojson")?
-        for path in ["out/countries.fgb", "countries.parquet", "countries.csv", "shp/countries.shp", "countries.gpkg"] {
+        for path in ["out/countries.fgb", "countries.parquet", "countries.csv", "shp/countries.shp", "countries.gpkg", "countries.kml", "countries.kmz"] {
             let wrote = try { "${save_layer(o.layer, path, "2026-12-29T10:00:00Z")?.len()}" } catch { e => "${e.code}: ${e.message}" }
             assert wrote == "0"
             let read = try { "${open_layer(path)?.layer.len()}" } catch { e => "${e.code}: ${e.message}" }
@@ -910,7 +965,7 @@ test "save_layer writes a layer as gtx convert does, and only to local files" {
         assert std.sys.Fs.exists("shp/countries.dbf")?
         assert save_error(o.layer, "https://example.com/a.fgb").code == "open-local"
         assert save_error(o.layer, "-").code == "open-local" && save_error(o.layer, "").code == "open-local"
-        assert save_error(o.layer, "countries.kml").code == "format-unsupported"
+        assert save_error(o.layer, "countries.gml").code == "format-unsupported"
         save_bytes("map/picture.png", [1u8, 2u8, 3u8])?
         assert std.sys.Fs.read("map/picture.png")?.len() == 3
         assert std.sys.Stdio.Capture.stdout_text()? == ""
