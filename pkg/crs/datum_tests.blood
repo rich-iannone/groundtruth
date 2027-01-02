@@ -1,0 +1,312 @@
+namespace gtx.crs
+
+priv fn note(mut bad: str, s: str) {
+    if bad.len() < 4000 {
+        bad.push(s)
+        bad.push("\n")
+    }
+}
+
+priv fn fmt_ops(v: Vec<u16>) -> str {
+    let parts: Vec<str> = []
+    for x in v { parts.push("$x") }
+    "[${std.text.join(parts, " ")}]"
+}
+
+priv fn ops_of(cands: Vec<Cand>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in cands { out.push(c.op) }
+    out
+}
+
+/// FNV-1a over the names, a newline between them, as the generator hashes PROJ's.
+priv fn names_hash(cands: Vec<Cand>) -> u32 {
+    let h: u64 = 2166136261
+    for i in 0..cands.len() {
+        if i > 0 { h = ((h ^ 10) * 16777619) & 0xFFFFFFFF }
+        let n = cands[i].name
+        for k in 0..n.len() { h = ((h ^ n.byte(k).to_u64()) * 16777619) & 0xFFFFFFFF }
+    }
+    h.to_u32()
+}
+
+priv fn every_grid() -> Vec<str> { [GRID_NAMES[i].clone() for i in 0..GRID_NAMES.len()] }
+
+priv fn test_crs(text: str) -> Crs { (try { Crs.parse(text)? }).ok() ?? Crs.wgs84() }
+
+priv fn datum_crs(d: u64) -> Crs { test_crs("EPSG:${DATUM_CODES[d]}") }
+
+priv fn datum_area(d: u64) -> Option<Area> {
+    let k = d * 4
+    .Some(Area { w: T_DATUM_AREAS[k], s: T_DATUM_AREAS[k + 1], e: T_DATUM_AREAS[k + 2], n: T_DATUM_AREAS[k + 3] })
+}
+
+/// A plan's operations and the hash of their names, or the error code.
+priv struct Planned {
+    ops: Vec<u16>
+    hash: u32
+    code: str
+}
+
+priv fn planned(a: Crs, b: Crs, installed: Vec<str>) -> Planned {
+    try {
+        let p = plan(a, b, installed)?
+        if p is .Some(x) { Planned { ops: ops_of(x.cands), hash: names_hash(x.cands), code: "" } } else { Planned { ops: [], hash: 0, code: "" } }
+    } catch {
+        e => Planned { ops: [], hash: 0, code: e.code },
+    }
+}
+
+test "the ellipsoid and datum tables are the ones the code names" {
+    assert ELL_NAMES[ELL_GRS80.to_u64()] == "GRS80"
+    assert ELL_NAMES[ELL_WGS84.to_u64()] == "WGS84"
+    assert DATUM_NAMES[0] == "WGS84"
+    for i in 0..ELL_NAMES.len() {
+        if ELL_NAMES[i] != "sphere" { assert (Ellipsoid.named(ELL_NAMES[i]) ?? Ellipsoid.sphere(0.0)).a == ELL_A[i] }
+    }
+    let bad: str = ""
+    for c in Crs.listed() {
+        if c.datum != "" && datum_index(c.datum).is_none() { note(mut bad, "${c.code}: ${c.datum}") }
+    }
+    for d in 0..DATUM_NAMES.len() {
+        let c = datum_crs(d)
+        if c.datum != DATUM_NAMES[d] { note(mut bad, "EPSG:${DATUM_CODES[d]} is ${c.datum}, not ${DATUM_NAMES[d]}") }
+        if datum_area(d) != .Some(crs_area(c)) { note(mut bad, "EPSG:${DATUM_CODES[d]}: area ${crs_area(c)}, PROJ ${datum_area(d)}") }
+    }
+    assert bad == ""
+}
+
+test "the transformations between datums are chosen as PROJ chooses them" {
+    let every = every_grid()
+    let bad: str = ""
+    let i: u64 = 0
+    while i < T_CHOICES.len() {
+        let da = T_CHOICES[i].to_u64()
+        let db = T_CHOICES[i + 1].to_u64()
+        let k = T_CHOICES[i + 2].to_u64()
+        let n = T_CHOICES[i + 3].to_u64()
+        let want: Vec<u16> = [T_CHOICES[i + 4 + j] for j in 0..n]
+        i += 4 + n
+        let installed: Vec<str> = if k == 0 { [] } else { every.clone() }
+        let got = planned(datum_crs(da), datum_crs(db), installed)
+        if got.ops == want { continue }
+        // Where PROJ's pool with grids has no operation needing one, GroundTruth searches the
+        // one without, which the generator checked separately.
+        if k == 1 && ops_of(choose(pool_cands(pool_ops(da, db, 1, false)), smallest_aoi(datum_area(da), datum_area(db)))) == want && pool_for(da, db, every).k == 0 { continue }
+        note(mut bad, "${DATUM_NAMES[da]} -> ${DATUM_NAMES[db]} (${k}): PROJ ${fmt_ops(want)}, ours ${fmt_ops(got.ops)} ${got.code}")
+    }
+    assert bad == ""
+}
+
+test "the transformations with one grid installed are chosen as PROJ chooses them" {
+    let bad: str = ""
+    let i: u64 = 0
+    while i < T_GRID_CHOICES.len() {
+        let g = T_GRID_CHOICES[i].to_u64()
+        let da = T_GRID_CHOICES[i + 1].to_u64()
+        let db = T_GRID_CHOICES[i + 2].to_u64()
+        let n = T_GRID_CHOICES[i + 3].to_u64()
+        let want: Vec<u16> = [T_GRID_CHOICES[i + 4 + j] for j in 0..n]
+        i += 4 + n
+        let got = planned(datum_crs(da), datum_crs(db), [GRID_NAMES[g].clone()])
+        if got.ops != want { note(mut bad, "${GRID_NAMES[g]}: ${DATUM_NAMES[da]} -> ${DATUM_NAMES[db]}: PROJ ${fmt_ops(want)}, ours ${fmt_ops(got.ops)} ${got.code}") }
+    }
+    assert bad == ""
+}
+
+test "the transformations between crss of every kind are chosen as PROJ chooses them" {
+    let every = every_grid()
+    let bad: str = ""
+    let i: u64 = 0
+    let row: u64 = 0
+    while i < T_CRS_CHOICES.len() {
+        let a = T_CRS_CHOICES[i].to_u64()
+        let b = T_CRS_CHOICES[i + 1].to_u64()
+        let tag = T_CRS_CHOICES[i + 2].to_u64()
+        let count = T_CRS_CHOICES[i + 3]
+        let hash = T_CRS_NAMES[row]
+        row += 1
+        let installed: Vec<str> = if tag == 0 { [] } else if tag == 1 { every.clone() } else { [GRID_NAMES[tag - 2].clone()] }
+        let ca = test_crs(T_CRS[a])
+        let cb = test_crs(T_CRS[b])
+        let got = planned(ca, cb, installed)
+        if count == NONE16 {
+            i += 4
+            if got.code != "grid-missing" { note(mut bad, "${T_CRS[a]} -> ${T_CRS[b]} (${tag}): PROJ needs a missing grid, ours ${fmt_ops(got.ops)} ${got.code}") }
+            continue
+        }
+        let n = count.to_u64()
+        let want: Vec<u16> = [T_CRS_CHOICES[i + 4 + j] for j in 0..n]
+        i += 4 + n
+        if got.ops == want && got.hash == hash { continue }
+        if tag == 1 && T_CRS[a].starts_with("EPSG:") && T_CRS[b].starts_with("EPSG:") {
+            let sa = side_of(ca)
+            let sb = side_of(cb)
+            if sa.datum is .Some(da) && sb.datum is .Some(db) {
+                let direct = ops_of(choose(pool_cands(pool_ops(da, db, 1, false)), smallest_aoi(sa.aoi, sb.aoi)))
+                if direct == want && pool_for(da, db, every).k == 0 { continue }
+            }
+        }
+        note(mut bad, "${T_CRS[a]} -> ${T_CRS[b]} (${tag}): PROJ ${fmt_ops(want)} ${hash}, ours ${fmt_ops(got.ops)} ${got.hash} ${got.code}")
+    }
+    assert row == T_CRS_NAMES.len()
+    assert bad == ""
+}
+
+priv fn test_transformer(a: Crs, b: Crs) -> Option<Transformer> { (try { build_transformer(a, b, [], [], true)? }).ok() }
+
+test "points are shifted as PROJ shifts them" {
+    let bad: str = ""
+    let p: u64 = 0
+    let k: u64 = 0
+    let worst_geo = 0.0
+    let worst_m = 0.0
+    while p < T_POINT_PAIRS.len() {
+        let a = T_POINT_PAIRS[p].to_u64()
+        let b = T_POINT_PAIRS[p + 1].to_u64()
+        let n = T_POINT_PAIRS[p + 2].to_u64()
+        p += 3
+        let cb = test_crs(T_CRS[b])
+        let ca = test_crs(T_CRS[a])
+        // A legacy CRS whose required grid is not installed is refused, even where PROJ's path
+        // to the other side needs no grid: then the grids are counted as installed, though none
+        // is loaded, so a path that did need one would still fail.
+        let made = test_transformer(ca, cb)
+        if made.is_none() && planned(ca, cb, []).code == "grid-missing" {
+            made = (try { build_transformer(ca, cb, every_grid(), [], true)? }).ok()
+        }
+        let .Some(t) = made else {
+            note(mut bad, "${T_CRS[a]} -> ${T_CRS[b]}: no transformer")
+            k += n
+            continue
+        }
+        let geo = cb.is_geographic()
+        // The largest differences are 6e-13 degrees and 6e-7 meters.
+        let tol = if geo { 1e-11 } else { 1e-5 / cb.params.to_meter }
+        for _ in 0..n {
+            let x = T_POINTS[4 * k]
+            let y = T_POINTS[4 * k + 1]
+            let wx = T_POINTS[4 * k + 2]
+            let wy = T_POINTS[4 * k + 3]
+            let ok = T_POINT_OK[k] == 1
+            let want_op = T_POINT_OPS[k]
+            k += 1
+            let r = trace_point(t, gtx.geom.xy(x, y))
+            let got_ok = r.1.x.is_finite() && r.1.y.is_finite()
+            let dx = (r.1.x - wx).abs()
+            if geo && dx > 180.0 { dx = 360.0 - dx }
+            let dy = (r.1.y - wy).abs()
+            if ok && got_ok {
+                let d = if dx > dy { dx } else { dy }
+                if geo && d > worst_geo { worst_geo = d }
+                if !geo && d > worst_m { worst_m = d }
+            }
+            if got_ok != ok || r.0 != want_op || (ok && !(dx <= tol && dy <= tol)) {
+                note(mut bad, "${T_CRS[a]} -> ${T_CRS[b]} (${x}, ${y}): PROJ ${want_op} (${wx}, ${wy}) ${ok}, ours ${r.0} (${r.1.x}, ${r.1.y})")
+            }
+        }
+    }
+    assert k == T_POINT_OK.len()
+    if bad != "" { bad.push("worst ${worst_geo} degrees, ${worst_m} in projected units") }
+    assert bad == ""
+}
+
+test "a number is rounded as PROJ writes it" {
+    assert proj_round(0.1 + 0.2) == 0.3
+    assert proj_round(1.0) == 1.0
+    assert proj_round(1.99999999999999) == 2.0
+    assert proj_round(99999999999.9) == 99999999999.9
+    assert proj_round(-87.0 + 0.0000000000001) == -87.0
+    assert proj_round(1e-20) == 1e-20
+    assert std.f64.to_bits(proj_round(-0.0f64)) == std.f64.to_bits(-0.0f64)
+}
+
+test "boxes are compared as PROJ compares them" {
+    let pacific = Area { w: 160.0, s: -50.0, e: -170.0, n: 10.0 }
+    let fiji = Area { w: 175.0, s: -20.0, e: 179.0, n: -15.0 }
+    assert box_contains(pacific, fiji)
+    assert !box_contains(fiji, pacific)
+    assert box_contains(world(), pacific)
+    assert !box_contains(pacific, world())
+    assert box_intersects(pacific, Area { w: -175.0, s: 0.0, e: -100.0, n: 20.0 })
+    assert !box_intersects(pacific, Area { w: -160.0, s: 0.0, e: -100.0, n: 20.0 })
+    assert extent_intersection(pacific, fiji) == .Some(fiji)
+    assert extent_intersection(Area { w: 0.0, s: 0.0, e: 10.0, n: 10.0 }, Area { w: 10.0, s: 0.0, e: 20.0, n: 10.0 }) == .None
+    let thin = make_box(5.0, 5.0, 5.0, 6.0)
+    assert thin.w < 5.0 && thin.e > 5.0 && thin.s == 5.0
+    assert pseudo_area(.None) == 0.0
+    assert smallest_aoi(.Some(world()), .Some(fiji)) == .Some(fiji)
+    assert smallest_aoi(.None, .Some(fiji)) == .Some(fiji)
+}
+
+test "steps that undo each other are dropped" {
+    let e = named_ell(ELL_WGS84.to_u64())
+    let h = Helm { inv: false, keys: 3, v: [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0], conv: CONV_NONE }
+    let back = Helm { inv: false, keys: 3, v: [-1.0, -2.0, -3.0, 0.0, 0.0, 0.0, 0.0], conv: CONV_NONE }
+    let t: Vec<Tok> = [.DegRad, .Push, .Cart(false, e), .Helmert(h), .Helmert(back), .Cart(true, e), .Pop, .RadDeg]
+    assert optimize(t).is_empty()
+    let two: Vec<Tok> = [.Helmert(h), .Helmert(h)]
+    assert optimize(two) == [.Helmert(Helm { inv: false, keys: 3, v: [2.0, 4.0, 6.0, 0.0, 0.0, 0.0, 0.0], conv: CONV_NONE })]
+    let swaps: Vec<Tok> = [.Swap, .DegRad, .Swap]
+    assert optimize(swaps) == [.DegRad]
+}
+
+test "a legacy crs is read with its way to wgs 84" {
+    let c = test_crs("+proj=longlat +ellps=intl +towgs84=-87,-98,-121 +no_defs")
+    let l = legacy_of(c) ?? Legacy { given: Ellipsoid.wgs84(), ell: named_ell(0), towgs84: [], nadgrids: [] }
+    assert l.towgs84 == [-87.0, -98.0, -121.0]
+    assert ELL_NAMES[l.ell.idx.to_u64()] == "intl"
+    assert c.proj_string() == "+proj=longlat +ellps=intl +towgs84=-87,-98,-121"
+    let axes = test_crs("+proj=longlat +a=6378388 +rf=297 +towgs84=-87,-98,-121")
+    assert legacy_of(axes) != legacy_of(c)
+    let g = test_crs("+proj=longlat +ellps=clrk66 +nadgrids=@conus,@alaska")
+    assert (legacy_of(g) ?? l).nadgrids == ["@conus", "@alaska"]
+    assert error_code("+proj=longlat +ellps=intl +towgs84=1,2") == "crs-syntax"
+    assert error_code("+proj=longlat +ellps=intl +towgs84=0,0,0") == "ok"
+    assert legacy_of(test_crs("+proj=longlat +ellps=bessel +nadgrids=@null")).is_some()
+}
+
+test "a legacy crs has one spelling of its shift, and reads back from wkt with it" {
+    let c = test_crs("+proj=longlat +ellps=intl +towgs84=-87.00,-98,-121.0")
+    assert c.datum == "+towgs84=-87,-98,-121"
+    let s = test_crs("+proj=longlat +ellps=bessel +towgs84=598.1,73.7,418.2,0.202,0.045,-2.455,6.6999999999")
+    assert s.datum == "+towgs84=598.1,73.7,418.2,0.202,0.045,-2.455,6.7"
+    // Seven numbers are kept as seven in a PROJ string, and read as three from a file when
+    // the last four are zero, as GDAL writes a three-number shift.
+    let seven = test_crs("+proj=longlat +ellps=intl +towgs84=-87,-98,-121,0,0,0,0")
+    assert seven.datum == "+towgs84=-87,-98,-121,0,0,0,0"
+    assert std.text.contains(seven.to_wkt(), "TOWGS84[-87,-98,-121,0,0,0,0]")
+    let back = try { Crs.from_wkt(seven.to_wkt())? } catch { _ => seven.clone() }
+    assert back.datum == "+towgs84=-87,-98,-121"
+    assert proj_fmt(6.69999999991511) == "6.7"
+    assert proj_fmt(1.00008890058234e-06) == "1.00008890058234e-06"
+    assert proj_fmt(0.1 + 0.2) == "0.3"
+    assert proj_fmt(-2.455) == "-2.455"
+}
+
+test "the old spelling of web mercator is pseudo-mercator, as PROJ reads it" {
+    let web = test_crs("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs")
+    assert web.datum == "WGS84"
+    // Moved, it is the same sphere with no shift.
+    assert test_crs("+proj=merc +a=6378137 +b=6378137 +lon_0=10 +k=1 +nadgrids=@null").datum == ""
+    // Without the scale, or with the axes spelled differently, the grid stays.
+    assert test_crs("+proj=merc +a=6378137 +b=6378137 +nadgrids=@null").datum == "+nadgrids=@null"
+    assert test_crs("+proj=merc +a=6378137 +b=6378137.0 +k=1 +nadgrids=@null").datum == "+nadgrids=@null"
+}
+
+test "a missing grid is named, with how to get it" {
+    let t = try { transformer_of("+proj=longlat +ellps=clrk66 +nadgrids=conus", "EPSG:4326")? ; "" } catch { e => e.message }
+    assert std.text.contains(t, "needs the grid us_noaa_conus.tif, which is not installed")
+    assert std.text.contains(t, "`gtx grids fetch us_noaa_conus.tif`")
+    assert transform_error("+proj=longlat +ellps=clrk66 +nadgrids=foo.gsb", "EPSG:4326") == "grid-missing"
+    // An optional grid that is not installed is passed over.
+    assert transform_error("+proj=longlat +ellps=clrk66 +nadgrids=@foo.gsb", "EPSG:4326") == "ok"
+    let info = GridInfo.named("conus") ?? grid_info(0)
+    assert info.name == "us_noaa_conus.tif"
+    assert info.url() == "https://cdn.proj.org/us_noaa_conus.tif"
+    assert info.sha256.len() == 64
+    assert GridInfo.named("@us_noaa_conus.tif") == .Some(info)
+    assert GridInfo.named("nonesuch.tif").is_none()
+    assert GridInfo.size(GridInfo { name: "", bytes: 1234567, sha256: "", area: "" }) == "1.2 MB"
+    assert GridInfo.size(GridInfo { name: "", bytes: 419001, sha256: "", area: "" }) == "420 KB"
+}
