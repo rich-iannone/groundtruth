@@ -1,0 +1,796 @@
+/// Reading KML 2.2 (OGC 07-147r2), and KMZ: every Placemark, in the Document or in Folders at
+/// any depth, is a feature. Its `name` and `description` are fields, as are its `TimeStamp`, as
+/// `timestamp`, and its `TimeSpan`, as `begin` and `end`, kept as the text KML writes them in.
+/// So is its `ExtendedData`: each `Data`'s value and each `SimpleData`, typed as a `Schema`
+/// declares it, or else as a CSV cell is. A placemark in a folder has the folders' names,
+/// outermost first and joined by `/`, as its `folder`; a Document in a Document or a Folder is a
+/// folder too. The `id` of a placemark is its id.
+///
+/// Points, lines, linear rings, polygons and `gx:Track`s are read, and a `MultiGeometry` or
+/// `gx:MultiTrack` whose parts are of one kind is a multipoint, multilinestring or multipolygon,
+/// and else a collection. Altitudes are Z. Styles, overlays, 3D models and tours are not read.
+/// A network link is followed only in a KMZ, to a KML file in the same zip, whose placemarks are
+/// read as in a folder named for the link; others are never followed. A warning counts what was
+/// left out. Elements of other vocabularies, such as Atom's and xAL's, are passed over.
+namespace gtx.io.kml
+
+/// Why KML could not be read. `code` is `kml-syntax` for XML that is not well formed,
+/// `kml-encoding` for text in an encoding that is not read, `kml-invalid` for XML that is not
+/// KML, `kmz-invalid` for a KMZ with no KML in it, or a `zip-` code for a KMZ that is not a zip
+/// that can be read. `message` gives the line and column.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// A layer read from KML, and what was lost reading it.
+@derive(Eq, Show)
+pub struct Read {
+    pub layer: gtx.table.Layer
+    pub warnings: Vec<str>
+}
+
+/// What an open element is to the reader. Elements read only in some places, as `name` is in a
+/// Placemark or a Folder, are `Other` elsewhere.
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    Other
+    /// The Document, when it is in no other and in no Folder.
+    Document
+    Folder
+    Placemark
+    Name
+    Description
+    TimeStamp
+    TimeSpan
+    When
+    Begin
+    End
+    Data
+    Value
+    SimpleData
+    SimpleField
+    Point
+    LineString
+    LinearRing
+    Polygon
+    Outer
+    Inner
+    MultiGeometry
+    Track
+    MultiTrack
+    Coordinates
+    Coord
+    /// Network links, overlays, models and network link controls, whose contents are not read.
+    Link
+    Overlay
+    Model
+    Skipped
+    /// A network link's name, its `Link` or `Url`, and the `href` in that.
+    LinkName
+    LinkRef
+    Href
+}
+
+/// The fields every placemark may have, in the order they come in the layer.
+priv const NAME: u64 = 0
+priv const DESCRIPTION: u64 = 1
+priv const FOLDER: u64 = 2
+priv const TIMESTAMP: u64 = 3
+priv const BEGIN: u64 = 4
+priv const END: u64 = 5
+priv const FIXED: u64 = 6
+
+priv fn fixed_name(k: u64) -> str {
+    if k == NAME { "name" } else if k == DESCRIPTION { "description" } else if k == FOLDER { "folder" } else if k == TIMESTAMP { "timestamp" } else if k == BEGIN { "begin" } else { "end" }
+}
+
+/// An ExtendedData value: the field's name, and its text.
+@derive(Eq, Show)
+priv struct Pair {
+    key: str
+    text: str
+}
+
+/// A network link read: its name, the file it names, the KMZ member it is in, and the folders
+/// it is in, outermost first.
+@derive(Eq, Show)
+priv struct Found {
+    name: str
+    href: str
+    from: str
+    folders: Vec<str>
+}
+
+/// Positions with two numbers, with three, and with more.
+@derive(Copy, Eq, Show)
+priv struct Tally {
+    flat: u64
+    with_z: u64
+    extra: u64
+}
+
+priv struct State {
+    tags: Vec<Tag>
+    text: std.bytes.Bytes
+    /// The names of the open folders, outermost first.
+    folders: Vec<str>
+    in_mark: bool
+    /// How many network links, overlays and models are open: inside one, nothing is read.
+    skip: u64
+    /// The KMZ member being read, the open network link's name and `href`, and the links read.
+    member: str
+    link_name: str
+    link_href: str
+    found: Vec<Found>
+    // The placemark being read.
+    fixed: Vec<str>
+    pairs: Vec<Pair>
+    id: gtx.table.Value
+    /// The geometries read so far: the placemark's own, then one list for each open
+    /// MultiGeometry or MultiTrack.
+    parts: Vec<Vec<gtx.geom.Geometry>>
+    broken: bool
+    coords: Vec<gtx.geom.Coord>
+    outer: Vec<gtx.geom.Coord>
+    inners: Vec<Vec<gtx.geom.Coord>>
+    data_name: str
+    // The layer, a column of text for each field, with `""` for no value.
+    columns: Vec<Vec<str>>
+    data_index: Map<str, u64>
+    data_names: Vec<str>
+    data_columns: Vec<Vec<str>>
+    declared: Map<str, gtx.table.FieldType>
+    geoms: Vec<gtx.geom.Geometry>
+    ids: Vec<gtx.table.Value>
+    tally: Tally
+    broken_marks: u64
+    unnamed: u64
+    links: u64
+    overlays: u64
+    models: u64
+}
+
+priv fn State.new() -> State {
+    State {
+        tags: [],
+        text: std.bytes.Bytes.new(),
+        folders: [],
+        in_mark: false,
+        skip: 0,
+        member: "",
+        link_name: "",
+        link_href: "",
+        found: [],
+        fixed: [],
+        pairs: [],
+        id: .Null,
+        parts: [],
+        broken: false,
+        coords: [],
+        outer: [],
+        inners: [],
+        data_name: "",
+        columns: Vec.filled(FIXED, Vec.new<str>()),
+        data_index: Map.new<str, u64>(),
+        data_names: [],
+        data_columns: [],
+        declared: Map.new<str, gtx.table.FieldType>(),
+        geoms: [],
+        ids: [],
+        tally: Tally { flat: 0, with_z: 0, extra: 0 },
+        broken_marks: 0,
+        unnamed: 0,
+        links: 0,
+        overlays: 0,
+        models: 0,
+    }
+}
+
+priv fn is_zip(src: [u8]) -> bool { src.len() >= 4 && src[0] == 'P' && src[1] == 'K' && src[2] == 3u8 && src[3] == 4u8 }
+
+/// Whether `src` starts as KML does, with a `kml` root element, or as a zip does, as KMZ is; for
+/// telling a file's format from its bytes.
+pub fn is_kml(src: [u8]) -> bool { is_zip(src) || gtx.io.markup.root_name(src) == .Some("kml") }
+
+/// Reads KML into a layer called `name`, or KMZ when `src` is a zip. KML is always longitude and
+/// latitude on WGS 84, as OGC:CRS84; a `crs` given is taken instead.
+pub fn read(src: [u8], move name: str, crs: Option<gtx.crs.Crs> = .None) -> Read fails { Error } {
+    if is_zip(src) { return read_kmz(src, name, crs)? }
+    let st = State.new()
+    parse(mut st, src)?
+    let at = match crs {
+        .Some(c) => c.clone(),
+        .None => gtx.crs.Crs.wgs84(),
+    }
+    finish(move st, move name, move at)
+}
+
+/// Reads the KML `src` onto what `st` has read.
+priv fn parse(mut st: State, src: [u8]) fails { Error } {
+    let doc = try { gtx.io.markup.Doc.open(src)? } catch { gtx.io.markup.Error { code, message } => fail Error { code: "kml-$code", message } }
+    st.tags = []
+    loop {
+        let event = try { doc.next()? } catch { gtx.io.markup.Error { code, message } => fail Error { code: "kml-$code", message } }
+        match event {
+            .Open { token } => {
+                if st.tags.len() == 0 && !std.bytes.eq(doc.local(token), "kml") {
+                    let root = std.text.from_utf8_lossy(token.qualified(doc.buffer()))
+                    fail Error { code: "kml-invalid", message: "the file is not KML: its root element is <$root>, not <kml>" }
+                }
+                open(mut st, doc, token)
+            },
+            .Text { token } => {
+                if st.tags.len() > 0 && collects(st.tags[st.tags.len() - 1]) { doc.push_text(token, mut st.text) }
+            },
+            .Close { token } => close(mut st),
+            .End => break,
+        }
+    }
+}
+
+/// Reads KMZ: the KML in the zip, `doc.kml`, or else the first file ending in `.kml`, and the KML
+/// files in the zip its network links name, as GDAL writes a layer in `layers/`. The zip's other
+/// files, its pictures and models, are not read.
+pub fn read_kmz(src: [u8], move name: str, crs: Option<gtx.crs.Crs> = .None) -> Read fails { Error } {
+    let paths = try { gtx.project.zip_paths(src)? } catch { gtx.project.Error { code, message } => fail Error { code, message: "the KMZ cannot be read: $message" } }
+    let kml: Vec<str> = []
+    for p in paths {
+        if std.text.ends_with(std.text.ascii_lower_str(p), ".kml") { kml.push(p.clone()) }
+    }
+    if kml.len() == 0 { fail Error { code: "kmz-invalid", message: "the KMZ has no KML file in it" } }
+    let pick: u64 = 0
+    for i in 0..kml.len() {
+        if std.text.ascii_lower_str(kml[i]) == "doc.kml" {
+            pick = i
+            break
+        }
+    }
+    let path = kml[pick].clone()
+    let st = State.new()
+    parse_member(mut st, src, path)?
+    let done: Vec<str> = [path.clone()]
+    // Each member is read once, however many links name it.
+    let followed: u64 = 0
+    let next: u64 = 0
+    while next < st.found.len() {
+        let f = st.found[next].clone()
+        next += 1
+        let target = match member_path(f.from, f.href) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if !kml.contains(target) { continue }
+        followed += 1
+        if done.contains(target) { continue }
+        done.push(target.clone())
+        let folders = f.folders
+        folders.push(f.name)
+        st.folders = folders
+        parse_member(mut st, src, target)?
+        st.folders = []
+    }
+    st.links -= followed
+    let at = match crs {
+        .Some(c) => c.clone(),
+        .None => gtx.crs.Crs.wgs84(),
+    }
+    let r = finish(move st, move name, move at)
+    let others = kml.len() - done.len()
+    if others > 0 {
+        let besides = if done.len() == 1 { "`$path`" } else { "`$path` and those it links to" }
+        r.warnings.push("the KMZ has ${plural(others, "other KML file", "other KML files")} besides $besides, which ${if others == 1 { "was" } else { "were" }} not read")
+    }
+    r
+}
+
+/// Reads the KMZ member `path` onto what `st` has read.
+priv fn parse_member(mut st: State, zip: [u8], path: str) fails { Error } {
+    let bytes = try { gtx.project.unzip_file(zip, path, 2_000_000_000)? } catch { gtx.project.Error { code, message } => fail Error { code, message: "the KMZ cannot be read: $message" } }
+    if is_zip(bytes) { fail Error { code: "kmz-invalid", message: "the KMZ's `$path` is a zip, not KML" } }
+    st.member = path.clone()
+    parse(mut st, bytes)?
+}
+
+/// The KMZ member a network link's `href` names, read from the member `from`: a path relative to
+/// it, with no scheme, query or fragment, that does not reach above the zip's top.
+priv fn member_path(from: str, href: str) -> Option<str> {
+    let h = std.text.trim(href)
+    if h == "" || std.text.starts_with(h, "/") { return .None }
+    for bad in [":", "?", "#", "\\"] {
+        if std.text.contains(h, bad) { return .None }
+    }
+    let parts: Vec<str> = []
+    for s in move std.text.split(from, "/") { parts.push(s) }
+    let _ = (try parts.pop()).ok()
+    for s in move std.text.split(h, "/") {
+        if s == "" || s == "." { continue }
+        if s == ".." {
+            if parts.len() == 0 { return .None }
+            let _ = (try parts.pop()).ok()
+            continue
+        }
+        parts.push(s)
+    }
+    let out: str = ""
+    for s in parts {
+        if out != "" { out.push("/") }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Whether the text of an element of this kind is kept.
+priv fn collects(t: Tag) -> bool {
+    t == .Name || t == .Description || t == .When || t == .Begin || t == .End || t == .Value || t == .SimpleData || t == .Coordinates || t == .Coord || t == .LinkName || t == .Href
+}
+
+priv fn named(local: [u8], name: str) -> bool { std.bytes.eq(local, name) }
+
+/// What the element `local` is, opening where it does.
+priv fn tag_of(st: State, local: [u8], prefix: [u8]) -> Tag {
+    // KML's own elements, and Google's extensions in `gx:`. Others, as `atom:name` is, are not KML's.
+    if prefix.len() > 0 && !named(prefix, "kml") && !named(prefix, "gx") { return .Other }
+    let parent: Tag = if st.tags.len() > 0 { st.tags[st.tags.len() - 1] } else { .Other }
+    if named(local, "NetworkLink") { return .Link }
+    if named(local, "GroundOverlay") || named(local, "ScreenOverlay") || named(local, "PhotoOverlay") { return .Overlay }
+    if named(local, "Model") { return .Model }
+    if named(local, "NetworkLinkControl") { return .Skipped }
+    // A network link's name and `href`, when it is in no overlay or model.
+    if st.skip == 1 && parent == .Link {
+        if named(local, "name") { return .LinkName }
+        if named(local, "Link") || named(local, "Url") { return .LinkRef }
+    }
+    if st.skip == 1 && parent == .LinkRef && named(local, "href") { return .Href }
+    if st.skip > 0 { return .Other }
+    if named(local, "Placemark") { return if st.in_mark { .Other } else { .Placemark } }
+    if named(local, "Folder") { return if st.in_mark { .Other } else { .Folder } }
+    if named(local, "Document") {
+        if st.in_mark { return .Other }
+        let inside = for t in st.tags {
+            if t == .Document || t == .Folder { break true }
+        } else {
+            false
+        }
+        return if inside { .Folder } else { .Document }
+    }
+    if named(local, "name") { return if parent == .Placemark || parent == .Folder { .Name } else { .Other } }
+    if named(local, "description") { return if parent == .Placemark { .Description } else { .Other } }
+    if named(local, "TimeStamp") { return if parent == .Placemark { .TimeStamp } else { .Other } }
+    if named(local, "TimeSpan") { return if parent == .Placemark { .TimeSpan } else { .Other } }
+    if named(local, "when") { return if parent == .TimeStamp { .When } else { .Other } }
+    if named(local, "begin") { return if parent == .TimeSpan { .Begin } else { .Other } }
+    if named(local, "end") { return if parent == .TimeSpan { .End } else { .Other } }
+    if !st.in_mark { return if named(local, "SimpleField") { .SimpleField } else { .Other } }
+    if named(local, "Data") { return .Data }
+    if named(local, "value") { return if parent == .Data { .Value } else { .Other } }
+    if named(local, "SimpleData") { return .SimpleData }
+    if named(local, "Point") { return .Point }
+    if named(local, "LineString") { return .LineString }
+    if named(local, "LinearRing") { return .LinearRing }
+    if named(local, "Polygon") { return .Polygon }
+    if named(local, "outerBoundaryIs") { return if parent == .Polygon { .Outer } else { .Other } }
+    if named(local, "innerBoundaryIs") { return if parent == .Polygon { .Inner } else { .Other } }
+    if named(local, "MultiGeometry") { return .MultiGeometry }
+    if named(local, "Track") { return .Track }
+    if named(local, "MultiTrack") { return .MultiTrack }
+    if named(local, "coordinates") { return if parent == .Point || parent == .LineString || parent == .LinearRing { .Coordinates } else { .Other } }
+    if named(local, "coord") { return if parent == .Track { .Coord } else { .Other } }
+    .Other
+}
+
+/// The folder a placemark opening now is in: the open folders' names, outermost first.
+priv fn folder_path(folders: [str]) -> str {
+    let out: str = ""
+    for f in folders {
+        if f == "" { continue }
+        if out != "" { out.push("/") }
+        out.push(f)
+    }
+    out
+}
+
+/// The type a Schema's SimpleField declares, when it is one a column can have.
+priv fn declared_type(kml_type: str) -> Option<gtx.table.FieldType> {
+    let t = std.text.ascii_lower_str(kml_type)
+    if t == "int" || t == "uint" || t == "short" || t == "ushort" { return .Some(.Int) }
+    if t == "float" || t == "double" { return .Some(.Float) }
+    if t == "bool" { return .Some(.Bool) }
+    if t == "string" { return .Some(.Str) }
+    .None
+}
+
+priv fn open(mut st: State, doc: gtx.io.markup.Doc, token: xml.Token) {
+    let tag = tag_of(st, doc.local(token), doc.prefix(token))
+    st.tags.push(tag)
+    match tag {
+        .Placemark => {
+            st.in_mark = true
+            st.fixed = Vec.filled(FIXED, "")
+            st.fixed[FOLDER] = folder_path(st.folders)
+            st.pairs = []
+            st.id = match doc.attr(token, "id") {
+                .Some(id) => .Str(id),
+                .None => .Null,
+            }
+            st.parts = [[]]
+            st.broken = false
+        },
+        .Folder => st.folders.push(""),
+        .Link => {
+            st.skip += 1
+            st.links += 1
+            if st.skip == 1 {
+                st.link_name = ""
+                st.link_href = ""
+            }
+        },
+        .Overlay => {
+            st.skip += 1
+            st.overlays += 1
+        },
+        .Model => {
+            st.skip += 1
+            st.models += 1
+        },
+        .Skipped => st.skip += 1,
+        .Data => st.data_name = std.text.trim(doc.attr(token, "name") ?? ""),
+        .SimpleData => {
+            st.data_name = std.text.trim(doc.attr(token, "name") ?? "")
+            st.text.clear()
+        },
+        .SimpleField => {
+            let name = std.text.trim(doc.attr(token, "name") ?? "")
+            if name != "" {
+                if declared_type(doc.attr(token, "type") ?? "") is .Some(t) { st.declared.insert(name, t) }
+            }
+        },
+        .Point | .LineString | .LinearRing | .Track => st.coords = [],
+        .Polygon => {
+            st.outer = []
+            st.inners = []
+        },
+        .MultiGeometry | .MultiTrack => st.parts.push([]),
+        _ => if collects(tag) { st.text.clear() },
+    }
+}
+
+/// The text kept for the element closing, trimmed.
+priv fn text_of(st: State) -> str { std.text.trim(std.text.from_utf8_lossy(st.text.view_of())) }
+
+priv fn add_part(mut st: State, move g: gtx.geom.Geometry) {
+    if st.parts.len() == 0 { return }
+    let k = st.parts.len() - 1
+    st.parts[k].push(g)
+}
+
+priv fn close(mut st: State) {
+    let tag = (try st.tags.pop()).ok() ?? Tag.Other
+    let parent: Tag = if st.tags.len() > 0 { st.tags[st.tags.len() - 1] } else { .Other }
+    match tag {
+        .Placemark => finish_mark(mut st),
+        .Folder => {
+            let _ = (try st.folders.pop()).ok()
+        },
+        .Name => {
+            let text = text_of(st)
+            if parent == .Folder {
+                let k = st.folders.len() - 1
+                st.folders[k] = text
+            } else {
+                st.fixed[NAME] = text
+            }
+        },
+        .Description => st.fixed[DESCRIPTION] = text_of(st),
+        .When => st.fixed[TIMESTAMP] = text_of(st),
+        .Begin => st.fixed[BEGIN] = text_of(st),
+        .End => st.fixed[END] = text_of(st),
+        .Value | .SimpleData => {
+            if st.data_name == "" {
+                st.unnamed += 1
+            } else {
+                st.pairs.push(Pair { key: st.data_name.clone(), text: text_of(st) })
+            }
+        },
+        .Coordinates => {
+            let text = std.mem.take(mut st.text)
+            let coords: Vec<gtx.geom.Coord> = []
+            if !read_coords(text.view_of(), mut coords, mut st.tally) { st.broken = true }
+            st.coords = coords
+            st.text = text
+        },
+        .Coord => {
+            let text = std.mem.take(mut st.text)
+            if !read_track_coord(text.view_of(), mut st.coords, mut st.tally) { st.broken = true }
+            st.text = text
+        },
+        .Point => {
+            let g: gtx.geom.Geometry = if st.coords.len() > 0 { .Point(st.coords[0]) } else { .Empty }
+            add_part(mut st, g)
+        },
+        .LineString | .Track => {
+            let line = std.mem.take(mut st.coords)
+            add_part(mut st, .LineString(line))
+        },
+        .LinearRing => {
+            let ring = std.mem.take(mut st.coords)
+            if parent == .Outer {
+                st.outer = ring
+            } else if parent == .Inner {
+                st.inners.push(ring)
+            } else {
+                add_part(mut st, .LineString(ring))
+            }
+        },
+        .Polygon => {
+            if st.outer.len() == 0 {
+                add_part(mut st, .Empty)
+            } else {
+                let rings: Vec<Vec<gtx.geom.Coord>> = [std.mem.take(mut st.outer)]
+                for r in move std.mem.take(mut st.inners) { rings.push(r) }
+                add_part(mut st, .Polygon(rings))
+            }
+        },
+        .MultiGeometry | .MultiTrack => {
+            let gs = (try st.parts.pop()).ok() ?? Vec.new<gtx.geom.Geometry>()
+            add_part(mut st, combined(gs))
+        },
+        .LinkName => st.link_name = text_of(st),
+        .Href => st.link_href = text_of(st),
+        .Link => {
+            st.skip -= 1
+            if st.skip == 0 {
+                st.found.push(Found { name: st.link_name.clone(), href: st.link_href.clone(), from: st.member.clone(), folders: st.folders.clone() })
+            }
+        },
+        .Overlay | .Model | .Skipped => st.skip -= 1,
+        _ => {},
+    }
+}
+
+/// The geometries of a MultiGeometry as one: a multipoint, multilinestring or multipolygon when
+/// they are all of one kind, and else a collection. Empty ones are left out.
+priv fn combined(move gs: Vec<gtx.geom.Geometry>) -> gtx.geom.Geometry {
+    let kept: Vec<gtx.geom.Geometry> = []
+    for g in move gs {
+        if !(g is .Empty) { kept.push(g) }
+    }
+    if kept.len() == 0 { return .Empty }
+    let points = true
+    let lines = true
+    let polygons = true
+    for g in kept {
+        match g {
+            .Point(_) | .MultiPoint(_) => {
+                lines = false
+                polygons = false
+            },
+            .LineString(_) | .MultiLineString(_) => {
+                points = false
+                polygons = false
+            },
+            .Polygon(_) | .MultiPolygon(_) => {
+                points = false
+                lines = false
+            },
+            _ => {
+                points = false
+                lines = false
+                polygons = false
+            },
+        }
+    }
+    if points {
+        let out: Vec<gtx.geom.Coord> = []
+        for g in move kept {
+            match g {
+                .Point(c) => out.push(c),
+                .MultiPoint(cs) => for c in cs { out.push(c) },
+                _ => {},
+            }
+        }
+        return .MultiPoint(out)
+    }
+    if lines {
+        let out: Vec<Vec<gtx.geom.Coord>> = []
+        for g in move kept {
+            match g {
+                .LineString(cs) => out.push(cs),
+                .MultiLineString(ls) => for l in move ls { out.push(l) },
+                _ => {},
+            }
+        }
+        return .MultiLineString(out)
+    }
+    if polygons {
+        let out: Vec<Vec<Vec<gtx.geom.Coord>>> = []
+        for g in move kept {
+            match g {
+                .Polygon(rs) => out.push(rs),
+                .MultiPolygon(ps) => for p in move ps { out.push(p) },
+                _ => {},
+            }
+        }
+        return .MultiPolygon(out)
+    }
+    .Collection(kept)
+}
+
+priv fn finish_mark(mut st: State) {
+    let top = if st.parts.len() > 0 { std.mem.take(mut st.parts[0]) } else { Vec.new<gtx.geom.Geometry>() }
+    st.parts = []
+    let geom: gtx.geom.Geometry = if st.broken {
+        st.broken_marks += 1
+        .Empty
+    } else if top.len() == 1 {
+        let one = top
+        (try one.pop()).ok() ?? gtx.geom.Geometry.Empty
+    } else {
+        combined(top)
+    }
+    st.geoms.push(geom)
+    st.ids.push(std.mem.replace(mut st.id, gtx.table.Value.Null))
+    for k in 0..FIXED { st.columns[k].push(std.mem.take(mut st.fixed[k])) }
+    let row = st.geoms.len() - 1
+    for c in 0..st.data_columns.len() { st.data_columns[c].push("") }
+    for p in move std.mem.take(mut st.pairs) {
+        let col = match st.data_index.lookup(p.key) {
+            .Some(c) => c,
+            .None => {
+                let c = st.data_names.len()
+                st.data_index.insert(p.key.clone(), c)
+                st.data_names.push(p.key.clone())
+                st.data_columns.push(Vec.filled(row + 1, ""))
+                c
+            },
+        }
+        st.data_columns[col][row] = p.text
+    }
+    st.in_mark = false
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn push_position(mut out: Vec<gtx.geom.Coord>, mut tally: Tally, k: u64, x: f64, y: f64, z: f64) {
+    if k == 2 {
+        tally.flat += 1
+        out.push(gtx.geom.xy(x, y))
+    } else {
+        tally.with_z += 1
+        if k > 3 { tally.extra += 1 }
+        out.push(gtx.geom.xyz(x, y, z))
+    }
+}
+
+/// Reads KML's coordinates, tuples of `longitude,latitude[,altitude]` apart by white space, with
+/// white space allowed around the commas too, into `out`. False when a tuple does not read.
+priv fn read_coords(text: [u8], mut out: Vec<gtx.geom.Coord>, mut tally: Tally) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    loop {
+        while i < n && is_space(text[i]) { i += 1 }
+        if i >= n { break }
+        let k: u64 = 0
+        let x = 0.0
+        let y = 0.0
+        let z = 0.0
+        loop {
+            let j = i
+            while j < n && text[j] != ',' && !is_space(text[j]) { j += 1 }
+            if j == i { return false }
+            let v = (try { std.num.parse_f64_bytes(text[i..j])? }).ok() ?? (return false)
+            if !v.is_finite() { return false }
+            if k == 0 { x = v } else if k == 1 { y = v } else if k == 2 { z = v }
+            k += 1
+            i = j
+            let m = i
+            while m < n && is_space(text[m]) { m += 1 }
+            if m < n && text[m] == ',' {
+                i = m + 1
+                while i < n && is_space(text[i]) { i += 1 }
+                if i >= n { break }
+                continue
+            }
+            break
+        }
+        if k < 2 { return false }
+        push_position(mut out, mut tally, k, x, y, z)
+    }
+    true
+}
+
+/// Reads a `gx:coord`, `longitude latitude altitude` apart by spaces, onto `out`.
+priv fn read_track_coord(text: [u8], mut out: Vec<gtx.geom.Coord>, mut tally: Tally) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    let k: u64 = 0
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    loop {
+        while i < n && is_space(text[i]) { i += 1 }
+        if i >= n { break }
+        let j = i
+        while j < n && !is_space(text[j]) { j += 1 }
+        let v = (try { std.num.parse_f64_bytes(text[i..j])? }).ok() ?? (return false)
+        if !v.is_finite() { return false }
+        if k == 0 { x = v } else if k == 1 { y = v } else if k == 2 { z = v }
+        k += 1
+        i = j
+    }
+    if k < 2 { return false }
+    push_position(mut out, mut tally, k, x, y, z)
+    true
+}
+
+/// The column of an ExtendedData field: typed as its Schema declares, when every value is of
+/// that type, and else as CSV cells are.
+priv fn typed_column(texts: [str], declared: Option<gtx.table.FieldType>, mut warnings: Vec<str>, name: str) -> (gtx.table.FieldType, Vec<gtx.table.Value>) {
+    let kind = declared ?? (return gtx.table.infer_column(texts))
+    if gtx.table.read_column(texts, kind) is .Some(values) { return (kind, values) }
+    warnings.push("the Schema declares field `$name` ${kind.name()}, but not all its values are; it was read as a string")
+    let strs: Vec<gtx.table.Value> = Vec.with_capacity(texts.len())
+    for t in texts { strs.push(if t == "" { .Null } else { .Str(t.clone()) }) }
+    (.Str, strs)
+}
+
+priv fn finish(move st: State, move name: str, move crs: gtx.crs.Crs) -> Read {
+    let warnings: Vec<str> = []
+    let layer = gtx.table.Layer.new(name, crs)
+    let rows = st.geoms.len()
+    let taken: Vec<str> = []
+    for k in 0..FIXED {
+        let used = for t in st.columns[k] {
+            if t != "" { break true }
+        } else {
+            false
+        }
+        if !used && k != NAME && k != DESCRIPTION { continue }
+        let values: Vec<gtx.table.Value> = Vec.with_capacity(rows)
+        for t in move std.mem.take(mut st.columns[k]) { values.push(if t == "" { .Null } else { .Str(t) }) }
+        layer.fields.push(gtx.table.Field { name: fixed_name(k), kind: .Str })
+        layer.columns.push(values)
+        taken.push(fixed_name(k))
+    }
+    let fixed_taken = taken.clone()
+    for n in st.data_names { taken.push(n.clone()) }
+    for c in 0..st.data_names.len() {
+        let key = st.data_names[c].clone()
+        let field = key.clone()
+        if fixed_taken.contains(key) {
+            let k: u64 = 2
+            while taken.contains("${key}_$k") { k += 1 }
+            field = "${key}_$k"
+            taken.push(field.clone())
+            warnings.push("the ExtendedData field `$key` was read as `$field`, since the placemark's own `$key` is a field")
+        }
+        let (kind, values) = typed_column(st.data_columns[c], st.declared.lookup(key), mut warnings, key)
+        layer.fields.push(gtx.table.Field { name: field, kind })
+        layer.columns.push(values)
+    }
+    layer.geoms = std.mem.take(mut st.geoms)
+    layer.ids = std.mem.take(mut st.ids)
+    let t = st.tally
+    if t.extra > 0 {
+        warnings.push("${plural(t.extra, "position has", "positions have")} more than three numbers; KML's are longitude, latitude and altitude, and the rest were dropped")
+    }
+    if t.with_z > 0 {
+        layer.dims = .XYZ
+        if t.flat > 0 { warnings.push("${plural(t.flat, "position has", "positions have")} no altitude where others have one, and ${if t.flat == 1 { "was" } else { "were" }} given 0") }
+    }
+    if st.broken_marks > 0 {
+        warnings.push("${plural(st.broken_marks, "placemark has", "placemarks have")} coordinates that do not read, so ${if st.broken_marks == 1 { "it has" } else { "they have" }} no geometry")
+    }
+    if st.unnamed > 0 {
+        warnings.push("${plural(st.unnamed, "ExtendedData value has", "ExtendedData values have")} no field name, and ${if st.unnamed == 1 { "was" } else { "were" }} left out")
+    }
+    if st.links > 0 {
+        warnings.push("${plural(st.links, "network link was", "network links were")} not followed; GroundTruth reads only what is in the file")
+    }
+    if st.overlays > 0 { warnings.push("${plural(st.overlays, "overlay was", "overlays were")} left out; GroundTruth reads KML's placemarks") }
+    if st.models > 0 { warnings.push("${plural(st.models, "3D model was", "3D models were")} left out; GroundTruth reads KML's points, lines and polygons") }
+    Read { layer, warnings }
+}
