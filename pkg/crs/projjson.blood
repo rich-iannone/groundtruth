@@ -7,8 +7,9 @@
 namespace gtx.crs
 
 /// Reads a CRS from PROJJSON, PROJ's JSON for a CRS, as GeoParquet and GeoArrow files hold it. A
-/// compound CRS gives its horizontal part, and a bound CRS its source CRS. Geocentric, vertical
-/// and engineering CRSs are `crs-unsupported`.
+/// compound CRS gives its horizontal part, and a bound CRS its source CRS, as a legacy CRS when
+/// its transformation to WGS 84 is one a PROJ string can give and the source names no code of the
+/// same definition. Geocentric, vertical and engineering CRSs are `crs-unsupported`.
 pub fn Crs.from_projjson(text: str) -> Crs fails { Error } {
     let v = try { std.json.Value.parse(text)? } catch {
         e => fail syntax("the PROJJSON is not valid JSON (at byte ${e.at})"),
@@ -18,12 +19,13 @@ pub fn Crs.from_projjson(text: str) -> Crs fails { Error } {
 
 /// Reads a CRS from PROJJSON already parsed, such as the `crs` of GeoParquet's metadata.
 pub fn Crs.from_projjson_value(v: std.json.Value) -> Crs fails { Error } {
-    let n = pj_crs(v, 0)?
+    let root = pj_crs(v, 0)?
+    let n = wkt_horizontal(root)?
     let c = try { wkt_crs(n)? } catch {
         // The CRS is read as WKT is, so say what the PROJJSON calls the parts.
         e => fail Error { code: e.code, message: std.text.replace(std.text.replace(e.message, "the WKT projection", "the PROJJSON method"), "the WKT ", "the PROJJSON ") },
     }
-    wkt_identify(n, c)
+    wkt_resolve(root, n, c)
 }
 
 /// The CRS as PROJJSON: what PROJ writes for a listed code, and for any other CRS the same, built
@@ -220,8 +222,8 @@ priv fn pj_projected(v: std.json.Value) -> Wkt fails { Error } {
     pj_node("PROJCRS", kids)
 }
 
-/// The WKT 2 node for a PROJJSON CRS: a compound CRS's first component and a bound CRS's
-/// source CRS, or the CRS itself.
+/// The WKT 2 node for a PROJJSON CRS: a compound CRS's first component, or the CRS itself. A
+/// bound CRS keeps its target and transformation where they can be read.
 priv fn pj_crs(v: std.json.Value, depth: u64) -> Wkt fails { Error } {
     if depth > 8 { fail syntax("the PROJJSON is nested too deeply") }
     if !v.is_object() { fail syntax("PROJJSON must be a JSON object") }
@@ -229,7 +231,17 @@ priv fn pj_crs(v: std.json.Value, depth: u64) -> Wkt fails { Error } {
     if t == "GeographicCRS" { return pj_geographic(v, "GEOGCRS")? }
     if t == "GeodeticCRS" { return pj_geographic(v, "GEODCRS")? }
     if t == "ProjectedCRS" { return pj_projected(v)? }
-    if t == "BoundCRS" { return pj_crs(pj_get(v, "source_crs") ?? (fail syntax("the PROJJSON BoundCRS has no source_crs")), depth + 1)? }
+    if t == "BoundCRS" {
+        let source = pj_crs(pj_get(v, "source_crs") ?? (fail syntax("the PROJJSON BoundCRS has no source_crs")), depth + 1)?
+        let kids: Vec<Wkt> = [pj_node("SOURCECRS", [source])]
+        if pj_get(v, "target_crs") is .Some(tv) {
+            if (try { pj_crs(tv, depth + 1)? }).ok() is .Some(target) { kids.push(pj_node("TARGETCRS", [target])) }
+        }
+        if pj_get(v, "transformation") is .Some(tr) {
+            if (try { pj_transformation(tr)? }).ok() is .Some(x) { kids.push(x) }
+        }
+        return pj_node("BOUNDCRS", kids)
+    }
     if t == "CompoundCRS" {
         let parts = pj_get(v, "components") ?? (fail syntax("the PROJJSON CompoundCRS has no components"))
         return pj_crs(pj_at(parts, 0) ?? (fail syntax("the PROJJSON CompoundCRS has no components")), depth + 1)?
@@ -241,6 +253,58 @@ priv fn pj_crs(v: std.json.Value, depth: u64) -> Wkt fails { Error } {
     ]
     if others.contains(t) { fail wkt_unsupported("`$t` CRSs are not supported; GroundTruth reads geographic and projected CRSs") }
     fail syntax("`$t` is not a PROJJSON CRS")
+}
+
+/// An `ID["EPSG", code]` node for a PROJJSON object's `id`, or none.
+priv fn pj_id_node(v: std.json.Value) -> Option<Wkt> {
+    let id = pj_get(v, "id") ?? (return .None)
+    let code = if pj_get(id, "code") is .Some(x) { pj_number_text(x) ?? (x.as_str() ?? "") } else { "" }
+    .Some(pj_node("ID", [pj_value(pj_text(id, "authority")), pj_value(code)]))
+}
+
+/// One arc-second in radians.
+priv const ARC_SECOND: f64 = std.f64.PI / 648000.0
+
+/// A bound CRS's transformation as a `TRANSFORMATION` node whose parameters are in meters,
+/// arc-seconds and parts per million, as `wkt_bound_shift` reads it. A unit of the name PROJ
+/// gives these leaves the value as it is, as PROJ does.
+priv fn pj_transformation(tr: std.json.Value) -> Wkt fails { Error } {
+    let m = pj_get(tr, "method") ?? (fail syntax("the PROJJSON transformation has no method"))
+    let mkids: Vec<Wkt> = [pj_value(pj_text(m, "name"))]
+    if pj_id_node(m) is .Some(id) { mkids.push(id) }
+    let kids: Vec<Wkt> = [pj_value(pj_text(tr, "name")), pj_node("METHOD", mkids)]
+    if pj_get(tr, "parameters") is .Some(ps) {
+        let i: u64 = 0
+        while pj_at(ps, i) is .Some(p) {
+            i += 1
+            let name = pj_text(p, "name")
+            let value = pj_get(p, "value") ?? continue
+            let id = pj_id_node(p)
+            let code: u64 = if id is .Some(n) { std.text.parse_u64(wkt_value(n, 1)) ?? 0 } else { 0 }
+            if value.as_str() is .Some(file) {
+                let fkids: Vec<Wkt> = [pj_value(name), pj_value(file)]
+                if id is .Some(n) { fkids.push(n.clone()) }
+                kids.push(pj_node("PARAMETERFILE", fkids))
+                continue
+            }
+            let x = value.as_f64() ?? (fail syntax("the PROJJSON parameter `$name` is not a number"))
+            if pj_get(p, "unit") is .Some(uv) {
+                let u = pj_unit(uv)?
+                let n = wkt_norm(name)
+                if (code >= 8605 && code <= 8607) || n.ends_with("_translation") {
+                    if u.name != "metre" { x *= u.factor }
+                } else if (code >= 8608 && code <= 8610) || n.ends_with("_rotation") {
+                    if u.name != "arc-second" { x = x * u.factor / ARC_SECOND }
+                } else if code == 8611 || n == "scale_difference" {
+                    if u.name != "parts per million" { x = x * u.factor / 1e-6 }
+                }
+            }
+            let pkids: Vec<Wkt> = [pj_value(name), pj_value(pj_float(x))]
+            if id is .Some(n) { pkids.push(n.clone()) }
+            kids.push(pj_node("PARAMETER", pkids))
+        }
+    }
+    pj_node("TRANSFORMATION", kids)
 }
 
 priv const PJ_SCHEMA: str = "{\"$$schema\":\"https://proj.org/schemas/v0.7/projjson.schema.json\","
@@ -275,11 +339,24 @@ priv fn pj_quote(mut out: str, s: str) {
     out.push("\"")
 }
 
-/// A number as PROJ writes it in PROJJSON: 15 significant digits, as C's `%.15g`.
+/// A number as PROJ writes it in PROJJSON and PROJ strings: 15 significant digits, as C's `%.15g`.
 priv fn pj_number(x: f64) -> str {
     let s = wkt_g(x, 15)
     if !std.text.contains(s, "E") { return s }
     std.text.replace(s, "E", "e")
+}
+
+/// A number as PROJ writes one into a PROJ string (formatToString in io.cpp): within 1e-8 of a
+/// tenth it is that tenth, and it is written with 15 significant digits, or 14 where 15 would
+/// show a run of ten nines.
+priv fn proj_fmt(x: f64) -> str {
+    let t = std.f64.round(x * 10.0)
+    let v = if (x * 10.0 - t).abs() < 1e-8 { t / 10.0 } else { x }
+    let s = pj_number(v)
+    if !std.text.contains(s, "9999999999") { return s }
+    let short = wkt_g(v, 14)
+    if !std.text.contains(short, "E") { return short }
+    std.text.replace(short, "E", "e")
 }
 
 priv fn pj_id(mut out: str, code: u64) {
@@ -298,6 +375,8 @@ priv fn pj_ellipsoid_name(e: Ellipsoid) -> (str, u64) {
         ("Bessel 1841", 0)
     } else if n == "krass" {
         ("Krassovsky, 1942", 0)
+    } else if n == "aust_SA" {
+        ("Australian Natl & S. Amer. 1969", 0)
     } else if n == "sphere" {
         ("Normal Sphere (r=6370997)", 0)
     } else {
@@ -312,7 +391,16 @@ priv fn pj_datum_name(datum: str) -> (str, u64) {
     if datum == "NAD83" { return ("North American Datum 1983", 6269) }
     if datum == "NAD27" { return ("North American Datum 1927", 6267) }
     if datum == "OSGB36" { return ("OSGB 1936", 6277) }
-    if datum == "potsdam" { return ("Deutsches Hauptdreiecksnetz", 6314) }
+    if datum == "DHDN" { return ("Deutsches Hauptdreiecksnetz", 6314) }
+    if datum == "MGI" { return ("Militar-Geographische Institut", 6312) }
+    if datum == "NZGD49" { return ("New Zealand Geodetic Datum 1949", 6272) }
+    if datum == "EUREF-FIN" { return ("EUREF-FIN", 0) }
+    if datum == "ED50" { return ("European Datum 1950", 0) }
+    if datum == "BD72" { return ("Reseau National Belge 1972", 0) }
+    if datum == "Pulkovo1942" { return ("Pulkovo 1942", 0) }
+    if datum == "AGD66" { return ("Australian Geodetic Datum 1966", 0) }
+    if datum == "AGD84" { return ("Australian Geodetic Datum 1984", 0) }
+    if datum == "SAD69" { return ("South American Datum 1969", 0) }
     if datum == "ETRS89" { return ("European Terrestrial Reference System 1989", 0) }
     if datum == "RGF93" { return ("Reseau Geodesique Francais 1993 v1", 0) }
     if datum == "GDA94" { return ("Geocentric Datum of Australia 1994", 0) }
@@ -326,7 +414,9 @@ priv fn pj_datum_name(datum: str) -> (str, u64) {
 priv fn pj_datum(mut out: str, c: Crs) {
     let e = c.ellipsoid
     let (ename, eid) = pj_ellipsoid_name(e)
-    let (dname, did): (str, u64) = if c.datum != "" { pj_datum_name(c.datum) } else if e.name != "" { ("Unknown based on $ename ellipsoid", 0) } else { ("unknown", 0) }
+    let legacy = c.datum.starts_with("+")
+    let using = if legacy { " using ${c.datum.strip_prefix("+") ?? ""}" } else { "" }
+    let (dname, did): (str, u64) = if c.datum != "" && !legacy { pj_datum_name(c.datum) } else if e.name != "" { ("Unknown based on $ename ellipsoid$using", 0) } else { ("unknown$using", 0) }
     out.push("\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":")
     pj_quote(mut out, dname)
     out.push(",\"ellipsoid\":{\"name\":")
@@ -339,7 +429,7 @@ priv fn pj_datum(mut out: str, c: Crs) {
     } else {
         out.push(",\"semi_major_axis\":${pj_number(e.a)},\"inverse_flattening\":${pj_number(e.rf)}")
     }
-    if c.datum == "" && eid != 0 {
+    if (c.datum == "" || legacy) && eid != 0 {
         out.push(",")
         pj_id(mut out, eid)
     }
@@ -552,10 +642,72 @@ priv fn pj_cartesian(mut out: str, c: Crs) {
     out.push(",\"unit\":$unit}]}")
 }
 
-/// The PROJJSON of a CRS that is not listed, from its definition.
+/// The PROJJSON of a CRS that is not listed, from its definition. A legacy CRS is PROJ's bound
+/// CRS: the CRS, with its way to WGS 84.
 priv fn pj_compose(c: Crs) -> str {
     let out: str = ""
     out.push(PJ_SCHEMA)
+    if c.datum.starts_with("+") {
+        out.push("\"type\":\"BoundCRS\",\"source_crs\":{")
+        pj_members(mut out, c)
+        out.push("},\"target_crs\":")
+        out.push(PJ_WGS84)
+        out.push(",\"transformation\":")
+        pj_shift(mut out, c)
+    } else {
+        pj_members(mut out, c)
+    }
+    out.push("}")
+    out
+}
+
+/// WGS 84 as a bound CRS's target, as PROJ writes it.
+priv const PJ_WGS84: str = "{\"type\":\"GeographicCRS\",\"name\":\"WGS 84\",\"datum\":{\"type\":\"GeodeticReferenceFrame\",\"name\":\"World Geodetic System 1984\",\"ellipsoid\":{\"name\":\"WGS 84\",\"semi_major_axis\":6378137,\"inverse_flattening\":298.257223563}},\"coordinate_system\":{\"subtype\":\"ellipsoidal\",\"axis\":[{\"name\":\"Latitude\",\"abbreviation\":\"lat\",\"direction\":\"north\",\"unit\":\"degree\"},{\"name\":\"Longitude\",\"abbreviation\":\"lon\",\"direction\":\"east\",\"unit\":\"degree\"}]},\"id\":{\"authority\":\"EPSG\",\"code\":4326}}"
+
+/// The parameters of the transformations PROJ makes of `+towgs84`, in its order, with their
+/// units: 0 for meters, 1 for arc-seconds, 2 for parts per million.
+priv const PJ_HELMERT: [str; 7] = ["X-axis translation", "Y-axis translation", "Z-axis translation", "X-axis rotation", "Y-axis rotation", "Z-axis rotation", "Scale difference"]
+
+/// A legacy CRS's way to WGS 84 as a bound CRS's `transformation`, as PROJ writes it: the
+/// Geocentric translations of three `+towgs84` numbers, the Position Vector transformation of
+/// seven, or NTv2 for `+nadgrids`.
+priv fn pj_shift(mut out: str, c: Crs) {
+    // PROJ names it after the geographic CRS, which for a projected CRS it writes as unknown.
+    let from = if c.is_geographic() && c.name != "" { c.name.clone() } else { "unknown" }
+    if c.datum.starts_with("+nadgrids=") {
+        out.push("{\"name\":")
+        pj_quote(mut out, "$from to WGS84")
+        out.push(",\"method\":{\"name\":\"NTv2\",\"id\":{\"authority\":\"EPSG\",\"code\":9615}},\"parameters\":[{\"name\":\"Latitude and longitude difference file\",\"value\":")
+        pj_quote(mut out, c.datum.strip_prefix("+nadgrids=") ?? "")
+        out.push(",\"id\":{\"authority\":\"EPSG\",\"code\":8656}}]}")
+        return
+    }
+    let values = std.text.split(c.datum.strip_prefix("+towgs84=") ?? "", ",")
+    out.push("{\"name\":")
+    pj_quote(mut out, "Transformation from $from to WGS84")
+    out.push(if values.len() == 7 {
+        ",\"method\":{\"name\":\"Position Vector transformation (geog2D domain)\",\"id\":{\"authority\":\"EPSG\",\"code\":9606}}"
+    } else {
+        ",\"method\":{\"name\":\"Geocentric translations (geog2D domain)\",\"id\":{\"authority\":\"EPSG\",\"code\":9603}}"
+    })
+    out.push(",\"parameters\":[")
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":\"${PJ_HELMERT[i]}\",\"value\":${pj_number(std.num.parse_f64(values[i]) ?? 0.0)},\"unit\":")
+        out.push(if i < 3 {
+            "\"metre\""
+        } else if i < 6 {
+            "{\"type\":\"AngularUnit\",\"name\":\"arc-second\",\"conversion_factor\":4.84813681109536e-06}"
+        } else {
+            "{\"type\":\"ScaleUnit\",\"name\":\"parts per million\",\"conversion_factor\":1e-06}"
+        })
+        out.push(",\"id\":{\"authority\":\"EPSG\",\"code\":${8605 + i}}}")
+    }
+    out.push("]}")
+}
+
+/// The members of a CRS's PROJJSON object, from `type` on, without the braces.
+priv fn pj_members(mut out: str, c: Crs) {
     out.push(if c.is_geographic() { "\"type\":\"GeographicCRS\",\"name\":" } else { "\"type\":\"ProjectedCRS\",\"name\":" })
     pj_quote(mut out, if c.name == "" { "unknown" } else { c.name })
     if c.is_geographic() {
@@ -577,8 +729,6 @@ priv fn pj_compose(c: Crs) -> str {
         let a = c.area
         out.push(",\"bbox\":{\"south_latitude\":${pj_number(a.miny)},\"west_longitude\":${pj_number(a.minx)},\"north_latitude\":${pj_number(a.maxy)},\"east_longitude\":${pj_number(a.maxx)}}")
     }
-    out.push("}")
-    out
 }
 
 /// The PROJJSON of a UTM zone, on the geographic CRS of its datum, as PROJ writes it.
