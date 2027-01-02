@@ -1,0 +1,738 @@
+// Ported from H3 4.3.0's `coordijk.c`, `faceijk.c`, `h3Index.c`, `baseCells.c`, `latLng.c`,
+// `vec2d.c` and `vec3d.c`: Copyright 2016-2023 Uber Technologies, Inc., under the Apache License,
+// Version 2.0 (`LICENSE-H3.txt` beside this file). Changed from the original: translated to Blood,
+// with coordinates passed by value, positions in degrees at the edges, and no other changes to
+// the arithmetic, so that the cells and corners are H3's to the last bit that libm allows.
+namespace gtx.h3
+
+/// The finest resolution; the coarsest is 0.
+pub const MAX_RESOLUTION: u64 = 15
+
+priv const SQRT3_2: f64 = 0.8660254037844386467637231707529361834714
+priv const RSIN60: f64 = 1.1547005383792515290182975610039149112953
+priv const AP7_ROT_RADS: f64 = 0.333473172251832115336090755351601070065900389
+priv const RES0_U_GNOMONIC: f64 = 0.38196601125010500003
+priv const INV_RES0_U_GNOMONIC: f64 = 2.61803398874989588842
+priv const SQRT7: f64 = 2.6457513110645905905016157536392604257102
+priv const RSQRT7: f64 = 0.37796447300922722721451653623418006081576
+priv const ONE_SEVENTH: f64 = 0.14285714285714285714285714285714285
+priv const ONE_THIRD: f64 = 0.333333333333333333333333333333333333333
+priv const EPSILON: f64 = 0.0000000000000001
+/// C's `FLT_EPSILON`, 2⁻²³.
+priv const FLT_EPSILON: f64 = 0.00000011920928955078125
+priv const PI: f64 = 3.14159265358979323846264338327950288
+priv const TWO_PI: f64 = 6.28318530717958647692528676655900576839433
+priv const HALF_PI: f64 = 1.5707963267948966192313216916397514420986
+priv const PI_180: f64 = 0.0174532925199432957692369076848861271111
+priv const DEG_180_PI: f64 = 57.29577951308232087679815481410517033240547
+
+/// The largest i + j + k on a face at each Class II resolution, and the length of a resolution 0
+/// unit there; -1 at Class III resolutions, which use the next finer.
+priv const MAX_DIM: [i64; 17] = [2, -1, 14, -1, 98, -1, 686, -1, 4802, -1, 33614, -1, 235298, -1, 1647086, -1, 11529602]
+priv const UNIT_SCALE: [i64; 17] = [1, -1, 7, -1, 49, -1, 343, -1, 2401, -1, 16807, -1, 117649, -1, 823543, -1, 5764801]
+
+/// The digits of an index: 0 the center, then the K, J, JK, I, IK and IJ axes; 7 is none.
+priv const K_DIGIT: u64 = 1
+priv const IK_DIGIT: u64 = 5
+priv const INVALID_DIGIT: u64 = 7
+priv const ROTATE_CCW: [u64; 8] = [0, 5, 3, 1, 6, 4, 2, 7]
+priv const ROTATE_CW: [u64; 8] = [0, 3, 6, 2, 5, 1, 4, 7]
+
+/// An index with resolution 0, base cell 0 and every digit 7.
+priv const H3_INIT: u64 = 35184372088831
+priv const ALL_ONES: u64 = 0xFFFFFFFFFFFFFFFF
+
+// ---- IJK coordinates
+
+@derive(Copy, Eq, Show)
+priv struct Ijk {
+    i: i64
+    j: i64
+    k: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct FaceIjk {
+    face: i64
+    coord: Ijk
+}
+
+@derive(Copy, Eq, Show)
+priv struct Vec2 {
+    x: f64
+    y: f64
+}
+
+/// Latitude and longitude, in radians.
+@derive(Copy, Eq, Show)
+priv struct Geo {
+    lat: f64
+    lng: f64
+}
+
+priv fn ijk(i: i64, j: i64, k: i64) -> Ijk { Ijk { i, j, k } }
+
+priv fn add(a: Ijk, b: Ijk) -> Ijk { Ijk { i: a.i + b.i, j: a.j + b.j, k: a.k + b.k } }
+
+priv fn sub(a: Ijk, b: Ijk) -> Ijk { Ijk { i: a.i - b.i, j: a.j - b.j, k: a.k - b.k } }
+
+priv fn scale(a: Ijk, f: i64) -> Ijk { Ijk { i: a.i * f, j: a.j * f, k: a.k * f } }
+
+/// `c` with no negative component and at least one zero.
+priv fn normalize(c: Ijk) -> Ijk {
+    let i = c.i
+    let j = c.j
+    let k = c.k
+    if i < 0 {
+        j -= i
+        k -= i
+        i = 0
+    }
+    if j < 0 {
+        i -= j
+        k -= j
+        j = 0
+    }
+    if k < 0 {
+        i -= k
+        j -= k
+        k = 0
+    }
+    let least = std.num.min(i, std.num.min(j, k))
+    if least > 0 {
+        i -= least
+        j -= least
+        k -= least
+    }
+    Ijk { i, j, k }
+}
+
+/// `c` in the basis whose i, j and k unit vectors are `iv`, `jv` and `kv`, normalized.
+priv fn basis(c: Ijk, iv: Ijk, jv: Ijk, kv: Ijk) -> Ijk { normalize(add(add(scale(iv, c.i), scale(jv, c.j)), scale(kv, c.k))) }
+
+priv fn unit_vec(digit: u64) -> Ijk {
+    match digit {
+        1 => ijk(0, 0, 1),
+        2 => ijk(0, 1, 0),
+        3 => ijk(0, 1, 1),
+        4 => ijk(1, 0, 0),
+        5 => ijk(1, 0, 1),
+        6 => ijk(1, 1, 0),
+        _ => ijk(0, 0, 0),
+    }
+}
+
+/// The digit of a unit vector, or 7.
+priv fn unit_to_digit(c: Ijk) -> u64 {
+    let n = normalize(c)
+    for d in 0..7u64 {
+        if n == unit_vec(d) { return d }
+    }
+    INVALID_DIGIT
+}
+
+/// C's `lround`: to the nearest whole number, halves away from zero.
+priv fn lround(x: f64) -> i64 {
+    let t = x.trunc()
+    if (x - t).abs() >= 0.5 { (t + if x < 0.0 { -1.0 } else { 1.0 }).to_i64() } else { t.to_i64() }
+}
+
+/// The parent cell's coordinates, aperture 7 counterclockwise, for Class III.
+priv fn up_ap7(c: Ijk) -> Ijk {
+    let i = c.i - c.k
+    let j = c.j - c.k
+    normalize(ijk(lround((3 * i - j).to_f64() * ONE_SEVENTH), lround((i + 2 * j).to_f64() * ONE_SEVENTH), 0))
+}
+
+/// The parent cell's coordinates, aperture 7 clockwise, for Class II.
+priv fn up_ap7r(c: Ijk) -> Ijk {
+    let i = c.i - c.k
+    let j = c.j - c.k
+    normalize(ijk(lround((2 * i + j).to_f64() * ONE_SEVENTH), lround((3 * j - i).to_f64() * ONE_SEVENTH), 0))
+}
+
+priv fn down_ap7(c: Ijk) -> Ijk { basis(c, ijk(3, 0, 1), ijk(1, 3, 0), ijk(0, 1, 3)) }
+
+priv fn down_ap7r(c: Ijk) -> Ijk { basis(c, ijk(3, 1, 0), ijk(0, 3, 1), ijk(1, 0, 3)) }
+
+priv fn down_ap3(c: Ijk) -> Ijk { basis(c, ijk(2, 0, 1), ijk(1, 2, 0), ijk(0, 1, 2)) }
+
+priv fn down_ap3r(c: Ijk) -> Ijk { basis(c, ijk(2, 1, 0), ijk(0, 2, 1), ijk(1, 0, 2)) }
+
+priv fn rotate60ccw(c: Ijk) -> Ijk { basis(c, ijk(1, 1, 0), ijk(0, 1, 1), ijk(1, 0, 1)) }
+
+priv fn rotate60cw(c: Ijk) -> Ijk { basis(c, ijk(1, 0, 1), ijk(1, 1, 0), ijk(0, 1, 1)) }
+
+/// The neighbor of `c` in direction `digit`.
+priv fn neighbor(c: Ijk, digit: u64) -> Ijk {
+    if digit > 0 && digit < 7 { normalize(add(c, unit_vec(digit))) } else { c }
+}
+
+priv fn ijk_to_hex2d(c: Ijk) -> Vec2 {
+    let i = c.i - c.k
+    let j = c.j - c.k
+    Vec2 { x: i.to_f64() - 0.5 * j.to_f64(), y: j.to_f64() * SQRT3_2 }
+}
+
+/// The coordinates of the hexagon that `v` lies in.
+priv fn hex2d_to_ijk(v: Vec2) -> Ijk {
+    let a1 = v.x.abs()
+    let a2 = v.y.abs()
+    let x2 = a2 * RSIN60
+    let x1 = a1 + x2 / 2.0
+    let m1 = x1.trunc().to_i64()
+    let m2 = x2.trunc().to_i64()
+    let r1 = x1 - m1.to_f64()
+    let r2 = x2 - m2.to_f64()
+    let i: i64 = 0
+    let j: i64 = 0
+    if r1 < 0.5 {
+        if r1 < 1.0 / 3.0 {
+            i = m1
+            j = if r2 < (1.0 + r1) / 2.0 { m2 } else { m2 + 1 }
+        } else {
+            j = if r2 < 1.0 - r1 { m2 } else { m2 + 1 }
+            i = if 1.0 - r1 <= r2 && r2 < 2.0 * r1 { m1 + 1 } else { m1 }
+        }
+    } else if r1 < 2.0 / 3.0 {
+        j = if r2 < 1.0 - r1 { m2 } else { m2 + 1 }
+        i = if 2.0 * r1 - 1.0 < r2 && r2 < 1.0 - r1 { m1 } else { m1 + 1 }
+    } else {
+        i = m1 + 1
+        j = if r2 < r1 / 2.0 { m2 } else { m2 + 1 }
+    }
+    // Fold across the axes.
+    if v.x < 0.0 {
+        if j % 2 == 0 {
+            let diff = i - j / 2
+            i = i - 2 * diff
+        } else {
+            let diff = i - (j + 1) / 2
+            i = i - (2 * diff + 1)
+        }
+    }
+    if v.y < 0.0 {
+        i = i - (2 * j + 1) / 2
+        j = -j
+    }
+    normalize(ijk(i, j, 0))
+}
+
+// ---- positions on the sphere
+
+priv fn pos_angle(rads: f64) -> f64 {
+    let t = if rads < 0.0 { rads + TWO_PI } else { rads }
+    if rads >= TWO_PI { t -= TWO_PI }
+    t
+}
+
+priv fn constrain_lng(lng: f64) -> f64 {
+    let out = lng
+    while out > PI { out = out - 2.0 * PI }
+    while out < -PI { out = out + 2.0 * PI }
+    out
+}
+
+priv fn azimuth(p1: Geo, p2: Geo) -> f64 {
+    std.f64.atan2(
+        std.f64.cos(p2.lat) * std.f64.sin(p2.lng - p1.lng),
+        std.f64.cos(p1.lat) * std.f64.sin(p2.lat) - std.f64.sin(p1.lat) * std.f64.cos(p2.lat) * std.f64.cos(p2.lng - p1.lng),
+    )
+}
+
+/// The position `distance` radians from `p1` at azimuth `az`.
+priv fn az_distance(p1: Geo, az_in: f64, distance: f64) -> Geo {
+    if distance < EPSILON { return p1 }
+    let az = pos_angle(az_in)
+    if az < EPSILON || (az - PI).abs() < EPSILON {
+        let lat = if az < EPSILON { p1.lat + distance } else { p1.lat - distance }
+        if (lat - HALF_PI).abs() < EPSILON { return Geo { lat: HALF_PI, lng: 0.0 } }
+        if (lat + HALF_PI).abs() < EPSILON { return Geo { lat: -HALF_PI, lng: 0.0 } }
+        return Geo { lat, lng: constrain_lng(p1.lng) }
+    }
+    let sinlat = std.f64.sin(p1.lat) * std.f64.cos(distance) + std.f64.cos(p1.lat) * std.f64.sin(distance) * std.f64.cos(az)
+    if sinlat > 1.0 { sinlat = 1.0 }
+    if sinlat < -1.0 { sinlat = -1.0 }
+    let lat = std.f64.asin(sinlat)
+    if (lat - HALF_PI).abs() < EPSILON { return Geo { lat: HALF_PI, lng: 0.0 } }
+    if (lat + HALF_PI).abs() < EPSILON { return Geo { lat: -HALF_PI, lng: 0.0 } }
+    let inv = 1.0 / std.f64.cos(lat)
+    let sinlng = std.f64.sin(az) * std.f64.sin(distance) * inv
+    let coslng = (std.f64.cos(distance) - std.f64.sin(p1.lat) * std.f64.sin(lat)) / std.f64.cos(p1.lat) * inv
+    if sinlng > 1.0 { sinlng = 1.0 }
+    if sinlng < -1.0 { sinlng = -1.0 }
+    if coslng > 1.0 { coslng = 1.0 }
+    if coslng < -1.0 { coslng = -1.0 }
+    Geo { lat, lng: constrain_lng(p1.lng + std.f64.atan2(sinlng, coslng)) }
+}
+
+priv fn face_center(face: i64) -> Geo {
+    let f = face.to_u64()
+    Geo { lat: FACE_CENTER_GEO[2 * f], lng: FACE_CENTER_GEO[2 * f + 1] }
+}
+
+priv fn sq(x: f64) -> f64 { x * x }
+
+/// The face whose center is nearest `g`, and the square of the distance to it through the sphere.
+priv fn closest_face(g: Geo) -> (i64, f64) {
+    let r = std.f64.cos(g.lat)
+    let z = std.f64.sin(g.lat)
+    let x = std.f64.cos(g.lng) * r
+    let y = std.f64.sin(g.lng) * r
+    let face: i64 = 0
+    let best = 5.0
+    for f in 0..20u64 {
+        let d = sq(FACE_CENTER_POINT[3 * f] - x) + sq(FACE_CENTER_POINT[3 * f + 1] - y) + sq(FACE_CENTER_POINT[3 * f + 2] - z)
+        if d < best {
+            face = f.to_i64()
+            best = d
+        }
+    }
+    (face, best)
+}
+
+priv fn is_class_iii(res: u64) -> bool { res % 2 == 1 }
+
+priv fn geo_to_hex2d(g: Geo, res: u64) -> (i64, Vec2) {
+    let (face, sqd) = closest_face(g)
+    let r = std.f64.acos(1.0 - sqd * 0.5)
+    if r < EPSILON { return (face, Vec2 { x: 0.0, y: 0.0 }) }
+    let theta = pos_angle(FACE_AXES_AZ[3 * face.to_u64()] - pos_angle(azimuth(face_center(face), g)))
+    if is_class_iii(res) { theta = pos_angle(theta - AP7_ROT_RADS) }
+    r = std.f64.tan(r)
+    r *= INV_RES0_U_GNOMONIC
+    for _ in 0..res { r *= SQRT7 }
+    (face, Vec2 { x: r * std.f64.cos(theta), y: r * std.f64.sin(theta) })
+}
+
+priv fn hex2d_to_geo(v: Vec2, face: i64, res: u64, substrate: bool) -> Geo {
+    let r = (v.x * v.x + v.y * v.y).sqrt()
+    if r < EPSILON { return face_center(face) }
+    let theta = std.f64.atan2(v.y, v.x)
+    for _ in 0..res { r *= RSQRT7 }
+    if substrate {
+        r *= ONE_THIRD
+        if is_class_iii(res) { r *= RSQRT7 }
+    }
+    r *= RES0_U_GNOMONIC
+    r = std.f64.atan(r)
+    if !substrate && is_class_iii(res) { theta = pos_angle(theta + AP7_ROT_RADS) }
+    theta = pos_angle(FACE_AXES_AZ[3 * face.to_u64()] - theta)
+    az_distance(face_center(face), theta, r)
+}
+
+// ---- faces
+
+/// No overage; on a face's edge, on substrate grids only; or onto a new face.
+@derive(Copy, Eq, Show)
+priv enum Overage {
+    None
+    Edge
+    NewFace
+}
+
+/// A face's neighbor across direction `dir`, 0 for the face itself, 1 IJ, 2 KI and 3 JK: the face,
+/// the translation and the 60° counterclockwise turns.
+priv fn face_neighbor(face: i64, dir: i64) -> (i64, Ijk, i64) {
+    let at = (face * 4 + dir).to_u64() * 5
+    (FACE_NEIGHBORS[at].to_i64(), ijk(FACE_NEIGHBORS[at + 1].to_i64(), FACE_NEIGHBORS[at + 2].to_i64(), FACE_NEIGHBORS[at + 3].to_i64()), FACE_NEIGHBORS[at + 4].to_i64())
+}
+
+priv fn adjacent_dir(from: i64, to: i64) -> i64 { ADJACENT_FACE_DIR[(from * 20 + to).to_u64()].to_i64() }
+
+/// `f` moved onto the face its coordinates run over to, at Class II resolution `res`.
+priv fn adjust_overage(f: FaceIjk, res: u64, pent_leading4: bool, substrate: bool) -> (FaceIjk, Overage) {
+    let c = f.coord
+    let max_dim = MAX_DIM[res]
+    if substrate { max_dim *= 3 }
+    let sum = c.i + c.j + c.k
+    if substrate && sum == max_dim { return (f, .Edge) }
+    if sum <= max_dim { return (f, .None) }
+    let dir: i64 = 1
+    if c.k > 0 {
+        if c.j > 0 {
+            dir = 3
+        } else {
+            dir = 2
+            if pent_leading4 {
+                // Turn about the pentagon's center, for the missing sequence.
+                let origin = ijk(max_dim, 0, 0)
+                c = add(rotate60cw(sub(c, origin)), origin)
+            }
+        }
+    }
+    let (face, translate, rot) = face_neighbor(f.face, dir)
+    for _ in 0..rot { c = rotate60ccw(c) }
+    let unit = UNIT_SCALE[res]
+    if substrate { unit *= 3 }
+    c = normalize(add(c, scale(translate, unit)))
+    let out = FaceIjk { face, coord: c }
+    if substrate && c.i + c.j + c.k == max_dim { return (out, .Edge) }
+    (out, .NewFace)
+}
+
+priv fn adjust_pent_vert_overage(f: FaceIjk, res: u64) -> FaceIjk {
+    let out = f
+    loop {
+        let (next, o) = adjust_overage(out, res, false, true)
+        out = next
+        if o != .NewFace { break }
+    }
+    out
+}
+
+/// The corners of the cell at `f`, on the substrate grid of the returned resolution.
+priv fn cell_verts(f: FaceIjk, res: u64, pentagon: bool) -> (Vec<FaceIjk>, u64) {
+    let class3 = is_class_iii(res)
+    let verts: Vec<Ijk> = if class3 {
+        [ijk(5, 4, 0), ijk(1, 5, 0), ijk(0, 5, 4), ijk(0, 1, 5), ijk(4, 0, 5), ijk(5, 0, 1)]
+    } else {
+        [ijk(2, 1, 0), ijk(1, 2, 0), ijk(0, 2, 1), ijk(0, 1, 2), ijk(1, 0, 2), ijk(2, 0, 1)]
+    }
+    let c = down_ap3r(down_ap3(f.coord))
+    let adj_res = res
+    if class3 {
+        c = down_ap7r(c)
+        adj_res += 1
+    }
+    let n: u64 = if pentagon { 5 } else { 6 }
+    let out: Vec<FaceIjk> = Vec.with_capacity(n)
+    for v in 0..n { out.push(FaceIjk { face: f.face, coord: normalize(add(c, verts[v])) }) }
+    (out, adj_res)
+}
+
+/// The two corners of the face triangle on the edge in direction `dir`, scaled for `max_dim`.
+priv fn face_edge(dir: i64, max_dim: i64) -> (Vec2, Vec2) {
+    let m = max_dim.to_f64()
+    let v0 = Vec2 { x: 3.0 * m, y: 0.0 }
+    let v1 = Vec2 { x: -1.5 * m, y: 3.0 * SQRT3_2 * m }
+    let v2 = Vec2 { x: -1.5 * m, y: -3.0 * SQRT3_2 * m }
+    if dir == 1 { return (v0, v1) }
+    if dir == 3 { return (v1, v2) }
+    (v2, v0)
+}
+
+priv fn intersect(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> Vec2 {
+    let s1 = Vec2 { x: p1.x - p0.x, y: p1.y - p0.y }
+    let s2 = Vec2 { x: p3.x - p2.x, y: p3.y - p2.y }
+    let t = (s2.x * (p0.y - p2.y) - s2.y * (p0.x - p2.x)) / (-s2.x * s1.y + s1.x * s2.y)
+    Vec2 { x: p0.x + t * s1.x, y: p0.y + t * s1.y }
+}
+
+priv fn almost_equal(a: Vec2, b: Vec2) -> bool { (a.x - b.x).abs() < FLT_EPSILON && (a.y - b.y).abs() < FLT_EPSILON }
+
+/// A hexagon's corners, with a corner added where an edge crosses an edge of the icosahedron.
+priv fn hex_boundary(h: FaceIjk, res: u64) -> Vec<Geo> {
+    let (verts, adj_res) = cell_verts(h, res, false)
+    let out: Vec<Geo> = []
+    let last_face: i64 = -1
+    let last_overage: Overage = .None
+    for vert in 0..7u64 {
+        let v = vert % 6
+        let (f, overage) = adjust_overage(verts[v], adj_res, false, true)
+        if is_class_iii(res) && vert > 0 && f.face != last_face && last_overage != .Edge {
+            let orig0 = ijk_to_hex2d(verts[(v + 5) % 6].coord)
+            let orig1 = ijk_to_hex2d(verts[v].coord)
+            let face2 = if last_face == h.face { f.face } else { last_face }
+            let (e0, e1) = face_edge(adjacent_dir(h.face, face2), MAX_DIM[adj_res])
+            let inter = intersect(orig0, orig1, e0, e1)
+            if !almost_equal(orig0, inter) && !almost_equal(orig1, inter) { out.push(hex2d_to_geo(inter, h.face, adj_res, true)) }
+        }
+        if vert < 6 { out.push(hex2d_to_geo(ijk_to_hex2d(f.coord), f.face, adj_res, true)) }
+        last_face = f.face
+        last_overage = overage
+    }
+    out
+}
+
+/// A pentagon's corners, with a corner added on each edge at Class III resolutions, where every
+/// edge crosses an edge of the icosahedron.
+priv fn pent_boundary(h: FaceIjk, res: u64) -> Vec<Geo> {
+    let (verts, adj_res) = cell_verts(h, res, true)
+    let out: Vec<Geo> = []
+    let last = h
+    for vert in 0..6u64 {
+        let v = vert % 5
+        let f = adjust_pent_vert_overage(verts[v], adj_res)
+        if is_class_iii(res) && vert > 0 {
+            let orig0 = ijk_to_hex2d(last.coord)
+            let (face, translate, rot) = face_neighbor(f.face, adjacent_dir(f.face, last.face))
+            let c = f.coord
+            for _ in 0..rot { c = rotate60ccw(c) }
+            c = normalize(add(c, scale(translate, UNIT_SCALE[adj_res] * 3)))
+            let orig1 = ijk_to_hex2d(c)
+            let (e0, e1) = face_edge(adjacent_dir(face, f.face), MAX_DIM[adj_res])
+            out.push(hex2d_to_geo(intersect(orig0, orig1, e0, e1), face, adj_res, true))
+        }
+        if vert < 5 { out.push(hex2d_to_geo(ijk_to_hex2d(f.coord), f.face, adj_res, true)) }
+        last = f
+    }
+    out
+}
+
+// ---- indexes
+
+priv fn digit_shift(r: u64) -> u64 { (15 - r) * 3 }
+
+priv fn get_digit(h: u64, r: u64) -> u64 { (h >> digit_shift(r)) & 7 }
+
+priv fn set_digit(h: u64, r: u64, d: u64) -> u64 { (h & (ALL_ONES ^ (7 << digit_shift(r)))) | (d << digit_shift(r)) }
+
+/// The resolution of cell `h`, from 0 to 15.
+pub fn resolution(h: u64) -> u64 { (h >> 52) & 15 }
+
+/// The base cell of `h`, one of the 122 cells at resolution 0, from 0 to 121.
+pub fn base_cell(h: u64) -> u64 { (h >> 45) & 127 }
+
+priv fn set_base_cell(h: u64, bc: u64) -> u64 { (h & (ALL_ONES ^ (127 << 45))) | (bc << 45) }
+
+priv fn is_base_pentagon(bc: u64) -> bool { bc < 122 && BASE_CELL_DATA[bc * 7 + 4] == 1 }
+
+priv fn leading_digit(h: u64) -> u64 {
+    for r in 1..resolution(h) + 1 {
+        let d = get_digit(h, r)
+        if d != 0 { return d }
+    }
+    0
+}
+
+priv fn rotate_index(h: u64, ccw: bool) -> u64 {
+    let out = h
+    for r in 1..resolution(h) + 1 {
+        let d = get_digit(out, r)
+        out = set_digit(out, r, if ccw { ROTATE_CCW[d] } else { ROTATE_CW[d] })
+    }
+    out
+}
+
+/// `rotate_index` for a cell of a pentagon's base cell, turning out of the missing K sequence.
+priv fn rotate_pent_index(h: u64, ccw: bool) -> u64 {
+    let out = h
+    let found = false
+    let res = resolution(h)
+    for r in 1..res + 1 {
+        let d = get_digit(out, r)
+        out = set_digit(out, r, if ccw { ROTATE_CCW[d] } else { ROTATE_CW[d] })
+        if !found && get_digit(out, r) != 0 {
+            found = true
+            if leading_digit(out) == K_DIGIT { out = rotate_index(out, ccw) }
+        }
+    }
+    out
+}
+
+priv fn base_cell_at(f: FaceIjk) -> (u64, i64) {
+    let at = ((f.face * 27 + f.coord.i * 9 + f.coord.j * 3 + f.coord.k) * 2).to_u64()
+    (FACE_IJK_BASE_CELLS[at].to_u64(), FACE_IJK_BASE_CELLS[at + 1].to_i64())
+}
+
+priv fn is_cw_offset(bc: u64, face: i64) -> bool {
+    BASE_CELL_DATA[bc * 7 + 5].to_i64() == face || BASE_CELL_DATA[bc * 7 + 6].to_i64() == face
+}
+
+priv fn face_ijk_to_h3(f: FaceIjk, res: u64) -> u64 {
+    let h = (H3_INIT & (ALL_ONES ^ (15 << 52))) | (1 << 59) | (res << 52)
+    let c = f.coord
+    let r = res
+    while r > 0 {
+        let last = c
+        let center = c
+        if is_class_iii(r) {
+            c = up_ap7(c)
+            center = down_ap7(c)
+        } else {
+            c = up_ap7r(c)
+            center = down_ap7r(c)
+        }
+        h = set_digit(h, r, unit_to_digit(normalize(sub(last, center))))
+        r -= 1
+    }
+    if c.i > 2 || c.j > 2 || c.k > 2 { return 0 }
+    let (bc, rots) = base_cell_at(FaceIjk { face: f.face, coord: c })
+    h = set_base_cell(h, bc)
+    if is_base_pentagon(bc) {
+        if leading_digit(h) == K_DIGIT { h = rotate_index(h, !is_cw_offset(bc, f.face)) }
+        for _ in 0..rots { h = rotate_pent_index(h, true) }
+    } else {
+        for _ in 0..rots { h = rotate_index(h, true) }
+    }
+    h
+}
+
+/// The cell at resolution `res` that the position at longitude `lng` and latitude `lat`, in
+/// degrees, lies in; 0, no cell, when they are not finite or `res` is above 15.
+pub fn cell(lng: f64, lat: f64, res: u64) -> u64 {
+    if res > MAX_RESOLUTION || !lng.is_finite() || !lat.is_finite() { return 0 }
+    cell_of(Geo { lat: lat * PI_180, lng: lng * PI_180 }, res)
+}
+
+priv fn cell_of(g: Geo, res: u64) -> u64 {
+    let (face, v) = geo_to_hex2d(g, res)
+    face_ijk_to_h3(FaceIjk { face, coord: hex2d_to_ijk(v) }, res)
+}
+
+priv fn h3_to_face_ijk(h_in: u64) -> FaceIjk {
+    let h = h_in
+    let bc = base_cell(h)
+    let pent = is_base_pentagon(bc)
+    if pent && leading_digit(h) == IK_DIGIT { h = rotate_index(h, false) }
+    let at = bc * 7
+    let f = FaceIjk { face: BASE_CELL_DATA[at].to_i64(), coord: ijk(BASE_CELL_DATA[at + 1].to_i64(), BASE_CELL_DATA[at + 2].to_i64(), BASE_CELL_DATA[at + 3].to_i64()) }
+    let res = resolution(h)
+    let possible_overage = pent || (res != 0 && f.coord != ijk(0, 0, 0))
+    let c = f.coord
+    for r in 1..res + 1 {
+        c = if is_class_iii(r) { down_ap7(c) } else { down_ap7r(c) }
+        c = neighbor(c, get_digit(h, r))
+    }
+    f.coord = c
+    if !possible_overage { return f }
+    let orig = c
+    let adj_res = res
+    if is_class_iii(res) {
+        f.coord = down_ap7r(f.coord)
+        adj_res += 1
+    }
+    let (moved, overage) = adjust_overage(f, adj_res, pent && leading_digit(h) == 4, false)
+    f = moved
+    if overage != .None {
+        if pent {
+            loop {
+                let (next, o) = adjust_overage(f, adj_res, false, false)
+                f = next
+                if o == .None { break }
+            }
+        }
+        if adj_res != res { f.coord = up_ap7r(f.coord) }
+    } else if adj_res != res {
+        f.coord = orig
+    }
+    f
+}
+
+/// Whether `h` is a cell index: a cell's mode, a resolution to 15, a base cell to 121, digits to
+/// its resolution that are directions and 7 after, and, in a pentagon's base cell, no first digit
+/// that is the missing K direction.
+pub fn is_valid(h: u64) -> bool {
+    if h >> 56 != 8 { return false }
+    let bc = base_cell(h)
+    if bc >= 122 { return false }
+    let res = resolution(h)
+    for r in 1..16u64 {
+        let d = get_digit(h, r)
+        if r <= res && d == INVALID_DIGIT { return false }
+        if r > res && d != INVALID_DIGIT { return false }
+    }
+    !(is_base_pentagon(bc) && leading_digit(h) == K_DIGIT)
+}
+
+/// Whether `h` is one of the twelve pentagons at its resolution.
+pub fn is_pentagon(h: u64) -> bool { is_base_pentagon(base_cell(h)) && leading_digit(h) == 0 }
+
+/// The cell at resolution `res` that holds `h`: `h` itself at its own resolution, and 0 above it.
+pub fn parent(h: u64, res: u64) -> u64 {
+    let own = resolution(h)
+    if res > own { return 0 }
+    let out = (h & (ALL_ONES ^ (15 << 52))) | (res << 52)
+    for r in res + 1..own + 1 { out = set_digit(out, r, INVALID_DIGIT) }
+    out
+}
+
+priv fn degrees(g: Geo) -> gtx.geom.Coord { gtx.geom.xy(g.lng * DEG_180_PI, g.lat * DEG_180_PI) }
+
+/// The center of cell `h`, as longitude and latitude in degrees.
+pub fn center(h: u64) -> gtx.geom.Coord {
+    let f = h3_to_face_ijk(h)
+    degrees(hex2d_to_geo(ijk_to_hex2d(f.coord), f.face, resolution(h), false))
+}
+
+priv fn boundary_of(h: u64) -> Vec<Geo> {
+    let f = h3_to_face_ijk(h)
+    if is_pentagon(h) { pent_boundary(f, resolution(h)) } else { hex_boundary(f, resolution(h)) }
+}
+
+/// The corners of cell `h`, as longitude and latitude in degrees, counterclockwise, the ring not
+/// closed: six for a hexagon and five for a pentagon, with a corner more where an edge crosses an
+/// edge of the icosahedron at the odd resolutions.
+pub fn corners(h: u64) -> Vec<gtx.geom.Coord> {
+    let out: Vec<gtx.geom.Coord> = []
+    for g in boundary_of(h) { out.push(degrees(g)) }
+    out
+}
+
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// `h` as H3 writes it: in hexadecimal, lowercase, without leading zeros, as `85283473fffffff`.
+pub fn to_text(h: u64) -> str {
+    if h == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let x = h
+    while x > 0 {
+        digits.push(HEX[x & 15])
+        x = x >> 4
+    }
+    let out: Vec<u8> = Vec.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The cell whose index `text` is in hexadecimal, in either case, when it is a valid cell.
+pub fn parse(text: str) -> Option<u64> {
+    let t = std.text.trim(text)
+    let bytes: [u8] = t
+    if bytes.len() == 0 || bytes.len() > 16 { return .None }
+    let out: u64 = 0
+    for b in bytes {
+        let d: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u64()
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8).to_u64() + 10
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8).to_u64() + 10
+        } else {
+            return .None
+        }
+        out = (out << 4) | d
+    }
+    if is_valid(out) { .Some(out) } else { .None }
+}
+
+/// The number of cells at resolution `res`: 2 + 120 × 7^res.
+pub fn cell_count(res: u64) -> u64 {
+    let n: u64 = 1
+    for _ in 0..res { n *= 7 }
+    2 + 120 * n
+}
+
+// ---- neighbors
+
+priv fn unit(g: Geo) -> (f64, f64, f64) {
+    let r = std.f64.cos(g.lat)
+    (std.f64.cos(g.lng) * r, std.f64.sin(g.lng) * r, std.f64.sin(g.lat))
+}
+
+priv fn geo_of(x: f64, y: f64, z: f64) -> Geo { Geo { lat: std.f64.atan2(z, std.f64.hypot(x, y)), lng: std.f64.atan2(y, x) } }
+
+/// The cells that share an edge with `h`, six for a hexagon and five for a pentagon: each found
+/// just beyond the middle of an edge, a quarter of the way from there to the next cell's center.
+pub fn neighbors(h: u64) -> Vec<u64> {
+    let res = resolution(h)
+    let f = h3_to_face_ijk(h)
+    let (cx, cy, cz) = unit(hex2d_to_geo(ijk_to_hex2d(f.coord), f.face, res, false))
+    let b = boundary_of(h)
+    let out: Vec<u64> = []
+    for i in 0..b.len() {
+        let (ax, ay, az) = unit(b[i])
+        let (bx, by, bz) = unit(b[(i + 1) % b.len()])
+        let mx = (ax + bx) / 2.0
+        let my = (ay + by) / 2.0
+        let mz = (az + bz) / 2.0
+        let n = cell_of(geo_of(mx + 0.25 * (mx - cx), my + 0.25 * (my - cy), mz + 0.25 * (mz - cz)), res)
+        if n != 0 && n != h && !out.contains(n) { out.push(n) }
+    }
+    out
+}
