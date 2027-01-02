@@ -1,6 +1,7 @@
-/// Zips, as a project is shared in: each file deflated when that makes it smaller, and else
-/// stored, with UTF-8 names and no folders of its own. Reading one, what could write outside the
-/// folder it is opened into is refused, as are zip64, encrypted files and more bytes than asked.
+/// Zips, as a project is shared in, and as KMZ is: each file deflated when that makes it smaller,
+/// and else stored, with UTF-8 names and no folders of its own. Reading one, what could write
+/// outside the folder it is opened into is refused, as are zip64, encrypted files and more bytes
+/// than asked. One file can also be read alone, as KMZ's KML is.
 namespace gtx.project
 
 /// A file in a zip: its path in it, with `/` between folders, and its bytes.
@@ -140,12 +141,19 @@ pub fn unsafe_path(path: str) -> str {
     ""
 }
 
-/// The files of `zip`, in its central directory's order, each checked against its CRC-32,
-/// with at most `most` bytes in all once inflated. Folders it names are passed over. Fails with
-/// `zip-invalid` when it is not a zip, or is damaged; `zip-unsupported` for zip64, a zip split
-/// over disks, an encrypted file, or a compression other than deflate; `zip-unsafe` for a name
-/// that `unsafe_path` refuses, or one used twice; and `zip-large` for more than `most` bytes.
-pub fn unzip(zip: [u8], most: u64) -> Vec<Member> fails { Error } {
+/// A file as a zip's central directory lists it.
+priv struct Entry {
+    path: str
+    flags: u64
+    method: u64
+    crc: u64
+    packed: u64
+    full: u64
+    local: u64
+}
+
+/// The files the central directory of `zip` lists, in its order, and the offset it starts at.
+priv fn entries(zip: [u8]) -> (Vec<Entry>, u64) fails { Error } {
     let n = zip.len()
     if n < 22 { fail zip_error("it is too short to be a zip") }
     // The end of the central directory: its last 22 bytes, or before a comment of up to 64 KB.
@@ -164,50 +172,106 @@ pub fn unzip(zip: [u8], most: u64) -> Vec<Member> fails { Error } {
     let count = get16(zip, e + 10)
     let size = get32(zip, e + 12)
     let start = get32(zip, e + 16)
-    if count == 0xFFFF || size == MOST_BYTES || start == MOST_BYTES { fail Error { code: "zip-unsupported", message: "it is a zip64, which a project is not shared as" } }
+    if count == 0xFFFF || size == MOST_BYTES || start == MOST_BYTES { fail Error { code: "zip-unsupported", message: "it is a zip64, which GroundTruth does not read" } }
     if get16(zip, e + 8) != count { fail zip_error("its end of central directory counts its files two ways") }
     if start + size > e { fail zip_error("its central directory runs past its end") }
-    let out: Vec<Member> = []
-    let total: u64 = 0
+    let out: Vec<Entry> = []
     let at = start
     for _ in 0..count {
         if at + 46 > start + size || get32(zip, at) != CENTRAL_SIG.to_u64() { fail zip_error("its central directory is damaged") }
-        let flags = get16(zip, at + 8)
-        let method = get16(zip, at + 10)
-        let crc = get32(zip, at + 16)
-        let packed = get32(zip, at + 20)
-        let full = get32(zip, at + 24)
         let name_len = get16(zip, at + 28)
-        let extra_len = get16(zip, at + 30)
-        let comment_len = get16(zip, at + 32)
-        let local = get32(zip, at + 42)
-        let next = at + 46 + name_len + extra_len + comment_len
+        let next = at + 46 + name_len + get16(zip, at + 30) + get16(zip, at + 32)
         if next > start + size { fail zip_error("its central directory is damaged") }
-        let path = std.text.from_utf8_lossy(zip[at + 46..at + 46 + name_len])
+        let entry = Entry {
+            path: std.text.from_utf8_lossy(zip[at + 46..at + 46 + name_len]),
+            flags: get16(zip, at + 8),
+            method: get16(zip, at + 10),
+            crc: get32(zip, at + 16),
+            packed: get32(zip, at + 20),
+            full: get32(zip, at + 24),
+            local: get32(zip, at + 42),
+        }
         at = next
-        if packed == MOST_BYTES || full == MOST_BYTES || local == MOST_BYTES { fail Error { code: "zip-unsupported", message: "`$path` is in zip64, which a project is not shared as" } }
-        if (flags & 1) != 0 { fail Error { code: "zip-unsupported", message: "`$path` is encrypted" } }
-        if path.ends_with("/") && full == 0 { continue }
+        if entry.packed == MOST_BYTES || entry.full == MOST_BYTES || entry.local == MOST_BYTES { fail Error { code: "zip-unsupported", message: "`${entry.path}` is in zip64, which GroundTruth does not read" } }
+        out.push(entry)
+    }
+    (out, start)
+}
+
+/// Why the file `e` cannot be read, when it is encrypted or compressed with something other than
+/// deflate.
+priv fn check_method(e: Entry) fails { Error } {
+    if (e.flags & 1) != 0 { fail Error { code: "zip-unsupported", message: "`${e.path}` is encrypted" } }
+    if e.method != 0 && e.method != 8 { fail Error { code: "zip-unsupported", message: "`${e.path}` is compressed with method ${e.method}; GroundTruth reads only deflate" } }
+}
+
+/// The bytes of the file `e`, inflated and checked against its size and CRC-32. `start` is where
+/// the central directory starts, which the files end before.
+priv fn inflated(zip: [u8], start: u64, e: Entry) -> Vec<u8> fails { Error } {
+    let path = e.path
+    if e.local + 30 > start || get32(zip, e.local) != LOCAL_SIG.to_u64() { fail zip_error("`$path` is damaged: its header is not where the central directory says") }
+    let data = e.local + 30 + get16(zip, e.local + 26) + get16(zip, e.local + 28)
+    if data + e.packed > start { fail zip_error("`$path` runs past the files' end") }
+    let raw = zip[data..data + e.packed]
+    let bytes = if e.method == 0 {
+        raw.to_vec()
+    } else {
+        try { std.compress.deflate.inflate_raw(raw, e.full)? } catch { _ => fail zip_error("`$path` is damaged: it does not inflate") }
+    }
+    if bytes.len() != e.full { fail zip_error("`$path` is damaged: it is not the size the zip says") }
+    if std.hash.crc32(bytes).to_u64() != e.crc { fail zip_error("`$path` is damaged: its CRC-32 is not the one the zip says") }
+    bytes
+}
+
+/// The files of `zip`, in its central directory's order, each checked against its CRC-32,
+/// with at most `most` bytes in all once inflated. Folders it names are passed over. Fails with
+/// `zip-invalid` when it is not a zip, or is damaged; `zip-unsupported` for zip64, a zip split
+/// over disks, an encrypted file, or a compression other than deflate; `zip-unsafe` for a name
+/// that `unsafe_path` refuses, or one used twice; and `zip-large` for more than `most` bytes.
+pub fn unzip(zip: [u8], most: u64) -> Vec<Member> fails { Error } {
+    let (listed, start) = entries(zip)?
+    let out: Vec<Member> = []
+    let total: u64 = 0
+    for e in listed {
+        let path = e.path.clone()
+        if (e.flags & 1) != 0 { fail Error { code: "zip-unsupported", message: "`$path` is encrypted" } }
+        if path.ends_with("/") && e.full == 0 { continue }
         let why = unsafe_path(path)
         if why != "" { fail Error { code: "zip-unsafe", message: why } }
         for m in out {
             if m.path == path { fail Error { code: "zip-unsafe", message: "it holds `$path` twice" } }
         }
-        if method != 0 && method != 8 { fail Error { code: "zip-unsupported", message: "`$path` is compressed with method $method; a project's zip uses deflate" } }
-        if total + full > most { fail Error { code: "zip-large", message: "it holds more than ${most / 1000000} MB once inflated" } }
-        if local + 30 > start || get32(zip, local) != LOCAL_SIG.to_u64() { fail zip_error("`$path` is damaged: its header is not where the central directory says") }
-        let data = local + 30 + get16(zip, local + 26) + get16(zip, local + 28)
-        if data + packed > start { fail zip_error("`$path` runs past the files' end") }
-        let raw = zip[data..data + packed]
-        let bytes = if method == 0 {
-            raw.to_vec()
-        } else {
-            try { std.compress.deflate.inflate_raw(raw, full)? } catch { _ => fail zip_error("`$path` is damaged: it does not inflate") }
-        }
-        if bytes.len() != full { fail zip_error("`$path` is damaged: it is not the size the zip says") }
-        if std.hash.crc32(bytes).to_u64() != crc { fail zip_error("`$path` is damaged: its CRC-32 is not the one the zip says") }
-        total += full
+        check_method(e)?
+        if total + e.full > most { fail Error { code: "zip-large", message: "it holds more than ${most / 1000000} MB once inflated" } }
+        let bytes = inflated(zip, start, e)?
+        total += e.full
         out.push(Member { path, bytes })
     }
     out
+}
+
+/// The paths of the files in `zip`, in its central directory's order, without its folders. They
+/// are as the zip names them, not checked as `unzip` checks them, since a file read with
+/// `unzip_file` is not opened into a folder.
+pub fn zip_paths(zip: [u8]) -> Vec<str> fails { Error } {
+    let (listed, _) = entries(zip)?
+    let out: Vec<str> = []
+    for e in listed {
+        if !(e.path.ends_with("/") && e.full == 0) { out.push(e.path.clone()) }
+    }
+    out
+}
+
+/// The bytes of the file `path` in `zip`, checked against its CRC-32, when it holds at most
+/// `most` of them once inflated; the zip's other files are not read. It fails as `unzip` does,
+/// and with `zip-invalid` when the zip has no file `path`.
+pub fn unzip_file(zip: [u8], path: str, most: u64) -> Vec<u8> fails { Error } {
+    let (listed, start) = entries(zip)?
+    for e in listed {
+        if e.path != path { continue }
+        check_method(e)?
+        if e.full > most { fail Error { code: "zip-large", message: "`$path` is more than ${most / 1000000} MB once inflated" } }
+        return inflated(zip, start, e)?
+    }
+    fail zip_error("it has no file `$path`")
 }
