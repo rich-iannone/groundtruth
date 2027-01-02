@@ -18,6 +18,8 @@
   log keeps: the rivers buffered by 50 km and dissolved, by the gtx in build/.
 - `app-layout`: a project opened, Africa.gt, with the Layout view showing the page it sets up:
   Africa in an equal-area projection centered on it, with a title, a legend and an inset.
+- `app-publish`: the sheet that publishes the map as a web map, over the countries colored by
+  continent.
 - `app-url`: the United States' counties read from FlatGeobuf's https URL, colored by state, with
   the Layer view's Info naming the URL (so this needs the network).
 - `app-streets`, `app-measure` and `app-download`: the window over downtown Toronto, with
@@ -620,6 +622,7 @@ SHOTS = {
     "app-tools": ["--size", "1280x1000", "--at", "45,-1,2.0", "--tool", "spatial-filter", "--param", "with=rivers", "--param", "distance=100 km", "--run", "countries.geojson", "rivers.geojson", "places.geojson"],
     "app-project": ["--panel", "history", "Atlas.gt"],
     "app-layout": ["--panel", "layout", "Africa.gt"],
+    "app-publish": ["--crs", "EPSG:8857", "--color-by", "CONTINENT", "--publish", "lakes.geojson", "countries.geojson"],
     "app-url": ["--at", "-90,35,4.4", "--color-by", "STATE_FIPS", "--panel", "info", "https://flatgeobuf.org/test/data/UScounties.fgb"],
     "app-streets": ["--basemap", "map", "--at", "-79.3862,43.6436,16.3", "--pin", "-79.38709,43.64256"],
     "app-measure": ["--basemap", "map", "--at", "-79.3860,43.6560,13.9", "--measurement", "2"],
@@ -864,7 +867,7 @@ def check(work: Path, names: list[str], faces: Faces) -> int:
         return 0
     print(f"\n{len(stale)} of the {len(names)} have changed. To draw them again:\n")
     print(f"  uv run --with uharfbuzz --with fonttools python tools/brand/readme.py --only {','.join(stale)}\n")
-    print("Then check that what README.md, docs/user_guide/17-the-app.qmd and tools/brand/homepage.qmd.in")
+    print("Then check that what README.md, docs/user_guide/18-the-app.qmd and tools/brand/homepage.qmd.in")
     print("say of them, in their alt texts too, still holds.")
     return 1
 
