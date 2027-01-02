@@ -1,0 +1,285 @@
+namespace gtx.io.gpx
+
+priv fn read_str(text: str) -> Read fails { Error } {
+    let bytes: [u8] = text
+    read(bytes, "t")?
+}
+
+priv fn error_of(text: str) -> Error {
+    let bytes: [u8] = text
+    try {
+        let _ = read(bytes, "t")?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn names_of(l: gtx.table.Layer) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in l.fields { out.push("${f.name}:${f.kind.name()}") }
+    out
+}
+
+/// 2026-05-01T09:00:00Z, in seconds since 1970-01-01 UTC.
+priv fn t0() -> f64 { 1777626000.0 }
+
+priv fn nan() -> f64 { 0.0 / 0.0 }
+
+test "GPX 1.1's waypoints, routes and tracks are read, with their fields and extensions" {
+    let r = read_str(r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1" xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1" xmlns:x="urn:x">
+<metadata><name>Trip</name></metadata>
+<wpt lat="48.85" lon="2.35"><ele>35.5</ele><time>2026-05-01T09:00:00Z</time><name>Caf&#233;</name><link href="https://example.com/cafe"><text>site</text></link><sym>Restaurant</sym><sat>7</sat><hdop>1.5</hdop>
+  <extensions><x:rating>4</x:rating><x:note>window seat</x:note></extensions></wpt>
+<wpt lat="48.86" lon="2.36"><name>Bench</name><sat>many</sat><extensions><x:rating>3.5</x:rating></extensions></wpt>
+<rte><name>Way</name><number>2</number><rtept lat="1" lon="2"><ele>10</ele></rtept><rtept lat="3" lon="4"><ele>20</ele><name>turn</name></rtept></rte>
+<trk><name>Run</name><type>running</type>
+  <trkseg><trkpt lat="1" lon="1"><ele>5</ele><time>2026-05-01T09:00:00Z</time><extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>140</gpxtpx:hr><gpxtpx:cad>80</gpxtpx:cad></gpxtpx:TrackPointExtension></extensions></trkpt>
+    <trkpt lat="2" lon="2"><ele>6</ele><time>2026-05-01T09:00:10.5Z</time></trkpt></trkseg>
+  <trkseg><trkpt lat="3" lon="3"><ele>7</ele><time>2026-05-01T09:01:00+00:00</time></trkpt></trkseg>
+</trk>
+</gpx>"#)?
+    let l = r.layer
+    assert l.len() == 4
+    assert l.crs.is_wgs84_lonlat()
+    assert l.dims == .XYZM
+    let want: Vec<str> = ["kind:string", "name:string", "link:string", "number:int", "type:string", "sym:string", "time:string", "sat:string", "hdop:float", "rating:float", "note:string"]
+    assert names_of(l) == want
+    assert l.value(0, "kind") == .Str("waypoint") && l.value(2, "kind") == .Str("route") && l.value(3, "kind") == .Str("track")
+    assert l.value(0, "name") == .Str("Café") && l.value(3, "name") == .Str("Run")
+    assert l.value(0, "link") == .Str("https://example.com/cafe") && l.value(1, "link") == .Null
+    assert l.value(2, "number") == .Int(2) && l.value(0, "number") == .Null
+    assert l.value(0, "time") == .Str("2026-05-01T09:00:00Z")
+    assert l.value(0, "sat") == .Str("7") && l.value(1, "sat") == .Str("many")
+    assert l.value(0, "hdop") == .Float(1.5)
+    assert l.value(0, "rating") == .Float(4.0) && l.value(1, "rating") == .Float(3.5) && l.value(2, "rating") == .Null
+    assert l.value(0, "note") == .Str("window seat")
+    assert l.ids == [gtx.table.Value.Null, .Null, .Null, .Null]
+    assert l.geoms[0] == .Point(gtx.geom.xyzm(2.35, 48.85, 35.5, t0()))
+    if l.geoms[1] is .Point(p) {
+        assert p.x == 2.36 && p.y == 48.86 && p.z == 0.0 && p.m != p.m
+    } else {
+        assert false
+    }
+    if l.geoms[2] is .LineString(cs) {
+        assert cs.len() == 2 && cs[0].x == 2.0 && cs[0].y == 1.0 && cs[0].z == 10.0 && cs[0].m != cs[0].m && cs[1].z == 20.0
+    } else {
+        assert false
+    }
+    assert l.geoms[3] == .MultiLineString([
+        [gtx.geom.xyzm(1.0, 1.0, 5.0, t0()), gtx.geom.xyzm(2.0, 2.0, 6.0, t0() + 10.5)],
+        [gtx.geom.xyzm(3.0, 3.0, 7.0, t0() + 60.0)],
+    ])
+    let warnings: Vec<str> = [
+        "GPX's `sat` is a number, but not all its values are; it was read as a string",
+        "1 point has no elevation where others have one, and was given 0",
+        "3 points have no time where others have one, so their M is NaN",
+        "2 route and track points have more than the elevation and time GroundTruth keeps, and their `name`, `hr` and `cad` were left out",
+    ]
+    assert r.warnings == warnings
+}
+
+test "GPX 1.0 is read, with its urls, times without a zone and points that do not read" {
+    let r = read_str(r#"<gpx version="1.0" creator="old" xmlns="http://www.topografix.com/GPX/1/0">
+<wpt lat="10" lon="20"><time>2026-05-01T09:00:00</time><name>A</name><url>https://example.com/a</url><urlname>A site</urlname></wpt>
+<wpt lat="x" lon="20"><name>bad</name></wpt>
+<wpt lat="11" lon="21"><time>yesterday</time><name>B</name></wpt>
+<trk><trkseg><trkpt lat="1" lon="1"><course>90</course><speed>3</speed></trkpt><trkpt lon="2"/></trkseg></trk>
+</gpx>"#)?
+    let l = r.layer
+    assert l.len() == 4
+    assert l.dims == .XYM
+    let want: Vec<str> = ["kind:string", "name:string", "link:string", "time:string"]
+    assert names_of(l) == want
+    assert l.value(0, "link") == .Str("https://example.com/a")
+    assert l.value(2, "time") == .Str("yesterday")
+    assert l.geoms[0] == .Point(gtx.geom.xym(20.0, 10.0, t0()))
+    assert l.geoms[1] == .Empty
+    if l.geoms[3] is .MultiLineString(parts) {
+        assert parts.len() == 1 && parts[0].len() == 1
+    } else {
+        assert false
+    }
+    let warnings: Vec<str> = [
+        "1 time does not read as an RFC 3339 time, and was taken for no time",
+        "2 points have no time where others have one, so their M is NaN",
+        "2 points have no `lat` and `lon` that read, and were left out",
+        "1 route or track point has more than the elevation and time GroundTruth keeps, and its `course` and `speed` were left out",
+    ]
+    assert r.warnings == warnings
+}
+
+test "GPX with no times or elevations is flat, and extensions named for fields are renamed" {
+    let r = read_str(r#"<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1" xmlns:x="urn:x">
+<wpt lat="1" lon="2"><name>a</name><extensions><x:name>b</x:name><x:deep><x:inner>c</x:inner></x:deep></extensions></wpt>
+<trk><name>empty</name></trk>
+</gpx>"#)?
+    let l = r.layer
+    assert l.dims == .XY
+    let want: Vec<str> = ["kind:string", "name:string", "name_2:string", "inner:string"]
+    assert names_of(l) == want
+    assert l.value(0, "name_2") == .Str("b") && l.value(0, "inner") == .Str("c")
+    assert l.geoms[0] == .Point(gtx.geom.xy(2.0, 1.0)) && l.geoms[1] == .Empty
+    assert r.warnings == ["the extension `name` was read as `name_2`, since GPX's own `name` is a field"]
+}
+
+test "what is not GPX fails" {
+    let e = error_of("<kml xmlns=\"http://www.opengis.net/kml/2.2\"/>")
+    assert e.code == "gpx-invalid" && e.message == "the file is not GPX: its root element is <kml>, not <gpx>"
+    let s = error_of("<gpx>\n<wpt lat=\"1\" lon=\"2\"></gpx>")
+    assert s.code == "gpx-syntax" && std.text.contains(s.message, "line 2")
+    assert error_of("<?xml version=\"1.0\" encoding=\"EUC-JP\"?><gpx/>").code == "gpx-encoding"
+}
+
+priv fn sample() -> gtx.table.Layer {
+    let l = gtx.table.Layer.new("Trip & co", gtx.crs.Crs.wgs84())
+    l.dims = .XYZM
+    l.fields = [
+        gtx.table.Field { name: "kind", kind: .Str },
+        gtx.table.Field { name: "name", kind: .Str },
+        gtx.table.Field { name: "sat", kind: .Int },
+        gtx.table.Field { name: "number", kind: .Int },
+        gtx.table.Field { name: "hdop", kind: .Float },
+        gtx.table.Field { name: "fix", kind: .Str },
+        gtx.table.Field { name: "time", kind: .Str },
+        gtx.table.Field { name: "heart rate", kind: .Int },
+    ]
+    l.columns = [
+        [.Str("waypoint"), .Null, .Str("route"), .Str("track"), .Null, .Null],
+        [.Str("Café <1>"), .Str("pair"), .Str("Way"), .Str("Run"), .Str("lost"), .Null],
+        [.Int(7), .Int(-1), .Null, .Null, .Null, .Null],
+        [.Int(3), .Null, .Int(2), .Null, .Null, .Null],
+        [.Float(1.5), .Null, .Null, .Float(2.5), .Null, .Null],
+        [.Str("3d"), .Str("bad"), .Null, .Null, .Null, .Null],
+        [.Str("2026-05-01T09:00:00Z"), .Null, .Null, .Null, .Null, .Null],
+        [.Int(120), .Null, .Null, .Int(140), .Null, .Null],
+    ]
+    l.geoms = [
+        .Point(gtx.geom.xyzm(2.35, 48.85, 35.5, 0.0)),
+        .MultiPoint([gtx.geom.xyzm(1.0, 1.0, 0.0, nan()), gtx.geom.xyzm(2.0, 2.0, 0.0, nan())]),
+        .LineString([gtx.geom.xyzm(0.0, 0.0, 1.0, t0()), gtx.geom.xyzm(1.0, 1.0, 2.0, t0() + 1.0)]),
+        .MultiLineString([[gtx.geom.xyzm(5.0, 6.0, 7.0, t0() + 10.5), gtx.geom.xyzm(6.0, 7.0, 8.0, t0() + 20.0)], [gtx.geom.xyzm(7.0, 8.0, 9.0, t0() + 30.0)]]),
+        .Empty,
+        .LineString([gtx.geom.xyzm(3.0, 3.0, 0.0, nan()), gtx.geom.xyzm(4.0, 4.0, 0.0, nan())]),
+    ]
+    l.ids = Vec.filled(6, gtx.table.Value.Null)
+    l
+}
+
+test "a layer is written as GPX 1.1: waypoints, then routes, then tracks" {
+    let w = write(sample(), WriteOptions.defaults())?
+    let text = std.text.from_utf8_lossy(w.bytes)
+    let want = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="GroundTruth" xmlns="http://www.topografix.com/GPX/1/1" xmlns:gt="https://github.com/rich-iannone/groundtruth">
+<metadata><name>Trip &amp; co</name></metadata>
+<wpt lat="48.85" lon="2.35"><ele>35.5</ele><time>2026-05-01T09:00:00Z</time><name>Café &lt;1&gt;</name><fix>3d</fix><sat>7</sat><hdop>1.5</hdop><extensions><gt:number>3</gt:number><gt:heart_rate>120</gt:heart_rate></extensions></wpt>
+<wpt lat="1" lon="1"><ele>0</ele><name>pair</name><extensions><gt:fix>bad</gt:fix><gt:sat>-1</gt:sat></extensions></wpt>
+<wpt lat="2" lon="2"><ele>0</ele><name>pair</name><extensions><gt:fix>bad</gt:fix><gt:sat>-1</gt:sat></extensions></wpt>
+<rte><name>Way</name><number>2</number>
+<rtept lat="0" lon="0"><ele>1</ele><time>2026-05-01T09:00:00Z</time></rtept>
+<rtept lat="1" lon="1"><ele>2</ele><time>2026-05-01T09:00:01Z</time></rtept>
+</rte>
+<trk><name>Run</name><extensions><gt:hdop>2.5</gt:hdop><gt:heart_rate>140</gt:heart_rate></extensions>
+<trkseg>
+<trkpt lat="6" lon="5"><ele>7</ele><time>2026-05-01T09:00:10.5Z</time></trkpt>
+<trkpt lat="7" lon="6"><ele>8</ele><time>2026-05-01T09:00:20Z</time></trkpt>
+</trkseg>
+<trkseg>
+<trkpt lat="8" lon="7"><ele>9</ele><time>2026-05-01T09:00:30Z</time></trkpt>
+</trkseg>
+</trk>
+<trk>
+<trkseg>
+<trkpt lat="3" lon="3"><ele>0</ele></trkpt>
+<trkpt lat="4" lon="4"><ele>0</ele></trkpt>
+</trkseg>
+</trk>
+</gpx>
+"#
+    assert text == want
+    let warnings: Vec<str> = [
+        "1 feature has no geometry, and was left out",
+        "an extension is named as an XML element is, so field `heart rate` was written as `heart_rate`",
+        "2 values of `fix` and `sat` are not of the types GPX gives them, so they were written as extensions",
+    ]
+    assert w.warnings == warnings
+}
+
+test "GPX written reads back as it was" {
+    let l = sample()
+    let back = read(write(l, WriteOptions.defaults())?.bytes, "back")?
+    let b = back.layer
+    assert b.len() == 6
+    let want: Vec<str> = ["kind:string", "name:string", "number:int", "time:string", "fix:string", "sat:int", "hdop:float", "heart_rate:int"]
+    assert names_of(b) == want
+    assert b.value(0, "name") == .Str("Café <1>") && b.value(1, "name") == .Str("pair") && b.value(2, "name") == .Str("pair")
+    assert b.value(0, "number") == .Int(3) && b.value(3, "number") == .Int(2)
+    assert b.value(0, "sat") == .Int(7) && b.value(1, "sat") == .Int(-1)
+    assert b.value(1, "fix") == .Str("bad") && b.value(0, "time") == .Str("2026-05-01T09:00:00Z")
+    assert b.value(4, "hdop") == .Float(2.5) && b.value(4, "heart_rate") == .Int(140)
+    assert b.value(3, "kind") == .Str("route") && b.value(5, "kind") == .Str("track")
+    assert b.geoms[0] == .Point(gtx.geom.xyzm(2.35, 48.85, 35.5, t0()))
+    assert b.geoms[3] == l.geoms[2] && b.geoms[4] == l.geoms[3]
+    assert back.warnings == ["4 points have no time where others have one, so their M is NaN"]
+}
+
+test "longitudes are written from -180 up to 180, and latitudes beyond 90 are left out" {
+    let l = gtx.table.Layer.new("", gtx.crs.Crs.wgs84())
+    l.geoms = [
+        .Point(gtx.geom.xy(180.0, 1.0)),
+        .LineString([gtx.geom.xy(179.5, -16.0), gtx.geom.xy(180.0, -16.5), gtx.geom.xy(540.0, -17.0), gtx.geom.xy(-190.0, -17.5)]),
+        .Point(gtx.geom.xy(179.9999999, 2.0)),
+        .Point(gtx.geom.xy(10.0, 90.5)),
+        .MultiPoint([gtx.geom.xy(10.0, 0.0), gtx.geom.xy(nan(), 0.0)]),
+        .Point(gtx.geom.xy(-180.0, -90.0)),
+    ]
+    l.ids = Vec.filled(6, gtx.table.Value.Null)
+    let w = write(l, WriteOptions { digits: .Fixed(6) })?
+    let text = std.text.from_utf8_lossy(w.bytes)
+    let want = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="GroundTruth" xmlns="http://www.topografix.com/GPX/1/1" xmlns:gt="https://github.com/rich-iannone/groundtruth">
+<wpt lat="1" lon="-180"></wpt>
+<wpt lat="2" lon="-180"></wpt>
+<wpt lat="-90" lon="-180"></wpt>
+<trk>
+<trkseg>
+<trkpt lat="-16" lon="179.5"></trkpt>
+<trkpt lat="-16.5" lon="-180"></trkpt>
+<trkpt lat="-17" lon="-180"></trkpt>
+<trkpt lat="-17.5" lon="170"></trkpt>
+</trkseg>
+</trk>
+</gpx>
+"#
+    assert text == want
+    assert w.warnings == ["2 features have a position GPX cannot hold, with a latitude beyond 90° or a coordinate that is not a number, and were left out"]
+}
+
+test "polygons are not written, and a layer in another CRS is reprojected" {
+    let l = sample()
+    l.geoms[4] = .Collection([.Point(gtx.geom.xy(0.0, 0.0)), .Polygon([[gtx.geom.xy(0.0, 0.0), gtx.geom.xy(1.0, 0.0), gtx.geom.xy(1.0, 1.0), gtx.geom.xy(0.0, 0.0)]])])
+    let e = try {
+        let _ = write(l, WriteOptions.defaults())?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+    assert e.code == "gpx-geometry"
+    assert e.message == "GPX holds points, routes and tracks, not polygons, and feature 5 is one; `gtx boundary` makes polygons lines"
+
+    let mercator = try { gtx.crs.Crs.parse("EPSG:3857")? } catch { gtx.crs.Error { .. } => gtx.crs.Crs.wgs84() }
+    let m = gtx.table.Layer.new("", mercator)
+    m.geoms = [.Point(gtx.geom.xy(111319.49079327357, 0.0)), .LineString([gtx.geom.xy(0.0, 0.0), gtx.geom.xy(nan(), 0.0)])]
+    m.ids = [.Null, .Null]
+    let w = write(m, WriteOptions { digits: .Fixed(6) })?
+    let text = std.text.from_utf8_lossy(w.bytes)
+    assert std.text.contains(text, "<wpt lat=\"0\" lon=\"1\"></wpt>")
+    assert !std.text.contains(text, "<trk>") && !std.text.contains(text, "<metadata>")
+    let want: Vec<str> = [
+        "GPX is always longitude and latitude on WGS 84, so the layer was reprojected from EPSG:3857 (WGS 84 / Pseudo-Mercator)",
+        "1 geometry was left out, since not all its positions reproject to longitude and latitude",
+        "1 feature has no geometry, and was left out",
+    ]
+    assert w.warnings == want
+}
