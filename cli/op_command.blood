@@ -562,7 +562,7 @@ priv fn choice_list(param: gtx.ops.Param) -> str {
 
 /// What an INPUT can be.
 priv fn input_kinds() -> str {
-    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .gpkg, .parquet, .arrow, .feather or .arrows file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, a GeoPackage, GeoParquet or Arrow IPC does. A .shp is read with the .dbf, .prj and other files beside it. A file can be an https URL of public data; FlatGeobuf and GeoParquet are fetched only in the parts that are read."
+    "a .geojson, .geojsonl, .csv, .tsv, .shp, .fgb, .gpkg, .parquet, .arrow, .feather, .arrows, .kml, .kmz or .gpx file, or `-` for standard input, which is GeoJSON unless it starts as FlatGeobuf, a GeoPackage, GeoParquet, Arrow IPC, KML, KMZ or GPX does. A .shp is read with the .dbf, .prj and other files beside it. A file can be an https URL of public data; FlatGeobuf and GeoParquet are fetched only in the parts that are read. A KML file's network links are never followed, except in a KMZ to a KML file in the same zip."
 }
 
 /// The rows of help on reading INPUT, after the row for INPUT itself.
@@ -655,7 +655,7 @@ priv fn op_help(o: gtx.ops.Op) -> str {
             ("OUTPUT", "The directory to write the layers to, which is made if it is not there: each is a file in it named for its layer, as `West.geojson`. Files in it with other names are left as they are."),
             ("-o, --output PATH", "OUTPUT, given as an option instead."),
             ("--format FORMAT", "The format of the files: ${format_names()}. The default is GeoJSON."),
-            ("--digits N", "Decimal places for coordinates in GeoJSON and CSV; without it each is written in the shortest form that reads back exactly."),
+            ("--digits N", "Decimal places for coordinates in GeoJSON, CSV, KML and GPX; without it each is written in the shortest form that reads back exactly."),
             ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counterclockwise, holes clockwise."),
             ("--json", "Print the operation's report as JSON on standard output."),
             ("--quiet", "Print no summary or warnings on standard error."),
@@ -674,10 +674,10 @@ priv fn op_help(o: gtx.ops.Op) -> str {
         ]
     } else {
         [
-            ("[OUTPUT]", "Where to write the result. GeoJSON goes to standard output when there is none, or it is `-`. A .shp is written with a .shx, .dbf, .prj and .cpg beside it. A .arrow or .feather is an Arrow IPC file, and a .arrows an Arrow IPC stream."),
+            ("[OUTPUT]", "Where to write the result. GeoJSON goes to standard output when there is none, or it is `-`. A .shp is written with a .shx, .dbf, .prj and .cpg beside it. A .arrow or .feather is an Arrow IPC file, and a .arrows an Arrow IPC stream. KML, KMZ and GPX are always longitude and latitude on WGS 84, so a layer in another CRS is reprojected to them; GPX holds no polygons."),
             ("-o, --output PATH", "OUTPUT, given as an option instead."),
             ("--format FORMAT", "${format_names()}, when OUTPUT's name does not say."),
-            ("--digits N", "Decimal places for coordinates in GeoJSON and CSV; without it each is written in the shortest form that reads back exactly."),
+            ("--digits N", "Decimal places for coordinates in GeoJSON, CSV, KML and GPX; without it each is written in the shortest form that reads back exactly."),
             ("--rewind", "Wind GeoJSON polygons as RFC 7946 asks: shells counterclockwise, holes clockwise."),
             ("--json", "Print the operation's report as JSON on standard output; needs an OUTPUT file."),
             ("--quiet", "Print no summary or warnings on standard error."),
@@ -802,6 +802,13 @@ priv fn analysis_notes(cmd: str) -> str {
     }
     if cmd == "summarize-within" {
         return "INPUT must be polygons. $other `count` is how many features of the other layer meet each polygon, so one that meets two counts in both. Of lines, `length` is how long their parts inside it are, and of polygons, `area` is how much of them is inside it, in `--unit` or its square: on a sphere the size of the Earth in longitude and latitude, and in the plane of a projected layer. When the other layer has lines and polygons, only the polygons are measured. $clash"
+    }
+    if cmd == "tabulate-intersection" {
+        return "INPUT must be polygons. $other Each row is a zone and a class: a zone is a polygon of INPUT, counted by its row from 0 in `zone_row`, or, with `--zone`, the polygons with the same values of its fields, merged; a class is all of the other layer, or, with `--class`, its features with the same values of its fields. Of polygons, `area` is how much of the class is inside the zone, its polygons merged first so that where they overlap counts once, and `percent` is that share of the zone's area. Of lines, `length` is how long their parts inside it are, of points, `count` is how many are inside it or on its edge, and `percent` is the share of what is inside the zone. Only the other layer's polygons are measured when it has lines or points too, and its lines when it has points too. A zone and class with none inside make no row. The rows have no geometry, so the table is best written to a .csv or a .parquet; in longitude and latitude, amounts are measured on a sphere the size of the Earth, and in the plane of a projected layer. $clash"
+    }
+    if cmd == "h3-grid" || cmd == "h3-bin" {
+        let what = if cmd == "h3-grid" { "Each cell is found once, however many features it covers, and the cells come in the order of their indexes, with no ids. A multipolygon is covered as one area, so a cell cut by the antimeridian that is wholly inside its polygons either side is wholly inside it." } else { "A point's cell is the one it lies in, as is a multipoint's of one point; any other shape is placed at its centroid, and a feature with no geometry is left out. `count` is how many features are in each cell, and `--stats` summarizes their fields. Only the cells with some are made, in the order of their indexes, with no ids." }
+        return "H3 is a grid of hexagons, with twelve pentagons at each resolution, over the whole Earth; the cells found here, their centers and their corners are those of H3's own library, on its sphere, with the same indexes. Cells are found in longitude and latitude, so a projected layer is put there first, and each cell is drawn back in INPUT's CRS with its corners put there and straight edges between them. $what A cell that crosses the antimeridian is drawn as two polygons, one either side, and a cell a pole lies in runs along the pole between longitudes -180 and 180."
     }
     if cmd == "boundary" {
         return "Without `--neighbors`, each polygon becomes the lines of its rings, with its fields and id. With it, each edge is made once, as long as it keeps the same polygons on either side: `left_row` and `right_row` are the rows of the polygons on its left and right, counting from 0, the lower on the left, and no value for the outside. Polygons share an edge where their edges run together, so two that only touch at a corner share none. Edges have no ids, and are found in the plane, so Z and M are dropped."
