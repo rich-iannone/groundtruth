@@ -1,0 +1,320 @@
+/// Horizontal shift grids, applied as PROJ's `hgridshift` applies them (grids.cpp in PROJ 9.8):
+/// the shift is interpolated between the four nodes around a point, the inverse is found by
+/// iterating the forward, and a point the iteration carries out of one grid goes on in whichever
+/// grid of the list holds it. `gtx.raster.read_shift_grid` reads the files; this package only
+/// applies them, so it reads nothing itself.
+namespace gtx.crs
+
+/// Where a shift grid lies and how fine it is, in radians. The edges are the outer nodes.
+@derive(Copy, Eq, Show)
+pub struct GridExtent {
+    pub west: f64
+    pub south: f64
+    pub east: f64
+    pub north: f64
+    pub res_x: f64
+    pub res_y: f64
+    /// Longitude and latitude, so a longitude a turn away is the same place.
+    pub geographic: bool
+}
+
+/// One grid of a file: the shift at each node, in radians, positive east and north.
+@derive(Eq, Show)
+pub struct ShiftGrid {
+    /// The file and, for an NTv2 subgrid, its name: `us_noaa_conus.tif` or `x.gsb, QUEBEC`.
+    pub name: str
+    pub extent: GridExtent
+    pub width: u64
+    pub height: u64
+    /// The longitude shift at node (ix, iy), at `iy * width + ix`, with the rows from the south.
+    pub lon: Vec<f32>
+    pub lat: Vec<f32>
+    /// The finer grids inside this one, by index into `ShiftGrids.grids`, tried in order.
+    pub children: Vec<u64>
+}
+
+/// The grids of one file, and how they nest.
+@derive(Eq, Show)
+pub struct ShiftGrids {
+    /// The file's name, as a `+grids=` or `+nadgrids=` list gives it.
+    pub name: str
+    pub grids: Vec<ShiftGrid>
+    /// The grids inside no other, tried in order.
+    pub top: Vec<u64>
+}
+
+/// Stands for PROJ's `null` grid in a list of files: every point is in it, and it shifts none.
+priv const NULL_SET: u32 = 0xFFFFFFFF
+
+/// A grid found for a point: the file, by index into the loaded files (or `NULL_SET`), and the
+/// grid in it.
+@derive(Copy, Eq)
+priv struct Found {
+    set: u32
+    grid: u64
+}
+
+/// PROJ's `+proj=hgridshift +grids=...`, in degrees: the grids of `files` are tried in order, as
+/// the list names them. NaN where no grid holds the point or the inverse does not converge.
+pub fn hgridshift(files: Vec<ShiftGrids>, lon: f64, lat: f64, inverse: bool) -> (f64, f64) {
+    let list: Vec<u32> = [i.to_u32() for i in 0..files.len()]
+    // A pipeline of unit conversions around the step, as PROJ runs it: the inverse divides by
+    // the forward's factors, and wraps the longitude once it is radians.
+    let r = if inverse {
+        let l = lon / (1.0 / DEG_TO_RAD)
+        let p = lat / (1.0 / DEG_TO_RAD)
+        if l == std.f64.INFINITY { return (std.f64.NAN, std.f64.NAN) }
+        hgrid_step(files, list, shift_adjlon(l), p, true)
+    } else {
+        hgrid_step(files, list, lon * DEG_TO_RAD, lat * DEG_TO_RAD, false)
+    }
+    if r.0 == std.f64.INFINITY || r.1 == std.f64.INFINITY { return (std.f64.NAN, std.f64.NAN) }
+    if inverse { (r.0 / DEG_TO_RAD, r.1 / DEG_TO_RAD) } else { (r.0 * (1.0 / DEG_TO_RAD), r.1 * (1.0 / DEG_TO_RAD)) }
+}
+
+/// PROJ's degrees-to-radians factor (`DEG_TO_RAD`), which is not pi over 180 rounded once.
+priv const DEG_TO_RAD: f64 = 0.017453292519943296
+
+/// PROJ's adjlon: a longitude wrapped into -pi..pi, left alone within a rounding step of it.
+priv fn shift_adjlon(x: f64) -> f64 {
+    if x.abs() < std.f64.PI + 1e-12 { return x }
+    let l = x + std.f64.PI
+    l -= std.f64.TAU * std.f64.floor(l / std.f64.TAU)
+    l - std.f64.PI
+}
+
+/// Whether the grid goes all the way around.
+priv fn full_world(e: GridExtent) -> bool { e.geographic && e.east - e.west + e.res_x >= std.f64.TAU - 1e-10 }
+
+/// How far outside a grid a point may be and still count as in it.
+priv fn grid_eps(e: GridExtent) -> f64 { (e.res_x + e.res_y) * 1e-5 }
+
+priv fn in_extent(x: f64, y: f64, e: GridExtent, eps: f64) -> bool {
+    if !(y + eps >= e.south && y - eps <= e.north) { return false }
+    if full_world(e) { return true }
+    let lon = x
+    if e.geographic {
+        if lon + eps < e.west {
+            lon += std.f64.TAU
+        } else if lon - eps > e.east {
+            lon -= std.f64.TAU
+        }
+    }
+    lon + eps >= e.west && lon - eps <= e.east
+}
+
+/// The finest grid under grid `i` that holds a point.
+priv fn ShiftGrids.descend(s: ShiftGrids, i: u64, lon: f64, lat: f64) -> u64 {
+    for c in s.grids[i].children {
+        let e = s.grids[c].extent
+        if in_extent(lon, lat, e, grid_eps(e)) { return s.descend(c, lon, lat) }
+    }
+    i
+}
+
+/// The finest grid of the file that holds a point, or none.
+pub fn ShiftGrids.grid_at(s: ShiftGrids, lon: f64, lat: f64) -> Option<u64> {
+    for t in s.top {
+        let e = s.grids[t].extent
+        if in_extent(lon, lat, e, grid_eps(e)) { return .Some(s.descend(t, lon, lat)) }
+    }
+    .None
+}
+
+/// The first file in the list with a grid holding the point.
+priv fn find_grid(files: Vec<ShiftGrids>, list: Vec<u32>, lon: f64, lat: f64) -> Option<Found> {
+    for k in list {
+        if k == NULL_SET { return .Some(Found { set: k, grid: 0 }) }
+        if files[k.to_u64()].grid_at(lon, lat) is .Some(g) { return .Some(Found { set: k, grid: g }) }
+    }
+    .None
+}
+
+/// The shift at a point, bilinear between the four nodes around it, with the point given from
+/// the grid's southwest corner. INFINITY outside the grid, which a point within a ten-thousandth
+/// of a cell of an edge is not.
+priv fn interpolate(g: ShiftGrid, lam: f64, phi: f64) -> (f64, f64) {
+    let huge = (std.f64.INFINITY, std.f64.INFINITY)
+    let tl = lam / g.extent.res_x
+    let il = if tl.is_nan() { 0.0 } else { std.f64.floor(tl) }
+    let tp = phi / g.extent.res_y
+    let ip = if tp.is_nan() { 0.0 } else { std.f64.floor(tp) }
+    let fl = tl - il
+    let fp = tp - ip
+    let width = g.width.to_f64()
+    let height = g.height.to_f64()
+    if il < 0.0 {
+        if il == -1.0 && fl > 1.0 - 10.0 * 1e-5 {
+            il = 0.0
+            fl = 0.0
+        } else {
+            return huge
+        }
+    } else if il + 1.0 >= width {
+        if il + 1.0 == width && fl < 10.0 * 1e-5 {
+            il -= 1.0
+            fl = 1.0
+        } else {
+            return huge
+        }
+    }
+    if ip < 0.0 {
+        if ip == -1.0 && fp > 1.0 - 10.0 * 1e-5 {
+            ip = 0.0
+            fp = 0.0
+        } else {
+            return huge
+        }
+    } else if ip + 1.0 >= height {
+        if ip + 1.0 == height && fp < 10.0 * 1e-5 {
+            ip -= 1.0
+            fp = 1.0
+        } else {
+            return huge
+        }
+    }
+    if il < 0.0 || ip < 0.0 { return huge }
+    let i00 = ip.to_u64() * g.width + il.to_u64()
+    let i10 = i00 + 1
+    let i01 = i00 + g.width
+    let i11 = i01 + 1
+    // The weights in PROJ's order, so the sums round as PROJ's do.
+    let m10 = fl
+    let m11 = m10
+    let m01 = 1.0 - fl
+    let m00 = m01
+    m11 *= fp
+    m01 *= fp
+    let gp = 1.0 - fp
+    m00 *= gp
+    m10 *= gp
+    let lon = m00 * g.lon[i00].to_f64() + m10 * g.lon[i10].to_f64() + m01 * g.lon[i01].to_f64() + m11 * g.lon[i11].to_f64()
+    let lat = m00 * g.lat[i00].to_f64() + m10 * g.lat[i10].to_f64() + m01 * g.lat[i01].to_f64() + m11 * g.lat[i11].to_f64()
+    (lon, lat)
+}
+
+/// A longitude from a grid's west edge, a turn added or taken away to bring it onto the grid.
+priv fn from_west(lam: f64, e: GridExtent, eps: f64) -> f64 {
+    let l = lam - e.west
+    if l + eps < 0.0 {
+        l += std.f64.TAU
+    } else if l - eps > e.east - e.west {
+        l -= std.f64.TAU
+    }
+    l
+}
+
+/// PROJ's pj_hgrid_apply_internal: the shift through the grid found for the point, or the
+/// point the shift takes there, in radians.
+priv fn hgrid_apply_internal(files: Vec<ShiftGrids>, list: Vec<u32>, lam: f64, phi: f64, inverse: bool, start: Found) -> (f64, f64) {
+    if lam == std.f64.INFINITY { return (lam, phi) }
+    let cur = start
+    let e = files[cur.set.to_u64()].grids[cur.grid].extent
+    // PROJ takes the margin from the first grid, even after moving to another.
+    let eps = grid_eps(e)
+    let tbl = from_west(lam, e, eps)
+    let tbp = phi - e.south
+    let t = interpolate(files[cur.set.to_u64()].grids[cur.grid], tbl, tbp)
+    if t.0 == std.f64.INFINITY { return t }
+    if !inverse { return (lam + t.0, phi + t.1) }
+    let tl = tbl - t.0
+    let tp = tbp - t.1
+    let i: u32 = 10
+    let dl = 0.0
+    let dp = 0.0
+    loop {
+        let del = interpolate(files[cur.set.to_u64()].grids[cur.grid], tl, tp)
+        if del.0 == std.f64.INFINITY {
+            let ll = tl + e.west
+            let lp = tp + e.south
+            let .Some(next) = find_grid(files, list, ll, lp) else { break }
+            if next == cur || next.set == NULL_SET { break }
+            cur = next
+            e = files[cur.set.to_u64()].grids[cur.grid].extent
+            tl = ll - e.west
+            tp = lp - e.south
+            tbl = from_west(lam, e, eps)
+            tbp = phi - e.south
+            dl = std.f64.MAX
+            dp = std.f64.MAX
+        } else {
+            dl = tl + del.0 - tbl
+            dp = tp + del.1 - tbp
+            tl -= dl
+            tp -= dp
+        }
+        i -= 1
+        if i == 0 || !(dl * dl + dp * dp > 1e-12 * 1e-12) { break }
+    }
+    if i == 0 { return (std.f64.INFINITY, std.f64.INFINITY) }
+    (shift_adjlon(tl + e.west), tp + e.south)
+}
+
+/// PROJ's pj_hgrid_apply: INFINITY where no grid of the list holds the point.
+priv fn hgrid_apply(files: Vec<ShiftGrids>, list: Vec<u32>, lam: f64, phi: f64, inverse: bool) -> (f64, f64) {
+    let .Some(f) = find_grid(files, list, lam, phi) else { return (std.f64.INFINITY, std.f64.INFINITY) }
+    if f.set == NULL_SET { return (lam, phi) }
+    let r = hgrid_apply_internal(files, list, lam, phi, inverse, f)
+    if r.0 == std.f64.INFINITY || r.1 == std.f64.INFINITY { return (std.f64.INFINITY, std.f64.INFINITY) }
+    r
+}
+
+/// One `hgridshift` step of a pipeline, in radians, with the checks PROJ makes of a step's
+/// input and output: INFINITY on failure. An empty list, where every grid was optional and none
+/// is installed, passes the point through.
+priv fn hgrid_step(files: Vec<ShiftGrids>, list: Vec<u32>, lam: f64, phi: f64, inverse: bool) -> (f64, f64) {
+    let huge = (std.f64.INFINITY, std.f64.INFINITY)
+    if lam == std.f64.INFINITY || phi == std.f64.INFINITY { return huge }
+    let l = lam
+    let p = phi
+    if !inverse {
+        if p.abs() - std.f64.HALF_PI > 1e-12 { return huge }
+        if l > 10.0 || l < -10.0 { return huge }
+        if p > std.f64.HALF_PI { p = std.f64.HALF_PI }
+        if p < -std.f64.HALF_PI { p = -std.f64.HALF_PI }
+        l = shift_adjlon(l)
+    }
+    if list.len() > 0 {
+        let r = hgrid_apply(files, list, l, p, inverse)
+        l = r.0
+        p = r.1
+    }
+    if l == std.f64.INFINITY || p == std.f64.INFINITY { return huge }
+    if inverse { l = shift_adjlon(l) }
+    (l, p)
+}
+
+test "a longitude is wrapped as PROJ wraps it" {
+    assert shift_adjlon(std.f64.PI) == std.f64.PI
+    assert shift_adjlon(-std.f64.PI) == -std.f64.PI
+    assert shift_adjlon(4.0) == 4.0 + std.f64.PI - std.f64.TAU - std.f64.PI
+    assert shift_adjlon(1.0) == 1.0
+    assert shift_adjlon(std.f64.NAN).is_nan()
+}
+
+test "a shift is interpolated between the nodes, and its inverse found by iterating" {
+    // A 3 by 3 grid a degree apart, shifting by a thousandth of a degree east and more north
+    // toward the north.
+    let d = DEG_TO_RAD
+    let lon: Vec<f32> = []
+    let lat: Vec<f32> = []
+    for iy in 0..3 {
+        for _ in 0..3 {
+            lon.push((0.001 * d).to_f32())
+            lat.push((0.001 * d * (iy.to_f64() + 1.0)).to_f32())
+        }
+    }
+    let e = GridExtent { west: 10.0 * d, south: 50.0 * d, east: 12.0 * d, north: 52.0 * d, res_x: d, res_y: d, geographic: true }
+    let g = ShiftGrid { name: "test", extent: e, width: 3, height: 3, lon, lat, children: [] }
+    let files: Vec<ShiftGrids> = [ShiftGrids { name: "test", grids: [g], top: [0] }]
+    let f = hgridshift(files, 11.0, 50.5, false)
+    assert (f.0 - 11.001).abs() < 1e-9
+    assert (f.1 - 50.5015).abs() < 1e-9
+    let b = hgridshift(files, f.0, f.1, true)
+    assert (b.0 - 11.0).abs() < 1e-10
+    assert (b.1 - 50.5).abs() < 1e-10
+    // Outside the grid, and just inside its edge.
+    assert hgridshift(files, 9.0, 51.0, false).0.is_nan()
+    assert !hgridshift(files, 12.0, 52.0, false).0.is_nan()
+    assert (hgridshift([], 11.0, 51.0, false).0 - 11.0).abs() < 1e-12
+}
