@@ -71,7 +71,7 @@ test "help, the version, and unknown commands" {
         // Every help fits in the terminal, but for usage lines.
         assert lines_fit(top.out)
         for o in gtx.ops.registry() { assert lines_fit(ran(["help", o.command.clone()])?.out) }
-        for t in ["render", "layout", "crs", "ops", "log", "replay"] { assert lines_fit(ran(["help", t.clone()])?.out) }
+        for t in ["render", "layout", "publish", "crs", "ops", "log", "replay"] { assert lines_fit(ran(["help", t.clone()])?.out) }
         assert ran(["help", "nope"])?.err.starts_with("error[command-unknown]: there is no command `nope`")
     }
 }
@@ -96,7 +96,7 @@ test "help is laid out as the docs' CLI reference reads it" {
         let none: Vec<str> = []
         let top = ran(none)?.out
         assert rows_headed(top) && std.text.contains(top, "\nOptions:\n  -h, --help  ")
-        let topics: Vec<str> = ["render", "layout", "crs", "ops", "log", "replay"]
+        let topics: Vec<str> = ["render", "layout", "publish", "crs", "ops", "log", "replay"]
         for o in gtx.ops.registry() { topics.push(o.command.clone()) }
         // Each page begins with its summary, which the reference takes as its subject.
         for t in topics {
@@ -109,6 +109,7 @@ test "help is laid out as the docs' CLI reference reads it" {
         assert std.text.contains(clip, "\n  --x FIELD  ") && std.text.contains(clip, "\n  --y FIELD  ")
         assert std.text.contains(ran(["help", "render"])?.out, "\nInput:\n  [INPUT]...  ")
         assert std.text.contains(ran(["help", "layout"])?.out, "\nInput:\n  [LAYOUT.json] [INPUT]...  ")
+        assert std.text.contains(ran(["help", "publish"])?.out, "\nInput:\n  [INPUT]...  ")
         assert std.text.contains(ran(["help", "crs"])?.out, "\nArguments:\n  [CRS]  ")
         assert std.text.contains(ran(["help", "ops"])?.out, "\nArguments:\n  [OP]  ")
         assert std.text.contains(ran(["help", "replay"])?.out, "\nArguments:\n  LOG  ")
@@ -672,6 +673,74 @@ test "render draws SVG and PNG, with a style or without" {
         assert ran(["render", "-o", "map.jpg", "lakes.geojson"])?.err.starts_with("error[usage]: `gtx render` draws .svg or .png files, not `map.jpg`")
         assert ran(["render"])?.code == 2
         assert ran(["render", "lakes.geojson", "--width", "0"])?.err.starts_with("error[render-size]: the width must be from 1 to 16384 pixels, not 0")
+    }
+}
+
+test "publish makes a web map in a folder or in one page, or the tiles alone" {
+    let lakes = provide { std.sys.Host } { std.sys.Fs.read("tests/fixtures/ne/lakes.geojson")? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, gtx.vfs.Net.Off } {
+        std.sys.Fs.write("lakes.geojson", lakes)?
+        // A folder, with the default style.
+        let folder = ran(["publish", "lakes.geojson", "-o", "site", "--title", "Lakes", "--max-zoom", "3"])?
+        assert folder.code == 0 && folder.out == ""
+        assert folder.err == "wrote site: a web map of 12 files (1.7 MB), with 23 tiles (9.0 kB), zooms 0–3\n"
+        let page = text_of(std.sys.Fs.read("site/index.html")?)
+        assert page.starts_with("<!doctype html>\n") && std.text.contains(page, "<title>Lakes</title>")
+        assert text_of(std.sys.Fs.read("site/data.pmtiles")?).starts_with("PMTiles")
+        assert std.text.contains(text_of(std.sys.Fs.read("site/style.json")?), "\"url\":\"pmtiles://data.pmtiles\"")
+        assert std.sys.Fs.exists("site/lib/maplibre-gl.mjs")? && std.sys.Fs.exists("site/lib/maplibre-gl-worker.mjs")?
+        // It can be published again over itself, but not over someone else's page.
+        assert ran(["publish", "lakes.geojson", "-o", "site/", "--max-zoom", "2", "--quiet"])? == Ran { code: 0, out: "", err: "" }
+        std.sys.Fs.make_dir_all("mine")?
+        std.sys.Fs.write("mine/index.html", [60u8, 112u8, 62u8])?
+        let theirs = ran(["publish", "lakes.geojson", "-o", "mine"])?
+        assert theirs.code == 1 && theirs.err == "error[publish-exists]: `mine/index.html` is a page GroundTruth did not publish; publish to a new folder, or move it out of the way\n"
+        assert std.sys.Fs.read("mine/index.html")?.len() == 3
+        // A folder is not written where a file is, nor a page where a folder is.
+        std.sys.Fs.write("notes", [110u8])?
+        assert ran(["publish", "lakes.geojson", "-o", "notes"])?.err == "error[publish-exists]: `notes` is a file, not a folder\n"
+        std.sys.Fs.make_dir_all("odd.html")?
+        assert ran(["publish", "lakes.geojson", "-o", "odd.html"])?.err == "error[publish-exists]: `odd.html` is a folder, not a page\n"
+        // One page.
+        let single = ran(["publish", "lakes.geojson", "-o", "lakes.html", "--max-zoom", "3", "--credit", "Natural Earth"])?
+        // The page's size changes with the page's script, so only its form is checked.
+        assert single.code == 0 && single.err.starts_with("wrote lakes.html: a web map in one page of 7")
+        assert single.err.ends_with(" kB, with 23 tiles (9.0 kB), zooms 0–3\n")
+        let one = text_of(std.sys.Fs.read("lakes.html")?)
+        assert std.text.contains(one, "<script type=\"application/octet-stream\" id=\"gtx-tiles\">")
+        // The tiles alone.
+        let tiles = ran(["publish", "lakes.geojson", "-o", "lakes.pmtiles", "--max-zoom", "2"])?
+        assert tiles.code == 0 && tiles.err == "wrote lakes.pmtiles: 12 tiles, 5.1 kB, zooms 0–2\n"
+        assert text_of(std.sys.Fs.read("lakes.pmtiles")?).starts_with("PMTiles")
+        // A style's pictures are read from beside it; a plain http one is left for the web map.
+        assert ran(["render", "lakes.geojson", "-o", "map/shade.png", "--width", "64"])?.code == 0
+        std.sys.Fs.write("map/lakes.geojson", lakes)?
+        let style: [u8] = r##"{"version":8,"name":"Shaded lakes","sources":{
+            "shade":{"type":"image","url":"shade.png","coordinates":[[-180,80],[180,80],[180,-60],[-180,-60]]},
+            "far":{"type":"image","url":"http://example.com/far.png","coordinates":[[0,10],[10,10],[10,0],[0,0]]},
+            "lakes":{"type":"geojson","data":"lakes.geojson"}},
+          "layers":[
+            {"id":"shade","type":"raster","source":"shade"},
+            {"id":"far","type":"raster","source":"far"},
+            {"id":"lakes","type":"fill","source":"lakes","paint":{"fill-color":"#9bd"}}]}"##
+        std.sys.Fs.write("map/style.json", style.to_vec())?
+        let styled = ran(["publish", "--style", "map/style.json", "-o", "shaded", "--max-zoom", "2", "--quiet"])?
+        assert styled.code == 0 && styled.err == ""
+        assert std.sys.Fs.exists("shaded/pictures/shade.png")?
+        let web = text_of(std.sys.Fs.read("shaded/style.json")?)
+        assert std.text.contains(web, "\"url\": \"pictures/shade.png\"") && std.text.contains(web, "\"http://example.com/far.png\"")
+        let remote: [u8] = r##"{"version":8,"sources":{"shade":{"type":"image","url":"https://example.com/shade.png","coordinates":[[-180,80],[180,80],[180,-60],[-180,-60]]}},
+          "layers":[{"id":"shade","type":"raster","source":"shade"}]}"##
+        std.sys.Fs.write("map/remote.json", remote.to_vec())?
+        assert ran(["publish", "--style", "map/remote.json", "-o", "remote"])?.err == "error[net-off]: cannot read `https://example.com/shade.png`: this build of GroundTruth has no network access\n"
+        // Mistakes in the arguments.
+        assert ran(["publish", "lakes.geojson"])?.err.starts_with("error[usage]: `gtx publish` needs `-o`: a folder for the web map, one page as .html, or the tiles alone as .pmtiles\n")
+        assert ran(["publish", "lakes.geojson", "-o", "lakes.kml"])?.err.starts_with("error[usage]: `gtx publish` writes a folder, one page as .html, or the tiles alone as .pmtiles, not `lakes.kml`\n")
+        assert ran(["publish", "lakes.geojson", "-o", "-"])?.err.starts_with("error[usage]: `gtx publish` writes files on this computer, not `-`\n")
+        assert ran(["publish", "lakes.geojson", "-o", "lakes.pmtiles", "--globe"])?.err.starts_with("error[usage]: `--globe` is for a web map, not its tiles alone\n")
+        let deep = ran(["publish", "lakes.geojson", "-o", "deep", "--max-zoom", "30"])?
+        assert deep.code == 2 && deep.err.starts_with("error[publish-zoom]: the last zoom must be from 0 to 18, not 30\n")
+        assert ran(["publish", "-o", "nothing"])?.code == 2
     }
 }
 
