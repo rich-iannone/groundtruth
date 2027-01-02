@@ -459,6 +459,89 @@ test "summarize-within counts and measures what is inside each polygon" {
     assert op_error_with("summarize-within", zones, [("with", "towns.geojson"), ("stats", "popp:sum")], [("with", towns())]).code == "stats-field"
 }
 
+/// Three squares a kilometer wide in Web Mercator, `A`, `B` and `C`, the first two in region `N`.
+priv fn tab_zones() -> gtx.table.Layer fails { gtx.crs.Error } {
+    let zb = gtx.table.Builder.new("zones", gtx.crs.Crs.parse("EPSG:3857")?)
+    let rows: Vec<(str, str, f64)> = [("A", "N", 0.0), ("B", "N", 2000.0), ("C", "S", 5000.0)]
+    for (name, area, x) in rows {
+        zb.push(.Polygon([ring(x, 0.0, x + 1000.0, 1000.0)]), .Null, [prop("name", .Str(name.clone())), prop("region", .Str(area.clone()))])
+    }
+    zb.finish()
+}
+
+/// Water over half of `A` and a quarter of `B`, the smaller pond inside the lake, and wood over the
+/// north halves of both.
+priv fn tab_cover() -> gtx.table.Layer fails { gtx.crs.Error } {
+    let b = gtx.table.Builder.new("cover", gtx.crs.Crs.parse("EPSG:3857")?)
+    let rows: Vec<(str, f64, f64, f64, f64)> = [("water", 500.0, 0.0, 1500.0, 1000.0), ("wood", 0.0, 500.0, 3000.0, 1000.0), ("water", 600.0, 100.0, 900.0, 400.0), ("water", 2000.0, 0.0, 2500.0, 500.0)]
+    for (kind, x0, y0, x1, y1) in rows {
+        b.push(.Polygon([ring(x0, y0, x1, y1)]), .Null, [prop("kind", .Str(kind.clone()))])
+    }
+    b.finish()
+}
+
+test "tabulate-intersection measures how much of another layer is in each zone, by class" {
+    let zones = tab_zones()?
+    let by_cover: Vec<(str, gtx.table.Layer)> = [("with", tab_cover()?)]
+    // All of it as one class, each polygon a zone: what overlaps is counted once.
+    let all = run_with("tabulate-intersection", zones.clone(), [("with", "cover.geojson"), ("unit", "m")], by_cover)?
+    assert all.text == "tabulated the area, in square m, of `cover` in each of 3 polygons: 2 rows, 2 of the zones with some\n" && all.warnings.len() == 0
+    assert std.text.contains(all.report, "\"features_in\":3,\"features_out\":2,\"rows\":2,\"zones\":3,\"zones_with\":2,\"measured\":\"area\",\"unit\":\"m\"}")
+    let l = all.layer
+    assert field_names(l) == ["zone_row", "area", "percent"] && l.ids == nulls(2) && l.geoms == [gtx.geom.Geometry.Empty, .Empty]
+    assert l.value(0, "zone_row") == .Int(0) && l.value(0, "area") == .Float(7.5e5) && l.value(0, "percent") == .Float(75.0)
+    assert l.value(1, "zone_row") == .Int(1) && l.value(1, "area") == .Float(7.5e5)
+    // By class, in square kilometers.
+    let kinds = run_with("tabulate-intersection", zones.clone(), [("with", "cover.geojson"), ("class", "kind")], by_cover)?
+    assert kinds.text == "tabulated the area, in square km, of each `kind` of `cover` in each of 3 polygons: 4 rows, 2 of the zones with some\n"
+    let k = kinds.layer
+    assert field_names(k) == ["zone_row", "kind", "area", "percent"]
+    let want: Vec<(i64, str, f64, f64)> = [(0, "water", 0.5, 50.0), (0, "wood", 0.5, 50.0), (1, "water", 0.25, 25.0), (1, "wood", 0.5, 50.0)]
+    for i in 0..want.len() {
+        let (z, kind, area, pc) = want[i]
+        assert k.value(i, "zone_row") == .Int(z) && k.value(i, "kind") == .Str(kind.clone())
+        assert about(float_of(k.value(i, "area")), area, 1e-12) && about(float_of(k.value(i, "percent")), pc, 1e-9)
+    }
+    // Zones by a field: `A` and `B` are one.
+    let regions = run_with("tabulate-intersection", zones.clone(), [("with", "cover.geojson"), ("zone", "region"), ("class", "kind"), ("unit", "m")], by_cover)?
+    assert regions.text == "tabulated the area, in square m, of each `kind` of `cover` in each of 2 zones by `region`: 2 rows, 1 of the zones with some\n"
+    let r = regions.layer
+    assert field_names(r) == ["region", "kind", "area", "percent"] && r.value(0, "region") == .Str("N") && r.value(1, "kind") == .Str("wood")
+    assert r.value(0, "area") == .Float(7.5e5) && r.value(0, "percent") == .Float(37.5) && r.value(1, "area") == .Float(1e6) && r.value(1, "percent") == .Float(50.0)
+    // Lines are measured by length, and a line that only touches a zone makes no row; the
+    // percent is of the length in the zone.
+    let rb = gtx.table.Builder.new("roads", zones.crs.clone())
+    rb.push(.LineString([gtx.geom.xy(-500.0, 500.0), gtx.geom.xy(1500.0, 500.0)]), .Null, [prop("lanes", .Int(2))])
+    rb.push(.LineString([gtx.geom.xy(2100.0, 100.0), gtx.geom.xy(2100.0, 900.0)]), .Null, [prop("lanes", .Int(1))])
+    rb.push(.LineString([gtx.geom.xy(2500.0, -100.0), gtx.geom.xy(2500.0, 100.0)]), .Null, [prop("lanes", .Int(3))])
+    rb.push(.LineString([gtx.geom.xy(1000.0, 200.0), gtx.geom.xy(1400.0, 200.0)]), .Null, [prop("lanes", .Int(9))])
+    let roads = run_with("tabulate-intersection", zones.clone(), [("with", "roads.geojson"), ("class", "lanes"), ("unit", "m")], [("with", rb.finish())])?
+    assert roads.text == "tabulated the length, in m, of each `lanes` of `roads` in each of 3 polygons: 3 rows, 2 of the zones with some\n"
+    let rl = roads.layer
+    assert rl.value(0, "lanes") == .Int(2) && rl.value(0, "length") == .Float(1000.0) && rl.value(0, "percent") == .Float(100.0)
+    assert rl.value(1, "lanes") == .Int(1) && rl.value(1, "length") == .Float(800.0) && about(float_of(rl.value(1, "percent")), 800.0 / 9.0, 1e-9)
+    assert rl.value(2, "lanes") == .Int(3) && rl.value(2, "length") == .Float(100.0)
+    // Points are counted, on the edge too; a polygon among them is left out.
+    let pts = layer_of("pts", zones.crs.clone(), [.Point(gtx.geom.xy(500.0, 500.0)), .Point(gtx.geom.xy(1000.0, 500.0)), .Point(gtx.geom.xy(9000.0, 0.0))])
+    let p = run_with("tabulate-intersection", zones.clone(), [("with", "pts.geojson")], [("with", pts)])?
+    assert p.text == "tabulated the number of `pts` in each of 3 polygons: 1 row, 1 of the zones with some\n"
+    assert field_names(p.layer) == ["zone_row", "count", "percent"] && p.layer.value(0, "count") == .Int(2) && p.layer.value(0, "percent") == .Float(100.0)
+    let mixed = layer_of("mixed", zones.crs.clone(), [.Polygon([ring(0.0, 0.0, 100.0, 100.0)]), .Point(gtx.geom.xy(500.0, 500.0))])
+    let m = run_with("tabulate-intersection", zones.clone(), [("with", "mixed.geojson"), ("unit", "m")], [("with", mixed)])?
+    assert m.warnings == ["1 feature of `mixed` is not of its polygons, so it is left out"] && m.layer.value(0, "area") == .Float(1e4)
+    // In longitude and latitude, on the ground.
+    let sq = boxes("square", [("S", 0.0, 0.0, 1.0, 1.0)])
+    let half = boxes("half", [("H", 0.0, 0.0, 1.0, 0.5), ("out", 3.0, 3.0, 4.0, 4.0)])
+    let ground = run_with("tabulate-intersection", sq.clone(), [("with", "half.geojson")], [("with", half)])?
+    assert near_share(float_of(ground.layer.value(0, "area")), boxes("h", [("H", 0.0, 0.0, 1.0, 0.5)]).geoms[0].sphere_area() / 1e6, 1e-12)
+    assert about(float_of(ground.layer.value(0, "percent")), 50.0, 0.01)
+    // Mistakes.
+    assert op_error_with("tabulate-intersection", across(), [("with", "z.geojson")], [("with", zed())]).message == "`tabulate-intersection` tabulates what is within polygons, and `across` has lines"
+    assert op_error_with("tabulate-intersection", zones.clone(), [("with", "cover.geojson"), ("zone", "regoin")], by_cover).code == "tabulate-field"
+    assert op_error_with("tabulate-intersection", zones.clone(), [("with", "cover.geojson"), ("class", "knid")], by_cover).code == "tabulate-field"
+    assert op_error_with("tabulate-intersection", zones, [("with", "cover.geojson")], []).code == "layer-missing"
+}
+
 test "boundary draws the outlines of polygons, or each edge between them once" {
     let b = run("boundary", ab(), [])?
     assert b.text == "drew the outlines of 2 features\n" && b.warnings.len() == 0
@@ -593,6 +676,17 @@ test "the analysis toolbox agrees with itself on Natural Earth" {
         let wet_sum = run_with("summarize-within", countries.clone(), [("with", "lakes.geojson")], [("with", lakes.clone())])?
         assert std.text.contains(wet_sum.text, "in square km; 17 have some\n")
         assert near_share(column_total(wet_sum.layer, "area"), total_of(wet.layer, "ground area") / 1e6, 1e-9)
+        // Tabulated, the lakes are those summed, in the same countries.
+        let tab = run_with("tabulate-intersection", countries.clone(), by_lakes, [("with", lakes.clone())])?
+        assert tab.text == "tabulated the area, in square km, of `lakes` in each of 177 polygons: 17 rows, 17 of the zones with some\n"
+        assert near_share(column_total(tab.layer, "area"), column_total(wet_sum.layer, "area"), 1e-9)
+        for i in 0..tab.layer.len() {
+            if tab.layer.value(i, "zone_row") is .Int(row) {
+                assert near_share(float_of(tab.layer.value(i, "area")), float_of(wet_sum.layer.value(row.to_u64(), "area")), 1e-9)
+            } else {
+                assert false
+            }
+        }
         // Each edge between two countries once: the outlines, with the shared edges twice, to
         // within the sliver where Canada and the United States overlap at the Arctic coast.
         let b = run("boundary", countries.clone(), [("neighbors", "true")])?
