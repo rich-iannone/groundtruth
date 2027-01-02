@@ -175,6 +175,54 @@ def boundary_neighbors(out, states):
     write(df[keep], out)
 
 
+def tabulate(out, countries, lakes):
+    c = read(countries)
+    # The lakes as one, so where two overlap the ground is counted once.
+    lakes = gpd.GeoDataFrame(geometry=[read(lakes).geometry.union_all()], crs=c.crs)
+    zones = c[["geometry"]].reset_index(names="zone_row")
+    cut = gpd.overlay(lakes, zones, how="intersection", keep_geom_type=True)
+    # Lambert's cylindrical equal-area projection of gtx's sphere, in km².
+    sphere = "+proj=cea +R=6371008.8 +units=m +no_defs"
+    area = (cut.to_crs(sphere).area / 1e6).groupby(cut["zone_row"]).sum()
+    area = area[area > 0]
+    zone_area = zones.to_crs(sphere).area.to_numpy() / 1e6
+    rows = area.index.to_numpy()
+    t = pd.DataFrame({"zone_row": rows, "area": area.to_numpy(), "percent": 100 * area.to_numpy() / zone_area[rows]})
+    gpd.GeoDataFrame(t, geometry=[None] * len(t), crs=c.crs).to_file(out, driver="FlatGeobuf", engine="pyogrio", SPATIAL_INDEX="NO")
+
+
+def cells_frame(cells, columns, crs):
+    """The cells, each drawn as a ring of H3's corners, with COLUMNS."""
+    import h3
+
+    rings = [shapely.Polygon([(lng, lat) for lat, lng in h3.cell_to_boundary(c)]) for c in cells]
+    return gpd.GeoDataFrame({"h3": cells, **columns}, geometry=rings, crs=crs)
+
+
+def h3_grid(contain, res):
+    def job(out, layer):
+        import h3
+
+        df = read(layer)
+        cells = set()
+        for g in df.geometry.values:
+            if g is not None and not g.is_empty:
+                cells.update(h3.h3shape_to_cells_experimental(h3.geo_to_h3shape(g), res, contain=contain))
+        write(cells_frame(sorted(cells), {}, df.crs), out)
+
+    return job
+
+
+def h3_bin(out, places):
+    import h3
+
+    p = read(places)
+    xy = shapely.get_coordinates(shapely.centroid(p.geometry.values))
+    p["h3"] = [h3.latlng_to_cell(y, x, 4) for x, y in xy]
+    g = p.groupby("h3", sort=True).agg(count=("h3", "size"), POP_MAX_sum=("POP_MAX", "sum"))
+    write(cells_frame(list(g.index), {"count": g["count"].to_numpy(), "POP_MAX_sum": g["POP_MAX_sum"].to_numpy()}, p.crs), out)
+
+
 def unsupported(why):
     def job(*_):
         raise NotImplementedError(why)
@@ -203,6 +251,10 @@ JOBS = {
     "summarize-within": summarize,
     "boundary": boundary,
     "boundary neighbors": boundary_neighbors,
+    "tabulate-intersection": tabulate,
+    "h3-grid": h3_grid("overlap", 5),
+    "h3-grid center": h3_grid("center", 4),
+    "h3-bin": h3_bin,
 }
 
 
