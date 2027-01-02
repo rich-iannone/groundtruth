@@ -2,13 +2,15 @@
 /// transforming coordinates between them.
 ///
 /// GroundTruth implements the projection methods itself and checks them against PROJ (see
-/// `oracle_tests.blood`). Datum shifts are not implemented yet: CRSs on datums aligned with
-/// WGS84 to a meter or two (ETRS89, NAD83, GDA94, ...) are treated as WGS84, with a warning, and
-/// any other pair of datums is an error rather than a silent offset.
+/// `oracle_tests.blood`). Datum shifts are chosen and applied as PROJ 9.8 chooses and applies
+/// them (see `datum.blood`), with the grids PROJ-data publishes when they are installed
+/// (`grids.blood`); a pair of datums GroundTruth does not know is an error rather than a silent
+/// offset.
 namespace gtx.crs
 
 /// Why a CRS could not be read or used. `code` is stable and kebab-case: `crs-syntax`,
-/// `crs-unknown`, `crs-unsupported` or `datum-unsupported`.
+/// `crs-unknown`, `crs-unsupported`, `datum-unsupported`, or `grid-missing` when a datum shift
+/// needs a grid file that is not installed.
 @derive(Eq, Show)
 pub struct Error {
     pub code: str
@@ -23,6 +25,8 @@ pub struct Crs {
     pub code: str
     pub name: str
     /// The datum's short name (`WGS84`, `ETRS89`, ...), or empty when only an ellipsoid is known.
+    /// For a PROJ string with `+towgs84` or `+nadgrids`, that parameter as given
+    /// (`+towgs84=-87,-98,-121`), which says how PROJ takes it to WGS 84.
     pub datum: str
     pub ellipsoid: Ellipsoid
     pub method: Method
@@ -147,9 +151,10 @@ pub fn Crs.proj_string(c: Crs) -> str {
         push_param(mut out, "y_0", p.y_0)
     }
     let ell = c.ellipsoid
-    if c.datum != "" && (datum_ellipsoid(c.datum) ?? Ellipsoid.sphere(0.0)) == ell {
+    let pj_datum = proj_datum_name(c.datum)
+    if pj_datum != "" && (datum_ellipsoid(pj_datum) ?? Ellipsoid.sphere(0.0)) == ell {
         out.push(" +datum=")
-        out.push(c.datum)
+        out.push(pj_datum)
     } else if ell.is_sphere() {
         push_param(mut out, "R", ell.a)
     } else if ell.name != "" {
@@ -159,6 +164,10 @@ pub fn Crs.proj_string(c: Crs) -> str {
         push_param(mut out, "a", ell.a)
         push_param(mut out, "rf", ell.rf)
     }
+    if c.datum.starts_with("+") {
+        out.push(" ")
+        out.push(c.datum)
+    }
     if !c.is_geographic() {
         let m = p.to_meter
         if m == 1.0 { out.push(" +units=m") } else if m == 1000.0 { out.push(" +units=km") } else if m == 0.3048 { out.push(" +units=ft") } else if m == 1200.0 / 3937.0 { out.push(" +units=us-ft") } else { push_param(mut out, "to_meter", m) }
@@ -167,6 +176,22 @@ pub fn Crs.proj_string(c: Crs) -> str {
 }
 
 /// The projection of `c`, set up for use.
+/// The numbers of a legacy datum's `+towgs84=`, three or seven, or none.
+pub fn Crs.towgs84(c: Crs) -> Vec<f64> {
+    if legacy_of(c) is .Some(l) { l.towgs84 } else { [] }
+}
+
+/// `c` with the way to WGS 84 that a file gives as TOWGS84's three or seven numbers, read as a
+/// WKT `TOWGS84` is: a shift of nothing from WGS 84, or another count, leaves `c` as it is.
+pub fn Crs.with_towgs84(c: Crs, v: Vec<f64>) -> Crs {
+    if v.len() != 3 && v.len() != 7 { return c.clone() }
+    let shift = towgs84_read(v)
+    if c.datum == "WGS84" && is_zero_shift(shift) { return c.clone() }
+    let out = c.clone()
+    out.datum = shift
+    out
+}
+
 pub fn Crs.projection(c: Crs) -> Proj fails { Error } { Proj.new(c.method, c.ellipsoid, c.params)? }
 
 priv fn is_digits(s: str) -> bool {
@@ -211,7 +236,7 @@ priv fn normalize_code(text: str) -> str fails { Error } {
     fail Error { code: "crs-syntax", message: "`$text` is not a CRS: expected a code like EPSG:4326, an OGC URN, or a PROJ string" }
 }
 
-/// The UTM zones EPSG numbers by zone: WGS 84 north and south, ETRS89 and NAD83.
+/// The UTM zones EPSG numbers by zone: WGS 84 north and south, ETRS89, NAD83, NAD27 and ED50.
 priv fn utm_entry(code: str) -> Option<Entry> {
     let digits = code.strip_prefix("EPSG:") ?? (return .None)
     let n = std.text.parse_u64(digits) ?? (return .None)
@@ -236,17 +261,31 @@ priv fn utm_entry(code: str) -> Option<Entry> {
         datum = "NAD83"
         label = "NAD83"
         zone = n - 26900
+    } else if n >= 26701 && n <= 26722 {
+        datum = "NAD27"
+        label = "NAD27"
+        zone = n - 26700
+    } else if n >= 23028 && n <= 23038 {
+        datum = "ED50"
+        label = "ED50"
+        zone = n - 23000
     } else {
         return .None
     }
     let proj: str = "+proj=utm +zone=$zone"
     if south { proj.push(" +south") }
-    if datum == "ETRS89" { proj.push(" +ellps=GRS80") } else { proj.push(" +datum=$datum") }
+    if datum == "ETRS89" { proj.push(" +ellps=GRS80") } else if datum == "ED50" { proj.push(" +ellps=intl") } else { proj.push(" +datum=$datum") }
     proj.push(" +units=m")
     let hemi = if south { "S" } else { "N" }
-    let west = -180.0 + 6.0 * (zone - 1).to_f64()
-    let area = if south { gtx.geom.Bbox.of(west, -80.0, west + 6.0, 0.0) } else { gtx.geom.Bbox.of(west, 0.0, west + 6.0, 84.0) }
-    .Some(Entry { code: code.clone(), name: "$label / UTM zone $zone$hemi", datum, proj, area })
+    .Some(Entry { code: code.clone(), name: "$label / UTM zone $zone$hemi", datum, proj, area: utm_area(n) })
+}
+
+/// EPSG's area of use for a UTM zone's code.
+priv fn utm_area(n: u64) -> gtx.geom.Bbox {
+    for i in 0..UTM_CODES.len() {
+        if UTM_CODES[i] == n { return gtx.geom.Bbox.of(UTM_AREAS[4 * i], UTM_AREAS[4 * i + 1], UTM_AREAS[4 * i + 2], UTM_AREAS[4 * i + 3]) }
+    }
+    gtx.geom.Bbox.of(-180.0, -90.0, 180.0, 90.0)
 }
 
 priv fn syntax(move message: str) -> Error { Error { code: "crs-syntax", message } }
@@ -257,14 +296,29 @@ priv fn proj_num(key: str, val: str) -> f64 fails { Error } {
     }
 }
 
-/// The datums a PROJ string can name, with their ellipsoids.
+/// The datums a PROJ string can name, by PROJ's names for them, with their ellipsoids.
 priv fn datum_ellipsoid(name: str) -> Option<Ellipsoid> {
     if name == "WGS84" { return .Some(Ellipsoid.wgs84()) }
     if name == "NAD83" { return .Some(Ellipsoid.grs80()) }
     if name == "NAD27" { return Ellipsoid.named("clrk66") }
     if name == "OSGB36" { return Ellipsoid.named("airy") }
-    if name == "potsdam" { return Ellipsoid.named("bessel") }
+    if name == "potsdam" || name == "hermannskogel" { return Ellipsoid.named("bessel") }
+    if name == "nzgd49" { return Ellipsoid.named("intl") }
     .None
+}
+
+/// GroundTruth's short name for the datum a PROJ string names as `+datum=name`.
+priv fn datum_short_name(name: str) -> str {
+    if name == "potsdam" { "DHDN" } else if name == "hermannskogel" { "MGI" } else if name == "nzgd49" { "NZGD49" } else { name.clone() }
+}
+
+/// PROJ's `+datum=` name for a datum GroundTruth knows by its short name, or empty when a PROJ
+/// string cannot name it.
+priv fn proj_datum_name(datum: str) -> str {
+    if datum == "DHDN" { return "potsdam" }
+    if datum == "MGI" { return "hermannskogel" }
+    if datum == "NZGD49" { return "nzgd49" }
+    if datum_ellipsoid(datum) != .None { datum.clone() } else { "" }
 }
 
 /// Reads the subset of PROJ strings GroundTruth implements. Unknown parameters are errors, not
@@ -276,10 +330,16 @@ priv fn parse_proj(text: str) -> Crs fails { Error } {
     let south = false
     let ellps: Option<Ellipsoid> = .None
     let datum = ""
+    let towgs84 = ""
+    let nadgrids = ""
     let a: Option<f64> = .None
     let b: Option<f64> = .None
     let rf: Option<f64> = .None
     let r: Option<f64> = .None
+    // `+a` and `+b` as written, and whether `+k` was given, for PROJ's Pseudo-Mercator rule.
+    let a_text = ""
+    let b_text = ""
+    let k_set = false
     let lat0_set = false
     let p = Params.defaults()
     for tok in std.text.split_whitespace(text) {
@@ -301,11 +361,13 @@ priv fn parse_proj(text: str) -> Crs fails { Error } {
             ellps = .Some(Ellipsoid.named(val) ?? (fail Error { code: "crs-unsupported", message: "unknown ellipsoid +ellps=$val" }))
         } else if key == "datum" {
             ellps = .Some(datum_ellipsoid(val) ?? (fail Error { code: "crs-unsupported", message: "unknown datum +datum=$val" }))
-            datum = val.clone()
+            datum = datum_short_name(val)
         } else if key == "a" {
             a = .Some(proj_num(key, val)?)
+            a_text = val.clone()
         } else if key == "b" {
             b = .Some(proj_num(key, val)?)
+            b_text = val.clone()
         } else if key == "rf" {
             rf = .Some(proj_num(key, val)?)
         } else if key == "f" {
@@ -326,6 +388,7 @@ priv fn parse_proj(text: str) -> Crs fails { Error } {
             p.lat_ts = .Some(proj_num(key, val)?)
         } else if key == "k" || key == "k_0" {
             p.k_0 = proj_num(key, val)?
+            k_set = true
         } else if key == "x_0" {
             p.x_0 = proj_num(key, val)?
         } else if key == "y_0" {
@@ -341,14 +404,16 @@ priv fn parse_proj(text: str) -> Crs fails { Error } {
         } else if key == "to_meter" {
             p.to_meter = proj_num(key, val)?
         } else if key == "towgs84" {
-            for part in std.text.split(val, ",") {
-                if proj_num(key, part)? != 0.0 {
-                    datum = "+towgs84=$val"
-                    break
-                }
-            }
+            let parts = std.text.split(val, ",")
+            if parts.len() != 3 && parts.len() != 7 { fail syntax("+towgs84=$val: expected 3 or 7 numbers") }
+            // The numbers as PROJ writes them back, so that one shift has one spelling; how many
+            // there are stays as given, since PROJ treats three and seven differently.
+            let nums: Vec<str> = []
+            for part in parts { nums.push(proj_fmt(proj_num(key, part)?)) }
+            towgs84 = "+towgs84=${std.text.join(nums, ",")}"
         } else if key == "nadgrids" {
-            if val != "@null" { datum = "+nadgrids=$val" }
+            if val == "" { fail syntax("+nadgrids needs a list of grids") }
+            nadgrids = "+nadgrids=$val"
         } else if key == "pm" {
             if val != "greenwich" && val != "0" { fail Error { code: "crs-unsupported", message: "prime meridians other than Greenwich are not supported yet" } }
         } else if key == "axis" {
@@ -368,6 +433,16 @@ priv fn parse_proj(text: str) -> Crs fails { Error } {
         p.x_0 = 500000.0
         p.y_0 = if south { 10000000.0 } else { 0.0 }
     }
+    // PROJ reads a spherical Mercator with the null grid, as GDAL writes EPSG:3857, as the
+    // Pseudo-Mercator and ignores the grid; on WGS84 where it has EPSG:3857's parameters. It
+    // compares `+a` and `+b` as written, and needs `+k`.
+    if m == .Merc && a_text != "" && a_text == b_text && (p.lat_ts ?? 0.0) == 0.0 && k_set && p.k_0 == 1.0 && nadgrids == "+nadgrids=@null" {
+        nadgrids = ""
+        let web = a == .Some(6378137.0) && p.lon_0 == 0.0 && p.lat_0 == 0.0 && p.x_0 == 0.0 && p.y_0 == 0.0
+        datum = if web { "WGS84" } else { "" }
+    }
+    // PROJ takes a CRS with its own way to WGS 84 by that, whatever its datum: grids first.
+    if nadgrids != "" { datum = nadgrids } else if towgs84 != "" { datum = towgs84 }
     // A one-parallel Lambert conic is centered on its parallel unless told otherwise; one with two
     // has its origin on the equator, as in PROJ.
     if m == .Lcc && !lat0_set && p.lat_2 == .None { p.lat_0 = p.lat_1 }
@@ -392,66 +467,87 @@ priv fn parse_proj(text: str) -> Crs fails { Error } {
     c
 }
 
-/// How datums relate. Each is aligned with WGS84 to within about two meters.
-priv fn wgs84_aligned(datum: str) -> bool {
-    let aligned: Vec<str> = ["WGS84", "ETRS89", "NAD83", "RGF93", "GDA94", "GDA2020", "NZGD2000", "SWEREF99"]
-    aligned.contains(datum)
-}
-
-/// The note to attach when `from` and `to` are on different datums, or an error when the gap is
-/// one GroundTruth cannot bridge.
-priv fn datum_note(from: Crs, to: Crs) -> Option<str> fails { Error } {
-    if from.datum == to.datum { return .None }
-    // A CRS with no named datum on a sphere or a WGS84-like ellipsoid is taken as WGS84, as PROJ
-    // does for its "ballpark" transformations.
-    if from.datum == "" { return no_datum_note(from, to) }
-    if to.datum == "" { return no_datum_note(to, from) }
-    if wgs84_aligned(from.datum) && wgs84_aligned(to.datum) {
-        return .Some("${from.datum} and ${to.datum} are treated as the same datum; they differ by up to about 2 m")
-    }
-    fail Error {
-        code: "datum-unsupported"
-        message: "converting from ${from.datum} to ${to.datum} needs a datum shift, which GroundTruth does not do yet"
-    }
-}
-
 priv fn no_datum_note(c: Crs, other: Crs) -> Option<str> {
     let e = c.ellipsoid
     if e.is_sphere() || e == Ellipsoid.wgs84() || e == Ellipsoid.grs80() { return .None }
-    .Some("${c.label()} names no datum; its coordinates are taken as ${other.datum}")
+    .Some("${c.label()} names no datum; its coordinates are taken as being on the ${datum_words(other)}")
 }
 
-/// Converts coordinates from one CRS to another, through longitude/latitude.
+/// Converts coordinates from one CRS to another, through longitude/latitude, shifting the datum
+/// where the two differ.
 pub struct Transformer {
     pub source: Crs
     pub target: Crs
-    /// Approximations made, such as two datums treated as one. Empty when the conversion is
-    /// exact up to floating point.
+    /// What the conversion cannot do exactly: a datum shift that is only a ballpark one, or a
+    /// grid that would make it more accurate. Empty when it is as good as PROJ's.
     pub warnings: Vec<str>
     from: Proj
     to: Proj
     identity: bool
+    shift: Option<Shift>
 }
 
-pub fn Transformer.new(source: Crs, target: Crs) -> Transformer fails { Error } {
-    let warnings: Vec<str> = []
-    if datum_note(source, target)? is .Some(w) { warnings.push(w) }
+/// A transformer that uses no grid files. Where the datum shift needs one, this fails with
+/// `grid-missing`; see `Transformer.with_grids`.
+pub fn Transformer.new(source: Crs, target: Crs) -> Transformer fails { Error } { build_transformer(source, target, [], [], false)? }
+
+/// A transformer that may use the grid files installed: `installed` names every file in the
+/// grids folder, and `grids` holds the ones of them `grids_to_load` names, read with
+/// `gtx.raster.read_shift_grid`.
+pub fn Transformer.with_grids(source: Crs, target: Crs, installed: Vec<str>, move grids: Vec<ShiftGrids>) -> Transformer fails { Error } {
+    build_transformer(source, target, installed, grids, false)?
+}
+
+priv fn build_transformer(source: Crs, target: Crs, installed: Vec<str>, move grids: Vec<ShiftGrids>, keep_noop: bool) -> Transformer fails { Error } {
     let from = source.projection()?
     let to = target.projection()?
-    let identity = source.method == target.method && source.params == target.params && source.ellipsoid == target.ellipsoid
-    Transformer { source: source.clone(), target: target.clone(), warnings, from, to, identity }
+    let warnings: Vec<str> = []
+    if source.datum != target.datum {
+        // A CRS with no named datum on a sphere or a WGS84-like ellipsoid is taken as being on
+        // the other's datum, as PROJ does with its ballpark transformations.
+        if source.datum == "" {
+            if no_datum_note(source, target) is .Some(w) { warnings.push(w) }
+        } else if target.datum == "" {
+            if no_datum_note(target, source) is .Some(w) { warnings.push(w) }
+        }
+    }
+    let shift: Option<Shift> = .None
+    if plan(source, target, installed)? is .Some(p) {
+        warnings.append_move(plan_warnings(p, source, target, installed))
+        shift = build_shift(p, source, from, to, grids, keep_noop)?
+    }
+    let identity = shift.is_none() && source.method == target.method && source.params == target.params && source.ellipsoid == target.ellipsoid
+    Transformer { source: source.clone(), target: target.clone(), warnings, from, to, identity, shift }
 }
 
 /// Whether the transform leaves coordinates as they are.
 pub fn Transformer.is_identity(t: Transformer) -> bool { t.identity }
 
-/// One position, or NaN where the target projection does not reach. Z and M are kept as they
-/// are: heights are not transformed.
+/// One position, or NaN where the target projection does not reach or the datum shift has
+/// nothing for it. Z and M are kept as they are: heights are not transformed.
 pub fn Transformer.apply(t: Transformer, c: gtx.geom.Coord) -> gtx.geom.Coord {
     if t.identity { return c }
     let ll = t.from.inverse(c.x, c.y)
+    if t.shift is .Some(s) {
+        let r = shift_pick(s, t.to, c.x, c.y, ll)
+        if r.1 is .Some(p) { return gtx.geom.xyzm(p.x, p.y, c.z, c.m) }
+        return gtx.geom.xyzm(std.f64.NAN, std.f64.NAN, c.z, c.m)
+    }
     let p = t.to.forward(ll.x, ll.y)
     gtx.geom.xyzm(p.x, p.y, c.z, c.m)
+}
+
+/// The position and the pool operation that took it there (NONE16 for none, or for one a
+/// legacy CRS's transformation is made of), for the tests.
+priv fn trace_point(t: Transformer, c: gtx.geom.Coord) -> (u16, gtx.geom.Coord) {
+    if t.shift is .Some(s) {
+        let ll = t.from.inverse(c.x, c.y)
+        let r = shift_pick(s, t.to, c.x, c.y, ll)
+        let op = if r.0 == NO_CAND { NONE16 } else { s.runs[r.0].op }
+        if r.1 is .Some(p) { return (op, p) }
+        return (op, gtx.geom.xy(std.f64.NAN, std.f64.NAN))
+    }
+    (NONE16, t.apply(c))
 }
 
 /// Every position of a geometry.
@@ -552,17 +648,33 @@ priv fn transform_error(a: str, b: str) -> str {
     }
 }
 
-test "datums are bridged only where that is safe" {
+test "datums are shifted as PROJ shifts them" {
     let t = (try { transformer_of("EPSG:4326", "EPSG:3857")? }).ok()
     assert t.is_some()
     if t is .Some(w) {
         assert w.warnings.len() == 0
+        assert w.is_identity() == false
         let c = w.apply(gtx.geom.xy(180.0, 0.0))
         assert (c.x - 20037508.342789244).abs() < 1e-6
     }
-    let eu = (try { transformer_of("EPSG:4326", "EPSG:3035")? }).ok()
-    if eu is .Some(w) { assert w.warnings.len() == 1 } else { assert false }
-    assert transform_error("+proj=longlat +datum=NAD27", "EPSG:4326") == "datum-unsupported"
+    // PROJ takes ETRS89 as WGS 84 where no grid says otherwise: no shift.
+    let eu = (try { transformer_of("EPSG:4326", "EPSG:4258")? }).ok()
+    if eu is .Some(w) {
+        assert w.shift.is_none() && w.warnings.len() == 0
+        let c = w.apply(gtx.geom.xy(10.0, 50.0))
+        assert c.x == 10.0 && c.y == 50.0
+    } else {
+        assert false
+    }
+    // NAD27 is shifted by a Helmert transformation where no grid is installed.
+    let nad = (try { transformer_of("+proj=longlat +datum=NAD27", "EPSG:4326")? }).ok()
+    if nad is .Some(w) {
+        let c = w.apply(gtx.geom.xy(-100.0, 40.0))
+        assert (c.x - -100.0).abs() + (c.y - 40.0).abs() > 1e-5
+        assert (c.x - -100.0).abs() < 1e-2 && (c.y - 40.0).abs() < 1e-2
+    } else {
+        assert false
+    }
     assert transform_error("+proj=ortho +lat_0=40 +lon_0=-100 +R=6371000", "EPSG:4326") == "ok"
     assert transform_error("+proj=longlat +ellps=intl", "EPSG:4326") == "ok"
 }
