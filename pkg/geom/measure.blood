@@ -254,6 +254,13 @@ priv fn sphere_path_length(pts: [Coord]) -> f64 {
 /// The area of a closed lon/lat ring with great-circle edges, in steradians: the smaller of the
 /// two parts of the sphere it divides.
 priv fn ring_area(ring: [Coord]) -> f64 {
+    let north = true
+    let south = true
+    for p in ring {
+        if p.y < 45.0 { north = false }
+        if p.y > -45.0 { south = false }
+    }
+    if north || south { return polar_ring_area(ring, north) }
     // Each edge adds the signed area between it and the equator; `turn` sums the longitude.
     let e = 0.0
     let turn = 0.0
@@ -280,6 +287,27 @@ priv fn ring_area(ring: [Coord]) -> f64 {
     } else {
         a
     }
+}
+
+/// The area of a closed lon/lat ring that lies wholly beyond 45° north, or south, in steradians:
+/// the sum of the triangles each edge makes with the pole. Their sides are short where the ring
+/// is, so the area keeps its precision for the smallest rings by a pole, where the strips down to
+/// the equator would be long and cancel; and for a ring round the pole it is the cap it bounds.
+priv fn polar_ring_area(ring: [Coord], north: bool) -> f64 {
+    let e = 0.0
+    for i in 1..ring.len() {
+        let a = ring[i - 1]
+        let b = ring[i]
+        let dl = rad(b.x - a.x)
+        if dl > std.f64.PI { dl -= 2.0 * std.f64.PI }
+        if dl < -std.f64.PI { dl += 2.0 * std.f64.PI }
+        // The tangents of half of each end's angle from the pole.
+        let t1 = std.f64.tan(rad(if north { 90.0 - a.y } else { 90.0 + a.y }) / 2.0)
+        let t2 = std.f64.tan(rad(if north { 90.0 - b.y } else { 90.0 + b.y }) / 2.0)
+        let k = t1 * t2
+        e += 2.0 * std.f64.atan2(k * std.f64.sin(dl), 1.0 + k * std.f64.cos(dl))
+    }
+    e.abs()
 }
 
 priv fn sphere_polygon_area(rings: Vec<Vec<Coord>>) -> f64 {
@@ -413,4 +441,19 @@ test "spherical measures agree with an exact sphere" {
     let reversed = ring.clone()
     reversed.reverse()
     assert near(Geometry.Polygon([reversed]).sphere_area(), south, south * 1e-12)
+    // The smallest rings by a pole keep their precision: one round it 1e-5° away, about 1.2 m²,
+    // drawn as Natural Earth would, and a piece of a ring beside it, about 0.18 m², whose sides
+    // span 90° of longitude. Both are near enough flat to be measured as a plane's polygons.
+    let r1 = rad(0.00001)
+    let r2 = rad(0.000014)
+    let tiny: Vec<Coord> = []
+    for i in 0..361 { tiny.push(xy(-180.0 + i.to_f64(), 89.99999)) }
+    tiny.push(xy(180.0, 90.0))
+    tiny.push(xy(-180.0, 90.0))
+    tiny.push(xy(-180.0, 89.99999))
+    let fan = 180.0 * r1 * r1 * std.f64.sin(rad(1.0)) * EARTH_RADIUS * EARTH_RADIUS
+    assert near(Geometry.Polygon([tiny]).sphere_area(), fan, fan * 1e-6)
+    let piece = Geometry.Polygon([[xy(0.0, 89.99999), xy(90.0, 89.99999), xy(90.0, 89.999986), xy(0.0, 89.999986), xy(0.0, 89.99999)]])
+    let flat = (r2 * r2 - r1 * r1) / 2.0 * EARTH_RADIUS * EARTH_RADIUS
+    assert near(piece.sphere_area(), flat, flat * 1e-6)
 }
