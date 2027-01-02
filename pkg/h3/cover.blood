@@ -1,0 +1,199 @@
+namespace gtx.h3
+
+/// Why cells could not be found: `h3-cells`, more cells than the limit.
+@derive(Show)
+pub struct Error {
+    pub code: str
+    pub message: str
+}
+
+/// Which cells cover an area: those that meet it, those whose center it covers (H3's own
+/// polygon-to-cells), or those it covers wholly.
+@derive(Copy, Eq, Show)
+pub enum Contain {
+    Overlap
+    Center
+    Full
+}
+
+/// `Contain` from its name, `overlap`, `center` or `full`.
+pub fn Contain.parse(text: str) -> Option<Contain> {
+    match text {
+        "overlap" => .Some(.Overlap),
+        "center" => .Some(.Center),
+        "full" => .Some(.Full),
+        _ => .None,
+    }
+}
+
+/// The polygon of cell `h` in longitude and latitude, degrees, its shell counterclockwise: a
+/// polygon cut in two at the antimeridian when it crosses it, and, for the cells the poles lie in,
+/// a polygon that runs along the pole between longitudes -180 and 180. The cuts are where the
+/// cell's edges, arcs of great circles, cross the antimeridian.
+pub fn polygon(h: u64) -> gtx.geom.Geometry {
+    let c = corners(h)
+    let n = c.len()
+    // Longitudes unwrapped, each step the short way around.
+    let u: Vec<f64> = [c[0].x]
+    for i in 1..n { u.push(u[i - 1] + wrap(c[i].x - c[i - 1].x)) }
+    let winding = u[n - 1] + wrap(c[0].x - c[n - 1].x) - u[0]
+    if winding.abs() > 180.0 { return pole_polygon(c, winding > 0.0) }
+    let lo = u[0]
+    let hi = u[0]
+    for x in u {
+        lo = std.num.min(lo, x)
+        hi = std.num.max(hi, x)
+    }
+    let shift = if lo < -180.0 { 360.0 } else { 0.0 }
+    if hi + shift <= 180.0 {
+        let ring: Vec<gtx.geom.Coord> = []
+        for i in 0..n { ring.push(gtx.geom.xy(u[i] + shift, c[i].y)) }
+        ring.push(ring[0])
+        return .Polygon([ring])
+    }
+    let west = half(c, true)
+    let east = half(c, false)
+    if west.len() < 4 { return .Polygon([east]) }
+    if east.len() < 4 { return .Polygon([west]) }
+    .MultiPolygon([[west], [east]])
+}
+
+priv fn wrap(d: f64) -> f64 {
+    if d > 180.0 { return d - 360.0 }
+    if d < -180.0 { return d + 360.0 }
+    d
+}
+
+/// The part of a cell that crosses the antimeridian west of it, whose corners have positive
+/// longitudes, or east of it, closed; a corner on the antimeridian is in both.
+priv fn half(c: Vec<gtx.geom.Coord>, west: bool) -> Vec<gtx.geom.Coord> {
+    let edge = if west { 180.0 } else { -180.0 }
+    let out: Vec<gtx.geom.Coord> = []
+    let n = c.len()
+    for i in 0..n {
+        let a = c[i]
+        let b = c[(i + 1) % n]
+        let a_on = a.x.abs() == 180.0
+        let b_on = b.x.abs() == 180.0
+        let a_in = a_on || (a.x > 0.0) == west
+        let b_in = b_on || (b.x > 0.0) == west
+        if a_on { out.push(gtx.geom.xy(edge, a.y)) } else if a_in { out.push(a) }
+        if a_in != b_in && !a_on && !b_on { out.push(gtx.geom.xy(edge, crossing(a, b))) }
+    }
+    if out.len() > 0 { out.push(out[0]) }
+    out
+}
+
+/// The latitude at which the great circle through `a` and `b`, on either side of the
+/// antimeridian, crosses it. The same for `b` and `a`, so cells that share the edge share the
+/// position.
+priv fn crossing(a: gtx.geom.Coord, b: gtx.geom.Coord) -> f64 {
+    let (p, q) = if a.x < b.x || (a.x == b.x && a.y < b.y) { (a, b) } else { (b, a) }
+    // In a frame turned so the antimeridian is at longitude 0, where the points are near it.
+    let lp = (if p.x > 0.0 { p.x - 180.0 } else { p.x + 180.0 }) * PI_180
+    let lq = (if q.x > 0.0 { q.x - 180.0 } else { q.x + 180.0 }) * PI_180
+    let cp = std.f64.cos(p.y * PI_180)
+    let cq = std.f64.cos(q.y * PI_180)
+    let py = cp * std.f64.sin(lp)
+    let qy = cq * std.f64.sin(lq)
+    let t = py / (py - qy)
+    let px = cp * std.f64.cos(lp)
+    let qx = cq * std.f64.cos(lq)
+    let pz = std.f64.sin(p.y * PI_180)
+    let qz = std.f64.sin(q.y * PI_180)
+    std.f64.atan2(pz + t * (qz - pz), px + t * (qx - px)) * DEG_180_PI
+}
+
+/// The polygon of a cell a pole lies in, whose corners wind once around it: eastward along the
+/// corners from longitude -180 to 180, then along the pole.
+priv fn pole_polygon(c: Vec<gtx.geom.Coord>, eastward: bool) -> gtx.geom.Geometry {
+    let pts: Vec<gtx.geom.Coord> = []
+    if eastward {
+        for p in c { pts.push(p) }
+    } else {
+        let i = c.len()
+        while i > 0 {
+            i -= 1
+            pts.push(c[i])
+        }
+    }
+    let n = pts.len()
+    // Start after the step that crosses the antimeridian, eastward.
+    let start: u64 = 0
+    for i in 0..n {
+        if pts[(i + n - 1) % n].x - pts[i].x > 180.0 { start = i }
+    }
+    let lat = crossing(pts[(start + n - 1) % n], pts[start])
+    let north = pts[0].y > 0.0
+    let pole = if north { 90.0 } else { -90.0 }
+    let ring: Vec<gtx.geom.Coord> = [gtx.geom.xy(-180.0, lat)]
+    for i in 0..n { ring.push(pts[(start + i) % n]) }
+    ring.push(gtx.geom.xy(180.0, lat))
+    ring.push(gtx.geom.xy(180.0, pole))
+    ring.push(gtx.geom.xy(-180.0, pole))
+    ring.push(gtx.geom.xy(-180.0, lat))
+    if !north { ring.reverse() }
+    .Polygon([ring])
+}
+
+/// The cells at resolution `res` that cover `g`, in longitude and latitude, sorted by index: for an
+/// area, those that `contain` picks; for lines and points, those they pass through or lie in,
+/// whatever `contain` is. Fails when more than `limit` cells would be found.
+pub fn cover(g: gtx.geom.Geometry, res: u64, contain: Contain, limit: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    if g.is_empty() || res > MAX_RESOLUTION { return out }
+    if g.dimension() == 0 {
+        let seen: std.Map<u64, bool> = std.Map.new()
+        g.each_coord { p =>
+            let h = cell(p.x, p.y, res)
+            if h != 0 && !seen.contains(h) {
+                seen.insert(h, true)
+                out.push(h)
+            }
+        }
+        if out.len() > limit { fail too_many(limit, res) }
+        out.sort()
+        return out
+    }
+    let area = g.dimension() == 2
+    let prepared = g.prepare()
+    let seen: std.Map<u64, bool> = std.Map.new()
+    let queue: Vec<u64> = []
+    g.each_coord { p =>
+        let h = cell(p.x, p.y, res)
+        if h != 0 && !seen.contains(h) {
+            seen.insert(h, true)
+            queue.push(h)
+        }
+    }
+    let met: u64 = 0
+    let at: u64 = 0
+    while at < queue.len() {
+        let h = queue[at]
+        at += 1
+        let shape = polygon(h)
+        if !prepared.related(shape, .Intersects) { continue }
+        met += 1
+        if met > limit { fail too_many(limit, res) }
+        let keep = if !area || contain == .Overlap {
+            true
+        } else if contain == .Center {
+            prepared.related(.Point(center(h)), .CoveredBy)
+        } else {
+            prepared.related(shape, .CoveredBy)
+        }
+        if keep { out.push(h) }
+        for n in neighbors(h) {
+            if !seen.contains(n) {
+                seen.insert(n, true)
+                queue.push(n)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn too_many(limit: u64, res: u64) -> Error {
+    Error { code: "h3-cells", message: "more than ${limit} cells at resolution ${res} would be made; choose a coarser resolution" }
+}
