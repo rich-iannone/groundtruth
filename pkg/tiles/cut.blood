@@ -1,0 +1,1128 @@
+/// Cutting layers into vector tiles, for maps on the web: each layer in Web Mercator, at each
+/// zoom from the first to the last, cut into the tiles it meets, simplified for the zoom and
+/// rounded to the tiles' grid.
+///
+/// Lines and rings are simplified by Douglas and Peucker's way, the tolerance halving at each
+/// zoom in, and kept whole at the last zoom. Each vertex keeps the tolerance below which it is
+/// needed, worked out once for the whole layer. Where features share vertices (the border
+/// between two countries, the junctions of a road network), the runs between the places where
+/// they part are simplified alike for each, so that shared borders stay shared at every zoom.
+///
+/// Points are kept in the tile that holds them; lines and polygons in each tile they meet, cut
+/// to the tile grown by a margin, so that tiles side by side join without seams. A tile nothing
+/// is in is not written, and neither are the tiles inside it. Polygons are valid in each tile's
+/// grid, as the specification asks: cutting, simplifying and rounding can leave them crossing or
+/// touching themselves or each other, and those that do are made valid again there.
+namespace gtx.tiles
+
+/// How far simplification may move a line at the zooms before the last, in units of the grid:
+/// 2 of 4096 is a quarter of a pixel on a 512-pixel tile.
+priv const TOLERANCE: f64 = 2.0
+
+/// The smallest ring kept at the zooms before the last, in square units of the grid.
+priv const MIN_RING_AREA: f64 = 16.0
+
+/// The side, in units of the grid, of the cells points are thinned to at the zooms before the
+/// last: one point to a cell.
+priv const THIN_CELL: u64 = 16
+
+/// The deepest zoom `guess_max_zoom` gives, and the most tiles it lets the last zoom have.
+pub const GUESS_MAX_ZOOM: u64 = 14
+priv const GUESS_MAX_TILES: f64 = 250000.0
+
+/// Tiles bigger than this, packed, are noted: maps with them are slow to draw.
+pub const BIG_TILE_BYTES: u64 = 500000
+
+priv const UNSET: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// How to cut layers into tiles: the zooms, and the grid's side and the margin each tile's lines
+/// and polygons are cut to, in units of the grid.
+@derive(Copy, Eq, Show)
+pub struct Cutting {
+    pub min_zoom: u64 = 0
+    pub max_zoom: u64 = 14
+    pub extent: u64 = 4096
+    pub buffer: u64 = 64
+}
+
+/// A layer to cut into tiles, named in them as it is named. `min_zooms`, when given, has for
+/// each feature the zoom before which it is left out. Its points are thinned at the zooms before
+/// the last, one to each cell 16 units of the grid a side, unless `thin` is false: points placed
+/// for labels, say, which the map thins itself as it places them.
+@derive(Eq, Show)
+pub struct TileLayer {
+    pub layer: gtx.table.Layer
+    pub min_zooms: Vec<u64> = []
+    pub thin: bool = true
+}
+
+/// Tiles cut: each with its bytes, gzip packed, as `write_archive` takes them, in no particular
+/// order; their bytes all told and the biggest of them; and notes on what may need a look.
+pub struct Tiled {
+    pub tiles: Vec<(TileId, Vec<u8>)>
+    pub bytes: u64
+    pub largest: u64
+    pub largest_at: TileId
+    pub notes: Vec<str>
+}
+
+/// A feature's points, lines or rings, in Web Mercator's square of the world: 0 to 1 from 180° W
+/// and from the top (85.05° N).
+priv struct Shape {
+    /// The feature's row in its layer, and `GEOM_POINT`, `GEOM_LINE` or `GEOM_POLYGON`.
+    row: u64
+    kind: u64
+    xs: Vec<f64>
+    ys: Vec<f64>
+    /// For each vertex of a line or ring, the squared tolerance (in the square of the world) it
+    /// is kept above; infinite for those always kept. Empty for points.
+    imp: Vec<f64>
+    /// Where each part (a line, a ring, or all the points) ends in `xs` and `ys`.
+    ends: Vec<u64>
+    /// Each part's size before it was cut: its length for a line, or its area for a ring, more
+    /// than 0 for the outer ring of a polygon and less for a hole. Rings run clockwise as drawn
+    /// (rows run down), and holes the other way, as vector tiles have them.
+    sizes: Vec<f64>
+    minx: f64
+    miny: f64
+    maxx: f64
+    maxy: f64
+}
+
+priv fn Shape.new(row: u64, kind: u64) -> Shape {
+    Shape { row, kind, xs: [], ys: [], imp: [], ends: [], sizes: [], minx: 0.0, miny: 0.0, maxx: 0.0, maxy: 0.0 }
+}
+
+priv fn Shape.bound(mut s: Shape) {
+    s.minx = std.f64.INFINITY
+    s.miny = std.f64.INFINITY
+    s.maxx = std.f64.NEG_INFINITY
+    s.maxy = std.f64.NEG_INFINITY
+    for i in 0..s.xs.len() {
+        s.minx = std.f64.min(s.minx, s.xs[i])
+        s.maxx = std.f64.max(s.maxx, s.xs[i])
+        s.miny = std.f64.min(s.miny, s.ys[i])
+        s.maxy = std.f64.max(s.maxy, s.ys[i])
+    }
+}
+
+priv fn world_x(lon: f64) -> f64 { (lon + 180.0) / 360.0 }
+
+priv fn world_y(lat: f64) -> f64 { row_at(lat, 0) }
+
+/// Path `cs` (longitude/latitude) in the square of the world, pushed onto `xs` and `ys`, with
+/// positions that are not numbers and those at the one before left out; how many were pushed.
+priv fn push_path(cs: [gtx.geom.Coord], mut xs: Vec<f64>, mut ys: Vec<f64>) -> u64 {
+    let start = xs.len()
+    for c in cs {
+        if !c.is_finite() { continue }
+        let x = world_x(c.x)
+        let y = world_y(c.y)
+        let n = xs.len()
+        if n > start && xs[n - 1] == x && ys[n - 1] == y { continue }
+        xs.push(x)
+        ys.push(y)
+    }
+    xs.len() - start
+}
+
+priv fn Shape.add_point(mut s: Shape, c: gtx.geom.Coord) {
+    if !c.is_finite() { return }
+    s.xs.push(world_x(c.x))
+    s.ys.push(world_y(c.y))
+    if s.ends.len() == 0 { s.ends.push(0) }
+    s.ends[0] = s.xs.len()
+}
+
+priv fn Shape.add_line(mut s: Shape, cs: [gtx.geom.Coord]) {
+    let start = s.xs.len()
+    let n = push_path(cs, mut s.xs, mut s.ys)
+    if n < 2 {
+        s.xs.truncate(start)
+        s.ys.truncate(start)
+        return
+    }
+    let len = 0.0
+    for i in start + 1..s.xs.len() { len += std.f64.sqrt(seg_sq(s.xs[i - 1], s.ys[i - 1], s.xs[i], s.ys[i])) }
+    s.ends.push(s.xs.len())
+    s.sizes.push(len)
+}
+
+/// Twice the area of the ring from `from` up to `to` (not closed), more than 0 when it runs
+/// clockwise as drawn.
+priv fn ring_area2(xs: [f64], ys: [f64], from: u64, to: u64) -> f64 {
+    let a = 0.0
+    let j = to - 1
+    for i in from..to {
+        a += xs[j] * ys[i] - xs[i] * ys[j]
+        j = i
+    }
+    a
+}
+
+/// Reverses the positions from `from` up to `to`.
+priv fn reverse_span(mut v: Vec<f64>, from: u64, to: u64) {
+    let i = from
+    let j = to
+    while i + 1 < j {
+        j -= 1
+        let t = v[i]
+        v[i] = v[j]
+        v[j] = t
+        i += 1
+    }
+}
+
+/// Adds a polygon's rings: its outer ring turned to run clockwise and its holes the other way,
+/// each without the position that closes it. A polygon whose outer ring has no area is left out.
+priv fn Shape.add_polygon(mut s: Shape, rings: [Vec<gtx.geom.Coord>]) {
+    for k in 0..rings.len() {
+        let start = s.xs.len()
+        let n = push_path(rings[k], mut s.xs, mut s.ys)
+        let pushed_to = s.xs.len()
+        if n >= 2 && s.xs[pushed_to - 1] == s.xs[start] && s.ys[pushed_to - 1] == s.ys[start] {
+            s.xs.truncate(pushed_to - 1)
+            s.ys.truncate(pushed_to - 1)
+        }
+        let end = s.xs.len()
+        let a = if end - start >= 3 { ring_area2(s.xs, s.ys, start, end) / 2.0 } else { 0.0 }
+        if a == 0.0 {
+            s.xs.truncate(start)
+            s.ys.truncate(start)
+            if k == 0 { return }
+            continue
+        }
+        let outer = k == 0
+        if (outer && a < 0.0) || (!outer && a > 0.0) {
+            reverse_span(mut s.xs, start, end)
+            reverse_span(mut s.ys, start, end)
+        }
+        s.ends.push(end)
+        s.sizes.push(if outer { std.f64.abs(a) } else { 0.0 - std.f64.abs(a) })
+    }
+}
+
+priv fn gather(g: gtx.geom.Geometry, mut pts: Shape, mut lines: Shape, mut polys: Shape) {
+    match g {
+        .Empty => {},
+        .Point(c) => pts.add_point(c),
+        .MultiPoint(cs) => for c in cs { pts.add_point(c) },
+        .LineString(cs) => lines.add_line(cs),
+        .MultiLineString(ls) => for l in ls { lines.add_line(l) },
+        .Polygon(rings) => polys.add_polygon(rings),
+        .MultiPolygon(ps) => for p in ps { polys.add_polygon(p) },
+        .Collection(gs) => for h in gs { gather(h, mut pts, mut lines, mut polys) },
+    }
+}
+
+/// Pushes the shapes of feature `row`'s geometry `g` (longitude/latitude) onto `out`: one of its
+/// points, one of its lines and one of its polygons, those it has.
+priv fn push_shapes(g: gtx.geom.Geometry, row: u64, mut out: Vec<Shape>) {
+    let pts = Shape.new(row, GEOM_POINT)
+    let lines = Shape.new(row, GEOM_LINE)
+    let polys = Shape.new(row, GEOM_POLYGON)
+    gather(g, mut pts, mut lines, mut polys)
+    keep_shape(pts, mut out)
+    keep_shape(lines, mut out)
+    keep_shape(polys, mut out)
+}
+
+priv fn keep_shape(move s: Shape, mut out: Vec<Shape>) {
+    if s.ends.len() == 0 { return }
+    s.bound()
+    if s.kind != GEOM_POINT { s.imp = Vec.filled(s.xs.len(), 0.0) }
+    out.push(s)
+}
+
+/// A layer being cut: its properties, encoded, and its features' shapes.
+priv struct Src {
+    name: str
+    fields: Vec<gtx.table.Field>
+    props: Props
+    /// Each feature's id, 1 more than it; 0 when it has none (or one that is not a whole number,
+    /// 0 or more).
+    ids: Vec<u64>
+    min_zooms: Vec<u64>
+    thin: bool
+    shapes: Vec<Shape>
+    features: u64
+}
+
+/// Layers ready to cut into tiles, in Web Mercator.
+pub struct Tiler {
+    layers: Vec<Src>
+    /// The longitude/latitude box of every layer.
+    pub bounds: gtx.geom.Bbox
+}
+
+/// Layers `layers`, ready to cut: each turned to longitude/latitude (WGS84) from its CRS, and
+/// into Web Mercator.
+pub fn Tiler.new(layers: [TileLayer]) -> Tiler fails { Error } {
+    let t = Tiler { layers: [], bounds: gtx.geom.Bbox.empty() }
+    for tl in layers { t.add(tl)? }
+    t
+}
+
+/// Adds layer `tl` to those to cut, after them, as `Tiler.new` readies them: for a layer made
+/// from the others once their last zoom is known, say.
+pub fn Tiler.add(mut t: Tiler, tl: TileLayer) fails { Error } { t.add_layer(tl.layer.name, tl.layer, tl.min_zooms, tl.thin)? }
+
+/// Adds layer `l`, named `name` in the tiles, as `Tiler.add` adds a `TileLayer` of it with
+/// `min_zooms` and `thin`. What the tiles need of `l` is read from it, and `l` itself is not
+/// kept, so a layer held elsewhere need not be copied to be cut.
+pub fn Tiler.add_layer(mut t: Tiler, name: str, l: gtx.table.Layer, min_zooms: [u64], thin: bool) fails { Error } {
+    let to_lonlat = try { gtx.crs.Transformer.new(l.crs, gtx.crs.Crs.wgs84())? } catch {
+        gtx.crs.Error { code, message } => fail Error { code, message: "layer `$name` cannot be turned to longitude and latitude: $message" },
+    }
+    let ids: Vec<u64> = Vec.with_capacity(l.len())
+    for i in 0..l.len() {
+        let id: u64 = 0
+        if i < l.ids.len() {
+            if l.ids[i] is .Int(n) {
+                if n >= 0 { id = n.to_u64() + 1 }
+            }
+        }
+        ids.push(id)
+    }
+    let shapes: Vec<Shape> = Vec.with_capacity(l.len())
+    for i in 0..l.len() {
+        if to_lonlat.is_identity() {
+            t.bounds = t.bounds.union(l.geoms[i].bbox())
+            push_shapes(l.geoms[i], i, mut shapes)
+            continue
+        }
+        let g = to_lonlat.apply_geometry(l.geoms[i])
+        t.bounds = t.bounds.union(g.bbox())
+        push_shapes(g, i, mut shapes)
+    }
+    t.layers.push(Src { name: name.clone(), fields: l.fields.clone(), props: layer_props(l), ids, min_zooms: min_zooms.to_vec(), thin, shapes, features: l.len() })
+}
+
+/// The layers' names, in order.
+pub fn Tiler.names(t: Tiler) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in t.layers { out.push(s.name.clone()) }
+    out
+}
+
+/// The `vector_layers` of the tiles' metadata, as TileJSON has them: each layer's name, fields
+/// (as `String`, `Number` or `Boolean`) and zooms, as JSON text.
+pub fn Tiler.vector_layers(t: Tiler, o: Cutting) -> str {
+    let out = "["
+    for i in 0..t.layers.len() {
+        let s = t.layers[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":")
+        gtx.table.push_json_str(mut out, s.name)
+        out.push(",\"fields\":{")
+        for j in 0..s.fields.len() {
+            if j > 0 { out.push(",") }
+            gtx.table.push_json_str(mut out, s.fields[j].name)
+            let kind = match s.fields[j].kind {
+                .Int | .Float => "Number",
+                .Bool => "Boolean",
+                _ => "String",
+            }
+            out.push(":\"$kind\"")
+        }
+        out.push("},\"minzoom\":${o.min_zoom},\"maxzoom\":${o.max_zoom}}")
+    }
+    out.push("]")
+    out
+}
+
+/// The squared distance between two positions.
+priv fn seg_sq(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    dx * dx + dy * dy
+}
+
+/// The squared distance from (px, py) to the segment from (ax, ay) to (bx, by).
+priv fn seg_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let x = ax
+    let y = ay
+    let dx = bx - ax
+    let dy = by - ay
+    if dx != 0.0 || dy != 0.0 {
+        let t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
+        if t > 1.0 {
+            x = bx
+            y = by
+        } else if t > 0.0 {
+            x += dx * t
+            y += dy * t
+        }
+    }
+    seg_sq(px, py, x, y)
+}
+
+/// The zoom a layer's detail needs: for lines and polygons, the first at which the middle length
+/// of their segments is 16 units of the grid or more; for points, the first at which nearly all
+/// (99 of 100) are in cells of their own, 16 units a side. The deepest zoom any layer needs, at
+/// most `GUESS_MAX_ZOOM`, and made less until the last zoom has a quarter of a million tiles or
+/// fewer.
+pub fn Tiler.guess_max_zoom(t: Tiler) -> u64 {
+    let best: u64 = 0
+    for s in t.layers {
+        let segs: u64 = 0
+        for sh in s.shapes {
+            if sh.kind != GEOM_POINT { segs += sh.xs.len() }
+        }
+        if segs > 0 {
+            let every = std.num.max(segs / 200000, 1u64)
+            let lens: Vec<f64> = Vec.with_capacity(segs / every + 1)
+            let k: u64 = 0
+            for sh in s.shapes {
+                if sh.kind == GEOM_POINT { continue }
+                let from: u64 = 0
+                for p in 0..sh.ends.len() {
+                    let to = sh.ends[p]
+                    let ring = sh.kind == GEOM_POLYGON
+                    for i in from..to {
+                        if i + 1 == to && !ring { break }
+                        let j = if i + 1 == to { from } else { i + 1 }
+                        if k % every == 0 { lens.push(seg_sq(sh.xs[i], sh.ys[i], sh.xs[j], sh.ys[j])) }
+                        k += 1
+                    }
+                    from = to
+                }
+            }
+            lens.sort_unstable_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+            let mid = if lens.len() > 0 { std.f64.sqrt(lens[lens.len() / 2]) } else { 0.0 }
+            if mid > 0.0 {
+                let z = std.f64.ceil(std.f64.log2(16.0 / (mid * 4096.0)))
+                let zz: u64 = if z <= 0.0 { 0 } else if z >= GUESS_MAX_ZOOM.to_f64() { GUESS_MAX_ZOOM } else { z.to_u64() }
+                best = std.num.max(best, zz)
+            }
+        }
+        // Points: each in its cell at the deepest zoom (8 more than the zoom, for cells 16 units a
+        // side of 4096), as a key whose first bits are its cell at each zoom before.
+        let cells: Vec<u64> = []
+        let level: u64 = GUESS_MAX_ZOOM + 8
+        let n = (1u64 << level).to_f64()
+        for sh in s.shapes {
+            if sh.kind != GEOM_POINT { continue }
+            for i in 0..sh.xs.len() {
+                let cx = std.f64.clamp(std.f64.floor(sh.xs[i] * n), 0.0, n - 1.0).to_u64()
+                let cy = std.f64.clamp(std.f64.floor(sh.ys[i] * n), 0.0, n - 1.0).to_u64()
+                cells.push(interleave(cx, cy, level))
+            }
+        }
+        if cells.len() > 0 {
+            cells.sort()
+            let all = distinct_above(cells, 0)
+            let z: u64 = 0
+            while z < GUESS_MAX_ZOOM && distinct_above(cells, 2 * (GUESS_MAX_ZOOM - z)).to_f64() < 0.99 * all.to_f64() { z += 1 }
+            best = std.num.max(best, z)
+        }
+    }
+    while best > 0 && t.tiles_at(best) > GUESS_MAX_TILES { best -= 1 }
+    best
+}
+
+/// Cell (`x`, `y`) of a grid 2^`level` a side, as a Morton key: bits of `y` and `x` in turn, the
+/// highest first.
+priv fn interleave(x: u64, y: u64, level: u64) -> u64 {
+    let k: u64 = 0
+    let b = level
+    while b > 0 {
+        b -= 1
+        k = (k << 2) | (((y >> b) & 1) << 1) | ((x >> b) & 1)
+    }
+    k
+}
+
+/// How many different keys sorted `keys` has once `shift` bits are dropped from each.
+priv fn distinct_above(keys: [u64], shift: u64) -> u64 {
+    let n: u64 = 0
+    let last: u64 = UNSET
+    for k in keys {
+        let c = k >> shift
+        if c != last {
+            n += 1
+            last = c
+        }
+    }
+    n
+}
+
+/// About how many tiles zoom `z` has: those the boxes of the shapes meet, all told.
+priv fn Tiler.tiles_at(t: Tiler, z: u64) -> f64 {
+    let n = side(z).to_f64()
+    let all = n * n
+    let sum = 0.0
+    for s in t.layers {
+        let layer_sum = 0.0
+        for sh in s.shapes {
+            let w = std.f64.floor(std.f64.clamp(sh.maxx, 0.0, 1.0) * n) - std.f64.floor(std.f64.clamp(sh.minx, 0.0, 1.0) * n) + 1.0
+            let h = std.f64.floor(std.f64.clamp(sh.maxy, 0.0, 1.0) * n) - std.f64.floor(std.f64.clamp(sh.miny, 0.0, 1.0) * n) + 1.0
+            layer_sum += w * h
+        }
+        sum += std.f64.min(layer_sum, all)
+    }
+    sum
+}
+
+// Simplifying: how far each vertex is from the line the simplification draws without it.
+
+priv fn gap(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Whether (ax, ay) comes before (bx, by): by x, then y.
+priv fn before(ax: f64, ay: f64, bx: f64, by: f64) -> bool { ax < bx || (ax == bx && ay < by) }
+
+/// Douglas and Peucker's importance for the vertices of run `seq` (positions in `xs` and `ys`)
+/// between its first and last, which are kept. A vertex's importance is its squared distance
+/// from the segment it was split from, but no more than that of the vertex that split off its
+/// segment: so the vertices above a tolerance are those the simplification at that tolerance
+/// keeps. Those at `stop` or less are left at 0.
+priv fn rank_run(xs: [f64], ys: [f64], seq: [u64], mut imp: Vec<f64>, stop: f64, mut stack: Vec<(u64, u64, f64)>) {
+    if seq.len() < 3 { return }
+    stack.clear()
+    stack.push((0, seq.len() - 1, std.f64.INFINITY))
+    while stack.try_pop() is .Some((a, b, cap)) {
+        if b <= a + 1 { continue }
+        let ax = xs[seq[a]]
+        let ay = ys[seq[a]]
+        let bx = xs[seq[b]]
+        let by = ys[seq[b]]
+        let far = stop
+        let at: u64 = UNSET
+        let mid = (a + b) / 2
+        for k in a + 1..b {
+            let d = seg_dist_sq(xs[seq[k]], ys[seq[k]], ax, ay, bx, by)
+            // Of those as far, the one nearest the middle, so that a run of vertices on a line is
+            // split in halves rather than one at a time.
+            if d > far || (d == far && at != UNSET && gap(k, mid) < gap(at, mid)) {
+                far = d
+                at = k
+            }
+        }
+        if at == UNSET { continue }
+        let v = std.f64.min(far, cap)
+        imp[seq[at]] = v
+        stack.push((a, at, v))
+        stack.push((at, b, v))
+    }
+}
+
+/// The run of positions from `from` to `to` around a ring of `n` positions starting at `start`
+/// (both ends in, `to` past `from` and at most `n` more), in the direction shared vertices are
+/// taken in: from the end that comes first (by x, then y), or when the ends are one place, from
+/// the end whose neighbor comes first.
+priv fn ring_run(xs: [f64], ys: [f64], start: u64, n: u64, from: u64, to: u64, mut seq: Vec<u64>) {
+    seq.clear()
+    let a = start + from % n
+    let b = start + to % n
+    let forward = if xs[a] != xs[b] || ys[a] != ys[b] {
+        before(xs[a], ys[a], xs[b], ys[b])
+    } else {
+        let a1 = start + (from + 1) % n
+        let b1 = start + (to + n - 1) % n
+        !before(xs[b1], ys[b1], xs[a1], ys[a1])
+    }
+    if forward {
+        for i in from..to + 1 { seq.push(start + i % n) }
+    } else {
+        let i = to + 1
+        while i > from {
+            i -= 1
+            seq.push(start + i % n)
+        }
+    }
+}
+
+/// Works out the importance of each vertex of the layer's lines and rings, at `stop` and more.
+///
+/// A vertex is where runs part when it is the end of a line, or when it is in the layer more
+/// than once with different neighbors. Each run between such places is simplified on its own,
+/// from the same end, so that features sharing it keep the same vertices of it.
+priv fn Src.rank(mut s: Src, stop: f64) {
+    // Each place's number, for each vertex of each shape.
+    let places: Map<(u64, u64), u64> = Map.new()
+    let at: Vec<Vec<u64>> = []
+    for sh in s.shapes {
+        let v: Vec<u64> = []
+        if sh.kind != GEOM_POINT {
+            v = Vec.with_capacity(sh.xs.len())
+            for i in 0..sh.xs.len() { v.push(places.ensure((std.f64.to_bits(sh.xs[i] + 0.0), std.f64.to_bits(sh.ys[i] + 0.0)), 0)) }
+        }
+        at.push(v)
+    }
+    // The neighbors each place was first seen with, and whether runs part there.
+    let n = places.len()
+    let left: Vec<u64> = Vec.filled(n, UNSET)
+    let right: Vec<u64> = Vec.filled(n, UNSET)
+    let parts: Vec<bool> = Vec.filled(n, false)
+    for si in 0..s.shapes.len() {
+        let sh = s.shapes[si]
+        if sh.kind == GEOM_POINT { continue }
+        let v = at[si]
+        let from: u64 = 0
+        for p in 0..sh.ends.len() {
+            let to = sh.ends[p]
+            for i in from..to {
+                let here = v[i]
+                if sh.kind == GEOM_LINE && (i == from || i + 1 == to) {
+                    parts[here] = true
+                    continue
+                }
+                let prev = v[if i == from { to - 1 } else { i - 1 }]
+                let next = v[if i + 1 == to { from } else { i + 1 }]
+                let lo = std.num.min(prev, next)
+                let hi = std.num.max(prev, next)
+                if left[here] == UNSET {
+                    left[here] = lo
+                    right[here] = hi
+                } else if left[here] != lo || right[here] != hi {
+                    parts[here] = true
+                }
+            }
+            from = to
+        }
+    }
+    let seq: Vec<u64> = []
+    let stack: Vec<(u64, u64, f64)> = []
+    let marks: Vec<u64> = []
+    for si in 0..s.shapes.len() {
+        if s.shapes[si].kind == GEOM_POINT { continue }
+        let sh = std.mem.replace(mut s.shapes[si], Shape.new(0, 0))
+        let v = at[si]
+        let ring = sh.kind == GEOM_POLYGON
+        let from: u64 = 0
+        for p in 0..sh.ends.len() {
+            let to = sh.ends[p]
+            let len = to - from
+            marks.clear()
+            for i in from..to {
+                if parts[v[i]] { marks.push(i - from) }
+            }
+            if ring && marks.len() == 0 {
+                // A ring that shares no place where runs part: one run around it, from its first
+                // vertex by x and then y.
+                let first: u64 = 0
+                for i in 1..len {
+                    if before(sh.xs[from + i], sh.ys[from + i], sh.xs[from + first], sh.ys[from + first]) { first = i }
+                }
+                marks.push(first)
+            }
+            for m in marks { sh.imp[from + m] = std.f64.INFINITY }
+            let runs = if ring { marks.len() } else { marks.len() - 1 }
+            for r in 0..runs {
+                let a = marks[r]
+                let b = if r + 1 < marks.len() { marks[r + 1] } else { marks[0] + len }
+                ring_run(sh.xs, sh.ys, from, len, a, b, mut seq)
+                rank_run(sh.xs, sh.ys, seq, mut sh.imp, stop, mut stack)
+            }
+            from = to
+        }
+        s.shapes[si] = sh
+    }
+}
+
+// Cutting: each shape cut to a band along one axis at a time.
+
+/// Where the segment between (ax, ay) and (bx, by) crosses `k` along `axis` (0 across, 1 down):
+/// worked out from the end that comes first, so that it is the same point whichever way the
+/// segment runs, and rings that share it are cut at the same place.
+priv fn crossing(ax: f64, ay: f64, bx: f64, by: f64, axis: u64, k: f64) -> (f64, f64) {
+    let swap = before(bx, by, ax, ay)
+    let px = if swap { bx } else { ax }
+    let py = if swap { by } else { ay }
+    let qx = if swap { ax } else { bx }
+    let qy = if swap { ay } else { by }
+    if axis == 0 {
+        (k, py + (qy - py) * ((k - px) / (qx - px)))
+    } else {
+        (px + (qx - px) * ((k - py) / (qy - py)), k)
+    }
+}
+
+/// Position `i`'s x (`axis` 0) or y (1).
+priv fn Shape.at(s: Shape, axis: u64, i: u64) -> f64 { if axis == 0 { s.xs[i] } else { s.ys[i] } }
+
+priv fn Shape.push_at(mut o: Shape, x: f64, y: f64, imp: f64) {
+    o.xs.push(x)
+    o.ys.push(y)
+    o.imp.push(imp)
+}
+
+priv fn Shape.push_crossing(mut o: Shape, s: Shape, i: u64, j: u64, axis: u64, k: f64) {
+    let (x, y) = crossing(s.xs[i], s.ys[i], s.xs[j], s.ys[j], axis, k)
+    o.push_at(x, y, std.f64.INFINITY)
+}
+
+/// Ends the part being written on `o` at `start`, keeping it when it has `least` positions or
+/// more.
+priv fn Shape.end_part(mut o: Shape, start: u64, least: u64, size: f64) {
+    if o.xs.len() - start >= least {
+        o.ends.push(o.xs.len())
+        o.sizes.push(size)
+    } else {
+        o.xs.truncate(start)
+        o.ys.truncate(start)
+        o.imp.truncate(start)
+    }
+}
+
+/// A run of a ring inside a band: from where it comes in across one of the band's lines to where
+/// it goes out across one, positions `from` up to `to` of `Clip`'s, and the lines (0 the low,
+/// 1 the high).
+@derive(Copy)
+priv struct Run {
+    from: u64
+    to: u64
+    in_line: u64
+    out_line: u64
+}
+
+/// An end of a run, on one of the band's lines: how far along the line it is, the way the
+/// outline follows the line (with the polygon on its right, as drawn), whether the run goes out
+/// there, and the run.
+@derive(Copy)
+priv struct RunEnd {
+    along: f64
+    out: bool
+    run: u64
+}
+
+/// What cutting a polygon to a band keeps as it goes: the runs of its rings inside the band,
+/// their ends on each line, which run each one's outline goes on to, and the outer rings they
+/// make, with the holes inside the band that go in each.
+priv struct Clip {
+    xs: Vec<f64>
+    ys: Vec<f64>
+    imp: Vec<f64>
+    runs: Vec<Run>
+    on_line: Vec<Vec<RunEnd>>
+    next: Vec<u64>
+    used: Vec<bool>
+    inside: Vec<u64>
+    rx: Vec<f64>
+    ry: Vec<f64>
+    rimp: Vec<f64>
+    rends: Vec<u64>
+}
+
+priv fn Clip.new() -> Clip {
+    Clip { xs: [], ys: [], imp: [], runs: [], on_line: [[], []], next: [], used: [], inside: [], rx: [], ry: [], rimp: [], rends: [] }
+}
+
+/// Pushes a position onto the run being made, unless it is where the one before is.
+priv fn Clip.push(mut c: Clip, x: f64, y: f64, imp: f64) {
+    let n = c.xs.len()
+    if n > 0 && c.runs.len() > 0 && n > c.runs[c.runs.len() - 1].from && c.xs[n - 1] == x && c.ys[n - 1] == y {
+        c.imp[n - 1] = std.f64.max(c.imp[n - 1], imp)
+        return
+    }
+    c.xs.push(x)
+    c.ys.push(y)
+    c.imp.push(imp)
+}
+
+/// Starts a run where edge `i` to `j` of `s` comes in across `line` (at `k` along `axis`).
+priv fn Clip.come_in(mut c: Clip, s: Shape, i: u64, j: u64, axis: u64, line: u64, k: f64) {
+    c.runs.push(Run { from: c.xs.len(), to: 0, in_line: line, out_line: 0 })
+    let (x, y) = crossing(s.xs[i], s.ys[i], s.xs[j], s.ys[j], axis, k)
+    c.push(x, y, std.f64.INFINITY)
+}
+
+/// Ends the run being made where edge `i` to `j` of `s` goes out across `line`.
+priv fn Clip.go_out(mut c: Clip, s: Shape, i: u64, j: u64, axis: u64, line: u64, k: f64) {
+    let (x, y) = crossing(s.xs[i], s.ys[i], s.xs[j], s.ys[j], axis, k)
+    c.push(x, y, std.f64.INFINITY)
+    let r = c.runs.len() - 1
+    c.runs[r].to = c.xs.len()
+    c.runs[r].out_line = line
+}
+
+/// How far along `line` of a band along `axis` the position (x, y) is, the way an outline with
+/// the polygon on its right (as drawn) follows it: up the low line of a band across and down the
+/// high one, and east along the low line of a band down and west along the high one.
+priv fn along(axis: u64, line: u64, x: f64, y: f64) -> f64 {
+    let v = if axis == 0 { y } else { x }
+    if (axis == 0) == (line == 0) { 0.0 - v } else { v }
+}
+
+/// 0 for the end of a run that goes out, and 1 for one that comes in: those that go out come
+/// first, where two are at one place.
+priv fn out_first(e: RunEnd) -> u64 { if e.out { 0 } else { 1 } }
+
+/// Whether (px, py) is inside the ring from `from` up to `to` of `xs` and `ys`.
+priv fn inside_ring(xs: [f64], ys: [f64], from: u64, to: u64, px: f64, py: f64) -> bool {
+    let inside = false
+    let j = to - 1
+    for i in from..to {
+        if (ys[i] > py) != (ys[j] > py) && px < xs[j] + (xs[i] - xs[j]) * (py - ys[j]) / (ys[i] - ys[j]) { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+/// Pushes onto `o` what of polygon `first` up to `last` of `s` (its outer ring and then its
+/// holes) is from `lo` to `hi` along `axis`. Each ring's runs inside the band are joined along
+/// the band's lines as the polygon's outline runs: each run that goes out across a line goes on
+/// to the next that comes in across it, the way the outline follows the line. So the polygon
+/// comes out valid when it went in valid, in one piece or more, and the holes that the band's
+/// lines cut are opened up into the pieces' outlines.
+priv fn Clip.polygon(mut c: Clip, s: Shape, first: u64, last: u64, axis: u64, lo: f64, hi: f64, mut o: Shape) {
+    c.xs.clear()
+    c.ys.clear()
+    c.imp.clear()
+    c.runs.clear()
+    c.inside.clear()
+    let from = if first == 0 { 0 } else { s.ends[first - 1] }
+    for p in first..last {
+        let to = s.ends[p]
+        // A ring wholly inside is kept as it is; otherwise its runs are found from a position
+        // outside, so that none runs on past its end.
+        let out_at = UNSET
+        for i in from..to {
+            let v = s.at(axis, i)
+            if v < lo || v > hi {
+                out_at = i
+                break
+            }
+        }
+        if out_at == UNSET {
+            c.inside.push(p)
+            from = to
+            continue
+        }
+        let n = to - from
+        let i = out_at
+        for _ in 0..n {
+            let j = if i + 1 == to { from } else { i + 1 }
+            let a = s.at(axis, i)
+            let b = s.at(axis, j)
+            let a_in = a >= lo && a <= hi
+            let b_in = b >= lo && b <= hi
+            if !a_in && !b_in {
+                if a < lo && b > hi {
+                    c.come_in(s, i, j, axis, 0, lo)
+                    c.go_out(s, i, j, axis, 1, hi)
+                } else if a > hi && b < lo {
+                    c.come_in(s, i, j, axis, 1, hi)
+                    c.go_out(s, i, j, axis, 0, lo)
+                }
+            } else if !a_in {
+                if a < lo { c.come_in(s, i, j, axis, 0, lo) } else { c.come_in(s, i, j, axis, 1, hi) }
+                c.push(s.xs[j], s.ys[j], s.imp[j])
+            } else if b_in {
+                c.push(s.xs[j], s.ys[j], s.imp[j])
+            } else if b < lo {
+                c.go_out(s, i, j, axis, 0, lo)
+            } else {
+                c.go_out(s, i, j, axis, 1, hi)
+            }
+            i = j
+        }
+        from = to
+    }
+    let shell_size = s.sizes[first]
+    if c.runs.len() == 0 || (c.inside.len() > 0 && c.inside[0] == first) {
+        // Wholly inside, or wholly out (or, when a hole runs out of its outer ring, as it is).
+        if c.inside.len() > 0 && c.inside[0] == first {
+            for p in c.inside {
+                let start = o.xs.len()
+                let pf = if p == 0 { 0 } else { s.ends[p - 1] }
+                for i in pf..s.ends[p] { o.push_at(s.xs[i], s.ys[i], s.imp[i]) }
+                o.end_part(start, 3, s.sizes[p])
+            }
+        }
+        return
+    }
+    // Each run that goes out across a line goes on to the next to come in across it, the way the
+    // outline follows the line; where two are at one place, it goes on to the one it came from.
+    c.next.clear()
+    c.used.clear()
+    for r in 0..c.runs.len() {
+        c.next.push(UNSET)
+        c.used.push(false)
+    }
+    for line in 0..2u64 {
+        c.on_line[line].clear()
+        for r in 0..c.runs.len() {
+            let run = c.runs[r]
+            if run.in_line == line { c.on_line[line].push(RunEnd { along: along(axis, line, c.xs[run.from], c.ys[run.from]), out: false, run: r }) }
+            if run.out_line == line { c.on_line[line].push(RunEnd { along: along(axis, line, c.xs[run.to - 1], c.ys[run.to - 1]), out: true, run: r }) }
+        }
+        c.on_line[line].sort_by { e, f => e.along.cmp(f.along).then(out_first(e).cmp(out_first(f))).then(e.run.cmp(f.run)) }
+        // Runs gone out and waiting, first come first joined, and those come in before any went
+        // out, which the last to go out wrap around to.
+        let waiting: Vec<u64> = []
+        let head: u64 = 0
+        let early: Vec<u64> = []
+        for e in c.on_line[line] {
+            if e.out {
+                waiting.push(e.run)
+            } else if head < waiting.len() {
+                c.next[waiting[head]] = e.run
+                head += 1
+            } else {
+                early.push(e.run)
+            }
+        }
+        let k: u64 = 0
+        while head < waiting.len() && k < early.len() {
+            c.next[waiting[head]] = early[k]
+            head += 1
+            k += 1
+        }
+    }
+    // The outer rings the runs make, joined.
+    c.rx.clear()
+    c.ry.clear()
+    c.rimp.clear()
+    c.rends.clear()
+    for r0 in 0..c.runs.len() {
+        if c.used[r0] { continue }
+        let start = c.rx.len()
+        let r = r0
+        while true {
+            c.used[r] = true
+            let run = c.runs[r]
+            for i in run.from..run.to {
+                let n = c.rx.len()
+                if n > start && c.rx[n - 1] == c.xs[i] && c.ry[n - 1] == c.ys[i] {
+                    c.rimp[n - 1] = std.f64.max(c.rimp[n - 1], c.imp[i])
+                    continue
+                }
+                c.rx.push(c.xs[i])
+                c.ry.push(c.ys[i])
+                c.rimp.push(c.imp[i])
+            }
+            let nx = c.next[r]
+            if nx == UNSET || nx == r0 || c.used[nx] { break }
+            r = nx
+        }
+        let n = c.rx.len()
+        if n - start >= 2 && c.rx[n - 1] == c.rx[start] && c.ry[n - 1] == c.ry[start] {
+            c.rx.truncate(n - 1)
+            c.ry.truncate(n - 1)
+            c.rimp.truncate(n - 1)
+        }
+        let end = c.rx.len()
+        if end - start >= 3 && ring_area2(c.rx, c.ry, start, end) > 0.0 {
+            c.rends.push(end)
+        } else {
+            c.rx.truncate(start)
+            c.ry.truncate(start)
+            c.rimp.truncate(start)
+        }
+    }
+    // Each outer ring, with the holes wholly inside the band that are inside it.
+    let rf: u64 = 0
+    for k in 0..c.rends.len() {
+        let rt = c.rends[k]
+        let start = o.xs.len()
+        for i in rf..rt { o.push_at(c.rx[i], c.ry[i], c.rimp[i]) }
+        o.end_part(start, 3, shell_size)
+        for h in c.inside {
+            let hf = if h == 0 { 0 } else { s.ends[h - 1] }
+            if c.rends.len() > 1 && !inside_ring(c.rx, c.ry, rf, rt, s.xs[hf], s.ys[hf]) { continue }
+            let hs = o.xs.len()
+            for i in hf..s.ends[h] { o.push_at(s.xs[i], s.ys[i], s.imp[i]) }
+            o.end_part(hs, 3, s.sizes[h])
+        }
+        rf = rt
+    }
+}
+
+/// What of shape `s` is from `lo` to `hi` along `axis`: points within, lines cut where they
+/// leave, polygons cut as `Clip.polygon` cuts them; `.None` when nothing is left.
+priv fn Shape.clipped(s: Shape, axis: u64, lo: f64, hi: f64) -> Option<Shape> {
+    let o = Shape.new(s.row, s.kind)
+    if s.kind == GEOM_POINT {
+        for i in 0..s.xs.len() {
+            let v = s.at(axis, i)
+            if v >= lo && v <= hi {
+                o.xs.push(s.xs[i])
+                o.ys.push(s.ys[i])
+            }
+        }
+        if o.xs.len() == 0 { return .None }
+        o.ends.push(o.xs.len())
+    } else if s.kind == GEOM_LINE {
+        let from: u64 = 0
+        for p in 0..s.ends.len() {
+            let to = s.ends[p]
+            let size = s.sizes[p]
+            let start = o.xs.len()
+            let open = false
+            for i in from..to - 1 {
+                let j = i + 1
+                let a = s.at(axis, i)
+                let b = s.at(axis, j)
+                if (a < lo && b < lo) || (a > hi && b > hi) {
+                    if open {
+                        o.end_part(start, 2, size)
+                        start = o.xs.len()
+                        open = false
+                    }
+                    continue
+                }
+                if !open {
+                    if a < lo {
+                        o.push_crossing(s, i, j, axis, lo)
+                    } else if a > hi {
+                        o.push_crossing(s, i, j, axis, hi)
+                    } else {
+                        o.push_at(s.xs[i], s.ys[i], s.imp[i])
+                    }
+                    open = true
+                }
+                if b < lo || b > hi {
+                    o.push_crossing(s, i, j, axis, if b < lo { lo } else { hi })
+                    o.end_part(start, 2, size)
+                    start = o.xs.len()
+                    open = false
+                } else {
+                    o.push_at(s.xs[j], s.ys[j], s.imp[j])
+                }
+            }
+            if open { o.end_part(start, 2, size) }
+            from = to
+        }
+    } else {
+        let c = Clip.new()
+        let first: u64 = 0
+        for p in 0..s.ends.len() {
+            if p + 1 == s.ends.len() || s.sizes[p + 1] > 0.0 {
+                c.polygon(s, first, p + 1, axis, lo, hi, mut o)
+                first = p + 1
+            }
+        }
+    }
+    if o.ends.len() == 0 { return .None }
+    o.bound()
+    .Some(o)
+}
+
+/// Where shape `s` starts and ends along `axis`.
+priv fn Shape.span(s: Shape, axis: u64) -> (f64, f64) { if axis == 0 { (s.minx, s.maxx) } else { (s.miny, s.maxy) } }
+
+/// Shape `k` of layer `li` of `t`: the layer's own, or a piece cut from one (`k` past the layer's
+/// own), in `pieces`, cut to `axis` from `lo` to `hi`.
+priv fn clipped_at(t: Tiler, pieces: [Vec<Shape>], li: u64, k: u64, axis: u64, lo: f64, hi: f64) -> Option<Shape> {
+    let n = t.layers[li].shapes.len()
+    if k < n { t.layers[li].shapes[k].clipped(axis, lo, hi) } else { pieces[li][k - n].clipped(axis, lo, hi) }
+}
+
+/// The shapes of `lists` in two bands along `axis`: from `lo1` to `hi1` and from `lo2` to `hi2`.
+/// The lists hold the shapes' places, in each layer's shapes and then in its `pieces`: a shape
+/// wholly in a band is kept in its list by its place, and one that is not is cut to the band and
+/// the piece added to `pieces`.
+priv fn split(t: Tiler, move lists: Vec<Vec<u32>>, mut pieces: Vec<Vec<Shape>>, axis: u64, lo1: f64, hi1: f64, lo2: f64, hi2: f64) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let one: Vec<Vec<u32>> = []
+    let two: Vec<Vec<u32>> = []
+    for li in 0..lists.len() {
+        let list = std.mem.take(mut lists[li])
+        let n = t.layers[li].shapes.len()
+        let a: Vec<u32> = []
+        let b: Vec<u32> = []
+        for k in list {
+            let i = k.to_u64()
+            let (min, max) = if i < n { t.layers[li].shapes[i].span(axis) } else { pieces[li][i - n].span(axis) }
+            if max >= lo1 && min <= hi1 {
+                if min >= lo1 && max <= hi1 {
+                    a.push(k)
+                } else if clipped_at(t, pieces, li, i, axis, lo1, hi1) is .Some(c) {
+                    a.push((n + pieces[li].len()).to_u32())
+                    pieces[li].push(c)
+                }
+            }
+            if max >= lo2 && min <= hi2 {
+                if min >= lo2 && max <= hi2 {
+                    b.push(k)
+                } else if clipped_at(t, pieces, li, i, axis, lo2, hi2) is .Some(c) {
+                    b.push((n + pieces[li].len()).to_u32())
+                    pieces[li].push(c)
+                }
+            }
+        }
+        one.push(a)
+        two.push(b)
+    }
+    (one, two)
+}
+
+/// Writes tile `id` of the shapes in `lists` (places in each layer's shapes, then in its
+/// `pieces`) and then, zoom after zoom, the tiles inside it.
+priv fn Tiler.descend(t: Tiler, id: TileId, move lists: Vec<Vec<u32>>, mut pieces: Vec<Vec<Shape>>, o: Cutting, mut w: Work) {
+    let any = false
+    for l in lists {
+        if l.len() > 0 { any = true }
+    }
+    if !any { return }
+    if id.z >= o.min_zoom {
+        emit_tile(t, id, lists, pieces, o, id.z == o.max_zoom, mut w)
+        if w.out.len() > 0 {
+            let bytes = pack_tile(mut w)
+            w.bytes += bytes.len()
+            if bytes.len() > w.largest {
+                w.largest = bytes.len()
+                w.largest_at = id
+            }
+            w.tiles.push((id, bytes))
+        }
+    }
+    if id.z >= o.max_zoom { return }
+    // The pieces cut for the tiles inside this one are let go once they are written.
+    let marks: Vec<u64> = []
+    for p in pieces { marks.push(p.len()) }
+    let n = side(id.z + 1).to_f64()
+    let k = o.buffer.to_f64() / o.extent.to_f64() / n
+    let x0 = (2 * id.x).to_f64() / n
+    let x1 = (2 * id.x + 1).to_f64() / n
+    let x2 = (2 * id.x + 2).to_f64() / n
+    let y0 = (2 * id.y).to_f64() / n
+    let y1 = (2 * id.y + 1).to_f64() / n
+    let y2 = (2 * id.y + 2).to_f64() / n
+    let (west, east) = split(t, lists, mut pieces, 0, x0 - k, x1 + k, x1 - k, x2 + k)
+    let kids = id.children()
+    let (nw, sw) = split(t, west, mut pieces, 1, y0 - k, y1 + k, y1 - k, y2 + k)
+    t.descend(kids[0], nw, mut pieces, o, mut w)
+    t.descend(kids[2], sw, mut pieces, o, mut w)
+    let (ne, se) = split(t, east, mut pieces, 1, y0 - k, y1 + k, y1 - k, y2 + k)
+    t.descend(kids[1], ne, mut pieces, o, mut w)
+    t.descend(kids[3], se, mut pieces, o, mut w)
+    for li in 0..pieces.len() { pieces[li].truncate(marks[li]) }
+}
+
+/// The layers cut into the tiles of zooms `o.min_zoom` to `o.max_zoom`. The tiler is used up.
+pub fn Tiler.cut(move t: Tiler, o: Cutting) -> Tiled fails { Error } {
+    if o.max_zoom > MAX_ZOOM || o.min_zoom > o.max_zoom {
+        fail Error { code: "tile-zoom", message: "zooms ${o.min_zoom} to ${o.max_zoom} are not from 0 to $MAX_ZOOM, the first no more than the last" }
+    }
+    if o.extent < THIN_CELL || o.extent > 65536 { fail Error { code: "tile-extent", message: "a grid ${o.extent} units across is not from $THIN_CELL to 65536" } }
+    // The last zoom keeps every vertex, so importance matters only above the tolerance of the
+    // zoom before it.
+    if o.max_zoom > 0 {
+        let tol = TOLERANCE / (side(o.max_zoom - 1).to_f64() * o.extent.to_f64())
+        for i in 0..t.layers.len() { t.layers[i].rank(tol * tol) }
+    }
+    let w = work_for(t, o)
+    // Each tile's shapes are lists of places, not the shapes themselves, which a layer of
+    // millions of points would have copied from list to list, zoom after zoom.
+    let lists: Vec<Vec<u32>> = []
+    let pieces: Vec<Vec<Shape>> = []
+    for i in 0..t.layers.len() {
+        let all: Vec<u32> = Vec.with_capacity(t.layers[i].shapes.len())
+        for k in 0..t.layers[i].shapes.len() { all.push(k.to_u32()) }
+        lists.push(all)
+        pieces.push([])
+    }
+    t.descend(tile(0, 0, 0), lists, mut pieces, o, mut w)
+    let notes: Vec<str> = []
+    let big: u64 = 0
+    for (_, b) in w.tiles {
+        if b.len() > BIG_TILE_BYTES { big += 1 }
+    }
+    if big > 0 {
+        let kb = w.largest / 1000
+        let what = if big == 1 { "tile is" } else { "tiles are" }
+        notes.push("$big $what over ${BIG_TILE_BYTES / 1000} KB packed, the biggest ${w.largest_at.text()} at $kb KB: maps with big tiles are slow to draw; a lower last zoom (or fewer features or fields) makes them smaller")
+    }
+    Tiled { tiles: std.mem.take(mut w.tiles), bytes: w.bytes, largest: w.largest, largest_at: w.largest_at, notes }
+}
