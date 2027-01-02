@@ -1,0 +1,110 @@
+namespace gtx.io.markup
+
+/// Each step through `text`, as `open a`, `text …`, `close a` and `end`.
+priv fn steps(text: str) -> Vec<str> fails { Error } {
+    let src: [u8] = text
+    let d = Doc.open(src)?
+    let out: Vec<str> = []
+    loop {
+        match d.next()? {
+            .Open { token } => out.push("open ${std.text.from_utf8_lossy(d.local(token))}"),
+            .Text { token } => {
+                let b = std.bytes.Bytes.new()
+                d.push_text(token, mut b)
+                out.push("text ${b.into_str_lossy()}")
+            },
+            .Close { token } => out.push("close ${std.text.from_utf8_lossy(d.local(token))}"),
+            .End => {
+                out.push("end")
+                return out
+            },
+        }
+    }
+}
+
+priv fn error_of(text: str) -> Error {
+    try {
+        let _ = steps(text)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn bytes_error(src: [u8]) -> Error {
+    try {
+        let _ = Doc.open(src)?
+        Error { code: "none", message: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "elements open and close, with their text and empty elements" {
+    let got = steps("<?xml version=\"1.0\"?>\n<!-- a --><a x=\"1\"><b>one &amp; <![CDATA[<two>]]></b><c/></a>\n")?
+    let want: Vec<str> = ["open a", "open b", "text one & ", "text <two>", "close b", "open c", "close c", "close a", "end"]
+    assert got == want
+}
+
+test "a document in windows-1252 is read as UTF-8" {
+    let src: Vec<u8> = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>caf")
+    src.push(0xE9u8)
+    src.push(0x80u8)
+    for b in std.bytes.of_str("</a>") { src.push(b) }
+    let d = Doc.open(src)?
+    let _ = d.next()?
+    let text = d.next()?
+    assert text is .Text { .. }
+    if text is .Text { token } {
+        let b = std.bytes.Bytes.new()
+        d.push_text(token, mut b)
+        assert b.into_str_lossy() == "café€"
+    }
+}
+
+test "UTF-16 and other encodings are refused" {
+    let utf16: Vec<u8> = [0xFFu8, 0xFEu8, '<', 0u8, 'a', 0u8]
+    let e = bytes_error(utf16)
+    assert e.code == "encoding" && std.text.contains(e.message, "UTF-16")
+    let other = error_of("<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a/>")
+    assert other.code == "encoding" && std.text.contains(other.message, "`shift_jis`")
+}
+
+test "XML that is not well formed fails, placed by line and column" {
+    let e = error_of("<a>\n  <b></c>\n</a>")
+    assert e.code == "syntax"
+    assert e.message == "the XML is not well formed at line 2, column 6: </c> does not close <b>, opened at line 2, column 3"
+    assert std.text.contains(error_of("<a><b></b>").message, "the file ends before <a>, opened at line 1, column 1, closes")
+    assert std.text.contains(error_of("<a/><b/>").message, "a second root element, <b>, follows the first")
+    assert std.text.contains(error_of("<a/>text").message, "there is text outside the root element")
+    assert std.text.contains(error_of("</a>").message, "</a> closes no element")
+    assert error_of("  ").message == "the file has no XML elements"
+    assert std.text.contains(error_of("<a b=1/>").message, "line 1, column")
+}
+
+test "an entity's replacement text from a DOCTYPE is never used" {
+    let got = steps("<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><a>&amp;</a>")?
+    let want: Vec<str> = ["open a", "text &", "close a", "end"]
+    assert got == want
+}
+
+test "the root element is named for sniffing" {
+    let kml: [u8] = "<?xml version=\"1.0\"?><kml:kml xmlns:kml=\"http://www.opengis.net/kml/2.2\"/>"
+    assert root_name(kml) == .Some("kml")
+    let broken: [u8] = "{\"type\":1}"
+    assert root_name(broken) == .None
+}
+
+test "text and attributes are escaped, and names made" {
+    let t: str = ""
+    push_text(mut t, "a < b & c > d\r\n\t\"q\"\u{1}\u{FFFE}!")
+    assert t == "a &lt; b &amp; c &gt; d&#13;\n\t\"q\"!"
+    let a: str = ""
+    push_attr(mut a, "x\t\"y\"\n")
+    assert a == "x&#9;&quot;y&quot;&#10;"
+    assert is_name("places_2") && is_name("é") && !is_name("2a") && !is_name("a b") && !is_name("a:b") && !is_name("")
+    assert name_of("2 parks", "layer") == "_2_parks"
+    assert name_of("", "layer") == "layer"
+    assert name_of("-x", "layer") == "_-x"
+    assert name_of(" x", "layer") == "_x"
+}
