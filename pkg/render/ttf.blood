@@ -191,7 +191,7 @@ priv fn name_table(face: Face, tag: str) -> Vec<u8> {
         (0, FONT_NOTICE),
         (1, "DejaVu Sans"),
         (2, if bold { "Bold" } else { "Book" }),
-        (3, "$tag+${if bold { "DejaVuSans-Bold" } else { "DejaVuSans" }}"),
+        (3, "${if tag == "" { "" } else { "$tag+" }}${if bold { "DejaVuSans-Bold" } else { "DejaVuSans" }}"),
         (4, if bold { "DejaVu Sans Bold" } else { "DejaVu Sans" }),
         (5, FONT_VERSION),
         (6, if bold { "DejaVuSans-Bold" } else { "DejaVuSans" }),
@@ -288,7 +288,7 @@ priv struct FontFile {
 }
 
 /// A TrueType font of the glyphs in `slots`, in order, of `face`: glyph `i + 1` is `slots[i]`'s.
-/// It is named `tag+DejaVuSans` (or `-Bold`).
+/// It is named `tag+DejaVuSans` (or `-Bold`), or `DejaVuSans` with no tag.
 priv fn subset_font(face: Face, slots: [u64], tag: str) -> FontFile {
     let bold = face == .Bold
     let n = slots.len() + 1
@@ -470,4 +470,43 @@ priv fn subset_font(face: Face, slots: [u64], tag: str) -> FontFile {
     }
     put_u32_be(mut out, head_at + 8, (0xB1B0_AFBA + 0x1_0000_0000 - table_sum(out)) & 0xFFFF_FFFF)
     FontFile { bytes: out, x0: bx0, y0: by0, x1: bx1, y1: by1 }
+}
+
+/// `face` of the built-in font as a TrueType font of all its glyphs, for a web map to set its
+/// labels in: the letters maps are drawn with here. It is named `DejaVuSans` (or `-Bold`).
+pub fn font_file(face: Face) -> Vec<u8> {
+    let slots: Vec<u64> = []
+    for i in 0..FONT_CODES.len() { slots.push(i) }
+    subset_font(face, slots, "").bytes
+}
+
+/// The characters the built-in font has, as the runs CSS `unicode-range` names: `U+0020-007E` and
+/// so on, so that a browser sets other characters in a font of its own.
+pub fn font_ranges() -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < FONT_CODES.len() {
+        let start = FONT_CODES[i].to_u64()
+        let end = start
+        while i + 1 < FONT_CODES.len() && FONT_CODES[i + 1].to_u64() == end + 1 {
+            i += 1
+            end += 1
+        }
+        i += 1
+        out.push(if start == end { "U+${code_hex(start)}" } else { "U+${code_hex(start)}-${code_hex(end)}" })
+    }
+    out
+}
+
+/// Character `c` in capital hexadecimal, 4 digits or more.
+priv fn code_hex(c: u64) -> str {
+    let digits = 4
+    while c >> (digits * 4) > 0 { digits += 1 }
+    let out = ""
+    let i = digits
+    while i > 0 {
+        i -= 1
+        std.text.push_byte(mut out, std.enc.hex_digit_upper((c >> (i * 4)) & 15))
+    }
+    out
 }
