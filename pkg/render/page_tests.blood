@@ -121,3 +121,24 @@ test "the en dash and the curly quotes have glyphs of their own" {
     assert glyph_slot(0x201C) != glyph_slot(63)
     assert glyph_slot(0x2014) != glyph_slot(63)
 }
+
+test "the built-in font is written whole for web maps, with the runs of characters it has" {
+    let regular = font_file(.Regular)
+    let bold = font_file(.Bold)
+    assert regular.len() > 20000 && bold.len() > 20000 && regular != bold
+    assert regular[0..4].to_vec() == [0u8, 1u8, 0u8, 0u8]
+    let ranges = font_ranges()
+    assert ranges[0] == "U+0020-007E"
+    // Each run is of characters the font has, in order, and the runs come to all of them.
+    let n: u64 = 0
+    let last: u64 = 0
+    for r in ranges {
+        let parts = std.text.split(std.text.strip_prefix(r, "U+")?, "-")
+        let lo = std.num.parse_u64_radix(parts[0], 16)?
+        let hi = if parts.len() > 1 { std.num.parse_u64_radix(parts[1], 16)? } else { lo }
+        assert lo > last && hi >= lo && FONT_CODES[glyph_slot(lo.to_u32())].to_u64() == lo && FONT_CODES[glyph_slot(hi.to_u32())].to_u64() == hi
+        n += hi - lo + 1
+        last = hi
+    }
+    assert n == FONT_CODES.len()
+}
