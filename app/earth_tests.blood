@@ -744,8 +744,34 @@ test "the analysis tools run on the Earth's layers, each in its group, with the 
         let _ = sent(mut s, Msg.Tool { at: tool_at("delaunay") })
         let _ = sent(mut s, Msg.RunTool)
         assert s.tool_error == "" && s.rows_in(s.active) == 471 && s.files[s.active].summary == "471 areas"
+        // The places counted in H3's cells, and the lakes covered by them.
+        let _ = sent(mut s, Msg.Activate { file: places })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("h3-bin") })
+        let (grids, _) = tool_groups()[s.tool_group]
+        assert grids == "Grids" && s.tool_command().1 == "`resolution` is needed"
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "2" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "pop_max:sum" })
+        assert s.tool_command().0 == "gtx h3-bin places.geojson places-h3-bin.geojson --resolution 2 --stats pop_max:sum"
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 211 && s.files[s.active].summary == "211 areas" && s.field_is_numeric(s.active, "sum_pop_max")
+        assert s.tool_text == "binned 243 features into 211 cells of resolution 2\n"
+        let _ = sent(mut s, Msg.AddEarth { layer: "lakes", row: .None })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("h3-grid") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "3" })
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.tool_text.starts_with("covered 24 features with ") && s.tool_text.ends_with(" cells of resolution 3 that meet them\n")
+        // The lakes in each country, a table with no geometry.
+        let _ = sent(mut s, Msg.Activate { file: countries })
+        let _ = sent(mut s, Msg.Tool { at: tool_at("tabulate-intersection") })
+        let _ = sent(mut s, Msg.ToolArg { param: 0, value: "gtx-earth-lakes" })
+        let _ = sent(mut s, Msg.ToolArg { param: 1, value: "NAME" })
+        assert s.tool_command().0 == "gtx tabulate-intersection countries.geojson countries-tabulate-intersection.geojson --with tests/fixtures/ne/lakes.geojson --zone NAME"
+        let _ = sent(mut s, Msg.RunTool)
+        assert s.tool_error == "" && s.rows_in(s.active) == 17 && s.files[s.active].summary == "17 rows with no geometry" && s.field_is_numeric(s.active, "percent")
+        assert s.tool_text == "tabulated the area, in square km, of `lakes` in each of 177 zones by `NAME`: 17 rows, 17 of the zones with some\n"
         // Each run is a step to undo.
         let _ = sent(mut s, Msg.Undo)
-        assert s.files[s.active].name != "places-delaunay"
+        assert s.files[s.active].name != "countries-tabulate-intersection"
+        for f in s.files { assert f.name != "countries-tabulate-intersection" }
     }
 }
